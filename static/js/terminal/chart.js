@@ -316,7 +316,12 @@
         this.timeframe = this.payload.timeframe || this.timeframe;
 
         if (this.engine === 'tradingview') {
-            this._showTv({ symbol: this.symbol, exchange: this.exchange, timeframe: this.timeframe });
+            this._showTv({
+                symbol: this.symbol,
+                exchange: this.exchange,
+                timeframe: this.timeframe,
+                tv_symbol: this.payload.tv_symbol || null
+            });
             return;
         }
         this._clearFallback();
@@ -587,10 +592,6 @@
 
     /* ---------------------------------------------------------- TV embed   */
 
-    var TV_PERP_DOT_P = {
-        BYBIT: true, BINANCE: true, OKX: true, BITGET: true, MEXC: true, BINGX: true
-    };
-
     NautilusChart.prototype.toTvSymbol = function (symbol, exchange) {
         var raw = String(symbol || '').trim().toUpperCase();
         var parts = raw.split('/');
@@ -598,17 +599,12 @@
         var rest = parts.slice(1).join('/');
         var quoteParts = rest.split(':');
         var quote = ((quoteParts[0] || 'USDT').split('-')[0]).replace(/[^A-Z0-9]/g, '') || 'USDT';
-        var settleRaw = (quoteParts[1] || '').trim();
-        var settle = settleRaw.split('-')[0].replace(/[^A-Z0-9]/g, '');
-        var isDatedFuture = settleRaw.indexOf('-') !== -1;
         var ex = String(exchange || '').toLowerCase();
         var prefix = EXCHANGE_TV[ex];
         if (!prefix) {
             prefix = ex ? ex.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) : 'BINANCE';
         }
-        var perpetual = !isDatedFuture && (settle === 'USDT' || settle === 'USD' || settle === 'USDC');
-        var suffix = (perpetual && TV_PERP_DOT_P[prefix]) ? '.P' : '';
-        return prefix + ':' + base + quote + suffix;
+        return prefix + ':' + base + quote;
     };
 
     NautilusChart.prototype.setEngine = function (engine, context) {
@@ -644,43 +640,40 @@
         var tvBtn = document.getElementById('tvToggle');
         if (tvBtn) {
             tvBtn.title = 'TradingView: ' + tvSymbol;
-            tvBtn.textContent = 'TV · ' + tvSymbol;
+            tvBtn.textContent = 'TV';
         }
         if (this._lastTvKey === tvKey && container.childElementCount > 0) {
             return;
         }
         this._lastTvKey = tvKey;
         container.innerHTML = '';
-        var self = this;
 
-        function render() {
-            if (self.engine !== 'tradingview') return;
-            if (typeof window.TradingView === 'undefined' || !window.TradingView.widget) {
-                if (self._tvRetry++ < 20) { window.setTimeout(render, 300); }
-                return;
-            }
-            try {
-                self.tvWidget = new window.TradingView.widget({
-                    autosize: true,
-                    symbol: tvSymbol,
-                    interval: interval,
-                    timezone: 'Etc/UTC',
-                    theme: 'dark',
-                    style: '1',
-                    locale: 'ru',
-                    toolbar_bg: '#131722',
-                    enable_publishing: false,
-                    hide_top_toolbar: false,
-                    hide_side_toolbar: false,
-                    allow_symbol_change: true,
-                    save_image: true,
-                    container_id: container.id
-                });
-            } catch (e) {
-                console.error('Не удалось инициализировать TradingView Embed:', e);
-            }
-        }
-        render();
+        var params = new URLSearchParams({
+            symbol: tvSymbol,
+            interval: interval,
+            hidesidetoolbar: '0',
+            symboledit: '1',
+            saveimage: '1',
+            toolbarbg: '131722',
+            theme: 'dark',
+            style: '1',
+            timezone: 'Etc/UTC',
+            locale: 'ru',
+            utm_source: window.location.hostname || 'localhost',
+            utm_medium: 'widget',
+            utm_campaign: 'chart',
+            utm_term: tvSymbol
+        });
+        var iframe = document.createElement('iframe');
+        iframe.src = 'https://s.tradingview.com/widgetembed/?' + params.toString();
+        iframe.title = 'TradingView ' + tvSymbol;
+        iframe.style.width = '100%';
+        iframe.style.height = '100%';
+        iframe.style.border = '0';
+        iframe.setAttribute('allowtransparency', 'true');
+        iframe.setAttribute('allowfullscreen', 'true');
+        container.appendChild(iframe);
+        this.tvWidget = iframe;
     };
 
     /* ------------------------------------------------------------ resize   */

@@ -853,6 +853,9 @@
                 }
                 chart.engine = state.chartEngine === 'tradingview' ? 'tradingview' : 'lightweight';
                 chart.setIndicators(state.indicators);
+                if (!payload.tv_symbol && (state.bootstrap || {}).tv_symbol) {
+                    payload.tv_symbol = state.bootstrap.tv_symbol;
+                }
                 chart.render(payload || {});
             }
             fillTicketFromMark();
