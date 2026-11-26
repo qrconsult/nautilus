@@ -23,6 +23,13 @@ from apps.risk.models import RiskSettings
 
 
 class TerminalApiTests(TestCase):
+    def test_bootstrap_empty_reason_when_no_active_pair(self):
+        self.client.force_login(self.user)
+        TradingPair.objects.update(is_active=False)
+        data = self.client.get('/api/terminal/bootstrap/?symbol=BTC/USDT:USDT').json()
+        self.assertIn('empty_reason', data)
+        self.assertIsNone(data['active_pair'])
+
     def test_bootstrap_returns_valid_tv_symbol(self):
         self.client.force_login(self.user)
         data = self.client.get('/api/terminal/bootstrap/').json()

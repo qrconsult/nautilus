@@ -348,7 +348,9 @@
                 '<button type="button" class="watch-remove" data-action="remove-watch" data-symbol="' + symbol + '" title="Убрать из списка">×</button>' +
                 '</div>';
         });
-        host.innerHTML = html || '<div class="rail-empty">Нет активных пар. Добавьте тикер через поиск выше.</div>';
+        var bootstrap = state.bootstrap || {};
+        var emptyText = bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.';
+        host.innerHTML = html || '<div class="rail-empty">' + escapeHtml(emptyText) + '</div>';
         var count = $('#railCount');
         if (count) count.textContent = String(items.length);
     }

@@ -518,6 +518,15 @@ def api_terminal_bootstrap(request):
         'account': _account_summary(account),
         'selected_symbol': pair.symbol if pair else 'BTC/USDT:USDT',
         'tv_symbol': _tv_symbol_for(pair, account),
+        'active_pair': (
+            {'symbol': pair.symbol, 'base_asset': pair.base_asset, 'quote_asset': pair.quote_asset}
+            if pair else None
+        ),
+        'empty_reason': (
+            None if pair else
+            'Нет активных пар. Добавьте тикер через поиск или нажмите «Обновить данные».'
+        ),
+        'empty_action': None if pair else 'refresh_data',
         'watchlist': watchlist,
         'preferences': profile.get_terminal_preferences(),
         'is_staff': bool(request.user.is_staff),
