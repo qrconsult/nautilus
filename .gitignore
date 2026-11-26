@@ -25,3 +25,8 @@ memory/
 reports/
 graphify-out/
 
+# Local agent configs and draft notes are not part of the application source.
+.opencode/
+.agents/
+диалоги_с_ии_концепция/
+
