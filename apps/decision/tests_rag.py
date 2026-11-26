@@ -8,6 +8,23 @@ from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService, parse_rss_or_atom
 
 
+class KnowledgeRAGCitationTests(SimpleTestCase):
+    def test_search_returns_citations_with_dates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                KnowledgeRAGService.add_note(
+                    title='Funding note',
+                    body='funding — ключевой показатель carry',
+                    category='macro',
+                    tags='funding',
+                )
+                res = KnowledgeRAGService.search('funding', limit=5)
+            self.assertIn('citations', res)
+            self.assertTrue(all('date' in c and 'title' in c for c in res['citations']))
+            self.assertTrue(all('freshness_weight' in r for r in res['results']))
+
+
 class KnowledgeRAGTests(SimpleTestCase):
     def test_add_note_and_search_transcripts(self):
         with tempfile.TemporaryDirectory() as tmp:
