@@ -169,6 +169,15 @@ class GlobalAdminEndpointPermissionTests(TestCase):
             url, data=json.dumps(payload), content_type='application/json',
         )
 
+    def test_staff_controls_hidden_from_regular_user(self):
+        UserTradingProfile.objects.update_or_create(
+            user=self.user, defaults={'has_completed_onboarding': True},
+        )
+        html = self.client.get('/overview/').content.decode('utf-8', 'replace')
+        self.assertNotIn('id="btnSvcScheduler"', html)
+        self.assertNotIn('id="btnSvcArb"', html)
+        self.assertNotIn('id="btnSvcHistory"', html)
+
     def test_non_staff_cannot_control_background_services(self):
         response = self._post_json(
             '/api/system/services/', {'service': 'scheduler', 'action': 'start'},

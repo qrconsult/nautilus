@@ -225,6 +225,7 @@
             </div>
             {% endif %}
 
+            {% if request.user.is_staff %}
             <div class="ds-card">
                 <div class="ds-card-header">
                     <span>Фоновые службы (без терминала)</span>
@@ -256,6 +257,7 @@
                     </div>
                 </div>
             </div>
+            {% endif %}
 
             <div class="ds-card">
                 <div class="ds-card-header"><span>Аварийная защита</span></div>
