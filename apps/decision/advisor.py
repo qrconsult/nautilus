@@ -334,6 +334,7 @@ class NautilusAdvisorService:
 
         return {
             'pair_symbol': pair_symbol,
+            'pair': pair,
             'tech_lines': tech_lines,
             'pos_summary': pos_summary,
             'intel': intel,
@@ -446,7 +447,35 @@ class NautilusAdvisorService:
                 + f"\n• {verdict_line}"
             )
 
+        quality = None
+        if ctx.get('pair'):
+            try:
+                from apps.market_data.quality import DataQualityChecker
+
+                quality = DataQualityChecker.check_pair(ctx['pair'], tf, lookback=100)
+            except Exception as exc:
+                logger.warning("Advisor quality context unavailable: %s", exc)
+        score = 0.4
+        if ctx['rag_hits']:
+            score += 0.2
+        if quality and quality.get('ok'):
+            score += 0.2
+        if ctx['arbiter'] and ctx['arbiter'].get('verdict') not in (None, 'HOLD'):
+            score += 0.2
+        confidence = 'high' if score >= 0.8 else ('medium' if score >= 0.6 else 'low')
+
         entry = {
+            'verdict': (ctx['studio_live'] or {}).get('action', 'HOLD'),
+            'risk_level': (ctx['arbiter'] or {}).get('risk_level', 'LOW'),
+            'confidence': confidence,
+            'sources': [
+                {'title': h.get('title', ''), 'source': h.get('source', ''), 'date': h.get('date', '')}
+                for h in ctx['rag_hits'][:4]
+            ],
+            'gates': {
+                'quality_ok': bool(quality and quality.get('ok')),
+                'research_allowed': bool((ctx['arbiter'] or {}).get('verdict') not in (None, 'HOLD')),
+            },
             'timestamp': datetime.now(timezone.utc).isoformat(),
             'question': q,
             'symbol': ctx['pair_symbol'],

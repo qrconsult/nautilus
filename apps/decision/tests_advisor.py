@@ -13,6 +13,25 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle
 
 
+class AdvisorStructuredAnswerTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('structured_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT', base_asset='BTC', quote_asset='USDT',
+        )
+
+    def test_answer_has_structured_fields(self):
+        entry = NautilusAdvisorService.ask(
+            'разбор', account=self.account, save_history=False,
+        )
+        for key in ('verdict', 'risk_level', 'confidence', 'sources', 'gates'):
+            self.assertIn(key, entry)
+        self.assertIn(entry['confidence'], ('low', 'medium', 'high'))
+
+
 class AdvisorConnectionTests(TestCase):
     def test_connection_check_does_not_call_llm(self):
         with patch('apps.decision.advisor._call_openai_compat') as call:
