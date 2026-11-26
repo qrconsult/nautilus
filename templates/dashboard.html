@@ -234,9 +234,9 @@
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
                         <div class="d-flex align-items-center justify-content-between gap-2">
                             <span class="small fw-semibold">Планировщик сигналов</span>
-                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler">Включить</button>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler" {% if scheduler_external %}disabled title="Планировщик запущен внешним процессом"{% endif %}>Включить</button>
                         </div>
-                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">Проверка…</div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">{% if scheduler_external %}Управляется внешним процессом{% else %}Проверка…{% endif %}</div>
                     </div>
 
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">

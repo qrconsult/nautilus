@@ -10,8 +10,10 @@ from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
+from django.utils import timezone
 
 from apps.accounts.models import UserTradingProfile
+from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.decision.advisor import NautilusAdvisorService
 from apps.decision.influencer_context import InfluencerContextService
@@ -331,7 +333,21 @@ def api_agents_mcp_test(request):
 @login_required
 def api_system_services(request):
     if request.method == 'GET':
-        return JsonResponse({'ok': True, 'services': RuntimeServiceManager.status()})
+        services = RuntimeServiceManager.status()
+        hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+        if hb:
+            age_minutes = max(0.0, (timezone.now() - hb.last_seen).total_seconds() / 60.0)
+            heartbeat = {
+                'last_seen': hb.last_seen.isoformat(),
+                'age_minutes': round(age_minutes, 1),
+                'authoritative': bool(
+                    (hb.details or {}).get('source') == 'docker' and age_minutes <= 15
+                ),
+            }
+        else:
+            heartbeat = {'last_seen': None, 'age_minutes': None, 'authoritative': False}
+        services['scheduler_heartbeat'] = heartbeat
+        return JsonResponse({'ok': True, 'services': services})
     if request.method != 'POST':
         return _error("Метод не поддерживается.", 405)
     if not request.user.is_staff:

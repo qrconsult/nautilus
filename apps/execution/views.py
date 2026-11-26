@@ -526,6 +526,9 @@ def dashboard_view(request):
         ).select_related('pair').order_by('created_at'),
         'recent_events': recent_events,
         'heartbeat': heartbeat,
+        'scheduler_external': bool(
+            heartbeat and (heartbeat.details or {}).get('source') == 'docker'
+        ),
         'latest_backtest': BacktestResult.objects.filter(pair=pair).order_by('-created_at').first() if pair else None,
         'exchange_health': [ExchangeHealth.summary(acc) for acc in accounts],
     }
