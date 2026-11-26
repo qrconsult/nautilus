@@ -186,12 +186,11 @@ def _parse_as_of(raw) -> datetime | None:
     text = str(raw).strip()
     if not text:
         return None
-    try:
-        dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        dt = datetime.strptime(text[:10], '%Y-%m-%d')
+    if len(text) == 10 and 'T' not in text and ' ' not in text:
+        dt = datetime.strptime(text, '%Y-%m-%d')
         return dt.replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+    dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _resolve_user(username: str | None) -> User:

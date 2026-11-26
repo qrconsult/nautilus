@@ -101,3 +101,24 @@ class FundamentalMcpAndRuntimeTests(TestCase):
             RuntimeServiceManager._run_fundamentals_once()
             self.assertEqual(mock_sync.call_count, 2)
             self.assertEqual(mock_sync.call_args.kwargs['include_daily'], False)
+
+    def test_date_only_as_of_includes_same_day_end_of_day_observations(self):
+        target_day = date(2026, 3, 1)
+        eod_utc = datetime(2026, 3, 1, 23, 59, 59, tzinfo=timezone.utc)
+        MacroSeriesPoint.objects.create(
+            series_code='DCOILWTICO',
+            source='fred',
+            observation_date=target_day,
+            published_at=eod_utc,
+            value=Decimal('85.250000'),
+        )
+
+        macro_ctx = call_tool('nautilus_get_macro_context', {'as_of': '2026-03-01', 'lookback_days': 7})
+        self.assertTrue(macro_ctx['available'])
+        self.assertIn('DCOILWTICO', macro_ctx['series'])
+        self.assertEqual(macro_ctx['series']['DCOILWTICO'][-1]['date'], '2026-03-01')
+        self.assertAlmostEqual(macro_ctx['oil_shock']['wti'], 85.25)
+
+        oil_res = call_tool('nautilus_oil_shock_analysis', {'as_of': '2026-03-01'})
+        self.assertTrue(oil_res['available'])
+        self.assertAlmostEqual(oil_res['oil_shock']['wti'], 85.25)
