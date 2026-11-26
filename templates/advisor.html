@@ -199,7 +199,7 @@
                             <span class="ds-badge ds-badge-info">{{ item.mode }}</span>
                         </div>
                     </div>
-                    <div style="white-space:pre-line;">{{ item.answer }}</div>
+                    <div class="adv-answer-md" style="white-space:pre-line;">{{ item.answer }}</div>
                     {% if item.rag_hits %}
                     <div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">
                         {% for h in item.rag_hits %}
@@ -306,6 +306,11 @@
             .replace(/&/g, '&amp;').replace(/</g, '&lt;')
             .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
+    function renderMd(text) {
+        return esc(text)
+            .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/`([^`\n]+)`/g, '<code style="background:var(--bg-canvas);padding:1px 4px;border-radius:4px;font-size:12px;">$1</code>');
+    }
     function csrf() {
         var meta = document.querySelector('meta[name="csrf-token"]');
         if (meta && meta.content) return meta.content;
@@ -354,7 +359,7 @@
             '<div class="adv-bubble-bot ' + vCls + '">' +
                 '<div class="adv-bubble-meta"><span class="num fw-semibold">' + esc(entry.symbol) + ' · ' + esc(entry.timeframe) + '</span>' +
                 '<div class="d-flex align-items-center gap-1">' + vBadge + cBadge + '<span class="ds-badge ds-badge-info">' + esc(entry.mode) + '</span></div></div>' +
-                '<div style="white-space:pre-line;">' + esc(entry.answer) + '</div>' +
+                '<div style="white-space:pre-line;">' + renderMd(entry.answer) + '</div>' +
                 (hits ? '<div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">' + hits + '</div>' : '') +
             '</div>';
         box.appendChild(wrap);
@@ -495,6 +500,9 @@
     });
 
     applyConfigToForm(cfg);
+    document.querySelectorAll('.adv-answer-md').forEach(function (el) {
+        el.innerHTML = renderMd(el.textContent || '');
+    });
     scrollBottom();
 })();
 </script>

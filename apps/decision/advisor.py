@@ -125,26 +125,35 @@ def _call_opencode_cli(prompt: str, model: str = '') -> str:
     oc_bin = shutil.which('opencode')
     if not oc_bin:
         raise RuntimeError("CLI 'opencode' не найден в PATH.")
-    cmd = [oc_bin, 'run', '--auto']
-    if model:
-        cmd.extend(['-m', model])
-    cmd.append(prompt)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(settings.BASE_DIR),
-        capture_output=True,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        timeout=90,
-    )
-    out = _strip_ansi(proc.stdout)
-    if proc.returncode != 0 or not out:
-        err = _strip_ansi(proc.stderr) or out
-        if not err:
-            err = f'вернул пустой ответ (код {proc.returncode}; проверьте имя модели)'
-        raise RuntimeError(f"OpenCode CLI: {err[:280]}")
-    return out
+    with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False, encoding='utf-8') as tf:
+        tf.write(prompt)
+        tmp_path = tf.name
+    try:
+        cmd = [oc_bin, 'run', '--auto', '--archived', '-f', tmp_path]
+        if model:
+            cmd.extend(['-m', model])
+        cmd.append('Проанализируй приложенный файл с вопросом пользователя и живым контекстом терминала Nautilus и ответь по делу на русском языке.')
+        proc = subprocess.run(
+            cmd,
+            cwd=str(settings.BASE_DIR),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=90,
+        )
+        out = _strip_ansi(proc.stdout)
+        if proc.returncode != 0 or not out:
+            err = _strip_ansi(proc.stderr) or out
+            if not err:
+                err = f'вернул пустой ответ (код {proc.returncode}; проверьте имя модели)'
+            raise RuntimeError(f"OpenCode CLI: {err[:280]}")
+        return out
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 class NautilusAdvisorService:

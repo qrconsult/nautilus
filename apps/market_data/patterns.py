@@ -43,7 +43,7 @@ def _atr14(candles: Sequence[dict]) -> list[float]:
 # Layer 1: Candlestick Pattern Recognition (strictly closed candles)
 # ---------------------------------------------------------------------------
 
-def detect_candlestick_patterns(candles: Sequence[dict], max_markers: int = 18) -> list[dict]:
+def detect_candlestick_patterns(candles: Sequence[dict], max_markers: int = 8) -> list[dict]:
     """Detect deterministic candlestick patterns without lookahead."""
     n = len(candles)
     if n < 3:
