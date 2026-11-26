@@ -317,6 +317,23 @@ class NautilusAdvisorService:
             arbiter = SignalArbiter.evaluate({'action': studio_live['action'], 'pair': pair.symbol, 'metrics': {}})
 
             try:
+                from apps.market_data.patterns import compute_forecast_cone, detect_chart_patterns
+
+                if candles:
+                    figs = detect_chart_patterns(candles)
+                    if figs:
+                        fig_desc = '; '.join(
+                            f"{f['label']} ({f['status']}, цель {f['target_price']}, отмена {f['invalidation_price']})"
+                            for f in figs
+                        )
+                        tech_lines.append(f"Графические фигуры: {fig_desc}")
+                    cone = compute_forecast_cone(pair, candles, timeframe=tf)
+                    if cone.get('available') and cone.get('summary_line'):
+                        tech_lines.append(cone['summary_line'])
+            except Exception as exc:
+                logger.debug("Advisor patterns/cone unavailable for %s: %s", pair.symbol, exc)
+
+            try:
                 from apps.decision.historical_stats import HistoricalStatsService
                 from apps.market_data.models import DerivativesMetric
 

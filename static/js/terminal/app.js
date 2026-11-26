@@ -26,7 +26,10 @@
         { key: 'donchian', label: 'Donchian' },
         { key: 'volume', label: 'Volume' },
         { key: 'rsi14', label: 'RSI 14' },
-        { key: 'wavetrend', label: 'WaveTrend' }
+        { key: 'wavetrend', label: 'WaveTrend' },
+        { key: 'patterns', label: 'Свечные паттерны' },
+        { key: 'figures', label: 'Графические фигуры' },
+        { key: 'forecast_cone', label: 'Конус 5Y' }
     ];
 
     var cfg = {};

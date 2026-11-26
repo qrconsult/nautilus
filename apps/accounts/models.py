@@ -162,6 +162,7 @@ class UserTradingProfile(models.Model):
     ALLOWED_TERMINAL_INDICATORS = (
         'ema20', 'ema50', 'ema200', 'triple_supertrend',
         'bollinger', 'donchian', 'volume', 'rsi14', 'wavetrend',
+        'patterns', 'figures', 'forecast_cone',
     )
     ALLOWED_TERMINAL_TIMEFRAMES = ('15m', '1h', '4h', '1d')
     ALLOWED_TERMINAL_TRADE_MODES = ('MANUAL', 'PAPER', 'LIVE')

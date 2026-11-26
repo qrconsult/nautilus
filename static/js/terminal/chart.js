@@ -387,7 +387,14 @@
 
         // --- on-chart price lines & markers --------------------------------
         this._applyPriceLines(this.payload.price_lines || []);
-        this._applyMarkers(this.payload.markers || []);
+        var mergedMarkers = (this.payload.markers || []).concat(this.payload.pattern_markers || []);
+        this._applyMarkers(mergedMarkers);
+
+        // --- chart figures (triangles, flags, H&S, double, diamond) --------
+        this._renderChartPatterns(this.payload.chart_patterns || []);
+
+        // --- 5Y empirical forecast cone (P10 / P25 / P50 / P75 / P90) ------
+        this._renderForecastCone(this.payload.forecast_cone || null);
 
         // --- lower oscillator sub-pane -------------------------------------
         this._renderSubpane(sub);
@@ -444,7 +451,95 @@
                 text: m.text !== undefined && m.text !== null ? String(m.text) : ''
             });
         });
+        out.sort(function (a, b) { return a.time - b.time; });
         this.candleSeries.setMarkers(out);
+    };
+
+    NautilusChart.prototype._renderChartPatterns = function (patterns) {
+        if (!this.chart || !Array.isArray(patterns) || !patterns.length) return;
+        var self = this;
+        patterns.forEach(function (fig, fIdx) {
+            if (!fig) return;
+            var color = fig.side === 'LONG' ? C.long : (fig.side === 'SHORT' ? C.short : C.warn);
+            (fig.lines || []).forEach(function (seg, sIdx) {
+                if (!Array.isArray(seg) || seg.length < 2) return;
+                var pts = [];
+                seg.forEach(function (pt) {
+                    var t = asNum(pt && pt.time);
+                    var v = asNum(pt && pt.value);
+                    if (t !== null && v !== null) pts.push({ time: t, value: v });
+                });
+                pts.sort(function (a, b) { return a.time - b.time; });
+                // Deduplicate identical timestamps required by Lightweight Charts v4
+                var clean = [];
+                pts.forEach(function (p) {
+                    if (!clean.length || clean[clean.length - 1].time < p.time) clean.push(p);
+                });
+                if (clean.length < 2) return;
+                var s = self.chart.addLineSeries({
+                    color: color,
+                    lineWidth: 2,
+                    lineStyle: lineStyle('Solid'),
+                    priceLineVisible: false,
+                    lastValueVisible: false,
+                    crosshairMarkerVisible: false
+                });
+                s.setData(clean);
+                self.overlaySeries['fig_' + fIdx + '_' + sIdx] = s;
+            });
+            if (self.candleSeries && asNum(fig.target_price) !== null) {
+                self.priceLines.push(self.candleSeries.createPriceLine({
+                    price: Number(fig.target_price),
+                    color: color,
+                    lineWidth: 1,
+                    lineStyle: lineStyle('Dashed'),
+                    axisLabelVisible: true,
+                    title: 'Цель · ' + String(fig.label || fig.name || '')
+                }));
+            }
+            if (self.candleSeries && asNum(fig.invalidation_price) !== null) {
+                self.priceLines.push(self.candleSeries.createPriceLine({
+                    price: Number(fig.invalidation_price),
+                    color: C.muted,
+                    lineWidth: 1,
+                    lineStyle: lineStyle('Dotted'),
+                    axisLabelVisible: false,
+                    title: 'Отмена'
+                }));
+            }
+        });
+    };
+
+    NautilusChart.prototype._renderForecastCone = function (cone) {
+        if (!this.chart || !cone || !cone.available || !Array.isArray(cone.points) || cone.points.length < 2) return;
+        var self = this;
+        var specs = [
+            { key: 'p50', color: '#3b82f6', width: 2, style: 'Solid', lastVal: true },
+            { key: 'p75', color: 'rgba(14,203,129,0.75)', width: 1, style: 'Dashed', lastVal: false },
+            { key: 'p25', color: 'rgba(246,70,93,0.75)', width: 1, style: 'Dashed', lastVal: false },
+            { key: 'p90', color: 'rgba(14,203,129,0.38)', width: 1, style: 'Dotted', lastVal: false },
+            { key: 'p10', color: 'rgba(246,70,93,0.38)', width: 1, style: 'Dotted', lastVal: false }
+        ];
+        specs.forEach(function (sp) {
+            var pts = [];
+            cone.points.forEach(function (pt) {
+                var t = asNum(pt && pt.time);
+                var v = asNum(pt && pt[sp.key]);
+                if (t !== null && v !== null) pts.push({ time: t, value: v });
+            });
+            if (pts.length < 2) return;
+            var series = self.chart.addLineSeries({
+                color: sp.color,
+                lineWidth: sp.width,
+                lineStyle: lineStyle(sp.style),
+                priceLineVisible: false,
+                lastValueVisible: sp.lastVal,
+                crosshairMarkerVisible: sp.key === 'p50',
+                title: sp.key === 'p50' ? '5Y P50' : ''
+            });
+            series.setData(pts);
+            self.overlaySeries['cone_' + sp.key] = series;
+        });
     };
 
     /* ------------------------------------------------------------- subpane */

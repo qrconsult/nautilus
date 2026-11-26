@@ -57,6 +57,10 @@
                 <label class="ind-opt"><input type="checkbox" data-ind="volume"> Volume</label>
                 <label class="ind-opt"><input type="checkbox" data-ind="rsi14"> RSI 14</label>
                 <label class="ind-opt"><input type="checkbox" data-ind="wavetrend"> WaveTrend</label>
+                <div class="divider" style="margin:6px 0;"></div>
+                <label class="ind-opt"><input type="checkbox" data-ind="patterns"> Свечные паттерны</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="figures"> Графические фигуры</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="forecast_cone"> Конус 5Y (2022–2026)</label>
             </div>
         </div>
 
@@ -336,6 +340,6 @@
 {% block extra_js %}
 <script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script src="{% static 'js/tv.js' %}"></script>
-<script src="{% static 'js/terminal/chart.js' %}?v=20261127a"></script>
-<script src="{% static 'js/terminal/app.js' %}?v=20261127a"></script>
+<script src="{% static 'js/terminal/chart.js' %}?v=20261127b"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261127b"></script>
 {% endblock %}

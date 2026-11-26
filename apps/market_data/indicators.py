@@ -20,6 +20,9 @@ ALLOWED_INDICATORS = (
     'volume',
     'rsi14',
     'wavetrend',
+    'patterns',
+    'figures',
+    'forecast_cone',
 )
 ALLOWED_TIMEFRAMES = ('15m', '1h', '4h', '1d')
 
@@ -229,6 +232,23 @@ def compute_chart_payload(
     metric = DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
     mark_price = float(metric.mark_price) if metric and metric.mark_price is not None else None
 
+    pattern_markers: list[dict] = []
+    chart_patterns: list[dict] = []
+    forecast_cone: dict = {'available': False, 'sample_size': 0, 'points': [], 'summary_line': ''}
+    if candle_rows:
+        from apps.market_data.patterns import (
+            compute_forecast_cone,
+            detect_candlestick_patterns,
+            detect_chart_patterns,
+        )
+
+        if 'patterns' in requested:
+            pattern_markers = detect_candlestick_patterns(candle_rows)
+        if 'figures' in requested:
+            chart_patterns = detect_chart_patterns(candle_rows)
+        if 'forecast_cone' in requested:
+            forecast_cone = compute_forecast_cone(pair, candle_rows, timeframe=timeframe)
+
     return {
         'symbol': pair.symbol,
         'exchange': pair.exchange.exchange_id if pair.exchange else '',
@@ -239,5 +259,8 @@ def compute_chart_payload(
         'subpanes': subpanes,
         'price_lines': [],
         'markers': [],
+        'pattern_markers': pattern_markers,
+        'chart_patterns': chart_patterns,
+        'forecast_cone': forecast_cone,
         'last_bar_ts': last_ts,
     }
