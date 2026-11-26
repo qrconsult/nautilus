@@ -367,7 +367,7 @@ def api_system_services(request):
     action = str(data.get('action') or '').strip().lower()
 
     try:
-        if service in ('scheduler', 'arbitrage_rss'):
+        if service in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             if action == 'start':
                 if service == 'scheduler' and RuntimeServiceManager.external_scheduler_active():
                     return _error(

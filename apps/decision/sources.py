@@ -74,6 +74,27 @@ DEFAULT_SOURCES = [
         'url': 'https://incrypted.com/feed/',
         'builtin': True,
     },
+    {
+        'id': 'rss_eia_energy',
+        'kind': 'rss',
+        'name': 'EIA Today in Energy',
+        'url': 'https://www.eia.gov/rss/todayinenergy.xml',
+        'builtin': True,
+    },
+    {
+        'id': 'rss_oilprice',
+        'kind': 'rss',
+        'name': 'OilPrice.com',
+        'url': 'https://oilprice.com/rss/main',
+        'builtin': True,
+    },
+    {
+        'id': 'rss_fed_monetary',
+        'kind': 'rss',
+        'name': 'Federal Reserve Monetary Policy',
+        'url': 'https://www.federalreserve.gov/feeds/press_monetary.xml',
+        'builtin': True,
+    },
 ]
 
 
@@ -136,7 +157,7 @@ def parse_rss_or_atom(xml_bytes: bytes, source_name: str, limit: int = 15) -> li
                 'title': title,
                 'url': link,
                 'summary': desc[:600],
-                'published': pub[:25],
+                'published': pub[:40],
                 'source': source_name,
             })
         return items
@@ -168,7 +189,7 @@ def parse_rss_or_atom(xml_bytes: bytes, source_name: str, limit: int = 15) -> li
             'title': title,
             'url': link,
             'summary': summary[:600],
-            'published': pub[:25],
+            'published': pub[:40],
             'source': source_name,
         })
     return items

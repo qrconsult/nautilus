@@ -133,6 +133,33 @@ class MVPIntegrationTests(TestCase):
             self.assertEqual(r3.status_code, 200)
             self.assertTrue(r3.json()['ok'])
 
+    def test_system_services_api_fundamentals_start_stop(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        self.addCleanup(RuntimeServiceManager.stop_loop, 'fundamentals')
+
+        st = self.client.get('/api/system/services/')
+        self.assertEqual(st.status_code, 200)
+        self.assertIn('fundamentals', st.json()['services'])
+
+        with patch('apps.core.runtime_manager.RuntimeServiceManager._run_fundamentals_once', return_value='ok'):
+            r1 = self.client.post(
+                '/api/system/services/',
+                data=json.dumps({'service': 'fundamentals', 'action': 'start', 'interval_min': 30}),
+                content_type='application/json',
+            )
+            self.assertEqual(r1.status_code, 200)
+            self.assertTrue(r1.json()['services']['fundamentals']['running'])
+            self.assertEqual(r1.json()['services']['fundamentals']['interval_min'], 30)
+
+            r2 = self.client.post(
+                '/api/system/services/',
+                data=json.dumps({'service': 'fundamentals', 'action': 'stop'}),
+                content_type='application/json',
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertFalse(r2.json()['services']['fundamentals']['running'])
+
     def test_sync_history_accepts_symbol_list(self):
         self.user.is_staff = True
         self.user.save(update_fields=['is_staff'])

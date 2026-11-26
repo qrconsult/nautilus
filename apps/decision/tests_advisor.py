@@ -100,3 +100,23 @@ class AdvisorTests(TestCase):
                     res2 = NautilusAdvisorService.ask('Дай итог по SOL', account=self.account)
                 self.assertEqual(res2['mode'], 'hermes_cli')
                 self.assertEqual(res2['answer'], 'Hermes анализ SOL готов')
+
+    def test_market_context_includes_fundamental_regime_summary(self):
+        fake_snap = {
+            'available': True,
+            'is_fresh': True,
+            'macro_regime': 'RISK_OFF',
+            'stress_score': 68,
+            'oil_shock': {'status': 'SPIKE_UP', 'wti': 94.0},
+            'geo_stress': {'level': 'ELEVATED'},
+            'summary_line': 'Режим: RISK_OFF (стресс 68/100) | Нефть: SPIKE_UP (WTI $94.0) | Геополитика: ELEVATED | Данные: свежие',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.fundamentals.FundamentalRegimeService.get_snapshot', return_value=fake_snap):
+                ctx = NautilusAdvisorService._build_market_context(
+                    'Что по SOL?', self.account, symbol='SOL/USDT:USDT', tf='4h',
+                )
+        self.assertEqual(ctx['fundamentals'], fake_snap)
+        self.assertIn(f"Фундаментальный режим: {fake_snap['summary_line']}", ctx['facts_text'])

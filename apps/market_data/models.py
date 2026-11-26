@@ -133,3 +133,51 @@ class CarrySnapshot(models.Model):
 
     def __str__(self):
         return f"{self.pair.symbol} net APR={self.net_apr_pct}%"
+
+
+class MacroSeriesPoint(models.Model):
+    """Точка макроэкономического или фундаментального временного ряда с временем публикации."""
+
+    series_code = models.CharField(max_length=64, db_index=True)
+    source = models.CharField(max_length=32)
+    observation_date = models.DateField(db_index=True)
+    published_at = models.DateTimeField(db_index=True)
+    value = models.DecimalField(max_digits=20, decimal_places=6)
+
+    class Meta:
+        verbose_name = "Макро-точка"
+        verbose_name_plural = "Макро-ряды"
+        unique_together = ('series_code', 'observation_date')
+        indexes = [
+            models.Index(fields=['series_code', 'published_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.series_code} [{self.observation_date}] = {self.value}"
+
+
+class GeopoliticalEvent(models.Model):
+    """Геополитическое или макроэкономическое событие из внешних лент."""
+
+    external_id = models.CharField(max_length=128, unique=True)
+    source = models.CharField(max_length=32)
+    event_date = models.DateField(db_index=True)
+    published_at = models.DateTimeField(db_index=True)
+    region = models.CharField(max_length=32, default='global')
+    topic = models.CharField(max_length=32, default='other')
+    title = models.CharField(max_length=300)
+    summary = models.TextField(blank=True)
+    severity = models.PositiveSmallIntegerField(default=1)
+    tone = models.FloatField(null=True, blank=True)
+    fatalities = models.PositiveIntegerField(null=True, blank=True)
+    url = models.URLField(max_length=500, blank=True)
+
+    class Meta:
+        verbose_name = "Геополитическое событие"
+        verbose_name_plural = "Геополитические события"
+        indexes = [
+            models.Index(fields=['published_at', 'region']),
+        ]
+
+    def __str__(self):
+        return f"[{self.event_date}] {self.region}/{self.topic}: {self.title[:60]}"

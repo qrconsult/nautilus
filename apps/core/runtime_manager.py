@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from django.core.management import call_command
 
@@ -21,6 +21,7 @@ class RuntimeServiceManager:
     _lock = threading.Lock()
     _stop_events: dict[str, threading.Event] = {}
     _threads: dict[str, threading.Thread] = {}
+    _last_fundamentals_daily_sync: datetime | None = None
     _state: dict[str, dict] = {
         'scheduler': {
             'running': False,
@@ -32,6 +33,13 @@ class RuntimeServiceManager:
         'arbitrage_rss': {
             'running': False,
             'interval_min': 15,
+            'last_run': None,
+            'last_status': 'Остановлен',
+            'last_error': None,
+        },
+        'fundamentals': {
+            'running': False,
+            'interval_min': 60,
             'last_run': None,
             'last_status': 'Остановлен',
             'last_error': None,
@@ -98,6 +106,39 @@ class RuntimeServiceManager:
         return f"RSS: {len(rss['synced'])} лент · Котировок: {arb['quotes_count']} · Алертов: {len(alerts)}"
 
     @classmethod
+    def _run_fundamentals_once(cls) -> str:
+        from apps.decision.vector_store import index_rag_documents
+        from apps.market_data.fundamentals_ingestion import FundamentalIngestionService
+
+        now = datetime.now(timezone.utc)
+        with cls._lock:
+            last_daily = cls._last_fundamentals_daily_sync
+        need_daily = last_daily is None or (now - last_daily) >= timedelta(hours=20)
+
+        sync_res = FundamentalIngestionService.sync_all(
+            backfill_days=30,
+            include_daily=need_daily,
+        )
+        sync_results = sync_res.get('results') or {}
+        sync_errors = sync_res.get('errors') or {}
+        daily_connectors = ('fred', 'gpr', 'defillama', 'fng')
+        if need_daily and any(
+            k in sync_results and k not in sync_errors
+            for k in daily_connectors
+        ):
+            with cls._lock:
+                cls._last_fundamentals_daily_sync = now
+
+        idx_res = index_rag_documents() or {}
+        total = sync_res.get('total_count', 0)
+        chunks = idx_res.get('chunks_indexed', 0)
+        err_count = len(sync_errors) + (1 if idx_res.get('error') else 0)
+        msg = f"Фундаментал: {total} записей · RAG чанков: {chunks}"
+        if err_count:
+            msg += f" · Ошибок: {err_count}"
+        return msg
+
+    @classmethod
     def external_scheduler_active(cls) -> bool:
         """Внешний (Docker) планировщик жив по свежей heartbeat-метке."""
         from django.utils import timezone
@@ -112,7 +153,7 @@ class RuntimeServiceManager:
 
     @classmethod
     def start_loop(cls, service: str, interval_min: int | None = None) -> dict:
-        if service not in ('scheduler', 'arbitrage_rss'):
+        if service not in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             raise ValueError(f"Неизвестная фоновая служба: {service}")
         if service == 'scheduler' and cls.external_scheduler_active():
             with cls._lock:
@@ -131,7 +172,12 @@ class RuntimeServiceManager:
             cls._state[service]['last_status'] = 'Запущена (ожидание первого цикла)'
             cls._state[service]['last_error'] = None
 
-        runner = cls._run_scheduler_once if service == 'scheduler' else cls._run_arbitrage_rss_once
+        runners = {
+            'scheduler': cls._run_scheduler_once,
+            'arbitrage_rss': cls._run_arbitrage_rss_once,
+            'fundamentals': cls._run_fundamentals_once,
+        }
+        runner = runners[service]
 
         def _loop():
             while not stop_event.is_set():
@@ -142,10 +188,13 @@ class RuntimeServiceManager:
                         cls._state[service]['last_status'] = msg
                         cls._state[service]['last_error'] = None
                 except Exception as exc:
-                    logger.warning("Background service %s error: %s", service, exc)
+                    from apps.market_data.fundamentals_ingestion import _sanitize_error_message
+
+                    safe_err = _sanitize_error_message(exc)
+                    logger.warning("Background service %s error: %s", service, safe_err)
                     with cls._lock:
                         cls._state[service]['last_run'] = _now_iso()
-                        cls._state[service]['last_error'] = str(exc)[:220]
+                        cls._state[service]['last_error'] = safe_err[:220]
                         cls._state[service]['last_status'] = 'Ошибка цикла'
                 stop_event.wait(interval_sec)
 
@@ -161,7 +210,7 @@ class RuntimeServiceManager:
 
     @classmethod
     def stop_loop(cls, service: str) -> dict:
-        if service not in ('scheduler', 'arbitrage_rss'):
+        if service not in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             raise ValueError(f"Неизвестная фоновая служба: {service}")
         with cls._lock:
             ev = cls._stop_events.get(service)
@@ -276,8 +325,11 @@ class RuntimeServiceManager:
                             cls._state['telegram_advisor']['last_status'] = f"Ответил на: {text[:40]}"
                             cls._state['telegram_advisor']['last_error'] = None
                 except Exception as exc:
+                    from apps.market_data.fundamentals_ingestion import _sanitize_error_message
+
+                    safe_err = _sanitize_error_message(exc, secrets=(token,))
                     with cls._lock:
-                        cls._state['telegram_advisor']['last_error'] = str(exc)[:180]
+                        cls._state['telegram_advisor']['last_error'] = safe_err[:180]
                     stop_event.wait(5)
 
             with cls._lock:

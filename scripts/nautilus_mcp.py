@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -26,6 +27,8 @@ django.setup()
 from django.contrib.auth.models import User  # noqa: E402
 from apps.accounts.models import SystemGlobalSettings  # noqa: E402
 from apps.decision.advisor import NautilusAdvisorService  # noqa: E402
+from apps.decision.fundamentals import ALL_TRACKED_SERIES, FundamentalRegimeService  # noqa: E402
+from apps.decision.macro_analogs import MacroAnalogService  # noqa: E402
 from apps.decision.rag import KnowledgeRAGService  # noqa: E402
 from apps.execution.models import Position, TradeProposal  # noqa: E402
 from apps.execution.services import ExecutionEngine  # noqa: E402
@@ -38,6 +41,7 @@ from apps.execution.terminal_api import (  # noqa: E402
     _serialize_proposal,
 )
 from apps.market_data.indicators import ALLOWED_INDICATORS, compute_chart_payload  # noqa: E402
+from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint  # noqa: E402
 from apps.strategies.arbitrage import CrossExchangeArbitrageScanner  # noqa: E402
 
 TOOLS = [
@@ -126,7 +130,68 @@ TOOLS = [
             },
         },
     },
+    {
+        'name': 'nautilus_get_macro_context',
+        'description': 'Get point-in-time macro regime, oil shock, geopolitical stress snapshot and recent key macro series points.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'as_of': {'type': 'string'},
+                'lookback_days': {'type': 'integer', 'default': 30},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_get_geopolitical_events',
+        'description': 'List geopolitical and macro events filtered by region, topic, minimum severity, and lookback window.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'region': {'type': 'string'},
+                'topic': {'type': 'string'},
+                'min_severity': {'type': 'integer', 'default': 1},
+                'days': {'type': 'integer', 'default': 14},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_oil_shock_analysis',
+        'description': 'Analyze oil shock status (WTI/Brent), macro regime, geopolitical stress, and key fundamental drivers.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'as_of': {'type': 'string'},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_similar_historical_regimes',
+        'description': 'Find historical market regimes similar to the current fundamental snapshot and forward asset outcomes (Stage 2).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'symbol': {'type': 'string', 'default': 'BTC/USDT:USDT'},
+                'horizon_days': {'type': 'integer', 'default': 14},
+                'as_of': {'type': 'string'},
+            },
+        },
+    },
 ]
+
+
+def _parse_as_of(raw) -> datetime | None:
+    if not raw:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) == 10 and 'T' not in text and ' ' not in text:
+        dt = datetime.strptime(text, '%Y-%m-%d')
+        return dt.replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+    dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _resolve_user(username: str | None) -> User:
@@ -141,6 +206,96 @@ def _resolve_user(username: str | None) -> User:
 
 
 def call_tool(name: str, args: dict, username: str | None = None) -> dict:
+    if name == 'nautilus_get_macro_context':
+        as_of_dt = _parse_as_of(args.get('as_of'))
+        lookback_days = max(1, min(int(args.get('lookback_days') or 30), 365))
+        snapshot = FundamentalRegimeService.get_snapshot(as_of=as_of_dt)
+        cutoff_dt = as_of_dt or datetime.now(timezone.utc)
+        start_date = cutoff_dt.date() - timedelta(days=lookback_days)
+        rows = (
+            MacroSeriesPoint.objects.filter(
+                series_code__in=ALL_TRACKED_SERIES,
+                published_at__lte=cutoff_dt,
+                observation_date__gte=start_date,
+            )
+            .order_by('series_code', 'observation_date')
+        )
+        series_points: dict[str, list[dict]] = {}
+        for pt in rows:
+            series_points.setdefault(pt.series_code, []).append({
+                'date': pt.observation_date.isoformat(),
+                'value': float(pt.value),
+                'source': pt.source,
+            })
+        return {
+            **snapshot,
+            'lookback_days': lookback_days,
+            'series': series_points,
+        }
+
+    if name == 'nautilus_get_geopolitical_events':
+        days = max(1, min(int(args.get('days') or 14), 365))
+        min_severity = max(1, min(int(args.get('min_severity') or 1), 5))
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        qs = GeopoliticalEvent.objects.filter(
+            published_at__gte=since,
+            severity__gte=min_severity,
+        )
+        region = str(args.get('region') or '').strip()
+        if region:
+            qs = qs.filter(region=region)
+        topic = str(args.get('topic') or '').strip()
+        if topic:
+            qs = qs.filter(topic=topic)
+        events = [
+            {
+                'id': ev.id,
+                'source': ev.source,
+                'event_date': ev.event_date.isoformat(),
+                'published_at': ev.published_at.isoformat(),
+                'region': ev.region,
+                'topic': ev.topic,
+                'title': ev.title,
+                'summary': ev.summary,
+                'severity': int(ev.severity),
+                'tone': ev.tone,
+                'fatalities': ev.fatalities,
+                'url': ev.url,
+            }
+            for ev in qs.order_by('-severity', '-published_at')[:50]
+        ]
+        return {
+            'count': len(events),
+            'days': days,
+            'events': events,
+        }
+
+    if name == 'nautilus_oil_shock_analysis':
+        as_of_dt = _parse_as_of(args.get('as_of'))
+        snap = FundamentalRegimeService.get_snapshot(as_of=as_of_dt)
+        return {
+            'as_of': snap['as_of'],
+            'available': snap['available'],
+            'is_fresh': snap['is_fresh'],
+            'oil_shock': snap['oil_shock'],
+            'macro_regime': snap['macro_regime'],
+            'stress_score': snap['stress_score'],
+            'geo_stress': snap['geo_stress'],
+            'drivers': snap['drivers'],
+            'summary_line': snap['summary_line'],
+        }
+
+    if name == 'nautilus_similar_historical_regimes':
+        symbol = str(args.get('symbol') or 'BTC/USDT:USDT')
+        as_of_dt = _parse_as_of(args.get('as_of'))
+        horizon_days = max(1, min(int(args.get('horizon_days') or 14), 90))
+        horizons = tuple(sorted({3, 7, 14, horizon_days}))
+        return MacroAnalogService.find_similar_regimes(
+            symbol,
+            as_of=as_of_dt,
+            horizons=horizons,
+        )
+
     user = _resolve_user(username)
     accounts, account = _resolve_user_account(user, args.get('account_id'))
     pairs = _ensure_default_pairs(account)

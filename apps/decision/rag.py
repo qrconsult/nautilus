@@ -10,13 +10,19 @@ from pathlib import Path
 
 from django.conf import settings
 
-def _freshness_weight(value) -> float:
+def _freshness_weight(value, ref_date: date | datetime | None = None) -> float:
     raw = str(value or '')[:10]
     try:
         parsed = datetime.strptime(raw, '%Y-%m-%d').date()
     except (TypeError, ValueError):
         return 0.0
-    return round(max(0.0, 1.0 - (date.today() - parsed).days / 365.0), 3)
+    if isinstance(ref_date, datetime):
+        ref = ref_date.date()
+    elif isinstance(ref_date, date):
+        ref = ref_date
+    else:
+        ref = date.today()
+    return round(max(0.0, 1.0 - max(0, (ref - parsed).days) / 365.0), 3)
 
 
 TOKEN_RE = re.compile(r'[a-zа-яё0-9]{2,}', re.IGNORECASE)
@@ -100,10 +106,21 @@ class KnowledgeRAGService:
         if len(kept) == len(notes):
             return False
         _notes_path().write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding='utf-8')
+        try:
+            from django.core.exceptions import ImproperlyConfigured
+            from django.db import DatabaseError
+            from apps.decision.vector_store import get_vector_store
+
+            get_vector_store().delete_by_doc(f"note:{note_id}")
+        except (DatabaseError, ImproperlyConfigured):
+            pass
+        except AssertionError as exc:
+            if exc.__class__.__name__ != 'DatabaseOperationForbidden':
+                raise
         return True
 
     @classmethod
-    def list_documents(cls, user=None) -> list[dict]:
+    def list_documents(cls, user=None, as_of: datetime | date | None = None) -> list[dict]:
         docs: list[dict] = []
         isolate = False
         if user is not None and getattr(user, 'id', None):
@@ -113,15 +130,18 @@ class KnowledgeRAGService:
         for note in cls._load_notes():
             if isolate and note.get('user_id') not in (None, user.id):
                 continue
+            created_raw = note.get('created_at', '')
             docs.append({
                 'id': f"note:{note['id']}",
                 'source': 'note',
                 'category': note.get('category', 'macro'),
                 'title': note.get('title', ''),
-                'date': str(note.get('created_at', ''))[:10],
+                'date': str(created_raw)[:10],
+                'published_at': created_raw,
                 'url': '',
                 'tags': note.get('tags') or [],
                 'text': note.get('body', ''),
+                'user_id': note.get('user_id'),
             })
 
         root = _memory_root()
@@ -161,9 +181,11 @@ class KnowledgeRAGService:
                     'category': 'thesis' if source_label == 'knowledge_file' else 'influencer',
                     'title': title,
                     'date': date_str,
+                    'published_at': date_str,
                     'url': url,
                     'tags': [],
                     'text': raw,
+                    'user_id': None,
                 })
 
         news_dir = root / 'news'
@@ -184,10 +206,39 @@ class KnowledgeRAGService:
                         'category': 'news',
                         'title': art.get('title', ''),
                         'date': str(art.get('published', ''))[:16],
+                        'published_at': art.get('published', ''),
                         'url': art.get('url', ''),
                         'tags': ['новости', src_name],
                         'text': f"{art.get('title', '')}. {art.get('summary', '')}",
+                        'user_id': None,
                     })
+
+        try:
+            from apps.decision.vector_store import normalize_as_of
+            from apps.market_data.models import GeopoliticalEvent
+
+            geo_qs = GeopoliticalEvent.objects.all()
+            geo_cutoff = normalize_as_of(as_of)
+            if geo_cutoff is not None:
+                geo_qs = geo_qs.filter(published_at__lte=geo_cutoff)
+
+            for ev in geo_qs.order_by('-published_at')[:500]:
+                pub = ev.published_at
+                docs.append({
+                    'id': f"geo:{ev.id}",
+                    'source': ev.source or 'geopolitics',
+                    'category': 'geopolitics',
+                    'title': ev.title,
+                    'date': pub.isoformat()[:16] if pub else '',
+                    'published_at': pub,
+                    'url': ev.url or '',
+                    'tags': [t for t in (ev.region, ev.topic) if t],
+                    'text': f"{ev.title}. {ev.summary}".strip(),
+                    'user_id': None,
+                })
+        except Exception:
+            pass
+
         return docs
 
     @classmethod
@@ -222,8 +273,29 @@ class KnowledgeRAGService:
         source: str | None = None,
         category: str | None = None,
         user=None,
+        as_of: datetime | date | None = None,
+        embedding_provider=None,
+        vector_store=None,
     ) -> dict:
-        all_docs = cls.list_documents(user=user)
+        from apps.decision.vector_store import (
+            NoopEmbeddingProvider,
+            get_embedding_provider,
+            get_vector_store,
+            normalize_as_of,
+            parse_doc_datetime,
+        )
+
+        all_docs = cls.list_documents(user=user, as_of=as_of)
+        as_of_cutoff = normalize_as_of(as_of)
+        if as_of_cutoff is not None:
+            filtered_by_time: list[dict] = []
+            for d in all_docs:
+                doc_dt = parse_doc_datetime(d.get('published_at') or d.get('date'))
+                if doc_dt is None or doc_dt > as_of_cutoff:
+                    continue
+                filtered_by_time.append(d)
+            all_docs = filtered_by_time
+
         available_sources = sorted({str(d.get('source') or '') for d in all_docs if d.get('source')})
         available_categories = sorted({str(d.get('category') or '') for d in all_docs if d.get('category')})
 
@@ -232,6 +304,12 @@ class KnowledgeRAGService:
             docs = [d for d in docs if str(d.get('source') or '') == source]
         if category:
             docs = [d for d in docs if str(d.get('category') or '') == category]
+
+        notes_count = sum(1 for d in all_docs if d['source'] == 'note')
+        news_count = sum(1 for d in all_docs if d['category'] == 'news')
+        transcripts_count = sum(
+            1 for d in all_docs if d['source'] != 'note' and d['category'] not in ('news', 'geopolitics')
+        )
 
         q = str(query or '').strip()
         if not q:
@@ -243,9 +321,9 @@ class KnowledgeRAGService:
                 'available_categories': available_categories,
                 'total_docs': len(all_docs),
                 'filtered_docs': len(docs),
-                'notes_count': sum(1 for d in all_docs if d['source'] == 'note'),
-                'news_count': sum(1 for d in all_docs if d['category'] == 'news'),
-                'transcripts_count': sum(1 for d in all_docs if d['source'] != 'note' and d['category'] != 'news'),
+                'notes_count': notes_count,
+                'news_count': news_count,
+                'transcripts_count': transcripts_count,
                 'results': [
                     {
                         'id': d['id'],
@@ -255,7 +333,7 @@ class KnowledgeRAGService:
                         'date': d['date'],
                         'url': d['url'],
                         'score': 1.0,
-                        'freshness_weight': _freshness_weight(d['date']),
+                        'freshness_weight': _freshness_weight(d['date'], ref_date=as_of),
                         'snippet': _make_snippet(d['text'], [], 240),
                     }
                     for d in docs[:limit]
@@ -308,8 +386,106 @@ class KnowledgeRAGService:
                 continue
             seen.add(key)
             deduped.append((score, doc))
-        scored = deduped
-        deduped_count = original_count - len(scored)
+        kw_scored = deduped
+        deduped_count = original_count - len(kw_scored)
+
+        # Optional semantic vector search channel with silent fallback
+        vec_hits: list[dict] = []
+        provider = embedding_provider if embedding_provider is not None else get_embedding_provider()
+        provider_model = getattr(provider, 'model_name', 'none') or 'none'
+        if not isinstance(provider, NoopEmbeddingProvider) and provider_model != 'none':
+            try:
+                query_vecs = provider.embed([q])
+            except Exception:
+                query_vecs = None
+            if query_vecs and len(query_vecs) > 0 and query_vecs[0]:
+                isolate = False
+                uid = getattr(user, 'id', None) if user is not None else None
+                if uid is not None:
+                    try:
+                        from apps.accounts.models import SystemGlobalSettings
+
+                        isolate = SystemGlobalSettings.get_settings().rag_per_user
+                    except Exception:
+                        isolate = False
+                store = vector_store if vector_store is not None else get_vector_store()
+                try:
+                    vec_hits = store.search_similar(
+                        query_vec=query_vecs[0],
+                        limit=max(limit * 3, 24),
+                        as_of=as_of,
+                        source=source,
+                        category=category,
+                        user_id=uid,
+                        isolate_user=isolate,
+                        embedding_model=provider_model,
+                    )
+                except Exception:
+                    vec_hits = []
+
+        if vec_hits:
+            # Hybrid RRF fusion: w_kw / (60 + rank_kw) + w_vec / (60 + rank_vec) + 0.005 * freshness
+            w_kw = 1.0
+            w_vec = 1.0
+            rrf_k = 60.0
+
+            docs_by_id = {d['id']: d for d in docs}
+            kw_ranks: dict[str, int] = {}
+            for rank, (_, doc) in enumerate(kw_scored, start=1):
+                kw_ranks[doc['id']] = rank
+
+            vec_ranks: dict[str, int] = {}
+            vec_docs: dict[str, dict] = {}
+            vec_rank = 0
+            for hit in vec_hits:
+                did = hit['doc_id']
+                if as_of_cutoff is not None:
+                    hit_dt = parse_doc_datetime(hit.get('published_at'))
+                    if hit_dt is None or hit_dt > as_of_cutoff:
+                        continue
+                vec_rank += 1
+                vec_ranks[did] = vec_rank
+                if did in docs_by_id:
+                    vec_docs[did] = docs_by_id[did]
+                else:
+                    pub = hit.get('published_at')
+                    vec_docs[did] = {
+                        'id': did,
+                        'source': hit.get('source', ''),
+                        'category': hit.get('category', ''),
+                        'title': hit.get('title', ''),
+                        'date': pub.isoformat()[:16] if hasattr(pub, 'isoformat') else '',
+                        'published_at': pub,
+                        'url': hit.get('url', ''),
+                        'tags': [],
+                        'text': hit.get('text', ''),
+                    }
+
+            candidate_ids = list(dict.fromkeys([*kw_ranks.keys(), *vec_ranks.keys()]))
+            fused: list[tuple[float, dict]] = []
+            for did in candidate_ids:
+                doc = docs_by_id.get(did) or vec_docs[did]
+                rrf_score = 0.0
+                if did in kw_ranks:
+                    rrf_score += w_kw / (rrf_k + kw_ranks[did])
+                if did in vec_ranks:
+                    rrf_score += w_vec / (rrf_k + vec_ranks[did])
+                rrf_score += 0.005 * _freshness_weight(doc.get('date', ''), ref_date=as_of)
+                fused.append((rrf_score, doc))
+
+            fused_seen = set()
+            final_scored: list[tuple[float, dict]] = []
+            for sc, doc in sorted(fused, key=lambda item: item[0], reverse=True):
+                key = (str(doc.get('title') or '').lower().strip(), str(doc.get('source') or ''))
+                if key in fused_seen:
+                    continue
+                fused_seen.add(key)
+                final_scored.append((sc, doc))
+            score_decimals = 4
+        else:
+            final_scored = kw_scored
+            score_decimals = 2
+
         return {
             'query': q,
             'source_filter': source or '',
@@ -318,9 +494,9 @@ class KnowledgeRAGService:
             'available_categories': available_categories,
             'total_docs': len(all_docs),
             'filtered_docs': len(docs),
-            'notes_count': sum(1 for d in all_docs if d['source'] == 'note'),
-            'news_count': sum(1 for d in all_docs if d['category'] == 'news'),
-            'transcripts_count': sum(1 for d in all_docs if d['source'] != 'note' and d['category'] != 'news'),
+            'notes_count': notes_count,
+            'news_count': news_count,
+            'transcripts_count': transcripts_count,
             'results': [
                 {
                     'id': doc['id'],
@@ -329,11 +505,11 @@ class KnowledgeRAGService:
                     'title': doc['title'],
                     'date': doc['date'],
                     'url': doc['url'],
-                    'score': round(score, 2),
-                    'freshness_weight': _freshness_weight(doc['date']),
+                    'score': round(score, score_decimals),
+                    'freshness_weight': _freshness_weight(doc['date'], ref_date=as_of),
                     'snippet': _make_snippet(doc['text'], terms, 280),
                 }
-                for score, doc in scored[:limit]
+                for score, doc in final_scored[:limit]
             ],
             'deduped': deduped_count,
             'citations': [
@@ -341,6 +517,6 @@ class KnowledgeRAGService:
                     'title': doc['title'], 'source': doc['source'],
                     'date': doc['date'], 'url': doc['url'],
                 }
-                for _, doc in scored[:limit]
+                for _, doc in final_scored[:limit]
             ],
         }
