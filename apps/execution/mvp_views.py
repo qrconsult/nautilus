@@ -373,9 +373,13 @@ def api_system_services(request):
             else:
                 return _error("Для фоновой службы используйте action='start' или 'stop'.", 400)
         elif service == 'sync_history':
+            symbols = data.get('symbols') or []
+            if not isinstance(symbols, list):
+                symbols = [symbols]
             RuntimeServiceManager.start_history_sync(
                 days=int(data.get('days') or 365),
                 timeframe=str(data.get('timeframe') or '4h'),
+                symbols=[str(s) for s in symbols if s],
             )
         elif service == 'telegram_advisor':
             if action == 'start':

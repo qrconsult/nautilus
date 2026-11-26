@@ -155,7 +155,8 @@ class RuntimeServiceManager:
             return dict(cls._state[service])
 
     @classmethod
-    def start_history_sync(cls, days: int = 365, timeframe: str = '4h') -> dict:
+    def start_history_sync(cls, days: int = 365, timeframe: str = '4h',
+                           symbols: list[str] | None = None) -> dict:
         if timeframe not in ('15m', '1h', '4h', '1d'):
             raise ValueError("Таймфрейм должен быть 15m, 1h, 4h или 1d.")
         safe_days = max(7, min(int(days or 365), 730))
@@ -169,7 +170,19 @@ class RuntimeServiceManager:
 
         def _worker():
             try:
-                call_command('sync_history', days=safe_days, timeframe=timeframe)
+                kwargs = {'days': safe_days, 'timeframe': timeframe}
+                if symbols:
+                    kwargs['symbols'] = list(symbols)
+                call_command('sync_history', **kwargs)
+                if symbols:
+                    from apps.exchanges.models import TradingPair
+                    from apps.market_data.services import CryptoCollector
+
+                    for symbol in symbols:
+                        pair = TradingPair.objects.filter(symbol=symbol).first()
+                        if pair and pair.exchange:
+                            collector = CryptoCollector(pair.exchange.exchange_id, pair.exchange)
+                            collector.backfill_funding_for_pair(pair, days=safe_days)
                 with cls._lock:
                     cls._state['sync_history']['last_run'] = _now_iso()
                     cls._state['sync_history']['last_status'] = f"Готово: {safe_days}д ({timeframe})"
