@@ -280,6 +280,14 @@ class NautilusAdvisorService:
         arbiter = None
         pair_symbol = pair.symbol if pair else '—'
 
+        fundamentals = None
+        try:
+            from apps.decision.fundamentals import FundamentalRegimeService
+
+            fundamentals = FundamentalRegimeService.get_snapshot()
+        except Exception as exc:
+            logger.debug("Advisor fundamental snapshot unavailable: %s", exc)
+
         if pair is not None:
             payload = compute_chart_payload(
                 pair,
@@ -323,7 +331,10 @@ class NautilusAdvisorService:
                 f"Стратегия «{active_strat['name']}»: {studio_live['action']} "
                 f"(LONG {studio_live['long_votes']} / SHORT {studio_live['short_votes']})"
             )
-            arbiter = SignalArbiter.evaluate({'action': studio_live['action'], 'pair': pair.symbol, 'metrics': {}})
+            arbiter = SignalArbiter.evaluate(
+                {'action': studio_live['action'], 'pair': pair.symbol, 'metrics': {}},
+                fundamental_snapshot=fundamentals,
+            )
 
             try:
                 from apps.market_data.patterns import compute_forecast_cone, detect_chart_patterns
@@ -379,6 +390,8 @@ class NautilusAdvisorService:
             f"Открытые позиции: {pos_summary} · Ожидающих сигналов: {len(pending)}",
             f"Консенсус источников: {intel.get('summary_line', 'нет данных')}",
         ]
+        if fundamentals and fundamentals.get('available') and fundamentals.get('summary_line'):
+            facts_lines.append(f"Фундаментальный режим: {fundamentals['summary_line']}")
         if arbiter:
             facts_lines.append(f"ИИ-Арбитр (RAG): {arbiter['label']} — {'; '.join(arbiter.get('reasons') or [])}")
         if rag_hits:
@@ -392,6 +405,7 @@ class NautilusAdvisorService:
             'tech_lines': tech_lines,
             'pos_summary': pos_summary,
             'intel': intel,
+            'fundamentals': fundamentals,
             'arbiter': arbiter,
             'studio_live': studio_live,
             'rag_hits': rag_hits,

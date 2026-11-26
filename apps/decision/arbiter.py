@@ -11,6 +11,19 @@ HIGH_MACRO_KEYWORDS = (
 )
 
 
+def _compact_fundamental(snapshot: dict | None) -> dict | None:
+    if not isinstance(snapshot, dict) or not snapshot.get('available'):
+        return None
+    return {
+        'macro_regime': snapshot.get('macro_regime', 'UNKNOWN'),
+        'stress_score': snapshot.get('stress_score'),
+        'is_fresh': bool(snapshot.get('is_fresh')),
+        'oil_shock': (snapshot.get('oil_shock') or {}).get('status', 'UNKNOWN'),
+        'geo_stress': (snapshot.get('geo_stress') or {}).get('level', 'UNKNOWN'),
+        'summary_line': snapshot.get('summary_line', ''),
+    }
+
+
 class SignalArbiter:
     """
     Детерминированный риск-арбитр поверх Базы знаний (RAG) и контекста инфлюенсеров.
@@ -24,6 +37,7 @@ class SignalArbiter:
         signal: dict,
         influencer_ctx: dict | None = None,
         rag_limit: int = 3,
+        fundamental_snapshot: dict | None = None,
     ) -> dict:
         action = str((signal or {}).get('action') or 'HOLD').upper()
         symbol = str((signal or {}).get('pair') or '')
@@ -34,6 +48,16 @@ class SignalArbiter:
                 influencer_ctx = InfluencerContextService.get_recent_context(limit=10)
             except Exception:
                 influencer_ctx = {}
+
+        if fundamental_snapshot is None:
+            try:
+                from apps.decision.fundamentals import FundamentalRegimeService
+
+                fundamental_snapshot = FundamentalRegimeService.get_snapshot()
+            except Exception:
+                fundamental_snapshot = None
+
+        compact_fund = _compact_fundamental(fundamental_snapshot)
 
         rag_query = f"{base} ФРС ставка риск".strip()
         try:
@@ -49,6 +73,7 @@ class SignalArbiter:
                 'size_multiplier': 0.0,
                 'risk_level': 'LOW',
                 'reasons': ['Технического сигнала на вход сейчас нет.'],
+                'fundamental_regime': compact_fund,
                 'rag_hits': [
                     {'title': h.get('title', ''), 'source': h.get('source', ''), 'date': h.get('date', '')}
                     for h in rag_hits[:rag_limit]
@@ -73,18 +98,40 @@ class SignalArbiter:
         elif (action == 'LONG' and bias == 'BULLISH') or (action == 'SHORT' and bias == 'BEARISH'):
             reasons.append(f"Уклон инфлюенсеров ({bias}) подтверждает направление {action}.")
 
-        # 2. Macro / news risk check from RAG hits and influencer risk flags
-        macro_mentions = []
-        for h in rag_hits:
-            blob = f"{h.get('title', '')} {h.get('snippet', '')}".lower()
-            for kw in HIGH_MACRO_KEYWORDS:
-                if kw in blob:
-                    macro_mentions.append(h.get('title', '')[:60])
-                    break
-        if risk_flags or macro_mentions:
-            penalty += 1
-            flag_txt = ', '.join(risk_flags[:3]) if risk_flags else ', '.join(macro_mentions[:2])
-            reasons.append(f"Повышенный макро/новостной риск в RAG: {flag_txt}.")
+        # 2. Fundamental regime check (replaces RAG macro keywords when fresh & available)
+        use_fundamental = bool(
+            isinstance(fundamental_snapshot, dict)
+            and fundamental_snapshot.get('available')
+            and fundamental_snapshot.get('is_fresh')
+        )
+        if use_fundamental:
+            oil_status = str(((fundamental_snapshot.get('oil_shock') or {}).get('status')) or 'UNKNOWN').upper()
+            geo_level = str(((fundamental_snapshot.get('geo_stress') or {}).get('level')) or 'UNKNOWN').upper()
+            macro_regime = str(fundamental_snapshot.get('macro_regime') or 'UNKNOWN').upper()
+
+            if oil_status == 'SPIKE_UP' or geo_level == 'HIGH':
+                penalty += 1
+                shock_parts = []
+                if oil_status == 'SPIKE_UP':
+                    shock_parts.append('нефтяной шок (SPIKE_UP)')
+                if geo_level == 'HIGH':
+                    shock_parts.append('высокий геополитический стресс (HIGH)')
+                reasons.append(f"Фундаментальный риск ({', '.join(shock_parts)}): снижение объёма для {action}.")
+            elif macro_regime == 'RISK_OFF' and action == 'LONG':
+                penalty += 1
+                reasons.append("Макро-режим RISK_OFF: повышенный риск для LONG.")
+        else:
+            macro_mentions = []
+            for h in rag_hits:
+                blob = f"{h.get('title', '')} {h.get('snippet', '')}".lower()
+                for kw in HIGH_MACRO_KEYWORDS:
+                    if kw in blob:
+                        macro_mentions.append(h.get('title', '')[:60])
+                        break
+            if risk_flags or macro_mentions:
+                penalty += 1
+                flag_txt = ', '.join(risk_flags[:3]) if risk_flags else ', '.join(macro_mentions[:2])
+                reasons.append(f"Повышенный макро/новостной риск в RAG: {flag_txt}.")
 
         # 3. Extreme funding crowding check against signal side
         if action == 'LONG' and funding_pct >= 0.05:
@@ -109,6 +156,7 @@ class SignalArbiter:
             'size_multiplier': mult,
             'risk_level': risk_level,
             'reasons': reasons,
+            'fundamental_regime': compact_fund,
             'rag_hits': [
                 {'title': h.get('title', ''), 'source': h.get('source', ''), 'date': h.get('date', '')}
                 for h in rag_hits[:rag_limit]
