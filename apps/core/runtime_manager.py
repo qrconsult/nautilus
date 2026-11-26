@@ -119,14 +119,24 @@ class RuntimeServiceManager:
             backfill_days=30,
             include_daily=need_daily,
         )
-        if need_daily:
+        sync_results = sync_res.get('results') or {}
+        sync_errors = sync_res.get('errors') or {}
+        daily_connectors = ('fred', 'gpr', 'defillama', 'fng')
+        if need_daily and any(
+            k in sync_results and k not in sync_errors
+            for k in daily_connectors
+        ):
             with cls._lock:
                 cls._last_fundamentals_daily_sync = now
 
-        idx_res = index_rag_documents()
+        idx_res = index_rag_documents() or {}
         total = sync_res.get('total_count', 0)
         chunks = idx_res.get('chunks_indexed', 0)
-        return f"Фундаментал: {total} записей · RAG чанков: {chunks}"
+        err_count = len(sync_errors) + (1 if idx_res.get('error') else 0)
+        msg = f"Фундаментал: {total} записей · RAG чанков: {chunks}"
+        if err_count:
+            msg += f" · Ошибок: {err_count}"
+        return msg
 
     @classmethod
     def external_scheduler_active(cls) -> bool:
@@ -178,10 +188,13 @@ class RuntimeServiceManager:
                         cls._state[service]['last_status'] = msg
                         cls._state[service]['last_error'] = None
                 except Exception as exc:
-                    logger.warning("Background service %s error: %s", service, exc)
+                    from apps.market_data.fundamentals_ingestion import _sanitize_error_message
+
+                    safe_err = _sanitize_error_message(exc)
+                    logger.warning("Background service %s error: %s", service, safe_err)
                     with cls._lock:
                         cls._state[service]['last_run'] = _now_iso()
-                        cls._state[service]['last_error'] = str(exc)[:220]
+                        cls._state[service]['last_error'] = safe_err[:220]
                         cls._state[service]['last_status'] = 'Ошибка цикла'
                 stop_event.wait(interval_sec)
 
@@ -312,8 +325,11 @@ class RuntimeServiceManager:
                             cls._state['telegram_advisor']['last_status'] = f"Ответил на: {text[:40]}"
                             cls._state['telegram_advisor']['last_error'] = None
                 except Exception as exc:
+                    from apps.market_data.fundamentals_ingestion import _sanitize_error_message
+
+                    safe_err = _sanitize_error_message(exc, secrets=(token,))
                     with cls._lock:
-                        cls._state['telegram_advisor']['last_error'] = str(exc)[:180]
+                        cls._state['telegram_advisor']['last_error'] = safe_err[:180]
                     stop_event.wait(5)
 
             with cls._lock:

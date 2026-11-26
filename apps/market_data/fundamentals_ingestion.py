@@ -7,9 +7,11 @@ import hashlib
 import io
 import logging
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Iterable
+from urllib.parse import quote, quote_plus
 
 import requests
 
@@ -60,10 +62,10 @@ REGION_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         'china', 'taiwan', 'south china sea', 'north korea', 'japan', 'india', 'pakistan', 'asia',
     )),
     ('north_america', (
-        'united states', 'u.s.', 'us ', 'washington', 'federal reserve', 'canada', 'mexico',
+        'united states', 'u.s.', 'us', 'washington', 'federal reserve', 'canada', 'mexico',
     )),
     ('europe', (
-        'europe', 'european union', 'eu ', 'germany', 'france', 'uk ', 'britain', 'nato',
+        'europe', 'european union', 'eu', 'germany', 'france', 'uk', 'britain', 'nato',
     )),
     ('latin_america', (
         'venezuela', 'brazil', 'argentina', 'colombia', 'latin america',
@@ -81,6 +83,43 @@ MEDIUM_SEVERITY_KEYWORDS = (
     'sanctions', 'tariff', 'conflict', 'disruption', 'tension', 'crisis',
     'warning', 'threat', 'military', 'pipeline', 'opec',
 )
+
+REGION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        region,
+        re.compile(
+            '|'.join(rf'(?<!\w){re.escape(kw)}(?!\w)' for kw in keywords),
+            re.IGNORECASE,
+        ),
+    )
+    for region, keywords in REGION_KEYWORDS
+)
+
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r'(?i)(?:(?<=[?&])|\b)(api_key|key|email|token|access_token|secret)=([^&\s\'"]+)'
+)
+
+
+def _sanitize_error_message(msg: object, secrets: Iterable[str] = ()) -> str:
+    """Redact API keys, emails, and auth tokens from exception and log strings."""
+    text = str(msg or '')
+    if not text:
+        return ''
+    text = _SENSITIVE_QUERY_PARAM_RE.sub(r'\1=***', text)
+    candidate_secrets = [
+        os.getenv('FRED_API_KEY') or '',
+        os.getenv('ACLED_API_KEY') or '',
+        os.getenv('ACLED_EMAIL') or '',
+        *secrets,
+    ]
+    for raw_secret in candidate_secrets:
+        secret = (raw_secret or '').strip()
+        if len(secret) < 3:
+            continue
+        for variant in {secret, quote(secret, safe=''), quote_plus(secret)}:
+            if variant and variant in text:
+                text = text.replace(variant, '***')
+    return text
 
 
 def _end_of_day_utc(obs_date: date) -> datetime:
@@ -131,9 +170,9 @@ def _parse_gdelt_datetime(raw: str) -> datetime:
 
 
 def _classify_region(*texts: str) -> str:
-    combined = ' '.join(t for t in texts if t).lower()
-    for region, keywords in REGION_KEYWORDS:
-        if any(kw in combined for kw in keywords):
+    combined = ' '.join(t for t in texts if t)
+    for region, pattern in REGION_PATTERNS:
+        if pattern.search(combined):
             return region
     return 'global'
 
@@ -245,12 +284,13 @@ class FundamentalIngestionService:
                 per_series[code] = upserted
                 total_count += upserted
             except Exception as exc:
-                logger.warning("FRED sync failed for %s: %s", code, exc)
-                errors[code] = str(exc)
+                safe_err = _sanitize_error_message(exc, secrets=(api_key,))
+                logger.warning("FRED sync failed for %s: %s", code, safe_err)
+                errors[code] = safe_err
 
         if errors and total_count == 0 and len(errors) == len(series):
             first_code, first_err = next(iter(errors.items()))
-            raise RuntimeError(f"FRED sync failed ({first_code}): {first_err}")
+            raise RuntimeError(f"FRED sync failed ({first_code}): {first_err}") from None
 
         return {
             'source': 'fred',
@@ -266,7 +306,12 @@ class FundamentalIngestionService:
         resp = requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
 
-        reader = csv.DictReader(io.StringIO(resp.text))
+        raw_content = getattr(resp, 'content', None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            csv_text = bytes(raw_content).decode('utf-8-sig', errors='replace')
+        else:
+            csv_text = (resp.text or '').lstrip('\ufeff')
+        reader = csv.DictReader(io.StringIO(csv_text))
         fieldnames = reader.fieldnames or []
         lower_map = {name.strip().lower(): name for name in fieldnames if name}
 
@@ -474,19 +519,30 @@ class FundamentalIngestionService:
             return {'skipped': True, 'count': 0}
 
         since = (datetime.now(timezone.utc).date() - timedelta(days=max(1, int(days)))).isoformat()
-        resp = requests.get(
-            ACLED_API_URL,
-            params={
-                'key': api_key,
-                'email': email,
-                'event_date': since,
-                'event_date_where': '>=',
-                'limit': 500,
-            },
-            headers=HTTP_HEADERS,
-            timeout=HTTP_TIMEOUT,
-        )
-        resp.raise_for_status()
+        try:
+            resp = requests.get(
+                ACLED_API_URL,
+                params={
+                    'key': api_key,
+                    'email': email,
+                    'event_date': since,
+                    'event_date_where': '>=',
+                    'limit': 500,
+                },
+                headers=HTTP_HEADERS,
+                timeout=HTTP_TIMEOUT,
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            safe_msg = _sanitize_error_message(exc, secrets=(api_key, email))
+            logger.warning("ACLED sync failed: %s", safe_msg)
+            if isinstance(exc, requests.RequestException):
+                raise type(exc)(
+                    safe_msg,
+                    response=getattr(exc, 'response', None),
+                    request=getattr(exc, 'request', None),
+                ) from None
+            raise RuntimeError(safe_msg) from None
         payload = resp.json() or {}
         rows = payload.get('data') or []
         upserted = 0
@@ -576,10 +632,11 @@ class FundamentalIngestionService:
                         )
                     sub_errors = res.get('errors')
                     if sub_errors:
-                        errors[name] = str(sub_errors)
+                        errors[name] = _sanitize_error_message(sub_errors)
             except Exception as exc:
-                logger.warning("Fundamental connector '%s' failed: %s", name, exc)
-                errors[name] = str(exc)
+                safe_err = _sanitize_error_message(exc)
+                logger.warning("Fundamental connector '%s' failed: %s", name, safe_err)
+                errors[name] = safe_err
 
         return {
             'results': results,

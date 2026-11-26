@@ -255,3 +255,53 @@ class FundamentalRegimeServiceTests(TestCase):
         self.assertIsNone(snap['oil_shock']['zscore_60d'])
         self.assertIsNone(snap['geo_stress']['gpr_zscore_90d'])
         self.assertEqual(snap['geo_stress']['level'], 'LOW')
+
+    def test_geo_stress_cold_start_does_not_escalate_without_prior_baseline(self):
+        end_date = date(2026, 3, 18)
+        as_of = datetime(2026, 3, 19, 10, 0, 0, tzinfo=timezone.utc)
+
+        # Normal flat GPR index ending at mean (zscore ~ 0.0, no GPR spike)
+        gpr_vals = [100.0 + (i % 3) for i in range(89)] + [101.0]
+        _add_series('GPR_INDEX', gpr_vals, end_date=end_date, source='gpr')
+
+        # Cold-start DB: only 4 days of high-severity GDELT events (no >= 14d prior baseline)
+        for idx, hours_ago in enumerate((6, 24, 48, 72, 90)):
+            ev_dt = as_of - timedelta(hours=hours_ago)
+            GeopoliticalEvent.objects.create(
+                external_id=f'cold-start-{idx}',
+                source='gdelt',
+                event_date=ev_dt.date(),
+                published_at=ev_dt,
+                region='middle_east',
+                topic='oil_energy',
+                title=f'Cold-start GDELT alert {idx}',
+                severity=5,
+            )
+
+        snap = FundamentalRegimeService.get_snapshot(as_of=as_of)
+        self.assertEqual(snap['geo_stress']['events_7d_weighted'], 25.0)
+        self.assertLess(snap['geo_stress']['gpr_zscore_90d'], 1.0)
+        self.assertEqual(snap['geo_stress']['level'], 'LOW')
+
+        # Without GPR_INDEX at all during cold start -> also LOW (not HIGH or UNKNOWN)
+        MacroSeriesPoint.objects.all().delete()
+        snap_no_gpr = FundamentalRegimeService.get_snapshot(as_of=as_of)
+        self.assertEqual(snap_no_gpr['geo_stress']['level'], 'LOW')
+
+        # Steady-state events across 25 days (same weekly cadence) must also remain LOW
+        GeopoliticalEvent.objects.all().delete()
+        for day_ago in range(1, 26):
+            ev_dt = as_of - timedelta(days=day_ago)
+            GeopoliticalEvent.objects.create(
+                external_id=f'steady-{day_ago}',
+                source='gdelt',
+                event_date=ev_dt.date(),
+                published_at=ev_dt,
+                region='global',
+                topic='sanctions_trade',
+                title=f'Steady event {day_ago}',
+                severity=3,
+            )
+
+        snap_steady = FundamentalRegimeService.get_snapshot(as_of=as_of)
+        self.assertEqual(snap_steady['geo_stress']['level'], 'LOW')

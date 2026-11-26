@@ -89,7 +89,7 @@ class FundamentalMcpAndRuntimeTests(TestCase):
 
         RuntimeServiceManager._last_fundamentals_daily_sync = None
         with patch('apps.market_data.fundamentals_ingestion.FundamentalIngestionService.sync_all',
-                   return_value={'results': {}, 'errors': {}, 'total_count': 5}) as mock_sync, \
+                   return_value={'results': {'fred': {'count': 5}}, 'errors': {}, 'total_count': 5}) as mock_sync, \
              patch('apps.decision.vector_store.index_rag_documents',
                    return_value={'docs': 2, 'chunks_indexed': 3, 'chunks_skipped': 0, 'embedding_model': 'none', 'error': None}) as mock_idx:
             msg1 = RuntimeServiceManager._run_fundamentals_once()
@@ -101,6 +101,36 @@ class FundamentalMcpAndRuntimeTests(TestCase):
             RuntimeServiceManager._run_fundamentals_once()
             self.assertEqual(mock_sync.call_count, 2)
             self.assertEqual(mock_sync.call_args.kwargs['include_daily'], False)
+
+    def test_runtime_manager_offline_daily_sync_does_not_lock_out_retry(self):
+        RuntimeServiceManager._last_fundamentals_daily_sync = None
+        offline_res = {
+            'results': {},
+            'errors': {
+                'fred': 'ConnectionError',
+                'gpr': 'ConnectionError',
+                'defillama': 'ConnectionError',
+                'fng': 'ConnectionError',
+            },
+            'total_count': 0,
+        }
+        with patch('apps.market_data.fundamentals_ingestion.FundamentalIngestionService.sync_all',
+                   return_value=offline_res) as mock_sync, \
+             patch('apps.decision.vector_store.index_rag_documents',
+                   return_value={'docs': 0, 'chunks_indexed': 0, 'chunks_skipped': 0, 'embedding_model': 'none', 'error': 'offline'}):
+            msg = RuntimeServiceManager._run_fundamentals_once()
+            self.assertIn('Ошибок: 5', msg)
+            self.assertIsNone(RuntimeServiceManager._last_fundamentals_daily_sync)
+
+            # Next run must retry include_daily=True instead of locking out for 20 hours
+            RuntimeServiceManager._run_fundamentals_once()
+            self.assertEqual(mock_sync.call_count, 2)
+            self.assertEqual(mock_sync.call_args.kwargs['include_daily'], True)
+
+    def test_mcp_similar_historical_regimes_preserves_14d_horizon(self):
+        with patch('apps.decision.macro_analogs.MacroAnalogService.find_similar_regimes', return_value={'available': False}) as mock_find:
+            call_tool('nautilus_similar_historical_regimes', {'symbol': 'BTC/USDT:USDT', 'horizon_days': 30})
+        mock_find.assert_called_once_with('BTC/USDT:USDT', as_of=None, horizons=(3, 7, 14, 30))
 
     def test_date_only_as_of_includes_same_day_end_of_day_observations(self):
         target_day = date(2026, 3, 1)

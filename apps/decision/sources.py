@@ -157,7 +157,7 @@ def parse_rss_or_atom(xml_bytes: bytes, source_name: str, limit: int = 15) -> li
                 'title': title,
                 'url': link,
                 'summary': desc[:600],
-                'published': pub[:25],
+                'published': pub[:40],
                 'source': source_name,
             })
         return items
@@ -189,7 +189,7 @@ def parse_rss_or_atom(xml_bytes: bytes, source_name: str, limit: int = 15) -> li
             'title': title,
             'url': link,
             'summary': summary[:600],
-            'published': pub[:25],
+            'published': pub[:40],
             'source': source_name,
         })
     return items

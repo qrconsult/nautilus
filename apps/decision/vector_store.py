@@ -10,6 +10,7 @@ import os
 import urllib.request
 from array import array
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from django.db.models import Q
@@ -111,6 +112,15 @@ def parse_doc_datetime(value: Any) -> datetime | None:
         parsed_date = datetime.strptime(raw[:10], '%Y-%m-%d').date()
         return datetime(parsed_date.year, parsed_date.month, parsed_date.day, 0, 0, 0, tzinfo=timezone.utc)
     except ValueError:
+        pass
+    try:
+        parsed_rfc = parsedate_to_datetime(raw)
+        if parsed_rfc is None:
+            return None
+        if parsed_rfc.tzinfo is None:
+            return parsed_rfc.replace(tzinfo=timezone.utc)
+        return parsed_rfc.astimezone(timezone.utc)
+    except (TypeError, ValueError, IndexError):
         return None
 
 
@@ -167,6 +177,8 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 class GoogleEmbeddingProvider(EmbeddingProvider):
     """Google Gemini embeddings API provider."""
 
+    MAX_BATCH_SIZE = 100
+
     def __init__(self, api_key: str, model_name: str = 'text-embedding-004'):
         self.api_key = (api_key or '').strip()
         self.model_name = model_name or 'text-embedding-004'
@@ -180,9 +192,20 @@ class GoogleEmbeddingProvider(EmbeddingProvider):
             from google import genai
 
             client = genai.Client(api_key=self.api_key)
-            resp = client.models.embed_content(model=self.model_name, contents=texts)
-            embeddings = getattr(resp, 'embeddings', None) or []
-            return [list(emb.values) for emb in embeddings]
+            vectors: list[list[float]] = []
+            for start in range(0, len(texts), self.MAX_BATCH_SIZE):
+                batch = texts[start:start + self.MAX_BATCH_SIZE]
+                resp = client.models.embed_content(model=self.model_name, contents=batch)
+                embeddings = getattr(resp, 'embeddings', None) or []
+                if len(embeddings) != len(batch):
+                    logger.warning(
+                        "GoogleEmbeddingProvider.embed batch size mismatch: expected %d, got %d",
+                        len(batch),
+                        len(embeddings),
+                    )
+                    return None
+                vectors.extend(list(emb.values) for emb in embeddings)
+            return vectors
         except Exception as exc:
             logger.warning("GoogleEmbeddingProvider.embed failed: %s", exc)
             return None
@@ -227,14 +250,18 @@ def _resolve_embedding_api_key(backend: str) -> str:
     explicit = (os.environ.get('NAUTILUS_EMBEDDING_API_KEY') or '').strip()
     if explicit:
         return explicit
+    if backend == 'openai_compat':
+        return ''
     if backend == 'google':
         key = (os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY') or '').strip()
         if key:
             return key
-    else:
+    elif backend == 'openai':
         key = (os.environ.get('OPENAI_API_KEY') or '').strip()
         if key:
             return key
+    else:
+        return ''
     try:
         from apps.decision.models import AdvisorCredential
 
@@ -389,7 +416,7 @@ class SQLiteVectorStore(VectorStoreBackend):
 
         cutoff = normalize_as_of(as_of)
         if cutoff is not None:
-            qs = qs.filter(Q(published_at__isnull=True) | Q(published_at__lte=cutoff))
+            qs = qs.filter(published_at__lte=cutoff)
 
         best_by_doc: dict[str, dict] = {}
         for chunk in qs.iterator(chunk_size=256):
@@ -545,6 +572,31 @@ def index_rag_documents(
 
         resolved_store.upsert_chunks(doc_id, chunk_records)
         chunks_indexed += len(to_embed_indices)
+
+    active_doc_ids = {str(d.get('id') or '') for d in docs if d.get('id')}
+    prunable_qs = KnowledgeChunk.objects.filter(
+        Q(doc_id__startswith='note:')
+        | Q(doc_id__startswith='file:')
+        | Q(doc_id__startswith='news:')
+    )
+    if user is not None and getattr(user, 'id', None):
+        try:
+            from apps.accounts.models import SystemGlobalSettings
+
+            if SystemGlobalSettings.get_settings().rag_per_user:
+                prunable_qs = prunable_qs.filter(Q(user_id__isnull=True) | Q(user_id=user.id))
+        except Exception:
+            pass
+
+    existing_prunable_ids = set(prunable_qs.values_list('doc_id', flat=True).distinct())
+    stale_doc_ids = sorted(existing_prunable_ids - active_doc_ids)
+    if stale_doc_ids:
+        if isinstance(resolved_store, SQLiteVectorStore):
+            for start in range(0, len(stale_doc_ids), 500):
+                prunable_qs.filter(doc_id__in=stale_doc_ids[start:start + 500]).delete()
+        else:
+            for stale_id in stale_doc_ids:
+                resolved_store.delete_by_doc(stale_id)
 
     return {
         'docs': len(docs),

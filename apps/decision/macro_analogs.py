@@ -15,7 +15,7 @@ from apps.decision.fundamentals import (
     CORE_SERIES,
     FundamentalRegimeService,
     _SeriesPoint,
-    _rolling_zscore,
+    _evaluate_geo_stress_core,
     _to_utc,
 )
 from apps.decision.rag import KnowledgeRAGService
@@ -48,33 +48,50 @@ class _HistoricalCandidate:
 
 def _resolve_deepest_pair(symbol_or_pair) -> TradingPair | None:
     """Выбрать TradingPair с максимальным числом свечей по объекту, symbol или base_asset."""
-    if isinstance(symbol_or_pair, TradingPair):
-        return symbol_or_pair
-
-    raw = str(symbol_or_pair or '').strip()
+    passed_pair = symbol_or_pair if isinstance(symbol_or_pair, TradingPair) else None
+    raw = str(passed_pair.symbol if passed_pair is not None else (symbol_or_pair or '')).strip()
+    if not raw and passed_pair is not None:
+        raw = str(passed_pair.base_asset or '').strip()
     if not raw:
-        return None
+        return passed_pair
 
     base_qs = TradingPair.objects.annotate(
         d1_count=Count('candles', filter=Q(candles__timeframe='1d')),
         total_count=Count('candles'),
     ).order_by('-d1_count', '-total_count', 'id')
 
+    def _prefer_passed_on_tie(candidate: TradingPair) -> TradingPair:
+        if passed_pair is not None and passed_pair.pk is not None and candidate.pk != passed_pair.pk:
+            passed_stats = base_qs.filter(pk=passed_pair.pk).values('d1_count', 'total_count').first()
+            if passed_stats and (passed_stats['d1_count'], passed_stats['total_count']) == (
+                candidate.d1_count,
+                candidate.total_count,
+            ):
+                return passed_pair
+        return candidate
+
     exact = base_qs.filter(symbol__iexact=raw).first()
-    if exact is not None:
-        return exact
+    if exact is not None and (exact.d1_count > 0 or exact.total_count > 0):
+        return _prefer_passed_on_tie(exact)
 
     upper = raw.upper()
-    if '/' in upper:
+    if passed_pair is not None and (passed_pair.base_asset or '').strip():
+        base = passed_pair.base_asset.strip().upper()
+    elif '/' in upper:
         base = upper.split('/')[0].strip()
     elif upper.endswith('USDT') and len(upper) > 4:
         base = upper[:-4].strip()
     else:
         base = upper
 
-    if not base:
-        return None
-    return base_qs.filter(base_asset__iexact=base).first()
+    if base:
+        by_base = base_qs.filter(base_asset__iexact=base).first()
+        if by_base is not None and (by_base.d1_count > 0 or by_base.total_count > 0):
+            return _prefer_passed_on_tie(by_base)
+
+    if passed_pair is not None:
+        return passed_pair
+    return exact
 
 
 def _load_closed_daily_bars(pair: TradingPair, as_of_utc: datetime) -> list[_DailyBar]:
@@ -205,36 +222,7 @@ def _evaluate_geo_stress_from_preloaded(
     events_90d: deque[tuple[datetime, float]],
     as_of_utc: datetime,
 ) -> dict:
-    gpr_pts = series_map.get('GPR_INDEX') or []
-    gpr_value = round(gpr_pts[-1].value, 2) if gpr_pts else None
-    gpr_zscore_90d = _rolling_zscore(gpr_pts, window_days=90)
-
-    window_7d_start = as_of_utc - timedelta(days=7)
-    events_7d = [sev for pub_at, sev in events_90d if pub_at > window_7d_start]
-    events_7d_weighted = round(sum(events_7d), 2)
-    events_90d_weighted = sum(sev for _, sev in events_90d)
-    avg_weekly_90d = events_90d_weighted / (90.0 / 7.0) if events_90d_weighted > 0 else 0.0
-    event_ratio = (events_7d_weighted / avg_weekly_90d) if avg_weekly_90d > 0 else 0.0
-
-    if gpr_value is None and not events_90d:
-        level = 'UNKNOWN'
-    elif (gpr_zscore_90d is not None and gpr_zscore_90d >= 2.0) or (
-        len(events_7d) >= 3 and events_7d_weighted >= 12.0 and event_ratio >= 2.0
-    ):
-        level = 'HIGH'
-    elif (gpr_zscore_90d is not None and gpr_zscore_90d >= 1.0) or (
-        len(events_7d) >= 2 and events_7d_weighted >= 6.0 and event_ratio >= 1.4
-    ):
-        level = 'ELEVATED'
-    else:
-        level = 'LOW'
-
-    return {
-        'level': level,
-        'gpr_value': gpr_value,
-        'gpr_zscore_90d': gpr_zscore_90d,
-        'events_7d_weighted': events_7d_weighted,
-    }
+    return _evaluate_geo_stress_core(series_map, events_90d, as_of_utc)
 
 
 def _dedupe_by_spacing(
@@ -251,22 +239,36 @@ def _dedupe_by_spacing(
     return selected
 
 
+def _has_valid_horizon(
+    bar_date: date,
+    horizons: tuple[int, ...],
+    date_to_idx: dict[date, int],
+    as_of_date: date,
+) -> bool:
+    for h in horizons:
+        target_date = bar_date + timedelta(days=h)
+        if target_date <= as_of_date and target_date in date_to_idx:
+            return True
+    return False
+
+
 def _compute_horizon_stats(
     bars: list[_DailyBar],
     episodes: list[_HistoricalCandidate],
     horizon: int,
     as_of_date: date,
+    date_to_idx: dict[date, int],
 ) -> dict:
     returns: list[float] = []
     mfes: list[float] = []
     maes: list[float] = []
 
-    n_bars = len(bars)
     for ep in episodes:
-        exit_idx = ep.idx + horizon
-        if exit_idx >= n_bars:
+        target_date = ep.bar_date + timedelta(days=horizon)
+        if target_date > as_of_date:
             continue
-        if ep.bar_date + timedelta(days=horizon) > as_of_date:
+        exit_idx = date_to_idx.get(target_date)
+        if exit_idx is None or exit_idx <= ep.idx:
             continue
         if bars[exit_idx].bar_date > as_of_date:
             continue
@@ -380,6 +382,7 @@ class MacroAnalogService:
         bars = _load_closed_daily_bars(pair, as_of_utc)
         if len(bars) <= min_horizon:
             return _unavailable(0)
+        date_to_idx = {b.bar_date: i for i, b in enumerate(bars)}
 
         preloaded_macro = _preload_core_macro_points(as_of_utc)
         preloaded_events = _preload_geo_events(as_of_utc)
@@ -390,7 +393,6 @@ class MacroAnalogService:
         events_90d: deque[tuple[datetime, float]] = deque()
 
         candidates: list[_HistoricalCandidate] = []
-        n_bars = len(bars)
 
         for idx, bar in enumerate(bars):
             d_end = min(
@@ -414,12 +416,8 @@ class MacroAnalogService:
             while events_90d and events_90d[0][0] <= cutoff_90d:
                 events_90d.popleft()
 
-            # Anti-lookahead gate: candidate must have at least the shortest forward horizon closed <= as_of
-            if idx + min_horizon >= n_bars:
-                continue
-            if bar.bar_date + timedelta(days=min_horizon) > as_of_date:
-                continue
-            if bars[idx + min_horizon].bar_date > as_of_date:
+            # Anti-lookahead gate: candidate must have at least one valid closed horizon bar <= as_of
+            if not _has_valid_horizon(bar.bar_date, clean_horizons, date_to_idx, as_of_date):
                 continue
 
             has_core = any(bool(active_macro[code]) for code in CORE_SERIES)
@@ -486,22 +484,27 @@ class MacroAnalogService:
             return _unavailable(best_count)
 
         horizons_out = {
-            h: _compute_horizon_stats(bars, selected, h, as_of_date)
+            h: _compute_horizon_stats(bars, selected, h, as_of_date, date_to_idx)
             for h in clean_horizons
         }
+        if all(horizons_out[h]['sample_size'] == 0 for h in clean_horizons):
+            return _unavailable(0)
 
         base_asset = (pair.base_asset or pair.symbol.split('/')[0]).upper()
         recent_episodes = list(reversed(selected[-5:]))
         episodes_out: list[dict] = []
         for ep in recent_episodes:
             ret_7d: float | None = None
+            target_7d = ep.bar_date + timedelta(days=7)
+            exit_7d_idx = date_to_idx.get(target_7d)
             if (
-                ep.idx + 7 < n_bars
-                and ep.bar_date + timedelta(days=7) <= as_of_date
-                and bars[ep.idx + 7].bar_date <= as_of_date
+                exit_7d_idx is not None
+                and exit_7d_idx > ep.idx
+                and target_7d <= as_of_date
+                and bars[exit_7d_idx].bar_date <= as_of_date
                 and bars[ep.idx].close > 0
             ):
-                val = ((bars[ep.idx + 7].close - bars[ep.idx].close) / bars[ep.idx].close) * 100.0
+                val = ((bars[exit_7d_idx].close - bars[ep.idx].close) / bars[ep.idx].close) * 100.0
                 if math.isfinite(val):
                     ret_7d = round(val, 2)
 

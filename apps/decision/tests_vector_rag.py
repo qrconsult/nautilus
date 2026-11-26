@@ -1,22 +1,28 @@
+import json
 import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
 
 from apps.accounts.models import SystemGlobalSettings
-from apps.decision.models import KnowledgeChunk
+from apps.decision.models import AdvisorCredential, KnowledgeChunk
 from apps.decision.rag import KnowledgeRAGService, _freshness_weight
+from apps.decision.sources import parse_rss_or_atom
 from apps.decision.vector_store import (
     EmbeddingProvider,
+    GoogleEmbeddingProvider,
     NoopEmbeddingProvider,
     SQLiteVectorStore,
     chunk_text,
     cosine_similarity,
+    get_embedding_provider,
     index_rag_documents,
     pack_embedding,
+    parse_doc_datetime,
     unpack_embedding,
 )
 from apps.market_data.models import GeopoliticalEvent
@@ -464,3 +470,254 @@ class HybridVectorRAGTests(TestCase):
         chunk_after = KnowledgeChunk.objects.get()
         self.assertEqual(bytes(chunk_after.embedding_blob), original_blob)
         self.assertEqual(chunk_after.embedding_model, 'mock-semantic-v1')
+
+    def test_rss_rfc2822_and_undated_docs_filtered_under_as_of(self):
+        rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>MacroFeed</title>
+        <item>
+          <title>Past Fed Rate Signal</title>
+          <link>https://example.test/past-fed</link>
+          <description>Central bank keeps rate steady in early 2025.</description>
+          <pubDate>Thu, 13 Mar 2025 09:00:00 +0300</pubDate>
+        </item>
+        <item>
+          <title>Future Fed Rate Shock</title>
+          <link>https://example.test/future-fed</link>
+          <description>Emergency rate hike later in 2025.</description>
+          <pubDate>Fri, 20 Jun 2025 18:00:00 -0500</pubDate>
+        </item>
+        </channel></rss>"""
+        parsed_items = parse_rss_or_atom(rss_xml, 'MacroFeed')
+        self.assertEqual(parsed_items[0]['published'], 'Thu, 13 Mar 2025 09:00:00 +0300')
+        self.assertEqual(parsed_items[1]['published'], 'Fri, 20 Jun 2025 18:00:00 -0500')
+        self.assertEqual(
+            parse_doc_datetime(parsed_items[0]['published']),
+            datetime(2025, 3, 13, 6, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            parse_doc_datetime('Thu, 13 Mar 2025 09:00:00 -0000'),
+            datetime(2025, 3, 13, 9, 0, tzinfo=timezone.utc),
+        )
+
+        news_dir = self.root / 'news'
+        news_dir.mkdir(parents=True, exist_ok=True)
+        (news_dir / 'rss_macro.json').write_text(
+            json.dumps({'source_name': 'MacroFeed', 'items': parsed_items}),
+            encoding='utf-8',
+        )
+        knowledge_dir = self.root / 'knowledge'
+        knowledge_dir.mkdir(parents=True, exist_ok=True)
+        (knowledge_dir / 'undated_fed_memo.txt').write_text(
+            'Undated Fed monetary rate playbook.', encoding='utf-8',
+        )
+
+        index_rag_documents(provider=self.provider, store=self.store)
+
+        as_of = datetime(2025, 4, 1, 0, 0, tzinfo=timezone.utc)
+        res = KnowledgeRAGService.search(
+            'Fed rate',
+            limit=10,
+            as_of=as_of,
+            embedding_provider=self.provider,
+            vector_store=self.store,
+        )
+        titles = [r['title'] for r in res['results']]
+        self.assertIn('Past Fed Rate Signal', titles)
+        self.assertNotIn('Future Fed Rate Shock', titles)
+        self.assertNotIn('undated_fed_memo', titles)
+
+        # Empty query with as_of must also exclude undated and future docs
+        empty_res = KnowledgeRAGService.search('', limit=10, as_of=as_of)
+        empty_titles = [r['title'] for r in empty_res['results']]
+        self.assertIn('Past Fed Rate Signal', empty_titles)
+        self.assertNotIn('Future Fed Rate Shock', empty_titles)
+        self.assertNotIn('undated_fed_memo', empty_titles)
+
+        # Direct vector search must exclude NULL published_at chunks under as_of
+        q_vec = self.provider.embed(['Fed rate'])[0]
+        vec_hits = self.store.search_similar(q_vec, limit=10, as_of=as_of)
+        vec_titles = [h['title'] for h in vec_hits]
+        self.assertIn('Past Fed Rate Signal', vec_titles)
+        self.assertNotIn('Future Fed Rate Shock', vec_titles)
+        self.assertNotIn('undated_fed_memo', vec_titles)
+
+        # Without as_of, undated docs remain searchable
+        res_unbounded = KnowledgeRAGService.search(
+            'Fed rate',
+            limit=10,
+            embedding_provider=self.provider,
+            vector_store=self.store,
+        )
+        self.assertIn('undated_fed_memo', [r['title'] for r in res_unbounded['results']])
+
+    def test_deleted_note_disappears_from_vector_and_hybrid_search(self):
+        note_del = KnowledgeRAGService.add_note(
+            title='Obsolete Fed Pivot Thesis',
+            body='ФРС и инфляция — устаревший тезис к удалению.',
+            category='macro',
+        )
+        note_keep = KnowledgeRAGService.add_note(
+            title='Active Fed Outlook',
+            body='ФРС сохраняет ставку стабильной.',
+            category='macro',
+        )
+        index_rag_documents(provider=self.provider, store=self.store)
+        self.assertEqual(KnowledgeChunk.objects.filter(doc_id=f"note:{note_del['id']}").count(), 1)
+
+        deleted = KnowledgeRAGService.delete_note(note_del['id'])
+        self.assertTrue(deleted)
+        self.assertEqual(KnowledgeChunk.objects.filter(doc_id=f"note:{note_del['id']}").count(), 0)
+
+        res = KnowledgeRAGService.search(
+            'Fed rate monetary policy',
+            limit=10,
+            embedding_provider=self.provider,
+            vector_store=self.store,
+        )
+        titles = [r['title'] for r in res['results']]
+        self.assertNotIn('Obsolete Fed Pivot Thesis', titles)
+        self.assertIn('Active Fed Outlook', titles)
+
+    def test_index_rag_documents_prunes_vanished_rss_files_and_respects_user_and_geo(self):
+        user1 = User.objects.create_user('prune_u1', password='pw')
+        user2 = User.objects.create_user('prune_u2', password='pw')
+        gs = SystemGlobalSettings.get_settings()
+        gs.rag_per_user = True
+        gs.save(update_fields=['rag_per_user'])
+
+        n1 = KnowledgeRAGService.add_note(
+            title='User1 Temp Note', body='Fed rate note 1.', user_id=user1.id,
+        )
+        n2 = KnowledgeRAGService.add_note(
+            title='User2 Keep Note', body='Fed rate note 2.', user_id=user2.id,
+        )
+        news_dir = self.root / 'news'
+        news_dir.mkdir(parents=True, exist_ok=True)
+        news_file = news_dir / 'rss_test.json'
+        news_file.write_text(
+            json.dumps({
+                'source_name': 'TestRSS',
+                'items': [
+                    {'title': 'Item Zero', 'summary': 'Fed rate item 0', 'published': '2026-03-01'},
+                    {'title': 'Item Vanished', 'summary': 'Fed rate item 1', 'published': '2026-03-02'},
+                ],
+            }),
+            encoding='utf-8',
+        )
+        k_dir = self.root / 'knowledge'
+        k_dir.mkdir(parents=True, exist_ok=True)
+        temp_file = k_dir / '20260301_abc123_TempFile.txt'
+        temp_file.write_text('Bitcoin halving memo.', encoding='utf-8')
+
+        index_rag_documents(user=None, provider=self.provider, store=self.store)
+        KnowledgeChunk.objects.create(
+            doc_id='geo:999999',
+            chunk_index=0,
+            source='gdelt',
+            category='geopolitics',
+            title='Archived Geo Event',
+            text='Older geopolitical event beyond 500 cap.',
+            published_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            content_hash='c' * 64,
+            embedding_model=self.provider.model_name,
+            embedding_dim=4,
+            embedding_blob=pack_embedding([0.0, 1.0, 0.0, 0.0]),
+        )
+
+        # Simulate vanished RSS item #1, deleted file, and deleted note for user1 in notes.json
+        news_file.write_text(
+            json.dumps({
+                'source_name': 'TestRSS',
+                'items': [
+                    {'title': 'Item Zero', 'summary': 'Fed rate item 0', 'published': '2026-03-01'},
+                ],
+            }),
+            encoding='utf-8',
+        )
+        temp_file.unlink()
+        notes_path = self.root / 'knowledge' / 'notes.json'
+        kept_notes = [n for n in json.loads(notes_path.read_text(encoding='utf-8')) if n['id'] != n1['id']]
+        notes_path.write_text(json.dumps(kept_notes), encoding='utf-8')
+
+        index_rag_documents(user=user1, provider=self.provider, store=self.store)
+
+        self.assertFalse(KnowledgeChunk.objects.filter(doc_id=f"note:{n1['id']}").exists())
+        self.assertFalse(KnowledgeChunk.objects.filter(doc_id='news:rss_test:1').exists())
+        self.assertFalse(KnowledgeChunk.objects.filter(doc_id='file:knowledge/20260301_abc123_TempFile.txt').exists())
+        # User2's isolated note and historical geo: chunks must NOT be pruned
+        self.assertTrue(KnowledgeChunk.objects.filter(doc_id=f"note:{n2['id']}").exists())
+        self.assertTrue(KnowledgeChunk.objects.filter(doc_id='geo:999999').exists())
+
+    def test_openai_compat_does_not_leak_openai_key_or_advisor_credential(self):
+        AdvisorCredential.set_key('sk-advisor-do-not-leak')
+        with patch.dict(
+            'os.environ',
+            {
+                'NAUTILUS_EMBEDDING_BACKEND': 'openai_compat',
+                'NAUTILUS_EMBEDDING_BASE_URL': 'http://localhost:11434/v1',
+                'OPENAI_API_KEY': 'sk-openai-do-not-leak',
+            },
+            clear=True,
+        ):
+            prov = get_embedding_provider()
+            self.assertEqual(prov.api_key, '')
+
+            captured_reqs = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return json.dumps({'data': [{'index': 0, 'embedding': [0.1, 0.2]}]}).encode('utf-8')
+
+            def _fake_urlopen(req, timeout=20.0):
+                captured_reqs.append(req)
+                return _FakeResp()
+
+            with patch('apps.decision.vector_store.urllib.request.urlopen', side_effect=_fake_urlopen):
+                vecs = prov.embed(['hello'])
+            self.assertEqual(vecs, [[0.1, 0.2]])
+            self.assertEqual(len(captured_reqs), 1)
+            headers_lower = {k.lower(): v for k, v in captured_reqs[0].header_items()}
+            self.assertNotIn('authorization', headers_lower)
+
+        with patch.dict(
+            'os.environ',
+            {
+                'NAUTILUS_EMBEDDING_BACKEND': 'openai_compat',
+                'NAUTILUS_EMBEDDING_API_KEY': 'sk-compat-explicit',
+                'OPENAI_API_KEY': 'sk-openai-do-not-leak',
+            },
+            clear=True,
+        ):
+            prov_explicit = get_embedding_provider()
+            self.assertEqual(prov_explicit.api_key, 'sk-compat-explicit')
+
+    def test_google_embedding_provider_batches_100_items_per_request(self):
+        batch_sizes: list[int] = []
+
+        class _FakeModels:
+            def embed_content(self, model, contents):
+                batch_sizes.append(len(contents))
+                return SimpleNamespace(
+                    embeddings=[SimpleNamespace(values=[float(len(c)), 1.0]) for c in contents],
+                )
+
+        fake_client = SimpleNamespace(models=_FakeModels())
+        fake_genai = MagicMock()
+        fake_genai.Client.return_value = fake_client
+
+        texts = [f'chunk-{i}' for i in range(250)]
+        with patch.dict('sys.modules', {'google': SimpleNamespace(genai=fake_genai), 'google.genai': fake_genai}):
+            prov = GoogleEmbeddingProvider(api_key='gm-test-key')
+            vectors = prov.embed(texts)
+
+        self.assertEqual(batch_sizes, [100, 100, 50])
+        self.assertIsNotNone(vectors)
+        self.assertEqual(len(vectors), 250)
+        self.assertEqual(vectors[0], [float(len('chunk-0')), 1.0])
+        self.assertEqual(vectors[-1], [float(len('chunk-249')), 1.0])

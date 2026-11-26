@@ -8,7 +8,11 @@ from django.core.management import call_command
 from django.test import TestCase
 
 from apps.decision.sources import DEFAULT_SOURCES
-from apps.market_data.fundamentals_ingestion import FRED_SERIES, FundamentalIngestionService
+from apps.market_data.fundamentals_ingestion import (
+    FRED_SERIES,
+    FundamentalIngestionService,
+    _classify_region,
+)
 from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint
 
 
@@ -265,3 +269,73 @@ class FundamentalIngestionTests(TestCase):
 
         mock_sync.assert_called_once_with(backfill_days=30, only=['acled'])
         self.assertIn('acled', out.getvalue())
+
+    def test_http_error_sanitizes_fred_and_acled_secrets_from_errors_and_logs(self):
+        def fake_fred_get(url, *args, **kwargs):
+            raise requests.HTTPError(
+                "400 Client Error: Bad Request for url: "
+                "https://api.stlouisfed.org/fred/series/observations?series_id=DCOILWTICO&api_key=SECRET_FRED_123&file_type=json"
+            )
+
+        with patch.dict('os.environ', {'FRED_API_KEY': 'SECRET_FRED_123'}, clear=False):
+            with patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_fred_get):
+                with self.assertLogs('apps.market_data.fundamentals_ingestion', level='WARNING') as fred_logs:
+                    summary = FundamentalIngestionService.sync_all(only=['fred'])
+                with self.assertRaises(RuntimeError) as fred_exc:
+                    FundamentalIngestionService.sync_fred(series=('DCOILWTICO',))
+
+        self.assertIn('fred', summary['errors'])
+        self.assertNotIn('SECRET_FRED_123', summary['errors']['fred'])
+        self.assertIn('api_key=***', summary['errors']['fred'])
+        self.assertNotIn('SECRET_FRED_123', str(fred_exc.exception))
+        self.assertNotIn('SECRET_FRED_123', '\n'.join(fred_logs.output))
+
+        def fake_acled_get(url, *args, **kwargs):
+            raise requests.HTTPError(
+                "403 Client Error: Forbidden for url: "
+                "https://api.acleddata.com/acled/read?key=SECRET_ACLED_999&email=a%40b.com&limit=500"
+            )
+
+        with patch.dict(
+            'os.environ',
+            {'ACLED_API_KEY': 'SECRET_ACLED_999', 'ACLED_EMAIL': 'a@b.com'},
+            clear=False,
+        ):
+            with patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_acled_get):
+                with self.assertLogs('apps.market_data.fundamentals_ingestion', level='WARNING') as acled_logs:
+                    acled_summary = FundamentalIngestionService.sync_all(only=['acled'])
+                with self.assertRaises(requests.HTTPError) as acled_exc:
+                    FundamentalIngestionService.sync_acled_events()
+
+        for text in (
+            acled_summary['errors']['acled'],
+            str(acled_exc.exception),
+            '\n'.join(acled_logs.output),
+        ):
+            self.assertNotIn('SECRET_ACLED_999', text)
+            self.assertNotIn('a@b.com', text)
+            self.assertNotIn('a%40b.com', text)
+            self.assertIn('key=***', text)
+            self.assertIn('email=***', text)
+
+    def test_gdelt_region_classification_uses_word_boundaries(self):
+        self.assertEqual(_classify_region("Focus on global markets and menu choices"), 'global')
+        self.assertEqual(_classify_region("US tariff policy update"), 'north_america')
+        self.assertEqual(_classify_region("U.S. energy exports"), 'north_america')
+        self.assertEqual(_classify_region("EU energy summit"), 'europe')
+        self.assertEqual(_classify_region("UK inflation report"), 'europe')
+
+    def test_gpr_index_strips_utf8_bom(self):
+        bom_csv = b'\xef\xbb\xbfDAY,GPRD\n20260401,142.35\n'
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.content = bom_csv
+        resp.text = bom_csv.decode('latin-1')
+        resp.raise_for_status = MagicMock()
+
+        with patch('apps.market_data.fundamentals_ingestion.requests.get', return_value=resp):
+            res = FundamentalIngestionService.sync_gpr_index(backfill_days=3650)
+
+        self.assertEqual(res['count'], 1)
+        pt = MacroSeriesPoint.objects.get(series_code='GPR_INDEX', observation_date=date(2026, 4, 1))
+        self.assertEqual(pt.value, Decimal('142.350000'))

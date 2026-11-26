@@ -1,3 +1,4 @@
+import json
 import tempfile
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -8,7 +9,8 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 
 from apps.decision.advisor import NautilusAdvisorService
-from apps.decision.macro_analogs import MacroAnalogService
+from apps.decision.macro_analogs import MacroAnalogService, _resolve_deepest_pair
+from apps.decision.sources import parse_rss_or_atom
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle, GeopoliticalEvent, MacroSeriesPoint
 from scripts.nautilus_mcp import call_tool
@@ -312,3 +314,203 @@ class MacroAnalogServiceTests(TestCase):
                 )
         self.assertEqual(ctx['macro_analogs'], fake_analogs)
         self.assertIn(fake_analogs['summary_line'], ctx['facts_text'])
+
+    def test_resolve_deepest_pair_across_exchanges_when_given_trading_pair(self):
+        other_account = ExchangeAccount.objects.create(
+            user=self.user, name='OKX', exchange_id='okx', balance_usdt=Decimal('1000'),
+        )
+        deep_pair = TradingPair.objects.create(
+            exchange=other_account,
+            symbol='BTC/USDT:USDT',
+            base_asset='BTC',
+            quote_asset='USDT',
+            is_active=True,
+        )
+
+        start = date(2025, 1, 1)
+        total_days = 220
+        past_shocks = [30, 55, 80, 105, 130, 155]
+        vix, wti, gpr = _build_shock_timeline(start, total_days, past_shocks + [219])
+        _seed_macro_series('VIXCLS', start, vix)
+        _seed_macro_series('DCOILWTICO', start, wti)
+        _seed_macro_series('GPR_INDEX', start, gpr, source='gpr')
+
+        # self.pair has 0 candles while deep_pair has 220 1d candles
+        _seed_daily_candles(deep_pair, start, total_days, base_price=50000.0)
+        self.assertEqual(_resolve_deepest_pair(self.pair), deep_pair)
+
+        # Even with 5 sparse candles on self.pair, deep_pair must still be chosen
+        _seed_daily_candles(self.pair, start + timedelta(days=210), 5, base_price=50000.0)
+        self.assertEqual(_resolve_deepest_pair(self.pair), deep_pair)
+
+        as_of = datetime(2025, 8, 9, 23, 59, 59, tzinfo=timezone.utc)
+        res = MacroAnalogService.find_similar_regimes(self.pair, as_of=as_of)
+        self.assertTrue(res['available'])
+        self.assertEqual(res['sample_size'], 6)
+
+    def test_calendar_date_horizon_lookup_handles_candle_gaps_and_all_zero_unavailable(self):
+        start = date(2025, 1, 1)
+        total_days = 220
+        past_shocks = [30, 55, 80, 105, 130, 155]
+        vix, wti, gpr = _build_shock_timeline(start, total_days, past_shocks + [219])
+        _seed_macro_series('VIXCLS', start, vix)
+        _seed_macro_series('DCOILWTICO', start, wti)
+        _seed_macro_series('GPR_INDEX', start, gpr, source='gpr')
+
+        # Price flat 50000 except extreme 999999 on day 30+10 so shifting index on gap would explode
+        gap_ep_date = start + timedelta(days=30)
+        daily_closes = {gap_ep_date + timedelta(days=10): 999999.0}
+        _seed_daily_candles(self.pair, start, total_days, base_price=50000.0, daily_closes=daily_closes)
+
+        # Delete the +7d candle for the first shock episode (day 37)
+        missing_7d_ts = datetime(
+            (gap_ep_date + timedelta(days=7)).year,
+            (gap_ep_date + timedelta(days=7)).month,
+            (gap_ep_date + timedelta(days=7)).day,
+            0, 0, 0, tzinfo=timezone.utc,
+        )
+        Candle.objects.filter(pair=self.pair, timeframe='1d', timestamp=missing_7d_ts).delete()
+
+        as_of = datetime(2025, 8, 9, 23, 59, 59, tzinfo=timezone.utc)
+        res = MacroAnalogService.find_similar_regimes(
+            self.pair, as_of=as_of, horizons=(3, 7, 14), min_sample_size=5,
+        )
+        self.assertTrue(res['available'])
+        # 6 episodes for 3d and 14d, ONLY 5 for 7d (gap episode skipped, not shifted to +10d)
+        self.assertEqual(res['horizons'][3]['sample_size'], 6)
+        self.assertEqual(res['horizons'][7]['sample_size'], 5)
+        self.assertEqual(res['horizons'][14]['sample_size'], 6)
+        self.assertAlmostEqual(res['horizons'][7]['median_return_pct'], 0.0, places=2)
+
+        # Now delete all horizon target bars (+3d, +7d, +14d) or set closes=0 so all horizons have sample_size == 0
+        Candle.objects.filter(pair=self.pair).update(close=Decimal('0.0000'))
+        res_zero = MacroAnalogService.find_similar_regimes(
+            self.pair, as_of=as_of, horizons=(3, 7, 14), min_sample_size=5,
+        )
+        self.assertFalse(res_zero['available'])
+        self.assertEqual(res_zero['sample_size'], 0)
+        self.assertEqual(res_zero['horizons'], {})
+
+    def test_4h_to_1d_candle_aggregation_fallback(self):
+        start = date(2025, 1, 1)
+        total_days = 220
+        past_shocks = [30, 55, 80, 105, 130, 155]
+        vix, wti, gpr = _build_shock_timeline(start, total_days, past_shocks + [219])
+        _seed_macro_series('VIXCLS', start, vix)
+        _seed_macro_series('DCOILWTICO', start, wti)
+        _seed_macro_series('GPR_INDEX', start, gpr, source='gpr')
+
+        # Only 5 1d candles (< 30) so service must aggregate 4h candles into daily bars
+        _seed_daily_candles(self.pair, start + timedelta(days=210), 5, base_price=50000.0, timeframe='1d')
+
+        # Seed 220 days of 4h candles (6 bars per day), dropping -4% 7d after each shock
+        shock_7d_targets = {start + timedelta(days=off + 7) for off in past_shocks}
+        objs_4h = []
+        for day_idx in range(total_days):
+            d = start + timedelta(days=day_idx)
+            close_px = 48000.0 if d in shock_7d_targets else 50000.0
+            for slot in range(6):
+                ts = datetime(d.year, d.month, d.day, slot * 4, 0, 0, tzinfo=timezone.utc)
+                objs_4h.append(
+                    Candle(
+                        pair=self.pair,
+                        timeframe='4h',
+                        timestamp=ts,
+                        open=Decimal('49800.0000'),
+                        high=Decimal('50500.0000'),
+                        low=Decimal('47500.0000'),
+                        close=Decimal(f'{close_px:.4f}'),
+                        volume=Decimal('100.0000'),
+                    )
+                )
+        Candle.objects.bulk_create(objs_4h)
+
+        as_of = datetime(2025, 8, 9, 23, 59, 59, tzinfo=timezone.utc)
+        res = MacroAnalogService.find_similar_regimes(self.pair, as_of=as_of)
+        self.assertTrue(res['available'])
+        self.assertEqual(res['sample_size'], 6)
+        self.assertAlmostEqual(res['horizons'][7]['median_return_pct'], -4.0, places=1)
+
+    def test_cascade_relaxation_macro_oil_and_macro_only(self):
+        start = date(2025, 1, 1)
+        total_days = 220
+        past_shocks = [30, 55, 80, 105, 130, 155]
+        _seed_daily_candles(self.pair, start, total_days, base_price=50000.0)
+
+        # Case 1: Past shocks have RISK_OFF + oil SPIKE_UP + geo LOW; current day adds GPR spike (geo HIGH)
+        vix, wti, gpr = _build_shock_timeline(
+            start, total_days, past_shocks, include_oil_spike=True, include_gpr_spike=False,
+        )
+        vix[219] = 32.0
+        wti[219] = 85.0
+        gpr[219] = 240.0
+        _seed_macro_series('VIXCLS', start, vix)
+        _seed_macro_series('DCOILWTICO', start, wti)
+        _seed_macro_series('GPR_INDEX', start, gpr, source='gpr')
+
+        as_of = datetime(2025, 8, 9, 23, 59, 59, tzinfo=timezone.utc)
+        res_oil = MacroAnalogService.find_similar_regimes(self.pair, as_of=as_of)
+        self.assertTrue(res_oil['available'])
+        self.assertEqual(res_oil['match_level'], 'relaxed_macro_oil')
+        self.assertEqual(res_oil['sample_size'], 6)
+
+        # Case 2: Past shocks have RISK_OFF + oil NORMAL + geo LOW; current day has oil SPIKE_UP + geo HIGH
+        MacroSeriesPoint.objects.all().delete()
+        vix2, wti2, gpr2 = _build_shock_timeline(
+            start, total_days, past_shocks, include_oil_spike=False, include_gpr_spike=False,
+        )
+        vix2[219] = 32.0
+        wti2[219] = 85.0
+        gpr2[219] = 240.0
+        _seed_macro_series('VIXCLS', start, vix2)
+        _seed_macro_series('DCOILWTICO', start, wti2)
+        _seed_macro_series('GPR_INDEX', start, gpr2, source='gpr')
+
+        res_macro = MacroAnalogService.find_similar_regimes(self.pair, as_of=as_of)
+        self.assertTrue(res_macro['available'])
+        self.assertEqual(res_macro['match_level'], 'relaxed_macro_only')
+        self.assertEqual(res_macro['sample_size'], 6)
+
+    def test_episode_rag_context_populated_with_rfc2822_rss_and_anti_lookahead(self):
+        start = date(2025, 1, 1)
+        total_days = 220
+        past_shocks = [30, 55, 80, 105, 130, 155]
+        vix, wti, gpr = _build_shock_timeline(start, total_days, past_shocks + [219])
+        _seed_macro_series('VIXCLS', start, vix)
+        _seed_macro_series('DCOILWTICO', start, wti)
+        _seed_macro_series('GPR_INDEX', start, gpr, source='gpr')
+        _seed_daily_candles(self.pair, start, total_days, base_price=50000.0)
+
+        rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>EnergyMacro</title>
+        <item>
+          <title>BTC Macro Oil Shock Brief Feb 2025</title>
+          <link>https://example.test/past-btc-oil</link>
+          <description>Bitcoin reacts to macro oil supply tension in February 2025.</description>
+          <pubDate>Sun, 02 Feb 2025 10:00:00 +0300</pubDate>
+        </item>
+        <item>
+          <title>FUTURE SECRET BTC MACRO OIL NEWS</title>
+          <link>https://example.test/future-btc-oil</link>
+          <description>Future BTC macro oil event from September 2025.</description>
+          <pubDate>Fri, 12 Sep 2025 10:00:00 +0000</pubDate>
+        </item>
+        </channel></rss>"""
+        parsed = parse_rss_or_atom(rss_xml, 'EnergyMacro')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            news_dir = root / 'news'
+            news_dir.mkdir(parents=True, exist_ok=True)
+            (news_dir / 'rss_energy.json').write_text(
+                json.dumps({'source_name': 'EnergyMacro', 'items': parsed}),
+                encoding='utf-8',
+            )
+            as_of = datetime(2025, 8, 9, 23, 59, 59, tzinfo=timezone.utc)
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                res = MacroAnalogService.find_similar_regimes(self.pair, as_of=as_of)
+
+        self.assertTrue(res['available'])
+        all_contexts = [ctx for ep in res['episodes'] for ctx in ep['rag_context']]
+        self.assertTrue(any('BTC Macro Oil Shock Brief Feb 2025' in ctx for ctx in all_contexts))
+        self.assertFalse(any('FUTURE SECRET' in ctx for ctx in all_contexts))

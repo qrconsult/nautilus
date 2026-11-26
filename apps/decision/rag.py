@@ -106,6 +106,17 @@ class KnowledgeRAGService:
         if len(kept) == len(notes):
             return False
         _notes_path().write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding='utf-8')
+        try:
+            from django.core.exceptions import ImproperlyConfigured
+            from django.db import DatabaseError
+            from apps.decision.vector_store import get_vector_store
+
+            get_vector_store().delete_by_doc(f"note:{note_id}")
+        except (DatabaseError, ImproperlyConfigured):
+            pass
+        except AssertionError as exc:
+            if exc.__class__.__name__ != 'DatabaseOperationForbidden':
+                raise
         return True
 
     @classmethod
@@ -280,7 +291,7 @@ class KnowledgeRAGService:
             filtered_by_time: list[dict] = []
             for d in all_docs:
                 doc_dt = parse_doc_datetime(d.get('published_at') or d.get('date'))
-                if doc_dt is not None and doc_dt > as_of_cutoff:
+                if doc_dt is None or doc_dt > as_of_cutoff:
                     continue
                 filtered_by_time.append(d)
             all_docs = filtered_by_time
@@ -425,9 +436,15 @@ class KnowledgeRAGService:
 
             vec_ranks: dict[str, int] = {}
             vec_docs: dict[str, dict] = {}
-            for rank, hit in enumerate(vec_hits, start=1):
+            vec_rank = 0
+            for hit in vec_hits:
                 did = hit['doc_id']
-                vec_ranks[did] = rank
+                if as_of_cutoff is not None:
+                    hit_dt = parse_doc_datetime(hit.get('published_at'))
+                    if hit_dt is None or hit_dt > as_of_cutoff:
+                        continue
+                vec_rank += 1
+                vec_ranks[did] = vec_rank
                 if did in docs_by_id:
                     vec_docs[did] = docs_by_id[did]
                 else:

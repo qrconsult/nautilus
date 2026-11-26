@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
@@ -38,6 +39,66 @@ ALL_TRACKED_SERIES: tuple[str, ...] = (
 )
 
 MIN_ZSCORE_POINTS = 5
+MIN_GEO_BASELINE_DAYS = 14.0
+MAX_GEO_BASELINE_DAYS = 83.0
+
+
+def _evaluate_geo_stress_core(
+    series_map: dict[str, list[_SeriesPoint]],
+    event_pairs: Iterable[tuple[datetime, float]],
+    as_of_utc: datetime,
+) -> dict:
+    """Shared point-in-time geo-stress evaluation with cold-start baseline guard."""
+    gpr_pts = series_map.get('GPR_INDEX') or []
+    gpr_value = round(gpr_pts[-1].value, 2) if gpr_pts else None
+    gpr_zscore_90d = _rolling_zscore(gpr_pts, window_days=90)
+
+    window_7d_start = as_of_utc - timedelta(days=7)
+    events_7d_sevs: list[float] = []
+    prior_weighted = 0.0
+    oldest_prior: datetime | None = None
+    has_events = False
+
+    for pub_at, sev in event_pairs:
+        has_events = True
+        if pub_at > window_7d_start:
+            events_7d_sevs.append(sev)
+        else:
+            prior_weighted += sev
+            if oldest_prior is None or pub_at < oldest_prior:
+                oldest_prior = pub_at
+
+    events_7d_weighted = round(sum(events_7d_sevs), 2)
+    event_ratio = 0.0
+    if oldest_prior is not None and prior_weighted > 0.0:
+        baseline_days = min(
+            MAX_GEO_BASELINE_DAYS,
+            (window_7d_start - oldest_prior).total_seconds() / 86400.0,
+        )
+        if baseline_days >= MIN_GEO_BASELINE_DAYS:
+            avg_weekly_baseline = prior_weighted / (baseline_days / 7.0)
+            if avg_weekly_baseline > 0.0:
+                event_ratio = events_7d_weighted / avg_weekly_baseline
+
+    if gpr_value is None and not has_events:
+        level = 'UNKNOWN'
+    elif (gpr_zscore_90d is not None and gpr_zscore_90d >= 2.0) or (
+        len(events_7d_sevs) >= 3 and events_7d_weighted >= 12.0 and event_ratio >= 2.0
+    ):
+        level = 'HIGH'
+    elif (gpr_zscore_90d is not None and gpr_zscore_90d >= 1.0) or (
+        len(events_7d_sevs) >= 2 and events_7d_weighted >= 6.0 and event_ratio >= 1.4
+    ):
+        level = 'ELEVATED'
+    else:
+        level = 'LOW'
+
+    return {
+        'level': level,
+        'gpr_value': gpr_value,
+        'gpr_zscore_90d': gpr_zscore_90d,
+        'events_7d_weighted': events_7d_weighted,
+    }
 
 
 @dataclass(frozen=True)
@@ -258,10 +319,6 @@ class FundamentalRegimeService:
         series_map: dict[str, list[_SeriesPoint]],
         as_of_utc: datetime,
     ) -> dict:
-        gpr_pts = series_map.get('GPR_INDEX') or []
-        gpr_value = round(gpr_pts[-1].value, 2) if gpr_pts else None
-        gpr_zscore_90d = _rolling_zscore(gpr_pts, window_days=90)
-
         window_90d_start = as_of_utc - timedelta(days=90)
         window_7d_start = as_of_utc - timedelta(days=7)
 
@@ -271,27 +328,11 @@ class FundamentalRegimeService:
                 published_at__gt=window_90d_start,
             ).order_by('-severity', '-published_at')
         )
+        event_pairs = [(_to_utc(ev.published_at), float(ev.severity or 1)) for ev in events_90d]
+        result = _evaluate_geo_stress_core(series_map, event_pairs, as_of_utc)
+
         events_7d = [ev for ev in events_90d if _to_utc(ev.published_at) > window_7d_start]
-
-        events_7d_weighted = round(sum(float(ev.severity or 1) for ev in events_7d), 2)
-        events_90d_weighted = sum(float(ev.severity or 1) for ev in events_90d)
-        avg_weekly_90d = events_90d_weighted / (90.0 / 7.0) if events_90d_weighted > 0 else 0.0
-        event_ratio = (events_7d_weighted / avg_weekly_90d) if avg_weekly_90d > 0 else 0.0
-
-        if gpr_value is None and not events_90d:
-            level = 'UNKNOWN'
-        elif (gpr_zscore_90d is not None and gpr_zscore_90d >= 2.0) or (
-            len(events_7d) >= 3 and events_7d_weighted >= 12.0 and event_ratio >= 2.0
-        ):
-            level = 'HIGH'
-        elif (gpr_zscore_90d is not None and gpr_zscore_90d >= 1.0) or (
-            len(events_7d) >= 2 and events_7d_weighted >= 6.0 and event_ratio >= 1.4
-        ):
-            level = 'ELEVATED'
-        else:
-            level = 'LOW'
-
-        top_events = [
+        result['top_events'] = [
             {
                 'title': ev.title,
                 'region': ev.region,
@@ -302,14 +343,7 @@ class FundamentalRegimeService:
             }
             for ev in events_7d[:5]
         ]
-
-        return {
-            'level': level,
-            'gpr_value': gpr_value,
-            'gpr_zscore_90d': gpr_zscore_90d,
-            'events_7d_weighted': events_7d_weighted,
-            'top_events': top_events,
-        }
+        return result
 
     @staticmethod
     def _evaluate_crypto_liquidity(series_map: dict[str, list[_SeriesPoint]]) -> dict:

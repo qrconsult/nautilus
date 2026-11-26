@@ -289,7 +289,7 @@ def call_tool(name: str, args: dict, username: str | None = None) -> dict:
         symbol = str(args.get('symbol') or 'BTC/USDT:USDT')
         as_of_dt = _parse_as_of(args.get('as_of'))
         horizon_days = max(1, min(int(args.get('horizon_days') or 14), 90))
-        horizons = tuple(sorted({3, 7, horizon_days}))
+        horizons = tuple(sorted({3, 7, 14, horizon_days}))
         return MacroAnalogService.find_similar_regimes(
             symbol,
             as_of=as_of_dt,
