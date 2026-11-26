@@ -37,6 +37,15 @@ Do not run two schedulers against the same account. The in-app services on
 they are not a replacement for the `scheduler` container, and starting both
 duplicates the 5-minute cycle. Service controls require `is_staff`.
 
+## Database profiles
+
+Local and default Docker runs use SQLite (`DB_ENGINE` unset or `sqlite`).
+PostgreSQL/TimescaleDB is opt-in: set `DB_ENGINE=postgres` and start the
+`production` profile, for example
+`docker compose --profile production up -d`. The `db` service is disabled
+otherwise. This cycle does not migrate existing SQLite history; plan a separate
+dump/restore before switching an installation with data.
+
 ## Kill switch
 
 From the dashboard: use the Kill Switch button. It closes PAPER positions
