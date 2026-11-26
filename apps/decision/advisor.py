@@ -98,7 +98,10 @@ def _call_hermes_cli(prompt: str, model: str = '', base_url: str = '') -> str:
             cmd.extend(['-m', model])
         if base_url and base_url.startswith('http'):
             cmd.extend(['--base-url', base_url])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            encoding='utf-8', errors='replace', timeout=90,
+        )
         out = (proc.stdout or '').strip()
         if proc.returncode != 0 or not out:
             err = (proc.stderr or out or f'exit {proc.returncode}').strip()
@@ -124,6 +127,8 @@ def _call_opencode_cli(prompt: str, model: str = '') -> str:
         cwd=str(settings.BASE_DIR),
         capture_output=True,
         text=True,
+        encoding='utf-8',
+        errors='replace',
         timeout=90,
     )
     out = (proc.stdout or '').strip()

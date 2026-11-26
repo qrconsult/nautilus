@@ -24,6 +24,7 @@
 | [`05-mcp-and-api.md`](modules/05-mcp-and-api.md) | MCP-сервер (`scripts/nautilus_mcp.py`), страница `/agents/`, справочник REST API и модель безопасности |
 | [`OPERATIONS_RUNBOOK.md`](OPERATIONS_RUNBOOK.md) | Ежедневные проверки PAPER/Testnet, Kill Switch, reconciliation drill, требования к LIVE |
 | [`YOLO_ORCHESTRATOR.md`](YOLO_ORCHESTRATOR.md) | Режимы EXPERT / HYBRID / YOLO, PAPER carry executor, ограничения оркестратора |
+| [`FUNCTIONAL_AUDIT.md`](FUNCTIONAL_AUDIT.md) | Что реально проверено в работе: 65 сценариев, найденный дефект Советника и причины «пустых» экранов |
 
 ---
 
