@@ -678,6 +678,11 @@ def api_terminal_watchlist(request):
             pair.save(update_fields=['is_active'])
 
         try:
+            collector.backfill_funding_for_pair(pair, days=30)
+        except Exception as exc:
+            logger.warning("Terminal funding backfill failed for %s: %s", pair.symbol, exc)
+
+        try:
             collector.fetch_and_save_candles(pair.symbol, '4h', 260, account=account)
         except Exception as exc:
             logger.warning("Terminal initial candles failed for %s: %s", pair.symbol, exc)

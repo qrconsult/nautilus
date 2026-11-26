@@ -327,6 +327,12 @@ class CryptoCollector:
                 break
         return [rows[k] for k in sorted(rows)]
 
+    def backfill_funding_for_pair(self, pair: TradingPair, days: int = 30) -> int:
+        """Загрузить расчётную историю funding для пары и сохранить её в БД."""
+        since = timezone.now() - timedelta(days=days)
+        rows = self.fetch_funding_history(pair.symbol, since=since)
+        return self.save_funding_history(pair, rows)
+
     def fetch_funding_history(self, symbol: str, since=None,
                               limit: int = 1000, max_pages: int = 50) -> list[dict]:
         """История расчётных ставок funding с пагинацией и дедупликацией."""
