@@ -32,9 +32,89 @@ RISK_TOPICS = {
     'Доминация BTC': ('доминац', 'btc.d'),
 }
 
-# Ловим числа вида "92 000", "92000", "92.5к", "92 тысяч"
+# Ловим числа вида "92 000", "92000", "$74,500", "92.5к", "92 тысяч"
 K_NUMBER_RE = re.compile(r'\b(\d{2,3}(?:[.,]\d)?)\s*(?:к|k|тыс(?:яч)?)\b', re.IGNORECASE)
 RAW_NUMBER_RE = re.compile(r'\b(\d{4,6})\b')
+COMMA_PRICE_RE = re.compile(r'\$?\b(\d{2,3})[,\s](\d{3})\b')
+
+_ROLE_LABELS = {
+    'support': 'Поддержка',
+    'resistance': 'Сопротивление',
+    'target': 'Цель',
+    'mention': 'Уровень',
+}
+
+
+def _classify_level_role(snippet_lower: str) -> str:
+    if any(k in snippet_lower for k in ('поддерж', 'дно', 'покуп', 'откуп', 'support', 'buy zone')):
+        return 'support'
+    if any(k in snippet_lower for k in ('сопротивл', 'отскок', 'продаж', 'resist', 'supply')):
+        return 'resistance'
+    if any(k in snippet_lower for k in ('цел', 'тейк', 'target', 'рост до', 'падение до')):
+        return 'target'
+    return 'mention'
+
+
+def extract_contextual_levels(
+    text: str,
+    asset: str = 'BTC',
+    source: str = '',
+    date: str = '',
+    limit: int = 5,
+) -> list[dict]:
+    """Извлекает ценовые уровни с ролью (поддержка/сопротивление/цель), источником и короткой цитатой."""
+    clean = ' '.join((text or '').split())
+    if not clean:
+        return []
+    asset_up = str(asset or 'BTC').upper()
+    low_bound, high_bound, step = (20000, 250000, 500) if asset_up == 'BTC' else (1000, 8000, 50)
+    years = set(range(2020, 2036))
+
+    found: dict[int, dict] = {}
+
+    def _record(raw_val: float, start: int, end: int) -> None:
+        val_int = int(round(raw_val))
+        if val_int in years:
+            return
+        if not (low_bound <= val_int <= high_bound):
+            return
+        rounded = int(round(val_int / float(step)) * step)
+        if rounded in found:
+            return
+        q_start = max(0, start - 55)
+        q_end = min(len(clean), end + 55)
+        quote = clean[q_start:q_end].strip()
+        if q_start > 0:
+            quote = '…' + quote
+        if q_end < len(clean):
+            quote = quote + '…'
+        role = _classify_level_role(quote.lower())
+        found[rounded] = {
+            'price': rounded,
+            'role': role,
+            'role_label': _ROLE_LABELS[role],
+            'source': source or 'RAG',
+            'date': date or '',
+            'quote': quote,
+        }
+
+    for m in COMMA_PRICE_RE.finditer(clean):
+        try:
+            _record(float(m.group(1) + m.group(2)), m.start(), m.end())
+        except ValueError:
+            pass
+    for m in K_NUMBER_RE.finditer(clean):
+        try:
+            _record(float(m.group(1).replace(',', '.')) * 1000.0, m.start(), m.end())
+        except ValueError:
+            pass
+    for m in RAW_NUMBER_RE.finditer(clean):
+        try:
+            _record(float(m.group(1)), m.start(), m.end())
+        except ValueError:
+            pass
+
+    return list(found.values())[:limit]
 
 
 def _default_recent_dir() -> Path:
@@ -225,6 +305,23 @@ class InfluencerContextService:
 
         bias, bias_label = _bias_from_scores(total_bull, total_bear)
         key_levels = _extract_levels('\n'.join(combined_text_parts))
+        contextual_btc: list[dict] = []
+        contextual_eth: list[dict] = []
+        seen_btc: set[int] = set()
+        seen_eth: set[int] = set()
+        for doc in docs[:10]:
+            d_text = f"{doc.get('title', '')}. {doc.get('text', '')}"
+            d_src = str(doc.get('source') or 'RAG')
+            d_date = str(doc.get('date') or '')
+            for lvl in extract_contextual_levels(d_text, 'BTC', d_src, d_date, limit=3):
+                if lvl['price'] not in seen_btc and len(contextual_btc) < 5:
+                    seen_btc.add(lvl['price'])
+                    contextual_btc.append(lvl)
+            for lvl in extract_contextual_levels(d_text, 'ETH', d_src, d_date, limit=3):
+                if lvl['price'] not in seen_eth and len(contextual_eth) < 4:
+                    seen_eth.add(lvl['price'])
+                    contextual_eth.append(lvl)
+        contextual_levels = {'BTC': contextual_btc, 'ETH': contextual_eth}
         top_flags = [flag for flag, _ in all_flags.most_common(4)]
         latest_date = next((x['date'] for x in items_out if x['date']), None)
         src_count = len(sources_breakdown)
@@ -247,6 +344,7 @@ class InfluencerContextService:
             'bear_score': total_bear,
             'risk_flags': top_flags,
             'key_levels': key_levels,
+            'contextual_levels': contextual_levels,
             'ticker_mentions': ticker_mentions,
             'sources_breakdown': sources_breakdown,
             'videos': items_out,

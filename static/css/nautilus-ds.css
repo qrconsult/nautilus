@@ -1,19 +1,19 @@
 /* Nautilus SaaS Design System — shared tokens, App Shell (220px / 56px sidebar) & components */
 
 :root {
-    --bg-canvas: #0b0e14;
-    --bg-panel: #131722;
-    --bg-elevated: #1b202d;
-    --bg-hover: #212736;
-    --border: #262c3a;
-    --border-strong: #323a4d;
-    --text-primary: #e6edf3;
-    --text-secondary: #b1bac9;
-    --text-muted: #8b95a7;
+    --bg-canvas: #0a0d12;
+    --bg-panel: #11151e;
+    --bg-elevated: #181e2a;
+    --bg-hover: #1f2737;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text-primary: #eaecef;
+    --text-secondary: #b7bdc6;
+    --text-muted: #848e9c;
     --accent-focus: #3b82f6;
-    --accent-long: #26a69a;
-    --accent-short: #ef5350;
-    --accent-warn: #f59e0b;
+    --accent-long: #0ecb81;
+    --accent-short: #f6465d;
+    --accent-warn: #f0b90b;
     --sidebar-w: 220px;
     --sidebar-compact-w: 56px;
     --radius-sm: 6px;

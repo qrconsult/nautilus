@@ -275,6 +275,14 @@ class StrategyStudioService:
             return [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
 
     @classmethod
+    def get_active_strategy(cls) -> dict | None:
+        items = cls.list_strategies()
+        for item in items:
+            if item.get('active'):
+                return item
+        return None
+
+    @classmethod
     def _save_all(cls, items: list[dict]) -> None:
         path = _studio_path()
         path.parent.mkdir(parents=True, exist_ok=True)

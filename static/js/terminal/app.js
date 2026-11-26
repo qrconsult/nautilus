@@ -46,6 +46,7 @@
         bottomTab: 'positions',
         rightTab: 'trade',
         ticketSide: 'LONG',
+        watchFilter: 'all',
         isStaff: !!cfg.is_staff,
         username: cfg.username || '',
         bootstrap: null,
@@ -292,14 +293,23 @@
         if (mark) {
             var price = (state.chartPayload && state.chartPayload.mark_price);
             var funding = null;
+            var chg24 = null;
             toArray(b.watchlist).forEach(function (p) {
-                if (p.symbol === state.symbol) funding = p.funding_pct;
+                if (p.symbol === state.symbol) {
+                    funding = p.funding_pct;
+                    chg24 = p.change_24h_pct;
+                    if (price === undefined || price === null) price = p.mark_price;
+                }
             });
             var fundNum = Number(funding);
             var fundHtml = isFinite(fundNum) && funding !== null && funding !== undefined
                 ? '<span class="' + (fundNum >= 0 ? 'funding-up' : 'funding-down') + '">F ' + escapeHtml(signed(fundNum, 4)) + '%</span>'
                 : '<span class="muted">F —</span>';
-            mark.innerHTML = '<span class="tb-price">' + n4(price) + ' $</span>' + fundHtml;
+            var chgNum = Number(chg24);
+            var chgHtml = (chg24 !== null && chg24 !== undefined && isFinite(chgNum))
+                ? '<span class="watch-chg ' + (chgNum >= 0 ? 'up' : 'dn') + '">' + escapeHtml(signed(chgNum, 2)) + '%</span>'
+                : '';
+            mark.innerHTML = '<span class="tb-price">' + n4(price) + ' $</span>' + chgHtml + fundHtml;
         }
 
         $$('#timeframeSeg [data-tf]').forEach(function (btn) {
@@ -330,7 +340,15 @@
     function renderWatchlist() {
         var host = $('#watchList');
         if (!host) return;
-        var items = toArray((state.bootstrap || {}).watchlist);
+        var allItems = toArray((state.bootstrap || {}).watchlist);
+        var items = allItems.filter(function (p) {
+            if (state.watchFilter === 'signals') return p.action === 'LONG' || p.action === 'SHORT';
+            if (state.watchFilter === 'positions') return !!p.has_open_position;
+            return true;
+        });
+        $$('#railFilters [data-filter]').forEach(function (btn) {
+            btn.classList.toggle('active', btn.getAttribute('data-filter') === state.watchFilter);
+        });
         var html = '';
         items.forEach(function (p) {
             var symbol = escapeHtml(p.symbol || p.pair || '');
@@ -338,25 +356,33 @@
             var dotCls = action === 'LONG' ? 'long' : (action === 'SHORT' ? 'short' : '');
             var fund = Number(p.funding_pct);
             var fundText = isFinite(fund) ? escapeHtml(signed(fund, 4) + '%') : '—';
+            var chg = Number(p.change_24h_pct);
+            var chgHtml = (p.change_24h_pct !== null && p.change_24h_pct !== undefined && isFinite(chg))
+                ? '<span class="watch-chg ' + (chg >= 0 ? 'up' : 'dn') + '">' + escapeHtml(signed(chg, 2)) + '%</span>'
+                : '';
             var activeCls = p.symbol === state.symbol ? ' active' : '';
             var posDot = p.has_open_position ? '<span class="watch-posdot" title="Открытая позиция"></span>' : '';
             html += '<div class="watch-row' + activeCls + '" data-action="focus-symbol" data-symbol="' + symbol + '">' +
                 '<span class="watch-dot ' + dotCls + '" title="' + escapeHtml(action || 'HOLD') + '"></span>' +
                 '<div class="watch-main"><div class="watch-sym">' + symbol + '</div>' +
-                '<div class="watch-fund">F ' + fundText + '</div></div>' +
+                '<div class="watch-fund">F ' + fundText + (chgHtml ? ' · ' + chgHtml : '') + '</div></div>' +
                 '<div class="watch-right"><span class="watch-price">' + n4(p.mark_price) + '</span>' + posDot + '</div>' +
                 '<button type="button" class="watch-remove" data-action="remove-watch" data-symbol="' + symbol + '" title="Убрать из списка">×</button>' +
                 '</div>';
         });
         var bootstrap = state.bootstrap || {};
-        var emptyText = bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.';
+        var emptyText = allItems.length
+            ? 'Нет пар под выбранный фильтр.'
+            : (bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.');
         var emptyBlock = '<div class="rail-empty">' +
             '<div style="margin-bottom:10px;">' + escapeHtml(emptyText) + '</div>' +
-            '<button type="button" class="btn-term btn-term-primary btn-term-sm" data-action="add-market" data-symbol="BTC/USDT:USDT" style="width:100%;">+ Добавить BTC/USDT:USDT</button>' +
+            (!allItems.length
+                ? '<button type="button" class="btn-term btn-term-primary btn-term-sm" data-action="seed-pool" style="width:100%;">Загрузить топ-пары (BTC/ETH/SOL…)</button>'
+                : '') +
             '</div>';
         host.innerHTML = html || emptyBlock;
         var count = $('#railCount');
-        if (count) count.textContent = String(items.length);
+        if (count) count.textContent = String(allItems.length);
     }
 
     function hideMarketResults() {
@@ -423,7 +449,35 @@
         if (!host) return;
         var p = currentProposal();
         if (!p) {
-            host.innerHTML = '<div class="panel-empty">Активного сигнала по этой паре нет. Нажмите «Сканировать пару» во вкладке «Стратегия».</div>';
+            var card = (state.chartPayload || {}).trade_card;
+            if (!card) {
+                host.innerHTML = '<div class="panel-empty">Активного сигнала по этой паре нет. Нажмите «Сканировать пару» во вкладке «Стратегия».</div>';
+                return;
+            }
+            var v = String(card.verdict || 'WAIT').toUpperCase();
+            var vCls = v === 'LONG' ? 'v-long' : (v === 'SHORT' ? 'v-short' : 'v-wait');
+            var plan = card.plan || {};
+            var checksHtml = toArray(card.checks).map(function (c) {
+                return '<div class="tdc-check">' +
+                    '<span style="display:inline-flex;align-items:center;gap:6px;"><span class="tdc-dot ' + escapeHtml(c.status || 'warn') + '"></span>' + escapeHtml(c.label) + '</span>' +
+                    '<span class="muted" style="font-size:10.5px;">' + escapeHtml(c.detail) + '</span></div>';
+            }).join('');
+            var planGrid = plan.entry
+                ? '<div class="kv-grid">' +
+                    '<div class="kv"><span class="kv-label">' + (plan.preview ? 'Ориентир входа' : 'Вход') + '</span><span class="kv-value">' + n4(plan.entry) + '</span></div>' +
+                    '<div class="kv"><span class="kv-label">Стоп (' + n2(plan.stop_pct) + '%)</span><span class="kv-value text-short">' + n4(plan.stop_loss) + '</span></div>' +
+                    '<div class="kv"><span class="kv-label">TP1 / TP2</span><span class="kv-value text-long">' + n2(plan.tp1) + ' / ' + n2(plan.tp2) + '</span></div>' +
+                    '<div class="kv"><span class="kv-label">Лот (риск ' + money(plan.risk_usd) + ')</span><span class="kv-value">' + money(plan.size_usd) + '</span></div>' +
+                  '</div>' +
+                  '<button type="button" class="btn-term btn-term-sm" data-action="apply-card-to-ticket" style="width:100%;margin-top:8px;">Подставить в тикет</button>'
+                : '';
+            host.innerHTML = '<div class="card tdc-card ' + vCls + '">' +
+                '<div class="card-head"><span class="card-title">' + escapeHtml(card.verdict_label || 'Карточка решения') + '</span>' +
+                sideBadge(v === 'WAIT' ? 'HOLD' : v) + '</div>' +
+                '<div class="tdc-summary">' + escapeHtml(card.summary || '') + '</div>' +
+                planGrid +
+                '<div class="tdc-checks">' + checksHtml + '</div>' +
+                '</div>';
             return;
         }
         var takeLabel = state.tradeMode === 'MANUAL' ? 'Я вошёл (MANUAL)' : 'Исполнить (' + state.tradeMode + ')';
@@ -562,12 +616,23 @@
     function levelsHtml(items) {
         if (!items.length) return '<div class="muted" style="font-size:11px">Нет данных</div>';
         return '<ul class="level-list">' + items.map(function (item) {
-            if (item && typeof item === 'object') {
-                var label = item.label || item.name || item.level || item.price || '';
-                var value = item.value !== undefined ? item.value : (item.price !== undefined && item.label ? item.price : '');
-                return '<li><span>' + escapeHtml(label) + '</span><span class="num">' + escapeHtml(value) + '</span></li>';
+            if (item && typeof item === 'object' && item.price !== undefined) {
+                var role = String(item.role || 'mention');
+                var roleLabel = item.role_label || 'Уровень';
+                var src = [item.source, item.date].filter(Boolean).join(' · ');
+                return '<li>' +
+                    '<div class="lvl-head"><span class="lvl-price">$' + escapeHtml(Number(item.price).toLocaleString('en-US')) + '</span>' +
+                    '<span class="lvl-role ' + escapeHtml(role) + '">' + escapeHtml(roleLabel) + '</span></div>' +
+                    (src ? '<div class="muted" style="font-size:10px;">' + escapeHtml(src) + '</div>' : '') +
+                    (item.quote ? '<div class="lvl-quote">' + escapeHtml(item.quote) + '</div>' : '') +
+                    '</li>';
             }
-            return '<li><span>' + escapeHtml(item) + '</span></li>';
+            if (item && typeof item === 'object') {
+                var label = item.label || item.name || item.level || '';
+                var value = item.value !== undefined ? item.value : '';
+                return '<li><div class="lvl-head"><span>' + escapeHtml(label) + '</span><span class="num">' + escapeHtml(value) + '</span></div></li>';
+            }
+            return '<li><div class="lvl-head"><span class="lvl-price">$' + escapeHtml(item) + '</span></div></li>';
         }).join('') + '</ul>';
     }
 
@@ -600,6 +665,9 @@
             : '<div class="muted" style="font-size:11px">Флагов нет</div>';
 
         var rawCtx = (state.bootstrap || {}).influencer_ctx || {};
+        var ctxLevels = rawCtx.contextual_levels || {};
+        var btcLevels = toArray(ctxLevels.BTC).length ? toArray(ctxLevels.BTC) : ctx.btc;
+        var ethLevels = toArray(ctxLevels.ETH).length ? toArray(ctxLevels.ETH) : ctx.eth;
         var channelTitle = rawCtx.channel || 'Все источники';
         var breakdown = toArray(rawCtx.sources_breakdown);
         var breakdownHtml = breakdown.length
@@ -624,8 +692,8 @@
             breakdownHtml +
             '</div>' +
             '<div class="card"><div class="card-title">Ключевые уровни и упоминания</div>' +
-            '<div class="section-label" style="margin-top:8px">BTC</div>' + levelsHtml(ctx.btc) +
-            '<div class="section-label" style="margin-top:8px">ETH</div>' + levelsHtml(ctx.eth) +
+            '<div class="section-label" style="margin-top:8px">BTC</div>' + levelsHtml(btcLevels) +
+            '<div class="section-label" style="margin-top:8px">ETH</div>' + levelsHtml(ethLevels) +
             mentionsHtml +
             '<div class="section-label" style="margin-top:8px">Макро</div>' + macroHtml +
             '</div>' +
@@ -1134,6 +1202,31 @@
                 case 'focus-symbol': focusSymbol(symbol); break;
                 case 'remove-watch': ev.stopPropagation(); removeWatch(symbol); break;
                 case 'add-market': addMarket(symbol); break;
+                case 'seed-pool':
+                    apiPost(API.watchlist, { action: 'seed_liquid_pool', account_id: state.accountId, limit: 8 })
+                        .then(function (res) {
+                            toast('Загружены топ-пары (' + toArray(res.activated).length + ')', 'success');
+                            return loadBootstrap();
+                        })
+                        .catch(function (err) { toast(err.message, 'error'); });
+                    break;
+                case 'set-watch-filter':
+                    state.watchFilter = target.getAttribute('data-filter') || 'all';
+                    renderWatchlist();
+                    break;
+                case 'apply-card-to-ticket': {
+                    var tc = (state.chartPayload || {}).trade_card;
+                    var pl = tc && tc.plan;
+                    if (pl && pl.entry) {
+                        if (tc.verdict === 'SHORT' || tc.verdict === 'LONG') state.ticketSide = tc.verdict;
+                        if ($('#ticketEntry')) $('#ticketEntry').value = String(pl.entry);
+                        if ($('#ticketStop') && pl.stop_loss) $('#ticketStop').value = String(pl.stop_loss);
+                        if ($('#ticketSize') && pl.size_usd) $('#ticketSize').value = String(pl.size_usd);
+                        renderTicket();
+                        toast('План подставлен в тикет', 'info');
+                    }
+                    break;
+                }
                 case 'set-tf': setTimeframe(target.getAttribute('data-tf')); break;
                 case 'set-mode': setMode(target.getAttribute('data-mode')); break;
                 case 'toggle-tv': toggleTv(); break;

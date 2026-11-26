@@ -1072,10 +1072,11 @@ def signals_desk_view(request):
         Decimal('0'),
     )
 
-    strategy = TripleSuperTrendStrategy()
+    from apps.strategies.resolver import evaluate_active_strategy
+
     live_scans = []
     for p in pairs:
-        scan = strategy.analyze(p.symbol, account=account)
+        scan = evaluate_active_strategy(p, account, global_settings)
         metric = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
         live_scans.append({
             'pair': p,

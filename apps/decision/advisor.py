@@ -316,6 +316,23 @@ class NautilusAdvisorService:
             )
             arbiter = SignalArbiter.evaluate({'action': studio_live['action'], 'pair': pair.symbol, 'metrics': {}})
 
+            try:
+                from apps.decision.historical_stats import HistoricalStatsService
+                from apps.market_data.models import DerivativesMetric
+
+                latest_metric = DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
+                fr_pct = float(latest_metric.funding_rate * 100) if latest_metric else None
+                probe_action = studio_live['action'] if studio_live['action'] in ('LONG', 'SHORT') else (
+                    'LONG' if studio_live['long_votes'] >= studio_live['short_votes'] else 'SHORT'
+                )
+                hist = HistoricalStatsService.compute_setup_base_rates(
+                    pair, action=probe_action, funding_rate_pct=fr_pct, timeframe=tf,
+                )
+                if hist.get('available') and hist.get('summary_line'):
+                    tech_lines.append(hist['summary_line'])
+            except Exception as exc:
+                logger.debug("Advisor historical stats unavailable for %s: %s", pair.symbol, exc)
+
         open_positions = list(Position.objects.filter(account=account, status='OPEN').select_related('pair'))
         pending = list(TradeProposal.objects.filter(account=account, status='PENDING').select_related('pair'))
         pos_summary = (
@@ -445,18 +462,43 @@ class NautilusAdvisorService:
 
         if not answer:
             used_mode = 'quant_local'
-            verdict_line = (
-                f"Рекомендация арбитра: {ctx['arbiter']['label']}."
-                if ctx['arbiter'] else "Оценка по локальным данным."
+            from apps.decision.trade_card import build_trade_decision_card
+            from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+            from apps.risk.services import RiskManager
+
+            snap = get_pair_market_snapshot(ctx.get('pair'))
+            policy = RiskManager.get_active_policy()
+            card = build_trade_decision_card(
+                ctx.get('pair'), account, policy, ctx.get('studio_live'), ctx.get('arbiter'), snap,
             )
+            plan = card['plan']
             prefix = f"[Провайдер {backend} недоступен: {error_note} — переключено на локальный разбор]\n\n" if error_note else ""
-            answer = (
-                prefix
-                + '\n'.join(f"• {line}" for line in ctx['tech_lines'])
-                + f"\n• Позиции: {ctx['pos_summary']}"
-                + f"\n• Фон источников: {ctx['intel'].get('bias_label', '—')} ({ctx['intel'].get('channel', '—')})"
-                + f"\n• {verdict_line}"
-            )
+            lines = [
+                f"1. Рынок ({ctx['pair_symbol']} · {tf}):",
+                *(f"   • {line}" for line in (ctx['tech_lines'] or ['Нет свежих свечей по паре — обновите данные в Терминале.'])),
+            ]
+            if snap.get('change_24h_pct') is not None:
+                lines.append(f"   • Изменение 24ч: {snap['change_24h_pct']:+.2f}% · Funding: {snap.get('funding_pct') or 0:+.4f}%")
+            lines.append(f"\n2. Вердикт: {card['verdict_label']} ({card['verdict']})")
+            lines.append(f"   • {card['summary']}")
+            if plan.get('entry') and plan.get('stop_loss'):
+                tag = ' (ориентир)' if plan.get('preview') else ''
+                lines.append(
+                    f"\n3. План сделки{tag}: вход {plan['entry']} · стоп {plan['stop_loss']} "
+                    f"({plan['stop_pct']}%) · TP1 {plan['tp1']} / TP2 {plan['tp2']}"
+                )
+                if plan.get('size_usd'):
+                    lines.append(
+                        f"   • Расчёт лота (риск ${plan['risk_usd']}): ${plan['size_usd']} ({plan['qty']} монет)"
+                    )
+            base_key = (ctx['pair'].base_asset.upper() if ctx.get('pair') else 'BTC')
+            ctx_lvls = ((ctx['intel'].get('contextual_levels') or {}).get(base_key) or [])[:3]
+            lines.append(f"\n4. Контекст и позиции:")
+            lines.append(f"   • Позиции: {ctx['pos_summary']}")
+            lines.append(f"   • Фон источников: {ctx['intel'].get('bias_label', '—')} ({ctx['intel'].get('channel', '—')})")
+            for lv in ctx_lvls:
+                lines.append(f"   • Уровень ${lv['price']:,} ({lv['role_label']}, {lv['source']}): {lv['quote'][:90]}")
+            answer = prefix + '\n'.join(lines)
 
         quality = None
         if ctx.get('pair'):

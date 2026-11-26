@@ -3,7 +3,7 @@
 
 {% block title %}Терминал | Nautilus{% endblock %}
 {% block extra_meta %}<meta name="csrf-token" content="{{ csrf_token }}">{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261126c">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261127a">{% endblock %}
 {% block body_class %}term-body-root{% endblock %}
 
 {% block content %}
@@ -97,6 +97,11 @@
                     <input id="railSearch" class="rail-search" type="text" autocomplete="off"
                            placeholder="+ Добавить тикер" aria-label="Поиск тикера">
                     <div id="marketResults" class="market-results subtle-scroll"></div>
+                </div>
+                <div class="rail-filters" id="railFilters">
+                    <button type="button" class="rail-filter-btn active" data-action="set-watch-filter" data-filter="all">Все</button>
+                    <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="signals">Сигналы</button>
+                    <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="positions">Позиции</button>
                 </div>
             </div>
             <div id="watchList" class="watch-list subtle-scroll"></div>
@@ -331,6 +336,6 @@
 {% block extra_js %}
 <script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script src="{% static 'js/tv.js' %}"></script>
-<script src="{% static 'js/terminal/chart.js' %}?v=20261126f"></script>
-<script src="{% static 'js/terminal/app.js' %}?v=20261126f"></script>
+<script src="{% static 'js/terminal/chart.js' %}?v=20261127a"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261127a"></script>
 {% endblock %}

@@ -97,74 +97,45 @@
             </div>
         </div>
 
-        <!-- 2. Manual Deposit & Risk -->
-        <div class="col-lg-4">
-            <div class="card h-100">
-                <div class="card-header"><i class="bi bi-wallet2"></i> Мой депозит и риск на сделку</div>
-                <div class="card-body">
-                    <form method="POST" class="row g-2">
-                        {% csrf_token %}
-                        <input type="hidden" name="action" value="update_manual_deposit">
-                        <input type="hidden" name="account_id" value="{{ account.id }}">
-                        <div class="col-6">
-                            <label class="form-label small muted mb-1">Депозит (USDT)</label>
-                            <input type="number" step="0.01" min="1" name="balance_usdt" value="{{ account.balance_usdt|unlocalize }}" class="form-control form-control-sm mono" required>
-                        </div>
-                        <div class="col-6">
-                            <label class="form-label small muted mb-1">Риск / сделку (%)</label>
-                            <input type="number" step="0.1" min="0.1" max="10" name="max_risk_per_trade_pct" value="{{ risk_policy.max_risk_per_trade_pct|unlocalize }}" class="form-control form-control-sm mono" required>
-                        </div>
-                        <div class="col-12 d-grid mt-2">
-                            <button type="submit" class="btn btn-outline-info btn-sm">
-                                <i class="bi bi-save"></i> Сохранить для расчёта объёма
-                            </button>
-                        </div>
-                    </form>
-                    <div class="muted small mt-2">
-                        Объём каждой сделки считается автоматически: <span class="mono">Риск $ / Дистанция стопа</span>.
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- 3. Telegram Alerts -->
-        <div class="col-lg-4">
+        <!-- 2. Unified Settings Summary (no duplicate edit forms) -->
+        <div class="col-lg-8">
             <div class="card h-100">
                 <div class="card-header d-flex justify-content-between align-items-center">
-                    <span><i class="bi bi-telegram text-info"></i> Telegram-алерты</span>
-                    {% if global_settings.telegram_alerts_enabled and global_settings.telegram_chat_id %}
-                        <span class="badge bg-success">ВКЛ</span>
-                    {% else %}
-                        <span class="badge bg-secondary">ВЫКЛ</span>
-                    {% endif %}
+                    <span><i class="bi bi-sliders"></i> Параметры счёта и уведомлений</span>
+                    <a href="/profile/settings/?account_id={{ account.id }}" class="ds-btn ds-btn-sm">
+                        <i class="bi bi-gear"></i> Изменить в Настройках
+                    </a>
                 </div>
-                <div class="card-body">
-                    <form method="POST" class="row g-2">
-                        {% csrf_token %}
-                        <input type="hidden" name="action" value="save_telegram">
-                        <input type="hidden" name="account_id" value="{{ account.id }}">
-                        <div class="col-6">
-                            <input type="password" name="telegram_bot_token" placeholder="{% if global_settings.telegram_bot_token %}Токен сохранён{% else %}Bot Token (@BotFather){% endif %}" class="form-control form-control-sm">
-                        </div>
-                        <div class="col-6">
-                            <input type="text" name="telegram_chat_id" value="{{ global_settings.telegram_chat_id }}" placeholder="Chat ID" class="form-control form-control-sm mono">
-                        </div>
-                        <div class="col-12 d-flex justify-content-between align-items-center mt-2 gap-2">
-                            <div class="form-check form-switch mb-0">
-                                <input class="form-check-input" type="checkbox" name="telegram_alerts_enabled" id="tgEnabled" {% if global_settings.telegram_alerts_enabled %}checked{% endif %}>
-                                <label class="form-check-label small" for="tgEnabled">Шлёт сигналы и стопы</label>
+                <div class="card-body d-flex flex-column justify-content-between gap-2">
+                    <div class="row g-2">
+                        <div class="col-4">
+                            <div class="ladder-pill">
+                                <div class="muted small">Депозит счёта</div>
+                                <div class="fs-6 fw-bold mono">${{ account.balance_usdt|floatformat:2 }}</div>
                             </div>
-                            <button type="submit" class="btn btn-outline-light btn-sm">Сохранить</button>
                         </div>
-                    </form>
-                    <form method="POST" class="mt-2 d-grid">
-                        {% csrf_token %}
-                        <input type="hidden" name="action" value="test_telegram">
-                        <input type="hidden" name="account_id" value="{{ account.id }}">
-                        <button type="submit" class="btn btn-outline-info btn-sm">
-                            <i class="bi bi-send"></i> Отправить тестовый пинг в Telegram
-                        </button>
-                    </form>
+                        <div class="col-4">
+                            <div class="ladder-pill">
+                                <div class="muted small">Риск на сделку</div>
+                                <div class="fs-6 fw-bold mono">{{ risk_policy.max_risk_per_trade_pct }}%</div>
+                            </div>
+                        </div>
+                        <div class="col-4">
+                            <div class="ladder-pill">
+                                <div class="muted small">Telegram-алерты</div>
+                                <div class="fs-6 fw-bold">
+                                    {% if global_settings.telegram_alerts_enabled and global_settings.telegram_chat_id %}
+                                        <span class="good">ВКЛ</span>
+                                    {% else %}
+                                        <span class="muted">ВЫКЛ</span>
+                                    {% endif %}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="muted small">
+                        Единая настройка депозита, риска и Telegram находится в <a href="/?account_id={{ account.id }}" class="text-decoration-none">Терминале (⚙)</a> и <a href="/profile/settings/" class="text-decoration-none">Настройках</a>. Объём каждой сделки рассчитывается автоматически: <span class="mono">Риск $ / Дистанция стопа</span>.
+                    </div>
                 </div>
             </div>
         </div>

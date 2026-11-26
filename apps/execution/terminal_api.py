@@ -460,16 +460,19 @@ def api_terminal_bootstrap(request):
         account=account, status='PENDING', expires_at__lte=now,
     ).update(status='EXPIRED', decided_at=now)
 
+    from apps.decision.trade_card import build_trade_decision_card
+    from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+    from apps.strategies.resolver import evaluate_active_strategy
+
     global_settings = SystemGlobalSettings.get_settings()
-    strategy = _strategy_for_mode(global_settings.strategy_mode, pair.symbol, account) if pair else _HoldStrategy()
 
     watchlist = []
     for p in pairs:
-        metric = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
+        snap = get_pair_market_snapshot(p)
         action = 'HOLD'
         bull = bear = 0
         try:
-            sig = strategy.analyze(p.symbol, account=account)
+            sig = evaluate_active_strategy(p, account, global_settings)
             action = sig.get('action', 'HOLD')
             metrics = sig.get('metrics') or {}
             bull = int(metrics.get('bull_supertrends') or 0)
@@ -481,8 +484,11 @@ def api_terminal_bootstrap(request):
             'base_asset': p.base_asset,
             'quote_asset': p.quote_asset,
             'min_notional': float(p.min_notional or 0),
-            'mark_price': float(metric.mark_price) if metric and metric.mark_price is not None else None,
-            'funding_pct': float(metric.funding_rate * 100) if metric and metric.funding_rate is not None else 0.0,
+            'mark_price': snap['mark_price'],
+            'change_24h_pct': snap['change_24h_pct'],
+            'volume_24h_usd': snap['volume_24h_usd'],
+            'open_interest_usd': snap['open_interest_usd'],
+            'funding_pct': snap['funding_pct'] if snap['funding_pct'] is not None else 0.0,
             'action': action,
             'bull_supertrends': bull,
             'bear_supertrends': bear,
@@ -511,8 +517,9 @@ def api_terminal_bootstrap(request):
     )
 
     try:
+        bases = [p.base_asset for p in pairs if p.base_asset]
         influencer_ctx = _json_safe(
-            InfluencerContextService.get_recent_context(limit=15)
+            InfluencerContextService.get_multi_source_context(limit=20, watchlist_bases=bases or None)
         )
     except Exception as exc:
         logger.warning("Terminal influencer context unavailable: %s", exc)
@@ -602,12 +609,13 @@ def api_terminal_chart(request):
 
     price_lines, markers = _build_chart_overlays(account, pair, payload.get('candles', []))
 
+    from apps.decision.trade_card import build_trade_decision_card
+    from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+    from apps.strategies.resolver import evaluate_active_strategy
+
     global_settings = SystemGlobalSettings.get_settings()
     try:
-        signal = _json_safe(
-            _strategy_for_mode(global_settings.strategy_mode, pair.symbol, account)
-            .analyze(pair.symbol, account=account)
-        )
+        signal = _json_safe(evaluate_active_strategy(pair, account, global_settings))
     except Exception as exc:
         logger.warning("Terminal strategy snapshot failed for %s: %s", pair.symbol, exc)
         signal = {'action': 'HOLD', 'reason': str(exc)}
@@ -616,12 +624,18 @@ def api_terminal_chart(request):
         pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
     )
     arbiter = SignalArbiter.evaluate(signal)
+    snapshot = get_pair_market_snapshot(pair)
+    policy = RiskManager.get_active_policy()
+    trade_card = _json_safe(
+        build_trade_decision_card(pair, account, policy, signal, arbiter, snapshot)
+    )
     payload.update({
         'ok': True,
         'price_lines': price_lines,
         'markers': markers,
         'signal': signal,
         'arbiter': arbiter,
+        'trade_card': trade_card,
         'research_gate': _json_safe(gate),
     })
     return JsonResponse(payload)
@@ -737,6 +751,15 @@ def api_terminal_watchlist(request):
             },
         })
 
+    if action == 'seed_liquid_pool':
+        from apps.market_data.bootstrap_pool import activate_liquid_pool
+        limit = int(data.get('limit') or 8)
+        activated = activate_liquid_pool(account, limit=limit)
+        return JsonResponse({
+            'ok': True,
+            'activated': [p.symbol for p in activated],
+        })
+
     if action == 'remove':
         pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first()
         if pair is not None and pair.is_active:
@@ -744,7 +767,7 @@ def api_terminal_watchlist(request):
             pair.save(update_fields=['is_active'])
         return JsonResponse({'ok': True, 'symbol': symbol, 'removed': pair is not None})
 
-    return _error("Неизвестное действие watchlist. Ожидалось 'add' или 'remove'.", 400)
+    return _error("Неизвестное действие watchlist. Ожидалось 'add', 'remove' или 'seed_liquid_pool'.", 400)
 
 
 def _scan_pairs(account, pairs, global_settings) -> dict:
