@@ -118,7 +118,7 @@ TOOLS = [
             'properties': {
                 'symbol': {'type': 'string'},
                 'side': {'type': 'string', 'enum': ['LONG', 'SHORT']},
-                'mode': {'type': 'string', 'enum': ['MANUAL', 'PAPER'], 'default': 'MANUAL'},
+                'mode': {'type': 'string', 'enum': ['MANUAL', 'PAPER', 'LIVE'], 'default': 'MANUAL'},
                 'entry_price': {'type': 'number'},
                 'stop_loss': {'type': 'number'},
                 'size_usd': {'type': 'number'},
