@@ -54,7 +54,7 @@ class Command(BaseCommand):
 
         if options.get('reindex_rag'):
             try:
-                from apps.decision.rag_index import index_rag_documents
+                from apps.decision.vector_store import index_rag_documents
             except ImportError:
                 logger.info("index_rag_documents is not available yet; skipping RAG reindex.")
                 self.stdout.write("  rag: skipped (index_rag_documents not yet implemented)")
