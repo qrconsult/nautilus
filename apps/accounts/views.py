@@ -67,6 +67,10 @@ def onboarding_view(request):
 
     if request.method == "POST":
         trading_mode = request.POST.get("trading_mode", "PAPER")
+        if trading_mode not in {'PAPER', 'LIVE'}:
+            trading_mode = 'PAPER'
+        if trading_mode == 'LIVE' and not can_switch_trading_mode(request.user):
+            trading_mode = profile.trading_mode or 'PAPER'
         override_ai = request.POST.get("override_ai") == "on"
 
         profile.trading_mode = trading_mode

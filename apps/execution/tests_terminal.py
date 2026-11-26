@@ -9,7 +9,7 @@ from unittest.mock import patch
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.http import HttpResponse
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import resolve
 from django.utils import timezone
 
@@ -23,6 +23,18 @@ from apps.risk.models import RiskSettings
 
 
 class TerminalApiTests(TestCase):
+    @override_settings(SINGLE_ADMIN_MODE=False)
+    def test_preferences_cannot_skip_trading_mode_gate(self):
+        self.client.force_login(self.user)
+        resp = self.client.post(
+            '/api/terminal/preferences/',
+            data=json.dumps({'trade_mode': 'LIVE'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.user.profile.refresh_from_db()
+        self.assertEqual(self.user.profile.trading_mode, 'PAPER')
+
     def test_bootstrap_empty_reason_when_no_active_pair(self):
         self.client.force_login(self.user)
         TradingPair.objects.update(is_active=False)

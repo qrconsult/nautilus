@@ -175,7 +175,10 @@ def api_knowledge_search(request):
         limit = 15
     return JsonResponse({
         'ok': True,
-        **KnowledgeRAGService.search(query, limit=limit, source=source, category=category),
+        **KnowledgeRAGService.search(
+            query, limit=limit, source=source, category=category,
+            user=request.user,
+        ),
     })
 
 
@@ -213,6 +216,7 @@ def api_knowledge_note(request):
             body=data.get('body', ''),
             category=data.get('category', 'macro'),
             tags=data.get('tags', ''),
+            user_id=request.user.id,
         )
     except ValueError as exc:
         return _error(exc, 400)
@@ -340,9 +344,7 @@ def api_system_services(request):
             heartbeat = {
                 'last_seen': hb.last_seen.isoformat(),
                 'age_minutes': round(age_minutes, 1),
-                'authoritative': bool(
-                    (hb.details or {}).get('source') == 'docker' and age_minutes <= 15
-                ),
+                'authoritative': RuntimeServiceManager.external_scheduler_active(),
             }
         else:
             heartbeat = {'last_seen': None, 'age_minutes': None, 'authoritative': False}
@@ -367,6 +369,11 @@ def api_system_services(request):
     try:
         if service in ('scheduler', 'arbitrage_rss'):
             if action == 'start':
+                if service == 'scheduler' and RuntimeServiceManager.external_scheduler_active():
+                    return _error(
+                        "Планировщик уже работает внешним процессом; повторный запуск заблокирован.",
+                        409,
+                    )
                 RuntimeServiceManager.start_loop(service, interval_min=data.get('interval_min'))
             elif action == 'stop':
                 RuntimeServiceManager.stop_loop(service)

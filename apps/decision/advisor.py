@@ -317,7 +317,9 @@ class NautilusAdvisorService:
         bases = list(pairs.values_list('base_asset', flat=True))
         intel = InfluencerContextService.get_multi_source_context(limit=20, watchlist_bases=bases or None)
         rag_query = f"{pair.base_asset if pair else ''} {q}".strip()
-        rag = KnowledgeRAGService.search(rag_query, limit=4)
+        rag = KnowledgeRAGService.search(
+            rag_query, limit=4, user=getattr(account, 'user', None),
+        )
         rag_hits = rag.get('results') or []
 
         facts_lines = [

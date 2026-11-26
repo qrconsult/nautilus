@@ -70,6 +70,7 @@ services:
     environment:
       <<: *app-env
       DEBUG: "False"
+      NAUTILUS_SCHEDULER_SOURCE: docker
     command: python manage.py run_scheduler
     depends_on:
       redis:

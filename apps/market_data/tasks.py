@@ -1,4 +1,5 @@
 import logging
+import os
 from datetime import timedelta
 from decimal import Decimal
 
@@ -14,6 +15,11 @@ from apps.strategies.services import (
     TripleSuperTrendStrategy,
 )
 from apps.strategies.carry_execution import CarryEngine
+
+
+def scheduler_source() -> str:
+    """Источник цикла: 'docker' для контейнера, 'in_app' для кнопок/потоков."""
+    return os.getenv('NAUTILUS_SCHEDULER_SOURCE', 'in_app').strip() or 'in_app'
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import CarryPosition
 from apps.strategies.orchestrator import Orchestrator
@@ -107,6 +113,7 @@ def run_market_data_scheduler():
         name='market_data_scheduler',
         defaults={'last_seen': started, 'details': {
             'state': 'running', 'mode': strategy_mode, 'execution_mode': execution_mode,
+            'source': scheduler_source(),
         }},
     )
 
@@ -444,6 +451,7 @@ def run_market_data_scheduler():
             'last_seen': finished,
             'details': {
                 'state': 'ok', 'mode': strategy_mode, 'execution_mode': execution_mode,
+                'source': scheduler_source(),
                 'pairs_updated': total_updated,
                 'signals_found': signals_found, 'trades_opened': trades_opened,
                 'proposals_created': proposals_created,

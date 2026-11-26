@@ -35,6 +35,18 @@ class PerUserRAGTests(TestCase):
         docs = KnowledgeRAGService.list_documents(user=self.user1)
         self.assertTrue(any(d['source'] != 'note' for d in docs))
 
+    def test_search_respects_per_user_filter(self):
+        self.settings.rag_per_user = True
+        self.settings.save(update_fields=['rag_per_user'])
+        KnowledgeRAGService.add_note(
+            title='Private searchable', body='COREMLSEARCH', category='macro',
+            user_id=self.user1.id,
+        )
+        own = KnowledgeRAGService.search('COREMLSEARCH', user=self.user1)
+        foreign = KnowledgeRAGService.search('COREMLSEARCH', user=self.user2)
+        self.assertTrue(any(r['title'] == 'Private searchable' for r in own['results']))
+        self.assertFalse(any(r['title'] == 'Private searchable' for r in foreign['results']))
+
     def test_flag_isolates_new_notes_without_retroactive_change(self):
         self.settings.rag_per_user = True
         self.settings.save(update_fields=['rag_per_user'])

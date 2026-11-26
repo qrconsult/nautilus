@@ -1,8 +1,11 @@
 from django.contrib.auth.models import User
+from unittest.mock import patch
+
 from django.test import TestCase
 from django.utils import timezone
 
 from apps.core.models import SystemHeartbeat
+from apps.core.runtime_manager import RuntimeServiceManager
 
 
 class SchedulerHeartbeatTests(TestCase):
@@ -21,6 +24,27 @@ class SchedulerHeartbeatTests(TestCase):
         self.assertTrue(hb['authoritative'])
         self.assertIsNotNone(hb['last_seen'])
         self.assertLess(hb['age_minutes'], 2)
+
+    def test_external_scheduler_blocks_in_app_start(self):
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={'last_seen': timezone.now(), 'details': {'source': 'docker'}},
+        )
+        with patch('apps.execution.mvp_views.RuntimeServiceManager.start_loop') as mock_start:
+            resp = self.client.post(
+                '/api/system/services/',
+                data='{"service": "scheduler", "action": "start"}',
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 409)
+        mock_start.assert_not_called()
+
+    def test_in_app_heartbeat_is_not_external(self):
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={'last_seen': timezone.now(), 'details': {'source': 'in_app'}},
+        )
+        self.assertFalse(RuntimeServiceManager.external_scheduler_active())
 
     def test_no_heartbeat_is_not_authoritative(self):
         resp = self.client.get('/api/system/services/')

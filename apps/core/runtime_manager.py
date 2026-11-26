@@ -98,9 +98,26 @@ class RuntimeServiceManager:
         return f"RSS: {len(rss['synced'])} лент · Котировок: {arb['quotes_count']} · Алертов: {len(alerts)}"
 
     @classmethod
+    def external_scheduler_active(cls) -> bool:
+        """Внешний (Docker) планировщик жив по свежей heartbeat-метке."""
+        from django.utils import timezone
+
+        from apps.core.models import SystemHeartbeat
+
+        hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+        if not hb:
+            return False
+        age_minutes = (timezone.now() - hb.last_seen).total_seconds() / 60.0
+        return (hb.details or {}).get('source') == 'docker' and age_minutes <= 15
+
+    @classmethod
     def start_loop(cls, service: str, interval_min: int | None = None) -> dict:
         if service not in ('scheduler', 'arbitrage_rss'):
             raise ValueError(f"Неизвестная фоновая служба: {service}")
+        if service == 'scheduler' and cls.external_scheduler_active():
+            with cls._lock:
+                cls._state[service]['last_status'] = 'Заблокирован внешним планировщиком'
+            return dict(cls._state[service])
 
         with cls._lock:
             if cls._state[service]['running']:

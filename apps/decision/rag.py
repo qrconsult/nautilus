@@ -221,8 +221,9 @@ class KnowledgeRAGService:
         limit: int = 8,
         source: str | None = None,
         category: str | None = None,
+        user=None,
     ) -> dict:
-        all_docs = cls.list_documents()
+        all_docs = cls.list_documents(user=user)
         available_sources = sorted({str(d.get('source') or '') for d in all_docs if d.get('source')})
         available_categories = sorted({str(d.get('category') or '') for d in all_docs if d.get('category')})
 

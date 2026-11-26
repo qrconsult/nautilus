@@ -648,7 +648,10 @@ def api_terminal_preferences(request):
     trade_mode_synced = False
     if 'trade_mode' in data and data['trade_mode'] in UserTradingProfile.ALLOWED_TERMINAL_TRADE_MODES:
         updated['trade_mode'] = data['trade_mode']
-        if data['trade_mode'] in ('PAPER', 'LIVE'):
+        from apps.accounts.views import can_switch_trading_mode
+
+        if (data['trade_mode'] in ('PAPER', 'LIVE')
+                and can_switch_trading_mode(request.user)):
             profile.trading_mode = data['trade_mode']
             trade_mode_synced = True
 

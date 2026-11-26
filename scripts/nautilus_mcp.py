@@ -171,7 +171,9 @@ def call_tool(name: str, args: dict, username: str | None = None) -> dict:
         }
 
     if name == 'nautilus_search_knowledge':
-        return KnowledgeRAGService.search(args.get('query', ''), limit=int(args.get('limit') or 6))
+        return KnowledgeRAGService.search(
+            args.get('query', ''), limit=int(args.get('limit') or 6), user=user,
+        )
 
     if name == 'nautilus_ask_advisor':
         return NautilusAdvisorService.ask(

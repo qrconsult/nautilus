@@ -8,6 +8,7 @@ from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from apps.accounts.models import UserTradingProfile, SystemGlobalSettings
+from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
 from apps.market_data.quality import DataQualityChecker
@@ -527,8 +528,10 @@ def dashboard_view(request):
         ).select_related('pair').order_by('created_at'),
         'recent_events': recent_events,
         'heartbeat': heartbeat,
-        'scheduler_external': bool(
-            heartbeat and (heartbeat.details or {}).get('source') == 'docker'
+        'scheduler_external': RuntimeServiceManager.external_scheduler_active(),
+        'scheduler_heartbeat_age': (
+            round((timezone.now() - heartbeat.last_seen).total_seconds() / 60.0, 1)
+            if heartbeat else None
         ),
         'latest_backtest': BacktestResult.objects.filter(pair=pair).order_by('-created_at').first() if pair else None,
         'exchange_health': [ExchangeHealth.summary(acc) for acc in accounts],
