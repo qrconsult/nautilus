@@ -30,3 +30,6 @@ graphify-out/
 .agents/
 диалоги_с_ии_концепция/
 
+# Isolated worktrees for implementation plans
+.worktrees/
+
