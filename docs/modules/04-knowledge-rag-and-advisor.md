@@ -57,7 +57,8 @@
 
 ## 4. Где хранятся данные и секреты
 
-- Корпус RAG (`memory/news/`, `memory/recent_*/`, `memory/knowledge/notes.json`), список источников, история Советника и `memory/knowledge/advisor_config.json` — **общие для всех пользователей**, а не персональные. Настройки провайдера меняются через `POST /api/advisor/config/` и требуют `is_staff`; `GET` возвращает конфигурацию с замаскированным ключом.
-- Персональные `custom_llm_provider` / `custom_api_key` лежат в `UserTradingProfile` и шифруются Fernet. Глобальный `api_key` в `advisor_config.json` хранится **в открытом виде на диске** — не копируйте `memory/` в общие репозитории и бэкапы без шифрования. Каталог исключён из git.
+- Корпус RAG (`memory/news/`, `memory/recent_*/`, `memory/knowledge/notes.json`), список источников и история Советника **общие для всех пользователей**. Флаг `SystemGlobalSettings.rag_per_user` (по умолчанию выключен) даёт новым заметкам `user_id`; старые остаются общими. Настройки провайдера меняются через `POST /api/advisor/config/` и требуют `is_staff`; `GET` возвращает конфигурацию с замаскированным ключом.
+- Персональные `custom_llm_provider` / `custom_api_key` лежат в `UserTradingProfile` и шифруются Fernet. Глобальный ключ хранится в модели `AdvisorCredential` тоже через Fernet; переменная `NAUTILUS_ADVISOR_API_KEY` имеет приоритет. `advisor_config.json` после миграции остаётся без ключа. Каталог `memory/` исключён из git.
+- Поиск возвращает `citations`, `freshness_weight` и `deduped`; ответ Советника содержит вердикт, уровень риска, детерминированную уверенность, источники и состояние гейтов.
 - Per-user ключи бирж и Telegram-токен шифруются Fernet в БД и никогда не возвращаются в JSON-ответах.
 - Проверка URL источников (`_is_safe_public_http_url`) блокирует приватные адреса по схеме/host/DNS, но `requests` идёт по редиректам без повторной проверки. Для доверенных RSS это приемлемо, но считать защиту от SSRF полной нельзя.

@@ -69,8 +69,8 @@ uv run python manage.py runserver
 - **Работа без ключей:** Терминал, графики, индикаторы, арбитраж, RAG, Strategy Studio, ИИ-Советник и режим `MANUAL` не требуют API-ключей бирж.
 - **Защита реального капитала (`LIVE`):** любая реальная сделка проходит `RiskManager`, глобальный флаг `allow_live_trading`, проверку `ResearchGate` (положительный Walk-Forward OOS) и переменную `LIVE_TRADING_CONFIRM=YES` для non-testnet счетов. Флаг `allow_live_trading` **по умолчанию выключен** (миграция `accounts/0012`): она также принудительно выключает флаг в существующей БД, поэтому после обновления реальную торговлю нужно включать заново осознанно.
 - **Разделение прав (staff):** изменение `execution_mode`, `strategy_mode`, параметров Telegram-бота, глобальных источников знаний, конфигурации Советника (`POST /api/advisor/config/`) и управление фоновыми службами (`POST /api/system/services/`) возвращают `HTTP 403` пользователям без `is_staff`. Чтение статуса/конфигурации доступно любому авторизованному пользователю.
-- **Изоляция данных:** торговые сущности (счета, пары, позиции, сигналы) фильтруются по `account__user=request.user`. Глобальные подсистемы **общие** для всех пользователей: корпус RAG, список источников, Strategy Studio, конфигурация Советника и `SystemGlobalSettings`.
-- **Секреты:** ключи бирж, Telegram и персональные LLM-ключи шифруются Fernet в БД. Глобальный ключ LLM в `memory/knowledge/advisor_config.json` хранится в открытом виде, поэтому каталог `memory/` исключён из git вместе с `reports/` и `graphify-out/`.
+- **Изоляция данных:** торговые сущности (счета, пары, позиции, сигналы) фильтруются по `account__user=request.user`. Корпус RAG, источники, Strategy Studio, конфигурация Советника и `SystemGlobalSettings` были общими; с флагом `SystemGlobalSettings.rag_per_user` **новые** заметки получают `user_id`, а старые остаются общими (ретроактивной изоляции нет).
+- **Секреты:** ключи бирж, Telegram, персональные и глобальный LLM-ключ шифруются Fernet в БД (`AdvisorCredential`). Переменная `NAUTILUS_ADVISOR_API_KEY` имеет приоритет над БД. Файл `memory/knowledge/advisor_config.json` миграция оставляет без ключа; каталог `memory/` исключён из git вместе с `reports/` и `graphify-out/`.
 - **Предохранители:** `LLMSanityChecker` блокирует LIVE при недоступном LLM-провайдере (fail-closed); data-quality gate (`ERROR`) переводит сигнал в `HOLD`; действуют лимиты просадки и корреляции, а события `RECONCILIATION_UNVERIFIED` не приводят к выдуманному закрытию позиции. Подробности — в `OPERATIONS_RUNBOOK.md`.
 
 ---
@@ -81,7 +81,7 @@ uv run python manage.py runserver
 |---|---|---|
 | Локальная разработка (`runserver`, один процесс) | Кнопки на `/overview/`: `scheduler`, `arbitrage_rss`, `sync_history`, `telegram_advisor` | Состояние служб хранится **в памяти веб-процесса** и теряется при рестарте |
 | Docker Compose | Контейнеры `web` (3 воркера), `scheduler`, `stream` | Кнопки UI использовать нельзя: их потоки живут только в одном воркере |
-| Production без Docker | Отдельные `manage.py run_scheduler` и `manage.py run_stream` | Один планировщик на аккаунт; `run_scheduler` не запускает `arbitrage_rss` |
+| Production без Docker | Отдельные `manage.py run_scheduler` и `manage.py run_stream` | Один планировщик на аккаунт; `run_scheduler` обновляет данные, funding и RSS за один цикл |
 
 Если включить `scheduler` кнопкой и одновременно запустить контейнер/команду `run_scheduler`, планировщик задублируется. Подробнее — в модуле 3 и Runbook.
 
@@ -95,4 +95,15 @@ uv run python manage.py makemigrations --check --dry-run
 uv run python manage.py test
 ```
 
-На момент написания документации: `check` — 0 проблем, `makemigrations --check` — изменений нет, тестовый набор — 208 тестов, все проходят. CI описан в `.github/workflows/ci.yml`.
+На момент написания документации: `check` — 0 проблем, `makemigrations --check` — изменений нет, тестовый набор — 233 теста, все проходят. CI описан в `.github/workflows/ci.yml`.
+
+После цикла улучшений также справедливо:
+
+- при добавлении тикера history funding подгружается сразу на 30 дней, а `run_scheduler` обновляет funding и RSS в каждом цикле;
+- `/overview/` показывает возраст `SystemHeartbeat` и блокирует кнопку in-app планировщика, если цикл уже ведёт внешний процесс;
+- статус планировщика в `GET /api/system/services/` содержит `scheduler_heartbeat`;
+- смена режима торговли требует `is_staff`, кроме `NAUTILUS_SINGLE_ADMIN=YES` для первого пользователя;
+- проверка провайдера Советника (`action='test'`) не делает платных запросов;
+- поиск RAG возвращает `citations`, `freshness_weight` и `deduped`;
+- `inputSchema` MCP `nautilus_open_trade` допускает `LIVE` — гейты остаются в обработчике;
+- PostgreSQL/TimescaleDB подключается только с профилем `production` compose и `DB_ENGINE=postgres`.
