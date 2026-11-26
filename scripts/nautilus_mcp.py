@@ -1,0 +1,287 @@
+"""
+Nautilus MCP Server (stdio JSON-RPC 2.0, zero external dependencies).
+
+Run directly by OpenCode / Hermes / Claude Desktop:
+  uv run python scripts/nautilus_mcp.py --user admin
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
+
+import django  # noqa: E402
+
+django.setup()
+
+from django.contrib.auth.models import User  # noqa: E402
+from apps.accounts.models import SystemGlobalSettings  # noqa: E402
+from apps.decision.advisor import NautilusAdvisorService  # noqa: E402
+from apps.decision.rag import KnowledgeRAGService  # noqa: E402
+from apps.execution.models import Position, TradeProposal  # noqa: E402
+from apps.execution.services import ExecutionEngine  # noqa: E402
+from apps.execution.terminal_api import (  # noqa: E402
+    _check_live_gates,
+    _ensure_default_pairs,
+    _normalize_symbol,
+    _resolve_user_account,
+    _serialize_position,
+    _serialize_proposal,
+)
+from apps.market_data.indicators import ALLOWED_INDICATORS, compute_chart_payload  # noqa: E402
+from apps.strategies.arbitrage import CrossExchangeArbitrageScanner  # noqa: E402
+
+TOOLS = [
+    {
+        'name': 'nautilus_get_watchlist',
+        'description': 'List active trading pairs and exchange accounts for the Nautilus user.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {'account_id': {'type': 'integer'}},
+        },
+    },
+    {
+        'name': 'nautilus_get_chart_indicators',
+        'description': 'Fetch closed OHLCV candles and server-computed indicators (ema20/50/200, triple_supertrend, bollinger, donchian, rsi14, wavetrend, volume).',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'symbol': {'type': 'string', 'default': 'BTC/USDT:USDT'},
+                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '1d'], 'default': '4h'},
+                'indicators': {'type': 'array', 'items': {'type': 'string'}},
+                'limit': {'type': 'integer', 'default': 120},
+                'account_id': {'type': 'integer'},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_get_positions_signals',
+        'description': 'Get open positions (with R-multiple & trailing ladder) and pending trade proposals.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {'account_id': {'type': 'integer'}},
+        },
+    },
+    {
+        'name': 'nautilus_search_knowledge',
+        'description': 'Search YouTube transcripts, RSS news feeds, and user macro/news notes (RAG).',
+        'inputSchema': {
+            'type': 'object',
+            'required': ['query'],
+            'properties': {
+                'query': {'type': 'string'},
+                'limit': {'type': 'integer', 'default': 6},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_ask_advisor',
+        'description': 'Ask the Nautilus AI Advisor to synthesize live candles, indicators, active Strategy Studio rules, positions, and multi-source RAG.',
+        'inputSchema': {
+            'type': 'object',
+            'required': ['question'],
+            'properties': {
+                'question': {'type': 'string'},
+                'symbol': {'type': 'string'},
+                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '1d'], 'default': '4h'},
+                'account_id': {'type': 'integer'},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_scan_arbitrage',
+        'description': 'Scan public cross-exchange price spreads and funding-rate arbitrage across CCXT exchanges.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'exchanges': {'type': 'array', 'items': {'type': 'string'}},
+                'symbols': {'type': 'array', 'items': {'type': 'string'}},
+                'notional_usd': {'type': 'number', 'default': 1000.0},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_open_trade',
+        'description': 'Open a MANUAL (keyless signal) or PAPER trade through RiskManager. LIVE is blocked unless ResearchGate & allow_live_trading pass.',
+        'inputSchema': {
+            'type': 'object',
+            'required': ['symbol', 'side', 'entry_price', 'stop_loss'],
+            'properties': {
+                'symbol': {'type': 'string'},
+                'side': {'type': 'string', 'enum': ['LONG', 'SHORT']},
+                'mode': {'type': 'string', 'enum': ['MANUAL', 'PAPER'], 'default': 'MANUAL'},
+                'entry_price': {'type': 'number'},
+                'stop_loss': {'type': 'number'},
+                'size_usd': {'type': 'number'},
+                'account_id': {'type': 'integer'},
+            },
+        },
+    },
+]
+
+
+def _resolve_user(username: str | None) -> User:
+    if username:
+        user = User.objects.filter(username=username).first()
+        if user:
+            return user
+    user = User.objects.order_by('id').first()
+    if not user:
+        raise RuntimeError("В базе данных нет ни одного пользователя Django.")
+    return user
+
+
+def call_tool(name: str, args: dict, username: str | None = None) -> dict:
+    user = _resolve_user(username)
+    accounts, account = _resolve_user_account(user, args.get('account_id'))
+    pairs = _ensure_default_pairs(account)
+
+    if name == 'nautilus_get_watchlist':
+        return {
+            'account': {'id': account.id, 'name': account.name, 'exchange_id': account.exchange_id},
+            'accounts': [{'id': a.id, 'name': a.name, 'exchange_id': a.exchange_id} for a in accounts],
+            'pairs': [p.symbol for p in pairs],
+        }
+
+    if name == 'nautilus_get_chart_indicators':
+        symbol = _normalize_symbol(args.get('symbol') or 'BTC/USDT:USDT')
+        pair = pairs.filter(symbol=symbol).first() or pairs.first()
+        tf = args.get('timeframe') or '4h'
+        inds = args.get('indicators') or list(ALLOWED_INDICATORS)
+        limit = min(int(args.get('limit') or 120), 300)
+        payload = compute_chart_payload(pair, tf, inds, limit=limit, fetch_if_missing=False)
+        payload['candles'] = payload['candles'][-30:]
+        return payload
+
+    if name == 'nautilus_get_positions_signals':
+        open_pos = Position.objects.filter(account=account, status='OPEN').select_related('pair')
+        pending = TradeProposal.objects.filter(account=account, status='PENDING').select_related('pair')
+        return {
+            'open_positions': [_serialize_position(p) for p in open_pos],
+            'pending_proposals': [_serialize_proposal(p) for p in pending],
+        }
+
+    if name == 'nautilus_search_knowledge':
+        return KnowledgeRAGService.search(args.get('query', ''), limit=int(args.get('limit') or 6))
+
+    if name == 'nautilus_ask_advisor':
+        return NautilusAdvisorService.ask(
+            question=str(args.get('question') or ''),
+            account=account,
+            symbol=args.get('symbol'),
+            timeframe=str(args.get('timeframe') or '4h'),
+            save_history=False,
+        )
+
+    if name == 'nautilus_scan_arbitrage':
+        return CrossExchangeArbitrageScanner.scan(
+            exchanges=args.get('exchanges') or ('bybit', 'binance', 'okx', 'bitget'),
+            symbols=args.get('symbols') or ('BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT'),
+            notional_usd=float(args.get('notional_usd') or 1000.0),
+        )
+
+    if name == 'nautilus_open_trade':
+        symbol = _normalize_symbol(args['symbol'])
+        pair = pairs.filter(symbol=symbol).first()
+        if not pair:
+            raise ValueError(f"Пара {symbol} не найдена на счёте {account.name}.")
+        mode = str(args.get('mode') or 'MANUAL').upper()
+        if mode == 'LIVE':
+            allowed, reason = _check_live_gates(pair, SystemGlobalSettings.get_settings())
+            if not allowed:
+                raise ValueError(reason)
+        if mode not in ('MANUAL', 'PAPER', 'LIVE'):
+            raise ValueError(f"Недопустимый режим: {mode}")
+        entry = args['entry_price']
+        stop = args['stop_loss']
+        size_usd = args.get('size_usd') or ExecutionEngine.calculate_position_size(account, pair, entry, stop)
+        pos = ExecutionEngine.open_position(
+            account=account,
+            pair=pair,
+            side=str(args['side']).upper(),
+            size_usd=size_usd,
+            entry_price=entry,
+            stop_loss_price=stop,
+            mode=mode,
+            strategy_name='mcp_agent',
+        )
+        return {'ok': True, 'position': _serialize_position(pos)}
+
+    raise ValueError(f"Неизвестный MCP tool: {name}")
+
+
+def handle_rpc(req: dict, username: str | None = None) -> dict | None:
+    method = req.get('method')
+    req_id = req.get('id')
+    params = req.get('params') or {}
+
+    if method == 'notifications/initialized':
+        return None
+    if method == 'initialize':
+        return {
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'result': {
+                'protocolVersion': '2024-11-05',
+                'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'nautilus-mcp', 'version': '1.0.0'},
+            },
+        }
+    if method == 'tools/list':
+        return {'jsonrpc': '2.0', 'id': req_id, 'result': {'tools': TOOLS}}
+    if method == 'tools/call':
+        tool_name = params.get('name', '')
+        tool_args = params.get('arguments') or {}
+        try:
+            data = call_tool(tool_name, tool_args, username=username)
+            return {
+                'jsonrpc': '2.0',
+                'id': req_id,
+                'result': {'content': [{'type': 'text', 'text': json.dumps(data, ensure_ascii=False)}]},
+            }
+        except Exception as exc:
+            return {
+                'jsonrpc': '2.0',
+                'id': req_id,
+                'result': {
+                    'isError': True,
+                    'content': [{'type': 'text', 'text': f"Error: {exc}"}],
+                },
+            }
+    return {
+        'jsonrpc': '2.0',
+        'id': req_id,
+        'error': {'code': -32601, 'message': f"Method not found: {method}"},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Nautilus MCP stdio server')
+    parser.add_argument('--user', default=None, help='Django username to scope tools to')
+    args = parser.parse_args()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        resp = handle_rpc(req, username=args.user)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + '\n')
+            sys.stdout.flush()
+
+
+if __name__ == '__main__':
+    main()

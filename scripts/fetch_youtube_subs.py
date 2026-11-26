@@ -1,0 +1,288 @@
+"""Автоматическая выгрузка и очистка субтитров YouTube для разбора стратегий.
+
+Примеры запуска:
+  # Обучение Трейдингу + Скальпинг (@crypto_frontman) — чистые стратегии:
+  uv run python scripts/fetch_youtube_subs.py --preset education
+
+  # Все видео канала @crypto_frontman за последние 2 года:
+  uv run python scripts/fetch_youtube_subs.py --preset all-2y
+
+  # Любой произвольный URL (канал, плейлист или одно видео):
+  uv run python scripts/fetch_youtube_subs.py --url "https://www.youtube.com/playlist?list=..." --limit 20
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import shutil
+import subprocess
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+PRESETS = {
+    'education': [
+        (
+            'education_trading',
+            'https://www.youtube.com/playlist?list=PLMQPgjcNHY_4ZXGUbTFU6A3Mkwe121AoF',
+        ),
+        (
+            'scalping',
+            'https://www.youtube.com/playlist?list=PLMQPgjcNHY_6PXfGe4EuEjsyqyqyBFqd0',
+        ),
+    ],
+    'trading_bitcoin': [
+        (
+            'trading_bitcoin',
+            'https://www.youtube.com/playlist?list=PLMQPgjcNHY_5-xz-AzaF5yWuQZlspNyFj',
+        ),
+    ],
+    'recent': [
+        (
+            'recent_frontman',
+            'https://www.youtube.com/@crypto_frontman/videos',
+        ),
+        (
+            'recent_pifagortrade',
+            'https://www.youtube.com/@Pifagortrade/videos',
+        ),
+    ],
+    'pifagortrade': [
+        (
+            'recent_pifagortrade',
+            'https://www.youtube.com/@Pifagortrade/videos',
+        ),
+    ],
+    'all-2y': [
+        (
+            'crypto_frontman_2y',
+            'https://www.youtube.com/@crypto_frontman/videos',
+        ),
+    ],
+}
+
+TIMESTAMP_LINE_RE = re.compile(
+    r'^\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}'
+)
+TAG_RE = re.compile(r'<[^>]+>')
+SPACE_RE = re.compile(r'\s+')
+
+
+def find_ytdlp_cmd() -> list[str]:
+    if shutil.which('yt-dlp'):
+        return ['yt-dlp']
+    if shutil.which('uvx'):
+        return ['uvx', 'yt-dlp']
+    raise RuntimeError(
+        "Не найден ни yt-dlp, ни uvx. Установите yt-dlp или uv."
+    )
+
+
+def clean_vtt_to_text(vtt_content: str) -> str:
+    """Превращает YouTube .vtt (включая rolling auto-subs) в чистый текст без дублей."""
+    lines_out: list[str] = []
+    seen_recent: list[str] = []
+
+    for raw in vtt_content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if (
+            line.startswith('WEBVTT')
+            or line.startswith('Kind:')
+            or line.startswith('Language:')
+            or line.startswith('NOTE')
+            or line.isdigit()
+            or TIMESTAMP_LINE_RE.match(line)
+        ):
+            continue
+
+        line = TAG_RE.sub('', line)
+        line = html.unescape(line)
+        line = SPACE_RE.sub(' ', line).strip()
+        if not line:
+            continue
+
+        # YouTube auto-subs повторяют предыдущую строку в следующем фрейме
+        if seen_recent and line == seen_recent[-1]:
+            continue
+        if seen_recent and line.startswith(seen_recent[-1]):
+            # Новая строка расширила предыдущую — заменяем
+            lines_out[-1] = line
+            seen_recent[-1] = line
+            continue
+        if line in seen_recent:
+            continue
+
+        lines_out.append(line)
+        seen_recent.append(line)
+        if len(seen_recent) > 4:
+            seen_recent.pop(0)
+
+    return '\n'.join(lines_out)
+
+
+def convert_folder_vtt_to_txt(raw_dir: Path, txt_dir: Path) -> list[dict]:
+    txt_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict] = []
+
+    for vtt_path in sorted(raw_dir.glob('*.vtt')):
+        raw_text = vtt_path.read_text(encoding='utf-8', errors='replace')
+        cleaned = clean_vtt_to_text(raw_text)
+        # Имя вида: 20250115_[videoId]_Title.ru.vtt -> .txt
+        stem = vtt_path.name
+        for suffix in ('.ru.vtt', '.vtt'):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        txt_path = txt_dir / f'{stem}.txt'
+        txt_path.write_text(cleaned, encoding='utf-8')
+
+        word_count = len(cleaned.split())
+        records.append({
+            'file': str(txt_path.relative_to(txt_dir.parent)),
+            'chars': len(cleaned),
+            'words': word_count,
+        })
+
+    return records
+
+
+def download_target(
+    base_cmd: list[str],
+    url: str,
+    target_dir: Path,
+    lang: str,
+    date_after: str | None,
+    limit: int | None,
+    sleep_sec: float,
+    cookies_from_browser: str | None,
+) -> int:
+    raw_dir = target_dir / 'raw_vtt'
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    archive_file = target_dir / 'downloaded_archive.txt'
+
+    cmd = [
+        *base_cmd,
+        '--ignore-errors',
+        '--skip-download',
+        '--write-sub',
+        '--write-auto-sub',
+        '--sub-lang', lang,
+        '--sub-format', 'vtt',
+        '--sleep-requests', '1',
+        '--sleep-subtitles', str(sleep_sec),
+        '--download-archive', str(archive_file),
+        '--output', str(raw_dir / '%(upload_date)s_[%(id)s]_%(title).90B.%(ext)s'),
+    ]
+    if date_after:
+        cmd.extend(['--dateafter', date_after])
+    if limit and limit > 0:
+        cmd.extend(['--playlist-end', str(limit)])
+    if cookies_from_browser:
+        cmd.extend(['--cookies-from-browser', cookies_from_browser])
+
+    cmd.append(url)
+    print(f"\n>>> Запуск: {' '.join(cmd)}\n", flush=True)
+    proc = subprocess.run(cmd, check=False)
+    return proc.returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Выгрузка и очистка субтитров YouTube (без скачивания видео)."
+    )
+    parser.add_argument(
+        '--preset',
+        choices=sorted(PRESETS.keys()),
+        help="Готовый пресет: education (обучение+скальпинг), trading_bitcoin, all-2y (все за 2 года).",
+    )
+    parser.add_argument('--url', help="Произвольный URL канала/плейлиста/видео.")
+    parser.add_argument(
+        '--out', default='data/subtitles',
+        help="Папка сохранения (по умолчанию: data/subtitles).",
+    )
+    parser.add_argument('--lang', default='ru', help="Язык субтитров (по умолчанию: ru).")
+    parser.add_argument(
+        '--days', type=int, default=0,
+        help="Фильтр за последние N дней (для all-2y автоматически 730, если не задано).",
+    )
+    parser.add_argument(
+        '--limit', type=int, default=0,
+        help="Максимум видео из плейлиста (0 = без лимита).",
+    )
+    parser.add_argument(
+        '--sleep', type=float, default=2.0,
+        help="Пауза между запросами субтитров в секундах (защита от HTTP 429).",
+    )
+    parser.add_argument(
+        '--cookies-from-browser', default='',
+        help="Если YouTube просит авторизацию/капчу: chrome, edge, firefox.",
+    )
+    args = parser.parse_args()
+
+    if not args.preset and not args.url:
+        parser.error("Укажите --preset (например education / all-2y) или --url.")
+
+    base_cmd = find_ytdlp_cmd()
+    out_root = Path(args.out)
+
+    targets: list[tuple[str, str]] = []
+    if args.preset:
+        targets.extend(PRESETS[args.preset])
+    if args.url:
+        targets.append(('custom', args.url))
+
+    days = args.days
+    if days == 0 and args.preset == 'all-2y':
+        days = 730
+    limit = args.limit
+    if limit == 0 and args.preset == 'recent':
+        limit = 20
+    date_after = (date.today() - timedelta(days=days)).strftime('%Y%m%d') if days > 0 else None
+
+    manifest_path = out_root / 'manifest.json'
+    all_manifest: dict[str, list[dict]] = {}
+    if manifest_path.exists():
+        try:
+            all_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        except Exception:
+            all_manifest = {}
+
+    for name, url in targets:
+        target_dir = out_root / name
+        download_target(
+            base_cmd=base_cmd,
+            url=url,
+            target_dir=target_dir,
+            lang=args.lang,
+            date_after=date_after,
+            limit=limit or None,
+            sleep_sec=args.sleep,
+            cookies_from_browser=args.cookies_from_browser or None,
+        )
+        records = convert_folder_vtt_to_txt(
+            raw_dir=target_dir / 'raw_vtt',
+            txt_dir=target_dir / 'clean_txt',
+        )
+        all_manifest[name] = records
+        print(
+            f"✅ [{name}] очищено и сохранено текстов: {len(records)} "
+            f"в {target_dir / 'clean_txt'}",
+            flush=True,
+        )
+
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(all_manifest, ensure_ascii=False, indent=2),
+        encoding='utf-8',
+    )
+    print(f"\n📄 Индекс сохранён: {manifest_path}")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

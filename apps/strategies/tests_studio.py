@@ -1,0 +1,74 @@
+import tempfile
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.utils import timezone
+
+from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.market_data.models import Candle
+from apps.strategies.studio import DEFAULT_STRATEGIES, StrategyStudioService
+
+
+class StrategyStudioTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='studio_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        start = now - timedelta(hours=4 * 260)
+        price = 50000.0
+        objs = []
+        for i in range(250):
+            ts = start + timedelta(hours=4 * i)
+            drift = 180.0 if (i % 14) < 9 else -130.0
+            o = price
+            c = max(1000.0, price + drift)
+            h = max(o, c) + 120.0
+            l = min(o, c) - 110.0
+            objs.append(Candle(
+                pair=self.pair, timeframe='4h', timestamp=ts,
+                open=Decimal(f"{o:.2f}"), high=Decimal(f"{h:.2f}"),
+                low=Decimal(f"{l:.2f}"), close=Decimal(f"{c:.2f}"),
+                volume=Decimal('120.00'),
+            ))
+            price = c
+        Candle.objects.bulk_create(objs)
+
+    def test_crud_live_evaluate_and_backtest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            studio_file = Path(tmp) / 'studio.json'
+            with patch('apps.strategies.studio._studio_path', return_value=studio_file):
+                saved = StrategyStudioService.save_strategy({
+                    'name': 'My Custom Ensemble',
+                    'timeframe': '4h',
+                    'min_votes': 2,
+                    'rules': {
+                        'ema_trend': {'enabled': True, 'period': 50},
+                        'supertrend': {'enabled': True, 'period': 10, 'mult': 2.0},
+                        'rag_arbiter': {'enabled': False},
+                    },
+                })
+                self.assertEqual(saved['name'], 'My Custom Ensemble')
+                active = StrategyStudioService.set_active(saved['id'])
+                self.assertTrue(active['active'])
+
+                live = StrategyStudioService.evaluate_live(saved, self.pair)
+                self.assertIn(live['action'], ('LONG', 'SHORT', 'HOLD'))
+                self.assertGreaterEqual(len(live['rule_votes']), 2)
+
+                bt = StrategyStudioService.backtest(saved, self.pair)
+                self.assertTrue(bt['ok'])
+                self.assertEqual(bt['bars_count'], 250)
+                self.assertIn('winrate_pct', bt)
+                self.assertIn('net_return_pct', bt)
+
+                self.assertTrue(StrategyStudioService.delete_strategy(saved['id']))
+                self.assertFalse(StrategyStudioService.delete_strategy(DEFAULT_STRATEGIES[0]['id']))

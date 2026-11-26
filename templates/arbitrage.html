@@ -1,0 +1,174 @@
+{% extends 'base_app.html' %}
+
+{% block title %}Межбиржевой арбитраж | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Межбиржевой арбитраж</h1>
+            <p class="saas-page-sub">Публичный скан спредов цен (Ask/Bid) и ставок фандинга между биржами CCXT без API-ключей</p>
+        </div>
+        <button type="button" id="arbScanBtn" class="ds-btn ds-btn-primary">
+            <i class="bi bi-arrow-repeat"></i> Сканировать биржи
+        </button>
+    </div>
+
+    <div class="ds-card mb-3">
+        <div class="ds-card-body">
+            <div class="row g-3 align-items-end">
+                <div class="col-lg-5">
+                    <label class="small text-muted-ds mb-1 d-block">Биржи</label>
+                    <div class="d-flex flex-wrap gap-2" id="arbExchanges">
+                        {% for ex in default_exchanges %}
+                        <label class="ds-pill" style="cursor:pointer;">
+                            <input type="checkbox" value="{{ ex }}" checked>
+                            <span>{{ ex|upper }}</span>
+                        </label>
+                        {% endfor %}
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <label class="small text-muted-ds mb-1 d-block">Тикеры (через запятую)</label>
+                    <input type="text" id="arbSymbols" class="ds-input" value="{{ default_symbols }}">
+                </div>
+                <div class="col-lg-2">
+                    <label class="small text-muted-ds mb-1 d-block">Объём, $</label>
+                    <input type="number" id="arbNotional" class="ds-input" value="1000" min="10" step="100">
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="arbStatus" class="small text-muted-ds mb-3">Нажмите «Сканировать биржи», чтобы получить живые котировки.</div>
+
+    <div class="row g-3">
+        <div class="col-12">
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Ценовой спред (купить дешевле → продать дороже)</span>
+                    <span class="ds-badge ds-badge-muted" id="arbPriceCount">0</span>
+                </div>
+                <div class="table-responsive">
+                    <table class="ds-table">
+                        <thead>
+                            <tr>
+                                <th>Тикер</th>
+                                <th>Купить (Ask)</th>
+                                <th>Продать (Bid)</th>
+                                <th class="text-end">Валовой %</th>
+                                <th class="text-end">Чистый % (−0.10%)</th>
+                                <th class="text-end">Профит $</th>
+                                <th>Статус</th>
+                            </tr>
+                        </thead>
+                        <tbody id="arbPriceBody">
+                            <tr><td colspan="7" class="text-center text-muted-ds py-4">Ожидает сканирования</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-12">
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Арбитраж фандинга (Long низкий / Short высокий)</span>
+                    <span class="ds-badge ds-badge-muted" id="arbFundingCount">0</span>
+                </div>
+                <div class="table-responsive">
+                    <table class="ds-table">
+                        <thead>
+                            <tr>
+                                <th>Тикер</th>
+                                <th>Long биржа (8h)</th>
+                                <th>Short биржа (8h)</th>
+                                <th class="text-end">Разница 8h</th>
+                                <th class="text-end">Net APR %</th>
+                                <th>Статус</th>
+                            </tr>
+                        </thead>
+                        <tbody id="arbFundingBody">
+                            <tr><td colspan="6" class="text-center text-muted-ds py-4">Ожидает сканирования</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    function esc(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function csrf() {
+        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+    var btn = document.getElementById('arbScanBtn');
+    var statusEl = document.getElementById('arbStatus');
+
+    function runScan() {
+        var ex = [];
+        document.querySelectorAll('#arbExchanges input:checked').forEach(function (cb) { ex.push(cb.value); });
+        var symbols = (document.getElementById('arbSymbols').value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        var notional = Number(document.getElementById('arbNotional').value || 1000);
+        btn.disabled = true;
+        statusEl.textContent = 'Опрос публичных стаканов и фандинга на ' + ex.length + ' биржах…';
+
+        fetch('/api/arbitrage/scan/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ exchanges: ex, symbols: symbols, notional_usd: notional })
+        })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+            if (!data.ok) throw new Error(data.error || 'Ошибка сканирования');
+            var errs = Object.keys(data.exchange_errors || {});
+            statusEl.textContent = 'Котировок получено: ' + (data.quotes_count || 0) +
+                (errs.length ? ' · Ошибки бирж: ' + errs.join(', ') : ' · Все выбранные биржи ответили');
+
+            var prices = data.price_opportunities || [];
+            document.getElementById('arbPriceCount').textContent = prices.length;
+            document.getElementById('arbPriceBody').innerHTML = prices.length ? prices.map(function (p) {
+                return '<tr>' +
+                    '<td class="fw-semibold">' + esc(p.symbol) + '</td>' +
+                    '<td>' + esc(p.buy_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(p.buy_ask) + '</span></td>' +
+                    '<td>' + esc(p.sell_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(p.sell_bid) + '</span></td>' +
+                    '<td class="text-end">' + esc(p.gross_spread_pct) + '%</td>' +
+                    '<td class="text-end fw-semibold ' + (p.net_spread_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(p.net_spread_pct) + '%</td>' +
+                    '<td class="text-end ' + (p.est_profit_usd > 0 ? 'text-long' : 'text-short') + '">' + esc(p.est_profit_usd) + ' $</td>' +
+                    '<td><span class="ds-badge ' + (p.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (p.actionable ? 'СПРЕД > 0' : 'НЕДОСТАТОЧНО') + '</span></td>' +
+                '</tr>';
+            }).join('') : '<tr><td colspan="7" class="text-center text-muted-ds py-3">Нет общих котировок минимум на 2 биржах</td></tr>';
+
+            var funds = data.funding_opportunities || [];
+            document.getElementById('arbFundingCount').textContent = funds.length;
+            document.getElementById('arbFundingBody').innerHTML = funds.length ? funds.map(function (f) {
+                return '<tr>' +
+                    '<td class="fw-semibold">' + esc(f.symbol) + '</td>' +
+                    '<td>' + esc(f.long_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.long_funding_pct) + '%</span></td>' +
+                    '<td>' + esc(f.short_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.short_funding_pct) + '%</span></td>' +
+                    '<td class="text-end">' + esc(f.funding_diff_pct) + '%</td>' +
+                    '<td class="text-end fw-semibold ' + (f.net_apr_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(f.net_apr_pct) + '%</td>' +
+                    '<td><span class="ds-badge ' + (f.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (f.actionable ? 'ACTIONABLE' : 'WAIT') + '</span></td>' +
+                '</tr>';
+            }).join('') : '<tr><td colspan="6" class="text-center text-muted-ds py-3">Биржи не отдали funding rate по выбранным тикерам</td></tr>';
+        })
+        .catch(function (err) {
+            statusEl.textContent = 'Ошибка: ' + err.message;
+        })
+        .finally(function () { btn.disabled = false; });
+    }
+
+    if (btn) btn.addEventListener('click', runScan);
+})();
+</script>
+{% endblock %}

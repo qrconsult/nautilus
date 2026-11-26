@@ -1,0 +1,488 @@
+"""Strategy Studio: visual rule-based & ensemble strategy builder with instant backtest (keyless)."""
+
+from __future__ import annotations
+
+import json
+import math
+import uuid
+from pathlib import Path
+
+from django.conf import settings
+
+from apps.decision.arbiter import SignalArbiter
+from apps.exchanges.models import TradingPair
+from apps.market_data.indicators import _bollinger, _donchian
+from apps.market_data.models import Candle
+from apps.market_data.quality import closed_candle_cutoff
+from apps.strategies.backtest import Bar, _atr, _ema, _rsi, _supertrend, _wavetrend
+
+DEFAULT_STRATEGIES = [
+    {
+        'id': 'preset_triple_st',
+        'name': 'Triple SuperTrend + EMA200 (4h)',
+        'builtin': True,
+        'active': True,
+        'timeframe': '4h',
+        'min_votes': 2,
+        'stop_mode': 'atr',
+        'stop_atr_mult': 2.0,
+        'stop_pct': 2.5,
+        'take_profit_r': 0.0,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': True, 'period': 200},
+            'supertrend': {'enabled': True, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': False, 'period': 14, 'oversold': 35, 'overbought': 65},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': False, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
+        'id': 'preset_mean_reversion',
+        'name': 'Отскок Bollinger + RSI (1h)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '1h',
+        'min_votes': 2,
+        'stop_mode': 'pct',
+        'stop_atr_mult': 1.8,
+        'stop_pct': 2.0,
+        'take_profit_r': 2.5,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': False, 'period': 200},
+            'supertrend': {'enabled': False, 'period': 10, 'mult': 2.0},
+            'rsi': {'enabled': True, 'period': 14, 'oversold': 32, 'overbought': 68},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': False, 'period': 20},
+            'bollinger': {'enabled': True, 'period': 20, 'std_mult': 2.0},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
+        'id': 'preset_neuro_ensemble',
+        'name': 'Ансамбль «НейроБОГ» (3 из 5 + RAG)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '4h',
+        'min_votes': 3,
+        'stop_mode': 'atr',
+        'stop_atr_mult': 2.2,
+        'stop_pct': 2.5,
+        'take_profit_r': 3.0,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': True, 'period': 200},
+            'supertrend': {'enabled': True, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': True, 'period': 14, 'oversold': 40, 'overbought': 60},
+            'wavetrend': {'enabled': True, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': True, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+]
+
+
+def _studio_path() -> Path:
+    return Path(settings.BASE_DIR) / 'memory' / 'strategies' / 'studio.json'
+
+
+def _sanitize_strategy(raw: dict) -> dict:
+    name = str(raw.get('name') or '').strip()
+    if not name:
+        raise ValueError("Укажите название стратегии.")
+    tf = str(raw.get('timeframe') or '4h')
+    if tf not in ('15m', '1h', '4h', '1d'):
+        tf = '4h'
+    stop_mode = 'pct' if raw.get('stop_mode') == 'pct' else 'atr'
+    rules_in = raw.get('rules') if isinstance(raw.get('rules'), dict) else {}
+
+    def _rule(key: str, defaults: dict) -> dict:
+        src = rules_in.get(key) if isinstance(rules_in.get(key), dict) else {}
+        out = dict(defaults)
+        out['enabled'] = bool(src.get('enabled', defaults.get('enabled', False)))
+        for k, dv in defaults.items():
+            if k == 'enabled':
+                continue
+            if k in src and src[k] not in (None, ''):
+                try:
+                    out[k] = type(dv)(src[k])
+                except (TypeError, ValueError):
+                    out[k] = dv
+        return out
+
+    return {
+        'id': str(raw.get('id') or f"custom_{uuid.uuid4().hex[:8]}"),
+        'name': name[:80],
+        'builtin': bool(raw.get('builtin', False)),
+        'active': bool(raw.get('active', False)),
+        'timeframe': tf,
+        'min_votes': max(1, min(int(raw.get('min_votes') or 2), 6)),
+        'stop_mode': stop_mode,
+        'stop_atr_mult': max(0.5, min(float(raw.get('stop_atr_mult') or 2.0), 8.0)),
+        'stop_pct': max(0.3, min(float(raw.get('stop_pct') or 2.5), 20.0)),
+        'take_profit_r': max(0.0, min(float(raw.get('take_profit_r') or 0.0), 15.0)),
+        'trailing_step_r': max(0.2, min(float(raw.get('trailing_step_r') or 1.0), 5.0)),
+        'rules': {
+            'ema_trend': _rule('ema_trend', {'enabled': True, 'period': 200}),
+            'supertrend': _rule('supertrend', {'enabled': True, 'period': 11, 'mult': 2.0}),
+            'rsi': _rule('rsi', {'enabled': False, 'period': 14, 'oversold': 35.0, 'overbought': 65.0}),
+            'wavetrend': _rule('wavetrend', {'enabled': False, 'n1': 10, 'n2': 21}),
+            'donchian': _rule('donchian', {'enabled': False, 'period': 20}),
+            'bollinger': _rule('bollinger', {'enabled': False, 'period': 20, 'std_mult': 2.0}),
+            'rag_arbiter': _rule('rag_arbiter', {'enabled': True}),
+        },
+    }
+
+
+def _precompute_series(bars: list[Bar], cfg: dict) -> dict:
+    closes = [b.close for b in bars]
+    rules = cfg['rules']
+    out = {'atr': _atr(bars, 14)}
+    if rules['ema_trend']['enabled']:
+        out['ema'] = _ema(closes, max(5, min(int(rules['ema_trend']['period']), 400)))
+    if rules['supertrend']['enabled']:
+        p = max(3, min(int(rules['supertrend']['period']), 50))
+        m = max(0.5, min(float(rules['supertrend']['mult']), 8.0))
+        out['st_band'], out['st_dir'] = _supertrend(bars, p, m)
+    if rules['rsi']['enabled']:
+        out['rsi'] = _rsi(closes, max(3, min(int(rules['rsi']['period']), 50)))
+    if rules['wavetrend']['enabled']:
+        n1 = max(3, min(int(rules['wavetrend']['n1']), 40))
+        n2 = max(5, min(int(rules['wavetrend']['n2']), 60))
+        out['wt1'], out['wt2'] = _wavetrend(bars, n1=n1, n2=n2)
+    if rules['donchian']['enabled']:
+        out['dc_u'], out['dc_l'] = _donchian(bars, max(5, min(int(rules['donchian']['period']), 100)))
+    if rules['bollinger']['enabled']:
+        p = max(5, min(int(rules['bollinger']['period']), 100))
+        sm = max(0.5, min(float(rules['bollinger']['std_mult']), 5.0))
+        out['bb_u'], out['bb_m'], out['bb_l'] = _bollinger(closes, period=p, std_mult=sm)
+    return out
+
+
+def _score_bar(i: int, bars: list[Bar], series: dict, cfg: dict) -> tuple[str, int, int, list[dict]]:
+    rules = cfg['rules']
+    close = bars[i].close
+    long_votes = 0
+    short_votes = 0
+    details: list[dict] = []
+
+    if rules['ema_trend']['enabled']:
+        ema_val = series['ema'][i]
+        if ema_val is not None:
+            vote = 'LONG' if close > ema_val else 'SHORT'
+            if vote == 'LONG':
+                long_votes += 1
+            else:
+                short_votes += 1
+            details.append({'rule': f"EMA{rules['ema_trend']['period']}", 'vote': vote, 'value': round(ema_val, 4)})
+
+    if rules['supertrend']['enabled']:
+        d = series['st_dir'][i]
+        if d in (1, -1):
+            vote = 'LONG' if d == 1 else 'SHORT'
+            if vote == 'LONG':
+                long_votes += 1
+            else:
+                short_votes += 1
+            details.append({'rule': 'SuperTrend', 'vote': vote, 'value': round(series['st_band'][i] or 0, 4)})
+
+    if rules['rsi']['enabled']:
+        rv = series['rsi'][i]
+        if rv is not None:
+            vote = 'HOLD'
+            if rv <= float(rules['rsi']['oversold']):
+                vote = 'LONG'
+                long_votes += 1
+            elif rv >= float(rules['rsi']['overbought']):
+                vote = 'SHORT'
+                short_votes += 1
+            details.append({'rule': f"RSI{rules['rsi']['period']}", 'vote': vote, 'value': round(rv, 2)})
+
+    if rules['wavetrend']['enabled']:
+        w1 = series['wt1'][i]
+        w2 = series['wt2'][i]
+        if w1 is not None and w2 is not None:
+            vote = 'LONG' if w1 > w2 else 'SHORT'
+            if vote == 'LONG':
+                long_votes += 1
+            else:
+                short_votes += 1
+            details.append({'rule': 'WaveTrend', 'vote': vote, 'value': round(w1, 2)})
+
+    if rules['donchian']['enabled'] and i > 0:
+        prev_u = series['dc_u'][i - 1]
+        prev_l = series['dc_l'][i - 1]
+        if prev_u is not None and prev_l is not None:
+            vote = 'HOLD'
+            if close >= prev_u:
+                vote = 'LONG'
+                long_votes += 1
+            elif close <= prev_l:
+                vote = 'SHORT'
+                short_votes += 1
+            details.append({'rule': f"Donchian{rules['donchian']['period']}", 'vote': vote, 'value': round(close, 4)})
+
+    if rules['bollinger']['enabled']:
+        bu = series['bb_u'][i]
+        bl = series['bb_l'][i]
+        if bu is not None and bl is not None:
+            vote = 'HOLD'
+            if close <= bl:
+                vote = 'LONG'
+                long_votes += 1
+            elif close >= bu:
+                vote = 'SHORT'
+                short_votes += 1
+            details.append({'rule': 'Bollinger', 'vote': vote, 'value': round(close, 4)})
+
+    min_v = int(cfg['min_votes'])
+    action = 'HOLD'
+    if long_votes >= min_v and long_votes > short_votes:
+        action = 'LONG'
+    elif short_votes >= min_v and short_votes > long_votes:
+        action = 'SHORT'
+    return action, long_votes, short_votes, details
+
+
+def _compute_stop_tp(side: str, entry: float, atr_val: float | None, cfg: dict) -> tuple[float, float | None]:
+    if cfg['stop_mode'] == 'atr' and atr_val and atr_val > 0:
+        dist = atr_val * float(cfg['stop_atr_mult'])
+    else:
+        dist = entry * (float(cfg['stop_pct']) / 100.0)
+    dist = max(dist, entry * 0.002)
+    stop = entry - dist if side == 'LONG' else entry + dist
+    tp_r = float(cfg.get('take_profit_r') or 0.0)
+    tp = None
+    if tp_r > 0:
+        tp = entry + dist * tp_r if side == 'LONG' else entry - dist * tp_r
+    return round(stop, 6), (round(tp, 6) if tp else None)
+
+
+class StrategyStudioService:
+    @classmethod
+    def list_strategies(cls) -> list[dict]:
+        path = _studio_path()
+        if not path.exists():
+            return [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            return data if isinstance(data, list) and data else [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+        except Exception:
+            return [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+
+    @classmethod
+    def _save_all(cls, items: list[dict]) -> None:
+        path = _studio_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    @classmethod
+    def save_strategy(cls, raw: dict) -> dict:
+        cfg = _sanitize_strategy(raw)
+        items = cls.list_strategies()
+        replaced = False
+        for idx, it in enumerate(items):
+            if it.get('id') == cfg['id']:
+                cfg['builtin'] = bool(it.get('builtin', False))
+                cfg['active'] = bool(it.get('active', False))
+                items[idx] = cfg
+                replaced = True
+                break
+        if not replaced:
+            cfg['builtin'] = False
+            items.append(cfg)
+        cls._save_all(items)
+        return cfg
+
+    @classmethod
+    def delete_strategy(cls, strategy_id: str) -> bool:
+        items = cls.list_strategies()
+        kept = [s for s in items if not (s.get('id') == strategy_id and not s.get('builtin'))]
+        if len(kept) == len(items):
+            return False
+        cls._save_all(kept)
+        return True
+
+    @classmethod
+    def set_active(cls, strategy_id: str) -> dict:
+        items = cls.list_strategies()
+        found = None
+        for it in items:
+            it['active'] = (it.get('id') == strategy_id)
+            if it['active']:
+                found = it
+        if not found:
+            raise ValueError(f"Стратегия '{strategy_id}' не найдена.")
+        cls._save_all(items)
+        return found
+
+    @classmethod
+    def _load_bars(cls, pair: TradingPair, timeframe: str, limit: int = 500) -> list[Bar]:
+        rows = list(
+            Candle.objects.filter(
+                pair=pair,
+                timeframe=timeframe,
+                timestamp__lte=closed_candle_cutoff(timeframe),
+            ).order_by('-timestamp')[:limit]
+        )
+        rows.reverse()
+        return [
+            Bar(c.timestamp, float(c.open), float(c.high), float(c.low), float(c.close), float(c.volume))
+            for c in rows
+        ]
+
+    @classmethod
+    def evaluate_live(cls, raw_cfg: dict, pair: TradingPair) -> dict:
+        cfg = _sanitize_strategy(raw_cfg)
+        bars = cls._load_bars(pair, cfg['timeframe'], limit=300)
+        if len(bars) < 30:
+            return {
+                'action': 'HOLD',
+                'symbol': pair.symbol,
+                'timeframe': cfg['timeframe'],
+                'bars_count': len(bars),
+                'long_votes': 0,
+                'short_votes': 0,
+                'rule_votes': [],
+                'reason': f"Недостаточно закрытых свечей ({len(bars)} < 30). Загрузите историю в Сводке.",
+            }
+
+        series = _precompute_series(bars, cfg)
+        i = len(bars) - 1
+        action, lv, sv, details = _score_bar(i, bars, series, cfg)
+        entry = round(bars[i].close, 6)
+        stop, tp = (None, None)
+        if action in ('LONG', 'SHORT'):
+            stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg)
+
+        arbiter = None
+        if cfg['rules']['rag_arbiter']['enabled']:
+            arbiter = SignalArbiter.evaluate({'action': action, 'pair': pair.symbol, 'metrics': {}})
+
+        return {
+            'action': action,
+            'symbol': pair.symbol,
+            'timeframe': cfg['timeframe'],
+            'bars_count': len(bars),
+            'entry_price': entry,
+            'stop_loss': stop,
+            'take_profit': tp,
+            'long_votes': lv,
+            'short_votes': sv,
+            'min_votes': cfg['min_votes'],
+            'rule_votes': details,
+            'arbiter': arbiter,
+        }
+
+    @classmethod
+    def backtest(cls, raw_cfg: dict, pair: TradingPair, limit: int = 500, fee_pct: float = 0.05) -> dict:
+        cfg = _sanitize_strategy(raw_cfg)
+        bars = cls._load_bars(pair, cfg['timeframe'], limit=limit)
+        if len(bars) < 60:
+            return {
+                'ok': False,
+                'error': f"Недостаточно свечей для бэктеста ({len(bars)} < 60). Загрузите историю в Сводке.",
+                'bars_count': len(bars),
+            }
+
+        series = _precompute_series(bars, cfg)
+        equity = 1000.0
+        peak = equity
+        max_dd = 0.0
+        risk_pct = 0.01
+        fee_rate = fee_pct / 100.0
+        step_r = float(cfg['trailing_step_r'])
+
+        pos = None
+        trades: list[dict] = []
+
+        for i in range(30, len(bars)):
+            b = bars[i]
+            if pos is not None:
+                hit_exit = None
+                exit_reason = ''
+                if pos['side'] == 'LONG':
+                    if b.low <= pos['stop']:
+                        hit_exit, exit_reason = pos['stop'], 'Stop'
+                    elif pos['tp'] and b.high >= pos['tp']:
+                        hit_exit, exit_reason = pos['tp'], 'TP'
+                    else:
+                        # Stepped trailing
+                        r_now = (b.high - pos['entry']) / pos['risk']
+                        steps = math.floor(r_now / step_r)
+                        if steps >= 1:
+                            new_stop = pos['entry'] + (steps - 1) * step_r * pos['risk']
+                            if new_stop > pos['stop']:
+                                pos['stop'] = new_stop
+                else:
+                    if b.high >= pos['stop']:
+                        hit_exit, exit_reason = pos['stop'], 'Stop'
+                    elif pos['tp'] and b.low <= pos['tp']:
+                        hit_exit, exit_reason = pos['tp'], 'TP'
+                    else:
+                        r_now = (pos['entry'] - b.low) / pos['risk']
+                        steps = math.floor(r_now / step_r)
+                        if steps >= 1:
+                            new_stop = pos['entry'] - (steps - 1) * step_r * pos['risk']
+                            if new_stop < pos['stop']:
+                                pos['stop'] = new_stop
+
+                if hit_exit is not None:
+                    raw_r = (
+                        (hit_exit - pos['entry']) / pos['risk']
+                        if pos['side'] == 'LONG'
+                        else (pos['entry'] - hit_exit) / pos['risk']
+                    )
+                    notional = (equity * risk_pct) / (pos['risk'] / pos['entry'])
+                    notional = min(notional, equity * 3.0)
+                    gross = notional * ((hit_exit - pos['entry']) / pos['entry'] if pos['side'] == 'LONG' else (pos['entry'] - hit_exit) / pos['entry'])
+                    fees = notional * fee_rate * 2.0
+                    pnl = gross - fees
+                    equity += pnl
+                    peak = max(peak, equity)
+                    dd = (peak - equity) / peak * 100.0 if peak > 0 else 0.0
+                    max_dd = max(max_dd, dd)
+                    trades.append({
+                        'side': pos['side'],
+                        'entry': round(pos['entry'], 4),
+                        'exit': round(hit_exit, 4),
+                        'r': round(raw_r, 2),
+                        'pnl': round(pnl, 2),
+                        'reason': exit_reason,
+                        'time': b.ts.isoformat() if hasattr(b.ts, 'isoformat') else str(b.ts),
+                    })
+                    pos = None
+                continue
+
+            action, _, _, _ = _score_bar(i, bars, series, cfg)
+            if action in ('LONG', 'SHORT'):
+                entry = b.close
+                stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg)
+                risk = abs(entry - stop)
+                if risk > 0:
+                    pos = {'side': action, 'entry': entry, 'stop': stop, 'tp': tp, 'risk': risk}
+
+        wins = [t for t in trades if t['pnl'] > 0]
+        losses = [t for t in trades if t['pnl'] <= 0]
+        gross_win = sum(t['pnl'] for t in wins)
+        gross_loss = abs(sum(t['pnl'] for t in losses))
+        pf = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+        avg_r = sum(t['r'] for t in trades) / len(trades) if trades else 0.0
+
+        return {
+            'ok': True,
+            'symbol': pair.symbol,
+            'timeframe': cfg['timeframe'],
+            'bars_count': len(bars),
+            'trades_count': len(trades),
+            'winrate_pct': round(len(wins) / len(trades) * 100.0, 1) if trades else 0.0,
+            'net_return_pct': round((equity - 1000.0) / 1000.0 * 100.0, 2),
+            'max_drawdown_pct': round(max_dd, 2),
+            'profit_factor': round(pf, 2),
+            'avg_r': round(avg_r, 2),
+            'recent_trades': trades[-15:][::-1],
+        }

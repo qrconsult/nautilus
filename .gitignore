@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets and database (contain API keys)
+.env
+db.sqlite3
+db.sqlite3-*
+staticfiles/*
+!staticfiles/.gitkeep
+
+# Downloaded subtitle transcripts
+data/subtitles/
+
+# Runtime state: dialogs, LLM keys in plaintext, generated reports and graph caches.
+# The app recreates these directories at startup (mkdir(parents=True, exist_ok=True)).
+memory/
+reports/
+graphify-out/
+

@@ -1,0 +1,354 @@
+{% extends 'base_app.html' %}
+
+{% block title %}Конструктор стратегий (Strategy Studio) | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Strategy Studio</h1>
+            <p class="saas-page-sub">Гибкий конструктор правил и ИИ-ансамблей с мгновенным бэктестом на закрытых свечах</p>
+        </div>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+            <select id="studioPair" class="ds-select" style="width:190px;">
+                {% for p in pairs %}
+                <option value="{{ p.symbol }}">{{ p.symbol }}</option>
+                {% endfor %}
+            </select>
+            <button type="button" id="studioRunBtn" class="ds-btn ds-btn-primary">
+                <i class="bi bi-play-fill"></i> Проверить (Сигнал + Бэктест)
+            </button>
+        </div>
+    </div>
+
+    <div class="row g-3">
+        <!-- Left: Presets & Custom Strategies -->
+        <div class="col-lg-3">
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Стратегии</span>
+                    <button type="button" id="studioNewBtn" class="ds-btn ds-btn-sm">+ Новая</button>
+                </div>
+                <div class="ds-card-body d-flex flex-column gap-2" id="studioList"></div>
+            </div>
+        </div>
+
+        <!-- Center: Visual Rule Builder -->
+        <div class="col-lg-5">
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Параметры и блоки правил</span>
+                    <div class="d-flex gap-1">
+                        <button type="button" id="studioActivateBtn" class="ds-btn ds-btn-long ds-btn-sm">Сделать активной</button>
+                        <button type="button" id="studioSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить</button>
+                    </div>
+                </div>
+                <div class="ds-card-body d-flex flex-column gap-3">
+                    <div class="row g-2">
+                        <div class="col-8">
+                            <label class="small text-muted-ds mb-1 d-block">Название стратегии</label>
+                            <input type="text" id="stName" class="ds-input">
+                        </div>
+                        <div class="col-4">
+                            <label class="small text-muted-ds mb-1 d-block">Таймфрейм</label>
+                            <select id="stTf" class="ds-select">
+                                <option value="15m">15m</option>
+                                <option value="1h">1h</option>
+                                <option value="4h">4h</option>
+                                <option value="1d">1d</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="row g-2">
+                        <div class="col-4">
+                            <label class="small text-muted-ds mb-1 d-block">Мин. совпадений</label>
+                            <input type="number" id="stMinVotes" min="1" max="6" class="ds-input">
+                        </div>
+                        <div class="col-4">
+                            <label class="small text-muted-ds mb-1 d-block">Стоп-лосс</label>
+                            <select id="stStopMode" class="ds-select">
+                                <option value="atr">ATR ×</option>
+                                <option value="pct">Фикс. %</option>
+                            </select>
+                        </div>
+                        <div class="col-4">
+                            <label class="small text-muted-ds mb-1 d-block">ATR / %</label>
+                            <input type="number" id="stStopVal" step="0.1" class="ds-input">
+                        </div>
+                    </div>
+
+                    <div class="row g-2">
+                        <div class="col-6">
+                            <label class="small text-muted-ds mb-1 d-block">Take-Profit (R, 0=лесенка)</label>
+                            <input type="number" id="stTpR" step="0.5" min="0" class="ds-input">
+                        </div>
+                        <div class="col-6">
+                            <label class="small text-muted-ds mb-1 d-block">Шаг трейлинга (R)</label>
+                            <input type="number" id="stStepR" step="0.2" min="0.2" class="ds-input">
+                        </div>
+                    </div>
+
+                    <div class="small fw-semibold pt-2 border-top" style="border-color:var(--border) !important;">Блоки правил (голосуют за LONG / SHORT)</div>
+
+                    <!-- Rule blocks -->
+                    <div class="d-flex flex-column gap-2">
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rEmaEn"> <strong>EMA Тренд</strong></label>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">Период <input type="number" id="rEmaP" class="ds-input" style="width:72px;padding:3px 6px;"></div>
+                        </div>
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rStEn"> <strong>SuperTrend</strong></label>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">
+                                P <input type="number" id="rStP" class="ds-input" style="width:56px;padding:3px 6px;">
+                                M <input type="number" id="rStM" step="0.1" class="ds-input" style="width:56px;padding:3px 6px;">
+                            </div>
+                        </div>
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rRsiEn"> <strong>RSI Зоны</strong></label>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">
+                                &le;<input type="number" id="rRsiOs" class="ds-input" style="width:52px;padding:3px 6px;">
+                                &ge;<input type="number" id="rRsiOb" class="ds-input" style="width:52px;padding:3px 6px;">
+                            </div>
+                        </div>
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rWtEn"> <strong>WaveTrend (WT1/WT2)</strong></label>
+                            <span class="small text-muted-ds">10 / 21</span>
+                        </div>
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rDcEn"> <strong>Donchian Пробой</strong></label>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">P <input type="number" id="rDcP" class="ds-input" style="width:62px;padding:3px 6px;"></div>
+                        </div>
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rBbEn"> <strong>Bollinger Отскок</strong></label>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">P <input type="number" id="rBbP" class="ds-input" style="width:62px;padding:3px 6px;"></div>
+                        </div>
+                        <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                            <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rRagEn"> <strong>ИИ-Арбитр (RAG + Новости)</strong></label>
+                            <span class="ds-badge ds-badge-info">Фильтр риска</span>
+                        </div>
+                    </div>
+                    <div id="studioMsg" class="small text-muted-ds"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Right: Live Signal + Instant Backtest Results -->
+        <div class="col-lg-4 d-flex flex-column gap-3">
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Текущий сигнал по правилам</span></div>
+                <div class="ds-card-body" id="studioLiveBox">
+                    <div class="text-muted-ds small">Нажмите «Проверить (Сигнал + Бэктест)» для расчёта.</div>
+                </div>
+            </div>
+
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Мгновенный бэктест (с комиссией 0.05%)</span></div>
+                <div class="ds-card-body" id="studioBtBox">
+                    <div class="text-muted-ds small">Здесь появятся Winrate, Net Return %, Max DD % и последние сделки.</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    var accountId = '{{ account.id|default:"" }}';
+    var strategies = {{ strategies_json|safe }};
+    var current = strategies[0] || null;
+
+    function esc(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function csrf() {
+        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+
+    function renderList() {
+        document.getElementById('studioList').innerHTML = strategies.map(function (s) {
+            var sel = current && s.id === current.id;
+            var del = !s.builtin ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-st="' + esc(s.id) + '">×</button>' : '';
+            return '<div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" data-pick-st="' + esc(s.id) + '" ' +
+                'style="cursor:pointer;background:' + (sel ? 'rgba(59,130,246,0.14)' : 'var(--bg-canvas)') + ';border:1px solid ' + (sel ? 'var(--accent-focus)' : 'var(--border)') + ';">' +
+                '<div style="min-width:0;">' +
+                '<div class="small fw-semibold" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(s.name) + '</div>' +
+                '<div class="text-muted-ds" style="font-size:10.5px;">' + esc(s.timeframe) + ' · ≥' + esc(s.min_votes) + ' правил' +
+                (s.active ? ' · <span class="text-long">АКТИВНА</span>' : '') + '</div></div>' + del + '</div>';
+        }).join('');
+    }
+
+    function loadForm(s) {
+        if (!s) return;
+        current = s;
+        var r = s.rules || {};
+        document.getElementById('stName').value = s.name || '';
+        document.getElementById('stTf').value = s.timeframe || '4h';
+        document.getElementById('stMinVotes').value = s.min_votes || 2;
+        document.getElementById('stStopMode').value = s.stop_mode || 'atr';
+        document.getElementById('stStopVal').value = s.stop_mode === 'pct' ? (s.stop_pct || 2.5) : (s.stop_atr_mult || 2.0);
+        document.getElementById('stTpR').value = s.take_profit_r || 0;
+        document.getElementById('stStepR').value = s.trailing_step_r || 1.0;
+
+        document.getElementById('rEmaEn').checked = !!(r.ema_trend && r.ema_trend.enabled);
+        document.getElementById('rEmaP').value = (r.ema_trend && r.ema_trend.period) || 200;
+        document.getElementById('rStEn').checked = !!(r.supertrend && r.supertrend.enabled);
+        document.getElementById('rStP').value = (r.supertrend && r.supertrend.period) || 11;
+        document.getElementById('rStM').value = (r.supertrend && r.supertrend.mult) || 2.0;
+        document.getElementById('rRsiEn').checked = !!(r.rsi && r.rsi.enabled);
+        document.getElementById('rRsiOs').value = (r.rsi && r.rsi.oversold) || 35;
+        document.getElementById('rRsiOb').value = (r.rsi && r.rsi.overbought) || 65;
+        document.getElementById('rWtEn').checked = !!(r.wavetrend && r.wavetrend.enabled);
+        document.getElementById('rDcEn').checked = !!(r.donchian && r.donchian.enabled);
+        document.getElementById('rDcP').value = (r.donchian && r.donchian.period) || 20;
+        document.getElementById('rBbEn').checked = !!(r.bollinger && r.bollinger.enabled);
+        document.getElementById('rBbP').value = (r.bollinger && r.bollinger.period) || 20;
+        document.getElementById('rRagEn').checked = !!(r.rag_arbiter && r.rag_arbiter.enabled);
+        renderList();
+    }
+
+    function readForm() {
+        var mode = document.getElementById('stStopMode').value;
+        var val = Number(document.getElementById('stStopVal').value || 2.0);
+        return {
+            id: current ? current.id : '',
+            name: document.getElementById('stName').value.trim() || 'Моя стратегия',
+            timeframe: document.getElementById('stTf').value,
+            min_votes: Number(document.getElementById('stMinVotes').value || 2),
+            stop_mode: mode,
+            stop_atr_mult: mode === 'atr' ? val : 2.0,
+            stop_pct: mode === 'pct' ? val : 2.5,
+            take_profit_r: Number(document.getElementById('stTpR').value || 0),
+            trailing_step_r: Number(document.getElementById('stStepR').value || 1.0),
+            rules: {
+                ema_trend: { enabled: document.getElementById('rEmaEn').checked, period: Number(document.getElementById('rEmaP').value || 200) },
+                supertrend: { enabled: document.getElementById('rStEn').checked, period: Number(document.getElementById('rStP').value || 11), mult: Number(document.getElementById('rStM').value || 2.0) },
+                rsi: { enabled: document.getElementById('rRsiEn').checked, period: 14, oversold: Number(document.getElementById('rRsiOs').value || 35), overbought: Number(document.getElementById('rRsiOb').value || 65) },
+                wavetrend: { enabled: document.getElementById('rWtEn').checked, n1: 10, n2: 21 },
+                donchian: { enabled: document.getElementById('rDcEn').checked, period: Number(document.getElementById('rDcP').value || 20) },
+                bollinger: { enabled: document.getElementById('rBbEn').checked, period: Number(document.getElementById('rBbP').value || 20), std_mult: 2.0 },
+                rag_arbiter: { enabled: document.getElementById('rRagEn').checked }
+            }
+        };
+    }
+
+    document.getElementById('studioList').addEventListener('click', function (e) {
+        var del = e.target.closest('[data-del-st]');
+        if (del) {
+            e.stopPropagation();
+            fetch('/api/studio/strategies/', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+                body: JSON.stringify({ action: 'delete', id: del.getAttribute('data-del-st') })
+            }).then(function (r) { return r.json(); }).then(function (d) {
+                if (d.ok) { strategies = d.strategies; loadForm(strategies[0]); }
+            });
+            return;
+        }
+        var row = e.target.closest('[data-pick-st]');
+        if (row) {
+            var id = row.getAttribute('data-pick-st');
+            var found = strategies.find(function (x) { return x.id === id; });
+            if (found) loadForm(found);
+        }
+    });
+
+    document.getElementById('studioNewBtn').addEventListener('click', function () {
+        loadForm({
+            id: '', name: 'Новая стратегия', timeframe: '4h', min_votes: 2,
+            stop_mode: 'atr', stop_atr_mult: 2.0, stop_pct: 2.5, take_profit_r: 2.0, trailing_step_r: 1.0,
+            rules: { ema_trend: { enabled: true, period: 200 }, supertrend: { enabled: true, period: 11, mult: 2.0 }, rsi: { enabled: false }, wavetrend: { enabled: false }, donchian: { enabled: false }, bollinger: { enabled: false }, rag_arbiter: { enabled: true } }
+        });
+    });
+
+    document.getElementById('studioSaveBtn').addEventListener('click', function () {
+        var msg = document.getElementById('studioMsg');
+        fetch('/api/studio/strategies/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ action: 'save', strategy: readForm() })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            strategies = d.strategies;
+            loadForm(d.strategy);
+            msg.textContent = 'Стратегия сохранена.';
+        }).catch(function (err) { msg.textContent = err.message; });
+    });
+
+    document.getElementById('studioActivateBtn').addEventListener('click', function () {
+        if (!current || !current.id) return;
+        var msg = document.getElementById('studioMsg');
+        fetch('/api/studio/strategies/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ action: 'activate', id: current.id })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            strategies = d.strategies;
+            loadForm(d.strategy);
+            msg.textContent = 'Стратегия активирована.';
+        }).catch(function (err) { msg.textContent = err.message; });
+    });
+
+    document.getElementById('studioRunBtn').addEventListener('click', function () {
+        var liveBox = document.getElementById('studioLiveBox');
+        var btBox = document.getElementById('studioBtBox');
+        liveBox.textContent = 'Расчёт…';
+        btBox.textContent = 'Бэктест…';
+        fetch('/api/studio/run/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({
+                account_id: accountId,
+                symbol: document.getElementById('studioPair').value,
+                strategy: readForm()
+            })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            var l = d.live || {};
+            var actCls = l.action === 'LONG' ? 'ds-badge-long' : (l.action === 'SHORT' ? 'ds-badge-short' : 'ds-badge-muted');
+            var votesHtml = (l.rule_votes || []).map(function (v) {
+                var c = v.vote === 'LONG' ? 'ds-badge-long' : (v.vote === 'SHORT' ? 'ds-badge-short' : 'ds-badge-muted');
+                return '<div class="d-flex justify-content-between small py-1"><span>' + esc(v.rule) + ' (' + esc(v.value) + ')</span><span class="ds-badge ' + c + '">' + esc(v.vote) + '</span></div>';
+            }).join('');
+            liveBox.innerHTML = '<div class="d-flex justify-content-between align-items-center mb-2">' +
+                '<span class="fw-semibold">' + esc(l.symbol) + ' · ' + esc(l.timeframe) + '</span>' +
+                '<span class="ds-badge ' + actCls + '">' + esc(l.action) + '</span></div>' +
+                (l.reason ? '<div class="small text-muted-ds mb-2">' + esc(l.reason) + '</div>' : '') +
+                '<div class="small text-muted-ds mb-2">Голоса: LONG ' + esc(l.long_votes) + ' / SHORT ' + esc(l.short_votes) + ' (порог ' + esc(l.min_votes) + ')</div>' +
+                (l.stop_loss ? '<div class="small mb-2">Вход: <strong>' + esc(l.entry_price) + '</strong> · Стоп: <strong>' + esc(l.stop_loss) + '</strong>' + (l.take_profit ? ' · TP: <strong>' + esc(l.take_profit) + '</strong>' : '') + '</div>' : '') +
+                votesHtml +
+                (l.arbiter ? '<div class="small text-muted-ds mt-2 pt-2 border-top" style="border-color:var(--border) !important;">ИИ-Арбитр: <strong>' + esc(l.arbiter.label) + '</strong></div>' : '');
+
+            var b = d.backtest || {};
+            if (!b.ok) {
+                btBox.innerHTML = '<div class="small text-muted-ds">' + esc(b.error || 'Недостаточно данных') + '</div>';
+                return;
+            }
+            var retCls = b.net_return_pct >= 0 ? 'text-long' : 'text-short';
+            var trRows = (b.recent_trades || []).slice(0, 8).map(function (t) {
+                return '<tr><td>' + esc(t.side) + '</td><td class="text-end">' + esc(t.entry) + '</td><td class="text-end">' + esc(t.exit) + '</td><td class="text-end ' + (t.pnl >= 0 ? 'text-long' : 'text-short') + '">' + esc(t.r) + 'R</td></tr>';
+            }).join('');
+            btBox.innerHTML = '<div class="row g-2 mb-3">' +
+                '<div class="col-6"><div class="ds-kpi p-2"><div class="ds-kpi-label">Net Return</div><div class="ds-kpi-value ' + retCls + '" style="font-size:17px;">' + esc(b.net_return_pct) + '%</div></div></div>' +
+                '<div class="col-6"><div class="ds-kpi p-2"><div class="ds-kpi-label">Winrate</div><div class="ds-kpi-value" style="font-size:17px;">' + esc(b.winrate_pct) + '%</div></div></div>' +
+                '<div class="col-4"><div class="ds-kpi p-2"><div class="ds-kpi-label">Сделок</div><div class="ds-kpi-value" style="font-size:15px;">' + esc(b.trades_count) + '</div></div></div>' +
+                '<div class="col-4"><div class="ds-kpi p-2"><div class="ds-kpi-label">Max DD</div><div class="ds-kpi-value" style="font-size:15px;">' + esc(b.max_drawdown_pct) + '%</div></div></div>' +
+                '<div class="col-4"><div class="ds-kpi p-2"><div class="ds-kpi-label">PF</div><div class="ds-kpi-value" style="font-size:15px;">' + esc(b.profit_factor) + '</div></div></div>' +
+                '</div>' +
+                (trRows ? '<table class="ds-table"><thead><tr><th>Side</th><th class="text-end">Вход</th><th class="text-end">Выход</th><th class="text-end">R</th></tr></thead><tbody>' + trRows + '</tbody></table>' : '<div class="small text-muted-ds">Сделок на этом участке истории не было.</div>');
+        }).catch(function (err) {
+            liveBox.textContent = err.message;
+            btBox.textContent = '';
+        });
+    });
+
+    if (current) loadForm(current);
+})();
+</script>
+{% endblock %}

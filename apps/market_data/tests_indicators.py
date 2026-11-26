@@ -1,0 +1,204 @@
+from datetime import timedelta
+from decimal import Decimal
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.utils import timezone
+
+from apps.accounts.models import UserTradingProfile
+from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.market_data.indicators import ALLOWED_INDICATORS, compute_chart_payload
+from apps.market_data.models import Candle, DerivativesMetric
+from apps.strategies.backtest import Bar, _supertrend, _wavetrend
+
+
+class IndicatorsServiceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='ind_trader', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Keyless',
+            exchange_id='bybit',
+            balance_usdt=Decimal('1000.0'),
+            is_testnet=False,
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT',
+            exchange=self.account,
+            base_asset='BTC',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        self.now = timezone.now().replace(minute=0, second=0, microsecond=0)
+
+    def _seed_candles(self, count: int, timeframe: str = '4h', step_hours: int = 4):
+        start = self.now - timedelta(hours=step_hours * (count + 2))
+        objs = []
+        price = 50000.0
+        for i in range(count):
+            ts = start + timedelta(hours=step_hours * i)
+            drift = 120.0 if (i % 7) < 4 else -85.0
+            o = price
+            c = max(1000.0, price + drift)
+            h = max(o, c) + 90.0
+            l = min(o, c) - 80.0
+            v = 100.0 + (i % 10) * 15.0
+            objs.append(
+                Candle(
+                    pair=self.pair,
+                    timeframe=timeframe,
+                    timestamp=ts,
+                    open=Decimal(f"{o:.2f}"),
+                    high=Decimal(f"{h:.2f}"),
+                    low=Decimal(f"{l:.2f}"),
+                    close=Decimal(f"{c:.2f}"),
+                    volume=Decimal(f"{v:.2f}"),
+                )
+            )
+            price = c
+        Candle.objects.bulk_create(objs)
+        return objs
+
+    def test_all_nine_indicators_and_strictly_ascending_timestamps(self):
+        self._seed_candles(250, timeframe='4h', step_hours=4)
+        payload = compute_chart_payload(
+            self.pair,
+            timeframe='4h',
+            indicator_keys=ALLOWED_INDICATORS,
+            limit=350,
+            fetch_if_missing=False,
+            now=self.now,
+        )
+
+        self.assertEqual(payload['symbol'], 'BTC/USDT:USDT')
+        self.assertEqual(payload['timeframe'], '4h')
+        self.assertEqual(len(payload['candles']), 250)
+
+        times = [c['time'] for c in payload['candles']]
+        self.assertEqual(times, sorted(set(times)))
+        self.assertEqual(payload['last_bar_ts'], times[-1])
+
+        expected_overlays = {
+            'ema20', 'ema50', 'ema200',
+            'st_1', 'st_2', 'st_3',
+            'bb_upper', 'bb_mid', 'bb_lower',
+            'dc_upper', 'dc_lower',
+        }
+        self.assertEqual(set(payload['overlays'].keys()), expected_overlays)
+        self.assertEqual(set(payload['subpanes'].keys()), {'rsi14', 'wt1', 'wt2', 'volume'})
+
+        for key, pts in payload['overlays'].items():
+            self.assertGreater(len(pts), 0, f"overlay {key} should be non-empty")
+            pt_times = [p['time'] for p in pts]
+            self.assertEqual(pt_times, sorted(set(pt_times)))
+        for st_key in ('st_1', 'st_2', 'st_3'):
+            self.assertIn(payload['overlays'][st_key][-1]['color'], ('#26a69a', '#ef5350'))
+        self.assertEqual(len(payload['subpanes']['volume']), 250)
+
+    def test_excludes_forming_candle_and_returns_live_mark_price(self):
+        self._seed_candles(230, timeframe='4h', step_hours=4)
+        forming_ts = self.now - timedelta(minutes=15)
+        Candle.objects.create(
+            pair=self.pair,
+            timeframe='4h',
+            timestamp=forming_ts,
+            open=Decimal('99000.00'),
+            high=Decimal('99999.00'),
+            low=Decimal('98000.00'),
+            close=Decimal('99500.00'),
+            volume=Decimal('500.00'),
+        )
+        DerivativesMetric.objects.create(
+            pair=self.pair,
+            timestamp=self.now,
+            mark_price=Decimal('99432.50'),
+            funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('100.00'),
+            open_interest_usd=Decimal('10000000'),
+        )
+
+        payload = compute_chart_payload(
+            self.pair,
+            timeframe='4h',
+            indicator_keys=('ema200', 'triple_supertrend'),
+            fetch_if_missing=False,
+            now=self.now,
+        )
+
+        self.assertEqual(len(payload['candles']), 230)
+        self.assertNotIn(int(forming_ts.timestamp()), [c['time'] for c in payload['candles']])
+        self.assertAlmostEqual(payload['mark_price'], 99432.50, places=2)
+
+    def test_triple_supertrend_and_wavetrend_match_backtest_math(self):
+        self._seed_candles(230, timeframe='4h', step_hours=4)
+        payload = compute_chart_payload(
+            self.pair,
+            timeframe='4h',
+            indicator_keys=('triple_supertrend', 'wavetrend'),
+            fetch_if_missing=False,
+            now=self.now,
+        )
+        bars = [
+            Bar(c['time'], c['open'], c['high'], c['low'], c['close'], c['volume'])
+            for c in payload['candles']
+        ]
+        b1, _ = _supertrend(bars, 10, 1.0)
+        b2, _ = _supertrend(bars, 11, 2.0)
+        b3, _ = _supertrend(bars, 12, 3.0)
+        wt1, wt2 = _wavetrend(bars, n1=10, n2=21)
+
+        self.assertAlmostEqual(payload['overlays']['st_1'][-1]['value'], round(b1[-1], 6), places=6)
+        self.assertAlmostEqual(payload['overlays']['st_2'][-1]['value'], round(b2[-1], 6), places=6)
+        self.assertAlmostEqual(payload['overlays']['st_3'][-1]['value'], round(b3[-1], 6), places=6)
+        self.assertAlmostEqual(payload['subpanes']['wt1'][-1]['value'], round(wt1[-1], 6), places=6)
+        self.assertAlmostEqual(payload['subpanes']['wt2'][-1]['value'], round(wt2[-1], 6), places=6)
+
+    def test_insufficient_candles_returns_gracefully(self):
+        self._seed_candles(15, timeframe='4h', step_hours=4)
+        payload = compute_chart_payload(
+            self.pair,
+            timeframe='4h',
+            indicator_keys=('ema200', 'triple_supertrend', 'bollinger', 'rsi14', 'wavetrend', 'volume'),
+            fetch_if_missing=False,
+            now=self.now,
+        )
+        self.assertEqual(len(payload['candles']), 15)
+        self.assertEqual(payload['overlays']['ema200'], [])
+        self.assertEqual(payload['overlays']['bb_mid'], [])
+        self.assertEqual(payload['subpanes']['wt1'], [])
+        self.assertEqual(len(payload['subpanes']['volume']), 15)
+
+    def test_invalid_timeframe_and_unknown_indicators(self):
+        with self.assertRaises(ValueError):
+            compute_chart_payload(self.pair, timeframe='3m', fetch_if_missing=False, now=self.now)
+
+        self._seed_candles(30, timeframe='1h', step_hours=1)
+        payload = compute_chart_payload(
+            self.pair,
+            timeframe='1h',
+            indicator_keys=('ema20', 'nonexistent_ind', '__proto__'),
+            fetch_if_missing=False,
+            now=self.now,
+        )
+        self.assertEqual(set(payload['overlays'].keys()), {'ema20'})
+        self.assertEqual(payload['subpanes'], {})
+
+    def test_user_profile_terminal_preferences_defaults_and_sanitization(self):
+        profile = UserTradingProfile.objects.create(user=self.user)
+        prefs = profile.get_terminal_preferences()
+        self.assertEqual(prefs['timeframe'], '4h')
+        self.assertEqual(prefs['trade_mode'], 'MANUAL')
+        self.assertEqual(prefs['indicators'], ['ema200', 'triple_supertrend', 'volume'])
+
+        profile.terminal_preferences = {
+            'timeframe': '99m',
+            'trade_mode': 'PAPER',
+            'chart_engine': 'tradingview',
+            'indicators': ['ema20', 'bogus', 'ema20', 'rsi14'],
+        }
+        profile.save()
+        clean = profile.get_terminal_preferences()
+        self.assertEqual(clean['timeframe'], '4h')
+        self.assertEqual(clean['trade_mode'], 'PAPER')
+        self.assertEqual(clean['chart_engine'], 'tradingview')
+        self.assertEqual(clean['indicators'], ['ema20', 'rsi14'])

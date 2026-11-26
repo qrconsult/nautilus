@@ -1,0 +1,75 @@
+import os
+
+from django.contrib.auth.models import User
+from django.db import connection
+from django.test import TestCase
+
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.exchanges.models import ExchangeAccount
+
+
+class EncryptionTests(TestCase):
+    def test_api_keys_are_encrypted_in_db_and_decrypted_in_model(self):
+        account = ExchangeAccount.objects.create(
+            name="Enc Test", exchange_id='bybit', api_key='plain-key', api_secret='plain-secret',
+            api_password='plain-pass',
+        )
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT api_key, api_secret, api_password FROM exchanges_exchangeaccount WHERE id=%s",
+                [account.id],
+            )
+            raw_key, raw_secret, raw_pass = cur.fetchone()
+
+        self.assertTrue(raw_key.startswith('enc:v1:'))
+        self.assertTrue(raw_secret.startswith('enc:v1:'))
+        self.assertTrue(raw_pass.startswith('enc:v1:'))
+        self.assertNotIn('plain-key', raw_key)
+
+        account.refresh_from_db()
+        self.assertEqual(account.api_key, 'plain-key')
+        self.assertEqual(account.api_secret, 'plain-secret')
+        self.assertEqual(account.api_password, 'plain-pass')
+
+    def test_profile_and_global_secrets_are_encrypted(self):
+        user = User.objects.create_user(username='enc-user', password='x')
+        profile = UserTradingProfile.objects.create(user=user, custom_api_key='llm-secret')
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.telegram_bot_token = 'tg-secret'
+        settings_obj.save()
+
+        with connection.cursor() as cur:
+            cur.execute("SELECT custom_api_key FROM accounts_usertradingprofile WHERE id=%s", [profile.id])
+            self.assertTrue(cur.fetchone()[0].startswith('enc:v1:'))
+            cur.execute("SELECT telegram_bot_token FROM accounts_systemglobalsettings WHERE id=%s", [settings_obj.id])
+            self.assertTrue(cur.fetchone()[0].startswith('enc:v1:'))
+
+        profile.refresh_from_db()
+        settings_obj.refresh_from_db()
+        self.assertEqual(profile.custom_api_key, 'llm-secret')
+        self.assertEqual(settings_obj.telegram_bot_token, 'tg-secret')
+
+    def test_empty_secrets_stay_empty(self):
+        account = ExchangeAccount.objects.create(name="Empty", exchange_id='okx', api_key='', api_secret='')
+        with connection.cursor() as cur:
+            cur.execute("SELECT api_key FROM exchanges_exchangeaccount WHERE id=%s", [account.id])
+            self.assertEqual(cur.fetchone()[0], '')
+
+
+class SQLitePragmaTests(TestCase):
+    def test_busy_timeout_is_configured(self):
+        with connection.cursor() as cur:
+            cur.execute('PRAGMA busy_timeout')
+            self.assertEqual(cur.fetchone()[0], 5000)
+
+    def test_secret_key_fallback_produces_valid_fernet(self):
+        from apps.core.crypto import decrypt_value, encrypt_value
+
+        token = encrypt_value('roundtrip')
+        self.assertTrue(token.startswith('enc:v1:'))
+        self.assertEqual(decrypt_value(token), 'roundtrip')
+
+    def test_plaintext_legacy_value_is_returned_as_is(self):
+        from apps.core.crypto import decrypt_value
+
+        self.assertEqual(decrypt_value('legacy-plaintext'), 'legacy-plaintext')

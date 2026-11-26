@@ -1,0 +1,99 @@
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+
+from apps.decision.rag import KnowledgeRAGService
+from apps.decision.sources import KnowledgeSourcesService, parse_rss_or_atom
+
+
+class KnowledgeRAGTests(SimpleTestCase):
+    def test_add_note_and_search_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recent_dir = root / 'recent_frontman'
+            recent_dir.mkdir(parents=True)
+            (recent_dir / '20261121_abc12345_BTC Breakdown Analysis.txt').write_text(
+                "Сегодня разбираем ФРС, ставку и уровень 69000 по биткоину. Медвежий сценарий сохраняется.",
+                encoding='utf-8',
+            )
+
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                note = KnowledgeRAGService.add_note(
+                    title='Заседание ФРС',
+                    body='Ожидаем паузу по ставке и рост волатильности перед публикацией CPI.',
+                    category='macro',
+                    tags='ФРС, ставка, макро',
+                )
+                self.assertEqual(note['category'], 'macro')
+
+                res = KnowledgeRAGService.search('ставка ФРС', limit=5)
+                self.assertGreaterEqual(len(res['results']), 2)
+                self.assertEqual(res['notes_count'], 1)
+                self.assertEqual(res['transcripts_count'], 1)
+
+                deleted = KnowledgeRAGService.delete_note(note['id'])
+                self.assertTrue(deleted)
+                res_after = KnowledgeRAGService.search('CPI', limit=5)
+                self.assertEqual(len(res_after['results']), 0)
+
+    def test_sources_pifagortrade_and_rss_news_indexed(self):
+        defaults = KnowledgeSourcesService.list_sources()
+        names = [s['name'] for s in defaults]
+        self.assertIn('@crypto_frontman', names)
+        self.assertIn('@Pifagortrade', names)
+        self.assertIn('CoinDesk', names)
+
+        rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>CoinDesk</title>
+        <item><title>Fed Signals Rate Pause Ahead of Bitcoin Rally</title>
+        <link>https://www.coindesk.com/markets/test</link>
+        <description>Macro liquidity improves after Fed decision.</description>
+        <pubDate>Thu, 26 Nov 2026 09:00:00 GMT</pubDate></item>
+        </channel></rss>"""
+        parsed = parse_rss_or_atom(rss_xml, 'CoinDesk')
+        self.assertEqual(len(parsed), 1)
+        self.assertIn('Fed Signals', parsed[0]['title'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pif_dir = root / 'recent_pifagortrade'
+            pif_dir.mkdir(parents=True)
+            (pif_dir / '20261125_xyz98765_Pifagor Trade BTC Setup.txt').write_text(
+                "Пифагор разбирает альткоины и биткоин на 4h.", encoding='utf-8'
+            )
+            news_dir = root / 'news'
+            news_dir.mkdir(parents=True)
+            (news_dir / 'rss_coindesk.json').write_text(
+                '{"source_name":"CoinDesk","items":[{"title":"Fed Rate Decision","summary":"Bitcoin reacts to Fed","url":"https://coindesk.com/1","published":"2026-11-26","source":"CoinDesk"}]}',
+                encoding='utf-8',
+            )
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                r1 = KnowledgeRAGService.search('Пифагор', limit=5)
+                self.assertEqual(len(r1['results']), 1)
+                self.assertEqual(r1['results'][0]['source'], '@Pifagortrade')
+                r2 = KnowledgeRAGService.search('Fed Rate', limit=5)
+                self.assertEqual(len(r2['results']), 1)
+                self.assertEqual(r2['results'][0]['category'], 'news')
+
+                # Filtering by source and category
+                r_src = KnowledgeRAGService.search('', source='@Pifagortrade')
+                self.assertEqual(len(r_src['results']), 1)
+                r_cat = KnowledgeRAGService.search('', category='news')
+                self.assertEqual(len(r_cat['results']), 1)
+
+                # Upload .vtt file and verify clean text indexing
+                vtt = b"WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nSolana breakout target 280\n"
+                up = KnowledgeRAGService.upload_text_document('sol_setup.vtt', vtt)
+                self.assertTrue(up['filename'].endswith('.txt'))
+                r_up = KnowledgeRAGService.search('Solana breakout')
+                self.assertEqual(len(r_up['results']), 1)
+
+                # Multi-source context aggregation without single-channel hardcode
+                from apps.decision.influencer_context import InfluencerContextService
+                ctx = InfluencerContextService.get_multi_source_context(watchlist_bases=['BTC', 'SOL'])
+                self.assertTrue(ctx['available'])
+                self.assertGreaterEqual(len(ctx['sources_breakdown']), 2)
+                mentioned_syms = [m['symbol'] for m in ctx['ticker_mentions']]
+                self.assertIn('SOL', mentioned_syms)

@@ -1,0 +1,1082 @@
+import bisect
+import hashlib
+import logging
+import math
+import statistics
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from django.utils import timezone
+
+from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
+from apps.market_data.quality import closed_candle_cutoff
+from apps.strategies.gate import ResearchGate
+from apps.strategies.models import BacktestResult
+
+logger = logging.getLogger(__name__)
+
+
+TIMEFRAME_MINUTES = {'15m': 15, '1h': 60, '4h': 240, '1d': 1440}
+
+
+@dataclass(frozen=True)
+class Bar:
+    ts: object
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
+@dataclass(frozen=True)
+class FundingPoint:
+    ts: object
+    rate: float
+    interval_hours: int
+
+
+def _trade_json(trade: dict) -> dict:
+    out = dict(trade)
+    for key in ('entry_time', 'exit_time'):
+        if hasattr(out.get(key), 'isoformat'):
+            out[key] = out[key].isoformat()
+    return out
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _ema(values: list[float], period: int) -> list[float | None]:
+    if period <= 0:
+        return [None] * len(values)
+    result: list[float | None] = [None] * len(values)
+    if len(values) < period:
+        return result
+    seed = sum(values[:period]) / period
+    result[period - 1] = seed
+    alpha = 2.0 / (period + 1.0)
+    prev = seed
+    for i in range(period, len(values)):
+        prev = values[i] * alpha + prev * (1.0 - alpha)
+        result[i] = prev
+    return result
+
+
+def _rsi(values: list[float], period: int = 14) -> list[float | None]:
+    result: list[float | None] = [None] * len(values)
+    if len(values) <= period:
+        return result
+    gains, losses = 0.0, 0.0
+    for i in range(1, period + 1):
+        change = values[i] - values[i - 1]
+        gains += max(change, 0.0)
+        losses += max(-change, 0.0)
+    avg_gain = gains / period
+    avg_loss = losses / period
+    result[period] = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    for i in range(period + 1, len(values)):
+        change = values[i] - values[i - 1]
+        gain = max(change, 0.0)
+        loss = max(-change, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+        result[i] = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    return result
+
+
+def _atr(bars: list[Bar], period: int = 14) -> list[float | None]:
+    result: list[float | None] = [None] * len(bars)
+    if len(bars) <= period:
+        return result
+    trs = []
+    for i in range(1, period + 1):
+        trs.append(max(
+            bars[i].high - bars[i].low,
+            abs(bars[i].high - bars[i - 1].close),
+            abs(bars[i].low - bars[i - 1].close),
+        ))
+    atr = sum(trs) / period
+    result[period] = atr
+    for i in range(period + 1, len(bars)):
+        tr = max(
+            bars[i].high - bars[i].low,
+            abs(bars[i].high - bars[i - 1].close),
+            abs(bars[i].low - bars[i - 1].close),
+        )
+        atr = (atr * (period - 1) + tr) / period
+        result[i] = atr
+    return result
+
+
+def _sma(values: list[float | None], period: int) -> list[float | None]:
+    result: list[float | None] = [None] * len(values)
+    if period <= 0 or len(values) < period:
+        return result
+    window_sum = 0.0
+    valid_count = 0
+    for i, val in enumerate(values):
+        if val is not None:
+            window_sum += val
+            valid_count += 1
+        if i >= period:
+            old = values[i - period]
+            if old is not None:
+                window_sum -= old
+                valid_count -= 1
+        if i >= period - 1 and valid_count == period:
+            result[i] = window_sum / period
+    return result
+
+
+def _supertrend(bars: list[Bar], period: int = 10, multiplier: float = 3.0) -> tuple[list[float | None], list[int | None]]:
+    """Standard Wilder-ATR SuperTrend without lookahead. Returns (active_band, direction)."""
+    n = len(bars)
+    band: list[float | None] = [None] * n
+    direction: list[int | None] = [None] * n
+    atr = _atr(bars, period)
+    if n <= period:
+        return band, direction
+
+    final_upper: list[float | None] = [None] * n
+    final_lower: list[float | None] = [None] * n
+
+    for i in range(period, n):
+        a = atr[i]
+        if a is None:
+            continue
+        hl2 = (bars[i].high + bars[i].low) / 2.0
+        basic_upper = hl2 + multiplier * a
+        basic_lower = hl2 - multiplier * a
+
+        if i == period or final_upper[i - 1] is None or final_lower[i - 1] is None:
+            fu = basic_upper
+            fl = basic_lower
+            d = 1 if bars[i].close >= hl2 else -1
+        else:
+            prev_fu = final_upper[i - 1]
+            prev_fl = final_lower[i - 1]
+            prev_close = bars[i - 1].close
+            fu = basic_upper if (basic_upper < prev_fu or prev_close > prev_fu) else prev_fu
+            fl = basic_lower if (basic_lower > prev_fl or prev_close < prev_fl) else prev_fl
+
+            prev_d = direction[i - 1] or 1
+            if prev_d == 1:
+                d = -1 if bars[i].close < fl else 1
+            else:
+                d = 1 if bars[i].close > fu else -1
+
+        final_upper[i] = fu
+        final_lower[i] = fl
+        direction[i] = d
+        band[i] = fl if d == 1 else fu
+
+    return band, direction
+
+
+def _wavetrend(bars: list[Bar], n1: int = 10, n2: int = 21) -> tuple[list[float | None], list[float | None]]:
+    """WaveTrend oscillator (CCI-style smoothed typical price) without repainting."""
+    n = len(bars)
+    if n < n1 + n2:
+        return [None] * n, [None] * n
+
+    hlc3 = [(b.high + b.low + b.close) / 3.0 for b in bars]
+    esa = _ema(hlc3, n1)
+    abs_diff: list[float] = [
+        abs(hlc3[i] - esa[i]) if esa[i] is not None else 0.0
+        for i in range(n)
+    ]
+    d = _ema(abs_diff, n1)
+
+    ci: list[float] = [0.0] * n
+    ci_valid_start = None
+    for i in range(n):
+        if esa[i] is not None and d[i] is not None:
+            if ci_valid_start is None:
+                ci_valid_start = i
+            denom = 0.015 * d[i]
+            ci[i] = (hlc3[i] - esa[i]) / denom if denom > 1e-12 else 0.0
+
+    if ci_valid_start is None:
+        return [None] * n, [None] * n
+
+    wt1_slice = _ema(ci[ci_valid_start:], n2)
+    wt1: list[float | None] = [None] * ci_valid_start + wt1_slice
+    wt2 = _sma(wt1, 4)
+    return wt1, wt2
+
+
+def _max_drawdown_pct(curve: list[tuple[object, float]]) -> float:
+    peak = -math.inf
+    max_dd = 0.0
+    for _, value in curve:
+        peak = max(peak, value)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - value) / peak * 100.0)
+    return max_dd
+
+
+def _metrics(curve: list[tuple[object, float]], trades: list[dict],
+             initial_equity: float, timeframe: str, trials: int = 1) -> dict:
+    if not curve:
+        return {}
+    values = [v for _, v in curve]
+    final = values[-1]
+    net_return = (final / initial_equity - 1.0) * 100.0 if initial_equity > 0 else 0.0
+    returns = []
+    for i in range(1, len(values)):
+        prev = values[i - 1]
+        if prev > 0:
+            returns.append(values[i] / prev - 1.0)
+
+    periods_per_year = 365.0 * 24.0 * 60.0 / TIMEFRAME_MINUTES.get(timeframe, 60)
+    mean_r = statistics.fmean(returns) if returns else 0.0
+    std_r = statistics.pstdev(returns) if len(returns) > 1 else 0.0
+    sharpe = (mean_r / std_r * math.sqrt(periods_per_year)) if std_r > 0 else 0.0
+
+    downside = [r for r in returns if r < 0]
+    down_std = statistics.pstdev(downside) if len(downside) > 1 else 0.0
+    sortino = (mean_r / down_std * math.sqrt(periods_per_year)) if down_std > 0 else 0.0
+
+    trade_returns = [t['return_pct'] for t in trades]
+    wins = [r for r in trade_returns if r > 0]
+    losses = [r for r in trade_returns if r < 0]
+    gross_win = sum(wins)
+    gross_loss = abs(sum(losses))
+    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    win_rate = (len(wins) / len(trade_returns) * 100.0) if trade_returns else 0.0
+    expectancy = statistics.fmean(trade_returns) if trade_returns else 0.0
+
+    deflated = 0.0
+    if len(returns) >= 20 and std_r > 0:
+        skew = statistics.fmean([((r - mean_r) / std_r) ** 3 for r in returns])
+        kurt = statistics.fmean([((r - mean_r) / std_r) ** 4 for r in returns])
+        sr = mean_r / std_r
+        denom = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr * sr
+        if denom > 0:
+            n = len(returns)
+            if trials > 1:
+                gamma = 0.5772156649
+                sr0 = math.sqrt(1.0 / max(1, n - 1)) * (
+                    (1.0 - gamma) * _norm_cdf_inv(1.0 - 1.0 / trials)
+                    + gamma * _norm_cdf_inv(1.0 - 1.0 / (trials * math.e))
+                )
+            else:
+                sr0 = 0.0
+            deflated = _norm_cdf((sr - sr0) * math.sqrt(max(1, n - 1)) / math.sqrt(denom))
+    elif len(returns) >= 20 and std_r == 0:
+        deflated = 1.0 if mean_r > 0 else 0.0
+
+    return {
+        'initial_equity': round(initial_equity, 2),
+        'final_equity': round(final, 2),
+        'net_return_pct': round(net_return, 4),
+        'max_drawdown_pct': round(_max_drawdown_pct(curve), 4),
+        'sharpe': round(sharpe, 4),
+        'sortino': round(sortino, 4),
+        'profit_factor': round(profit_factor, 4),
+        'win_rate_pct': round(win_rate, 2),
+        'expectancy_pct': round(expectancy, 4),
+        'trades': len(trades),
+        'fees_paid': round(sum(t['fees'] for t in trades), 4),
+        'funding_net': round(sum(t['funding'] for t in trades), 4),
+        'turnover_usd': round(sum(t['notional'] * 2 for t in trades), 2),
+        'exposure_pct': round(
+            100.0 * sum(1 for t in trades for _ in range(t['hold_bars'])) / max(1, len(returns) + 1),
+            2,
+        ),
+        'avg_hold_bars': round(statistics.fmean([t['hold_bars'] for t in trades]), 2) if trades else 0,
+        'deflated_sharpe': round(deflated, 4),
+        'trials': trials,
+    }
+
+
+def _norm_cdf_inv(p: float) -> float:
+    """Approximation of the normal inverse CDF (Acklam), enough for DSR."""
+    if p <= 0:
+        return -8.0
+    if p >= 1:
+        return 8.0
+    a = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00]
+    b = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+         6.680131188771972e+01, -1.328068155288572e+01]
+    c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00]
+    d = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
+         3.754408661907416e+00]
+    plow = 0.02425
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
+               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    if p > 1.0 - plow:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
+                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    q = p - 0.5
+    r = q * q
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / \
+           (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+
+
+class BacktestEngine:
+    """
+    Walk-forward бэктестер для умеренной торговли (1h/4h, удержание часы-дни).
+
+    Принципы:
+    - сигнал считается только по закрытой свече, вход — по open следующей;
+    - при одновременном касании stop и take-profit внутри бара выбирается stop;
+    - комиссии taker + slippage на вход и выход;
+    - funding начисляется на расчётных границах, а не «размазывается»;
+    - параметры подбираются на train, метрики считаются только на OOS.
+    """
+    ENGINE_VERSION = 'wf-v1'
+    TAKER_FEE = 0.0005
+    SLIPPAGE = 0.0002
+    MAX_HOLD_BARS = 48
+    COOLDOWN_BARS = 1
+
+    @classmethod
+    def load_data(cls, pair, timeframe='1h', start=None, end=None):
+        qs = Candle.objects.filter(pair=pair, timeframe=timeframe).order_by('timestamp')
+        # Бэктест не должен использовать текущую незакрытую свечу.
+        qs = qs.filter(timestamp__lte=closed_candle_cutoff(timeframe))
+        if start:
+            qs = qs.filter(timestamp__gte=start)
+        if end:
+            qs = qs.filter(timestamp__lte=end)
+        bars = [
+            Bar(c.timestamp, float(c.open), float(c.high), float(c.low), float(c.close), float(c.volume))
+            for c in qs
+        ]
+        funding_qs = FundingHistory.objects.filter(pair=pair).order_by('timestamp')
+        if start:
+            funding_qs = funding_qs.filter(timestamp__gte=start - timedelta(days=1))
+        if end:
+            funding_qs = funding_qs.filter(timestamp__lte=end)
+        funding = [
+            FundingPoint(f.timestamp, float(f.rate), int(f.interval_hours or 8))
+            for f in funding_qs
+        ]
+        if not funding:
+            # Fallback на снимки DerivativesMetric (менее точно, но лучше, чем ничего).
+            # Дедуп по расчётной границе, чтобы 5-минутные снимки не раздували funding.
+            raw = DerivativesMetric.objects.filter(pair=pair).order_by('timestamp')
+            if start:
+                raw = raw.filter(timestamp__gte=start)
+            if end:
+                raw = raw.filter(timestamp__lte=end)
+            dedup = {}
+            for m in raw:
+                key = m.next_funding_time or m.timestamp.replace(minute=0, second=0, microsecond=0)
+                dedup[key] = m
+            funding = [
+                FundingPoint(key, float(m.funding_rate or 0), 8)
+                for key, m in sorted(dedup.items())
+            ]
+        return bars, funding
+
+    @classmethod
+    def _funding_index(cls, funding: list[FundingPoint], ts) -> int:
+        return bisect.bisect_right([f.ts for f in funding], ts) - 1
+
+    @classmethod
+    def _signal_funding(cls, bars, funding, i, params, timeframe='1h'):
+        close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
+        idx = bisect.bisect_right([f.ts for f in funding], close_ts) - 1
+        if idx < 0:
+            return None
+        rate = funding[idx].rate
+        if rate >= params['high_threshold']:
+            return {'side': -1, 'stop_pct': params['sl_pct'], 'tp_pct': params['tp_pct']}
+        if rate <= params['low_threshold']:
+            return {'side': 1, 'stop_pct': params['sl_pct'], 'tp_pct': params['tp_pct']}
+        return None
+
+    @classmethod
+    def _signal_breakout(cls, bars, funding, i, params, indicators, timeframe='1h'):
+        lookback = int(params.get('lookback', 20))
+        if i < lookback:
+            return None
+        close = bars[i].close
+        ema_trend = indicators['ema_trend'][i]
+        atr = indicators['atr'][i]
+        if None in (ema_trend, atr) or close <= 0:
+            return None
+        atr_pct = atr / close
+        if atr_pct < params.get('min_atr_pct', 0.004) or atr_pct > params.get('max_atr_pct', 0.08):
+            return None
+
+        # Канал считается по предыдущим барам, без текущего (иначе close >= high
+        # почти никогда не выполняется).
+        upper = max(b.high for b in bars[i - lookback:i])
+        lower = min(b.low for b in bars[i - lookback:i])
+        rate = 0.0
+        if funding:
+            close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
+            idx = bisect.bisect_right([f.ts for f in funding], close_ts) - 1
+            if idx >= 0:
+                rate = funding[idx].rate
+
+        stop_pct = min(0.08, max(0.005, atr_pct * params['atr_stop_mult']))
+        tp_pct = min(0.25, max(0.01, atr_pct * params['atr_tp_mult']))
+        if close >= upper and close > ema_trend and rate <= params.get('max_funding_long', 0.0008):
+            return {'side': 1, 'stop_pct': stop_pct, 'tp_pct': tp_pct}
+        if close <= lower and close < ema_trend and rate >= params.get('min_funding_short', -0.0008):
+            return {'side': -1, 'stop_pct': stop_pct, 'tp_pct': tp_pct}
+        return None
+
+    @classmethod
+    def _signal_trend(cls, bars, funding, i, params, indicators, timeframe='1h'):
+        close = bars[i].close
+        ema_fast = indicators['ema_fast'][i]
+        ema_slow = indicators['ema_slow'][i]
+        ema_trend = indicators['ema_trend'][i]
+        rsi = indicators['rsi'][i]
+        atr = indicators['atr'][i]
+        if None in (ema_fast, ema_slow, ema_trend, rsi, atr) or close <= 0:
+            return None
+        atr_pct = atr / close
+        if atr_pct < params.get('min_atr_pct', 0.004) or atr_pct > params.get('max_atr_pct', 0.08):
+            return None
+
+        rate = 0.0
+        if funding:
+            close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
+            idx = bisect.bisect_right([f.ts for f in funding], close_ts) - 1
+            if idx >= 0:
+                rate = funding[idx].rate
+
+        uptrend = ema_fast > ema_slow and close > ema_trend
+        downtrend = ema_fast < ema_slow and close < ema_trend
+        if uptrend and rsi <= params['rsi_buy_max'] and rate <= params.get('max_funding_long', 0.0008):
+            return {
+                'side': 1,
+                'stop_pct': min(0.08, max(0.005, atr_pct * params['atr_stop_mult'])),
+                'tp_pct': min(0.2, max(0.01, atr_pct * params['atr_tp_mult'])),
+            }
+        if downtrend and rsi >= params['rsi_sell_min'] and rate >= params.get('min_funding_short', -0.0008):
+            return {
+                'side': -1,
+                'stop_pct': min(0.08, max(0.005, atr_pct * params['atr_stop_mult'])),
+                'tp_pct': min(0.2, max(0.01, atr_pct * params['atr_tp_mult'])),
+            }
+        return None
+
+    EMA200_STRATEGIES = (
+        'moderate_trend',
+        'trend_breakout',
+        'wave_reversal',
+        'ema_supertrend',
+        'triple_supertrend',
+    )
+
+    @classmethod
+    def _funding_rate_at(cls, funding: list[FundingPoint], funding_ts: list, bar_ts, timeframe: str) -> float:
+        if not funding:
+            return 0.0
+        close_ts = bar_ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
+        idx = bisect.bisect_right(funding_ts, close_ts) - 1
+        return funding[idx].rate if idx >= 0 else 0.0
+
+    @classmethod
+    def _signal_wave_reversal(cls, bars, funding, funding_ts, i, params, indicators, timeframe='4h'):
+        """Crypto FrontMan Wave Reversal Signals: WaveTrend turn on bar close + EMA200 & volume alignment."""
+        if i < 2:
+            return None
+        wt1 = indicators['wt1']
+        wt2 = indicators['wt2']
+        ema_trend = indicators['ema_trend'][i]
+        atr = indicators['atr'][i]
+        vol_sma = indicators['vol_sma'][i]
+        close = bars[i].close
+        if None in (wt1[i], wt1[i - 1], wt1[i - 2], wt2[i], ema_trend, atr) or close <= 0:
+            return None
+
+        atr_pct = atr / close
+        if atr_pct < params.get('min_atr_pct', 0.004) or atr_pct > params.get('max_atr_pct', 0.08):
+            return None
+
+        vol_mult = float(params.get('vol_mult', 0.0))
+        if vol_mult > 0 and vol_sma and bars[i].volume < vol_sma * vol_mult:
+            return None
+
+        level = float(params.get('level', 50.0))
+        panic = float(params.get('panic_level', 85.0))
+        trend_filter = bool(params.get('trend_filter', True))
+        rate = cls._funding_rate_at(funding, funding_ts, bars[i].ts, timeframe)
+
+        stop_pct = min(0.08, max(0.006, atr_pct * float(params.get('atr_stop_mult', 1.5))))
+        tp_pct = min(0.25, max(0.012, atr_pct * float(params.get('atr_tp_mult', 3.0))))
+
+        # Zero-repaint reversal turn strictly on closed bar i after oversold/overbought excursion on i-1.
+        bull_extreme = wt1[i - 1] <= -level and (panic <= 0 or wt1[i - 1] > -panic)
+        bull_turn = wt1[i] > wt1[i - 1] and (wt1[i - 1] <= wt1[i - 2] or wt1[i] > wt2[i])
+        if bull_extreme and bull_turn:
+            if (not trend_filter or close > ema_trend) and rate <= params.get('max_funding_long', 0.0008):
+                return {'side': 1, 'stop_pct': stop_pct, 'tp_pct': tp_pct}
+
+        bear_extreme = wt1[i - 1] >= level and (panic <= 0 or wt1[i - 1] < panic)
+        bear_turn = wt1[i] < wt1[i - 1] and (wt1[i - 1] >= wt1[i - 2] or wt1[i] < wt2[i])
+        if bear_extreme and bear_turn:
+            if (not trend_filter or close < ema_trend) and rate >= params.get('min_funding_short', -0.0008):
+                return {'side': -1, 'stop_pct': stop_pct, 'tp_pct': tp_pct}
+
+        return None
+
+    @classmethod
+    def _signal_ema_supertrend(cls, bars, funding, funding_ts, i, params, indicators, timeframe='4h'):
+        """Crypto FrontMan EMA 20/200 + SuperTrend pullback with SuperTrend SL & flip exit."""
+        close = bars[i].close
+        ema_fast = indicators['ema_fast'][i]
+        ema_trend = indicators['ema_trend'][i]
+        st_band = indicators['st_band'][i]
+        st_dir = indicators['st_dir'][i]
+        if None in (ema_fast, ema_trend, st_band, st_dir) or close <= 0:
+            return None
+
+        rate = cls._funding_rate_at(funding, funding_ts, bars[i].ts, timeframe)
+        rr = float(params.get('rr', 2.0))
+
+        # LONG: EMA20 > EMA200, green SuperTrend, pullback touches EMA20 and closes above EMA20.
+        if ema_fast > ema_trend and st_dir == 1 and close > st_band:
+            if bars[i].low <= ema_fast and close > ema_fast and rate <= params.get('max_funding_long', 0.0008):
+                stop_pct = (close - st_band) / close
+                if 0.005 <= stop_pct <= 0.08:
+                    return {'side': 1, 'stop_pct': stop_pct, 'tp_pct': min(0.25, stop_pct * rr)}
+
+        # SHORT: EMA20 < EMA200, red SuperTrend, pullback touches EMA20 and closes below EMA20.
+        if ema_fast < ema_trend and st_dir == -1 and close < st_band:
+            if bars[i].high >= ema_fast and close < ema_fast and rate >= params.get('min_funding_short', -0.0008):
+                stop_pct = (st_band - close) / close
+                if 0.005 <= stop_pct <= 0.08:
+                    return {'side': -1, 'stop_pct': stop_pct, 'tp_pct': min(0.25, stop_pct * rr)}
+
+        return None
+
+    @classmethod
+    def _signal_triple_supertrend(cls, bars, funding, funding_ts, i, params, indicators, timeframe='1h'):
+        """Crypto FrontMan Triple SuperTrend with stepped 0.75R trailing stop."""
+        if i < 1:
+            return None
+        close = bars[i].close
+        ema_trend = indicators['ema_trend'][i]
+        dirs_now = [indicators[f'st{k}_dir'][i] for k in (1, 2, 3)]
+        dirs_prev = [indicators[f'st{k}_dir'][i - 1] for k in (1, 2, 3)]
+        bands_now = [indicators[f'st{k}_band'][i] for k in (1, 2, 3)]
+        if close <= 0 or any(v is None for v in dirs_now + dirs_prev + bands_now) or ema_trend is None:
+            return None
+
+        min_confirm = int(params.get('min_confirm', 2))
+        trend_filter = bool(params.get('trend_filter', True))
+        rate = cls._funding_rate_at(funding, funding_ts, bars[i].ts, timeframe)
+
+        bull_now = sum(1 for d in dirs_now if d == 1)
+        bull_prev = sum(1 for d in dirs_prev if d == 1)
+        if bull_now >= min_confirm and bull_prev < min_confirm:
+            if (not trend_filter or close > ema_trend) and rate <= params.get('max_funding_long', 0.0008):
+                support_bands = [b for b, d in zip(bands_now, dirs_now) if d == 1 and b < close]
+                if support_bands:
+                    stop_pct = (close - min(support_bands)) / close
+                    stop_pct = min(0.08, max(0.008, stop_pct))
+                    return {
+                        'side': 1,
+                        'stop_pct': stop_pct,
+                        'tp_pct': min(0.40, stop_pct * 10.0),
+                        'step_r': float(params.get('step_r', 0.75)),
+                    }
+
+        bear_now = sum(1 for d in dirs_now if d == -1)
+        bear_prev = sum(1 for d in dirs_prev if d == -1)
+        if bear_now >= min_confirm and bear_prev < min_confirm:
+            if (not trend_filter or close < ema_trend) and rate >= params.get('min_funding_short', -0.0008):
+                resist_bands = [b for b, d in zip(bands_now, dirs_now) if d == -1 and b > close]
+                if resist_bands:
+                    stop_pct = (max(resist_bands) - close) / close
+                    stop_pct = min(0.08, max(0.008, stop_pct))
+                    return {
+                        'side': -1,
+                        'stop_pct': stop_pct,
+                        'tp_pct': min(0.40, stop_pct * 10.0),
+                        'step_r': float(params.get('step_r', 0.75)),
+                    }
+
+        return None
+
+    @classmethod
+    def simulate(
+        cls,
+        bars: list[Bar],
+        funding: list[FundingPoint],
+        params: dict,
+        strategy: str = 'funding_squeeze',
+        timeframe: str = '1h',
+        initial_equity: float = 10000.0,
+        risk_pct: float = 1.0,
+        max_leverage: float = 3.0,
+        max_position_pct: float = 100.0,
+        max_hold_bars: int | None = None,
+        trade_start_index: int = 0,
+    ) -> dict:
+        if len(bars) < 3:
+            return {'curve': [], 'trades': [], 'metrics': {}, 'params': params}
+
+        indicators = {}
+        closes = [b.close for b in bars]
+        if strategy in ('moderate_trend', 'trend_breakout'):
+            indicators = {
+                'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
+                'ema_slow': _ema(closes, int(params.get('ema_slow', 50))),
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'rsi': _rsi(closes, 14),
+                'atr': _atr(bars, 14),
+            }
+        elif strategy == 'wave_reversal':
+            wt1, wt2 = _wavetrend(bars, int(params.get('wt_n1', 10)), int(params.get('wt_n2', 21)))
+            indicators = {
+                'wt1': wt1,
+                'wt2': wt2,
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'atr': _atr(bars, 14),
+                'vol_sma': _sma([b.volume for b in bars], 20),
+            }
+        elif strategy == 'ema_supertrend':
+            st_band, st_dir = _supertrend(
+                bars,
+                int(params.get('st_period', 10)),
+                float(params.get('st_mult', 3.0)),
+            )
+            indicators = {
+                'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'st_band': st_band,
+                'st_dir': st_dir,
+            }
+        elif strategy == 'triple_supertrend':
+            b1, d1 = _supertrend(bars, 10, 1.0)
+            b2, d2 = _supertrend(bars, 11, 2.0)
+            b3, d3 = _supertrend(bars, 12, 3.0)
+            indicators = {
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'st1_band': b1, 'st1_dir': d1,
+                'st2_band': b2, 'st2_dir': d2,
+                'st3_band': b3, 'st3_dir': d3,
+            }
+
+        funding_ts = [f.ts for f in funding]
+        tf_minutes = TIMEFRAME_MINUTES.get(timeframe, 60)
+        max_hold = max_hold_bars or int(params.get('max_hold_bars', cls.MAX_HOLD_BARS))
+        cash = float(initial_equity)
+        curve: list[tuple[object, float]] = []
+        trades: list[dict] = []
+        position = None
+        cooldown_until = -1
+
+        def mark_equity(price):
+            if position is None:
+                return cash
+            unrealized = (price - position['entry']) * position['qty'] * position['side']
+            return cash + unrealized
+
+        for i, bar in enumerate(bars):
+            # Вход по сигналу предыдущей закрытой свечи — по open текущей.
+            # trade_start_index > 0 означает: бары до него нужны только для
+            # прогрева индикаторов, торговать на них нельзя (OOS-чистота).
+            if position is None and i > 0 and i >= cooldown_until and i >= max(1, trade_start_index):
+                if strategy == 'moderate_trend':
+                    signal = cls._signal_trend(bars, funding, i - 1, params, indicators, timeframe=timeframe)
+                elif strategy == 'trend_breakout':
+                    signal = cls._signal_breakout(bars, funding, i - 1, params, indicators, timeframe=timeframe)
+                elif strategy == 'wave_reversal':
+                    signal = cls._signal_wave_reversal(
+                        bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe
+                    )
+                elif strategy == 'ema_supertrend':
+                    signal = cls._signal_ema_supertrend(
+                        bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe
+                    )
+                elif strategy == 'triple_supertrend':
+                    signal = cls._signal_triple_supertrend(
+                        bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe
+                    )
+                else:
+                    signal = cls._signal_funding(bars, funding, i - 1, params, timeframe=timeframe)
+                if signal:
+                    raw_entry = bar.open
+                    entry = raw_entry * (1.0 + cls.SLIPPAGE * signal['side'])
+                    stop_pct = signal['stop_pct']
+                    risk_usd = max(0.0, cash) * risk_pct / 100.0
+                    notional = risk_usd / stop_pct if stop_pct > 0 else 0.0
+                    notional = min(notional, max(0.0, cash) * max_leverage,
+                                   max(0.0, cash) * max_position_pct / 100.0)
+                    qty = notional / entry if entry > 0 else 0.0
+                    if qty > 0 and notional >= 5.0:
+                        entry_fee = notional * cls.TAKER_FEE
+                        cash -= entry_fee
+                        position = {
+                            'side': signal['side'], 'entry': entry, 'qty': qty,
+                            'notional': notional, 'entry_fee': entry_fee,
+                            'stop': entry * (1 - stop_pct) if signal['side'] == 1 else entry * (1 + stop_pct),
+                            'tp': entry * (1 + signal['tp_pct']) if signal['side'] == 1 else entry * (1 - signal['tp_pct']),
+                            'risk_dist': entry * stop_pct,
+                            'step_r': signal.get('step_r'),
+                            'entry_index': i, 'entry_time': bar.ts,
+                            'funding': 0.0, 'last_funding_ts': bar.ts,
+                            'max_hold': max_hold,
+                        }
+
+            if position is not None:
+                side = position['side']
+                exit_price = None
+                reason = None
+
+                if side == 1:
+                    if bar.low <= position['stop']:
+                        exit_price = min(bar.open, position['stop']) * (1.0 - cls.SLIPPAGE)
+                        reason = 'stop'
+                    elif bar.high >= position['tp']:
+                        exit_price = position['tp'] * (1.0 - cls.SLIPPAGE)
+                        reason = 'take'
+                else:
+                    if bar.high >= position['stop']:
+                        exit_price = max(bar.open, position['stop']) * (1.0 + cls.SLIPPAGE)
+                        reason = 'stop'
+                    elif bar.low <= position['tp']:
+                        exit_price = position['tp'] * (1.0 + cls.SLIPPAGE)
+                        reason = 'take'
+
+                # Ранний выход при смене цвета SuperTrend по закрытию свечи (правило EMA+SuperTrend).
+                if exit_price is None and strategy == 'ema_supertrend':
+                    st_dir = indicators['st_dir'][i]
+                    if st_dir is not None and st_dir == -side:
+                        exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
+                        reason = 'st_flip'
+
+                if exit_price is None and (i - position['entry_index']) >= position['max_hold']:
+                    exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
+                    reason = 'max_hold'
+
+                if exit_price is not None:
+                    gross = (exit_price - position['entry']) * position['qty'] * side
+                    exit_fee = position['qty'] * exit_price * cls.TAKER_FEE
+                    cash += gross - exit_fee
+                    pnl = gross - position['entry_fee'] - exit_fee + position['funding']
+                    trades.append({
+                        'side': 'LONG' if side == 1 else 'SHORT',
+                        'entry_time': position['entry_time'],
+                        'exit_time': bar.ts,
+                        'entry': position['entry'],
+                        'exit': exit_price,
+                        'qty': position['qty'],
+                        'notional': position['notional'],
+                        'pnl': pnl,
+                        'return_pct': (pnl / position['notional'] * 100.0) if position['notional'] else 0.0,
+                        'fees': position['entry_fee'] + exit_fee,
+                        'funding': position['funding'],
+                        'hold_bars': i - position['entry_index'],
+                        'reason': reason,
+                    })
+                    position = None
+                    cooldown_until = i + cls.COOLDOWN_BARS
+                else:
+                    # Ступенчатый трейлинг-стоп (step_r=0.75R): обновляется на закрытии бара для следующего бара.
+                    step_r = position.get('step_r')
+                    risk_dist = position.get('risk_dist') or 0.0
+                    if step_r and risk_dist > 0:
+                        if side == 1:
+                            r_reached = (bar.high - position['entry']) / risk_dist
+                            if r_reached >= step_r:
+                                steps = int(r_reached // step_r)
+                                new_stop = position['entry'] + (steps - 1) * step_r * risk_dist
+                                if new_stop > position['stop']:
+                                    position['stop'] = new_stop
+                        else:
+                            r_reached = (position['entry'] - bar.low) / risk_dist
+                            if r_reached >= step_r:
+                                steps = int(r_reached // step_r)
+                                new_stop = position['entry'] - (steps - 1) * step_r * risk_dist
+                                if new_stop < position['stop']:
+                                    position['stop'] = new_stop
+
+                    # Funding начисляется только если позиция пережила бар.
+                    if funding:
+                        bar_end = bar.ts + timedelta(minutes=tf_minutes)
+                        fp_idx = bisect.bisect_right(funding_ts, position['last_funding_ts'])
+                        while fp_idx < len(funding) and funding[fp_idx].ts <= bar_end:
+                            fp = funding[fp_idx]
+                            notional = position['qty'] * bar.close
+                            payment = -position['side'] * fp.rate * notional
+                            cash += payment
+                            position['funding'] += payment
+                            position['last_funding_ts'] = fp.ts
+                            fp_idx += 1
+
+            if i >= trade_start_index:
+                curve.append((bar.ts, mark_equity(bar.close)))
+
+        if position is not None:
+            bar = bars[-1]
+            exit_price = bar.close * (1.0 - cls.SLIPPAGE * position['side'])
+            gross = (exit_price - position['entry']) * position['qty'] * position['side']
+            exit_fee = position['qty'] * exit_price * cls.TAKER_FEE
+            cash += gross - exit_fee
+            pnl = gross - position['entry_fee'] - exit_fee + position['funding']
+            trades.append({
+                'side': 'LONG' if position['side'] == 1 else 'SHORT',
+                'entry_time': position['entry_time'], 'exit_time': bar.ts,
+                'entry': position['entry'], 'exit': exit_price, 'qty': position['qty'],
+                'notional': position['notional'], 'pnl': pnl,
+                'return_pct': (pnl / position['notional'] * 100.0) if position['notional'] else 0.0,
+                'fees': position['entry_fee'] + exit_fee, 'funding': position['funding'],
+                'hold_bars': len(bars) - 1 - position['entry_index'], 'reason': 'end',
+            })
+            if curve:
+                curve[-1] = (curve[-1][0], cash)
+
+        metrics = _metrics(curve, trades, initial_equity, timeframe, trials=int(params.get('_trials', 1)))
+        return {'curve': curve, 'trades': trades, 'metrics': metrics, 'params': params}
+
+    @classmethod
+    def _default_grid(cls, strategy: str) -> list[dict]:
+        if strategy == 'wave_reversal':
+            return [
+                {'wt_n1': 10, 'wt_n2': 21, 'ema_trend': 200,
+                 'level': level, 'panic_level': 85.0, 'trend_filter': tf,
+                 'vol_mult': 0.8, 'atr_stop_mult': stop, 'atr_tp_mult': tp,
+                 'min_atr_pct': 0.004, 'max_atr_pct': 0.08,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 48}
+                for level in (45.0, 55.0)
+                for tf in (True, False)
+                for stop in (1.5, 2.0)
+                for tp in (2.5, 3.5, 4.5)
+            ]
+        if strategy == 'ema_supertrend':
+            return [
+                {'ema_fast': 20, 'ema_trend': 200,
+                 'st_period': st_p, 'st_mult': st_m, 'rr': rr,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 60}
+                for st_p in (10, 14)
+                for st_m in (2.5, 3.0, 3.5)
+                for rr in (2.0, 2.5, 3.0)
+            ]
+        if strategy == 'triple_supertrend':
+            return [
+                {'ema_trend': 200, 'min_confirm': mc, 'trend_filter': tf,
+                 'step_r': step_r,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 96}
+                for mc in (2, 3)
+                for tf in (True, False)
+                for step_r in (0.75, 1.0, 1.25)
+            ]
+        if strategy == 'trend_breakout':
+            return [
+                {'lookback': lookback, 'ema_trend': ema_trend,
+                 'atr_stop_mult': stop, 'atr_tp_mult': tp,
+                 'min_atr_pct': 0.004, 'max_atr_pct': 0.08,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 60}
+                for lookback in (20, 55)
+                for ema_trend in (100, 200)
+                for stop in (2.0, 3.0)
+                for tp in (4.0, 6.0)
+            ]
+        if strategy == 'moderate_trend':
+            return [
+                {'ema_fast': 20, 'ema_slow': 50, 'ema_trend': 200,
+                 'rsi_buy_max': rsi_buy, 'rsi_sell_min': rsi_sell,
+                 'atr_stop_mult': stop, 'atr_tp_mult': tp,
+                 'min_atr_pct': 0.004, 'max_atr_pct': 0.08,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 48}
+                for rsi_buy in (40.0, 45.0, 50.0)
+                for rsi_sell in (50.0, 55.0, 60.0)
+                for stop in (1.5, 2.0, 2.5)
+                for tp in (2.0, 3.0, 4.0)
+            ]
+        return [
+            {'high_threshold': high, 'low_threshold': low,
+             'sl_pct': sl, 'tp_pct': tp, 'max_hold_bars': 48}
+            for high in (0.0002, 0.0003, 0.0005, 0.0008)
+            for low in (-0.0008, -0.0005, -0.0003, -0.0001)
+            for sl in (0.01, 0.015, 0.02, 0.03)
+            for tp in (0.02, 0.03, 0.045, 0.06)
+            if low < high
+        ]
+
+    @classmethod
+    def _optimize(cls, bars, funding, strategy, timeframe, grid, **kwargs) -> tuple[dict, int]:
+        best = None
+        best_score = -math.inf
+        evaluated = 0
+        for params in grid:
+            evaluated += 1
+            sim = cls.simulate(bars, funding, dict(params), strategy=strategy, timeframe=timeframe, **kwargs)
+            metrics = sim['metrics']
+            if not metrics or metrics['trades'] < 3:
+                continue
+            score = metrics['net_return_pct'] - 0.5 * metrics['max_drawdown_pct']
+            if score > best_score:
+                best_score = score
+                best = params
+        if best is None:
+            best = grid[0]
+        best = dict(best)
+        best['_trials'] = evaluated
+        return best, evaluated
+
+    @classmethod
+    def run_walk_forward(
+        cls,
+        pair,
+        strategy: str = 'funding_squeeze',
+        timeframe: str = '1h',
+        train_days: int = 90,
+        test_days: int = 30,
+        step_days: int = 30,
+        initial_equity: float = 10000.0,
+        risk_pct: float = 1.0,
+        max_leverage: float = 3.0,
+        max_position_pct: float = 100.0,
+        grid: list[dict] | None = None,
+        min_train_bars: int | None = None,
+        min_test_bars: int = 10,
+    ) -> BacktestResult:
+        bars, funding = cls.load_data(pair, timeframe)
+        min_train_bars = min_train_bars or (220 if strategy in cls.EMA200_STRATEGIES else 50)
+        min_bars = min_train_bars + min_test_bars
+        if len(bars) < min_bars:
+            return BacktestResult.objects.create(
+                pair=pair, strategy=strategy, timeframe=timeframe,
+                status='INSUFFICIENT', failure_reason=(
+                    f"Недостаточно свечей: {len(bars)} < {min_bars}. "
+                    f"Запустите sync_history."
+                ),
+                is_oos_positive=False, approved_for_live=False,
+            )
+        if not funding:
+            return BacktestResult.objects.create(
+                pair=pair, strategy=strategy, timeframe=timeframe,
+                status='INSUFFICIENT', failure_reason='Нет истории funding.',
+                is_oos_positive=False, approved_for_live=False,
+            )
+
+        grid = grid or cls._default_grid(strategy)
+        data_start, data_end = bars[0].ts, bars[-1].ts
+        tf_delta = timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
+        cursor = data_start
+        folds = []
+
+        while True:
+            train_start = cursor
+            train_end = train_start + timedelta(days=train_days)
+            test_end = train_end + timedelta(days=test_days)
+            if test_end > data_end + tf_delta:
+                break
+            train_bars = [b for b in bars if train_start <= b.ts < train_end]
+            test_indices = [j for j, b in enumerate(bars) if train_end <= b.ts < test_end]
+            if len(train_bars) >= min_train_bars and len(test_indices) >= min_test_bars:
+                first_test_idx, last_test_idx = test_indices[0], test_indices[-1]
+                # Warmup: индикаторы должны быть прогреты на истории до OOS,
+                # но входы разрешены только с first_test_idx.
+                warmup = 220 if strategy in cls.EMA200_STRATEGIES else 50
+                context_start = max(0, first_test_idx - warmup)
+                context_bars = bars[context_start:last_test_idx + 1]
+                trade_start_index = first_test_idx - context_start
+
+                best_params, evaluated = cls._optimize(
+                    train_bars, funding, strategy, timeframe, grid,
+                    initial_equity=initial_equity, risk_pct=risk_pct,
+                    max_leverage=max_leverage, max_position_pct=max_position_pct,
+                )
+                sim = cls.simulate(
+                    context_bars, funding, best_params, strategy=strategy, timeframe=timeframe,
+                    initial_equity=initial_equity, risk_pct=risk_pct,
+                    max_leverage=max_leverage, max_position_pct=max_position_pct,
+                    trade_start_index=trade_start_index,
+                )
+                m = sim['metrics']
+                folds.append({
+                    'train_start': train_start.isoformat(), 'train_end': train_end.isoformat(),
+                    'test_start': train_end.isoformat(), 'test_end': test_end.isoformat(),
+                    'params': {k: v for k, v in best_params.items() if k != '_trials'},
+                    'trials': evaluated,
+                    'oos_net_return_pct': m.get('net_return_pct', 0),
+                    'oos_max_drawdown_pct': m.get('max_drawdown_pct', 0),
+                    'oos_sharpe': m.get('sharpe', 0),
+                    'oos_trades': m.get('trades', 0),
+                    'oos_deflated_sharpe': m.get('deflated_sharpe', 0),
+                    'confidence': 'OOS',
+                    'oos_curve': [[ts.isoformat(), value] for ts, value in sim['curve']],
+                    'oos_trade_list': [_trade_json(t) for t in sim['trades']],
+                })
+            cursor = cursor + timedelta(days=step_days)
+
+        if not folds:
+            return BacktestResult.objects.create(
+                pair=pair, strategy=strategy, timeframe=timeframe,
+                status='INSUFFICIENT',
+                failure_reason=(
+                    f"Не удалось построить ни одного walk-forward фолда "
+                    f"(данных {len(bars)} свечей, train {train_days} дн., test {test_days} дн.)."
+                ),
+                is_oos_positive=False, approved_for_live=False,
+                data_start=data_start, data_end=data_end,
+            )
+
+        # Склейка OOS-кривых: капитал переходит из фолда в фолд.
+        combined_curve: list[tuple[object, float]] = []
+        combined_trades: list[dict] = []
+        equity = initial_equity
+        for fold in folds:
+            curve = fold.get('oos_curve') or []
+            if not curve:
+                continue
+            base = float(curve[0][1])
+            if base <= 0:
+                continue
+            scale = equity / base
+            for ts, value in curve:
+                combined_curve.append((ts, float(value) * scale))
+            if combined_curve:
+                equity = combined_curve[-1][1]
+            combined_trades.extend(fold.get('oos_trade_list') or [])
+
+        metrics = _metrics(
+            combined_curve, combined_trades, initial_equity, timeframe,
+            trials=max(1, sum(f['trials'] for f in folds)),
+        )
+        oos_net = metrics.get('net_return_pct', 0)
+        oos_trades = metrics.get('trades', 0)
+        status = 'PASSED' if oos_net > 0 and oos_trades > 0 else 'FAILED'
+        fingerprint = hashlib.sha256(
+            f"{len(bars)}:{data_start.isoformat()}:{data_end.isoformat()}:{len(funding)}:{strategy}:{timeframe}".encode()
+        ).hexdigest()[:32]
+
+        result = BacktestResult.objects.create(
+            pair=pair, strategy=strategy, engine_version=cls.ENGINE_VERSION,
+            timeframe=timeframe, data_start=data_start, data_end=data_end,
+            folds=len(folds), params=folds[-1]['params'], metrics=metrics,
+            fold_results=folds, data_fingerprint=fingerprint,
+            status=status,
+            failure_reason='' if status == 'PASSED' else 'OOS net return не положительный.',
+            oos_net_return_pct=metrics.get('net_return_pct', 0),
+            oos_max_drawdown_pct=metrics.get('max_drawdown_pct', 0),
+            oos_sharpe=metrics.get('sharpe', 0),
+            oos_trades=oos_trades,
+            deflated_sharpe=metrics.get('deflated_sharpe', 0),
+            is_oos_positive=oos_net > 0,
+        )
+        decision = ResearchGate.evaluate_result(result)
+        result.approved_for_live = decision.allowed
+        result.save(update_fields=['approved_for_live'])
+        logger.info(
+            f"Walk-forward {pair.symbol} [{strategy}]: folds={len(folds)}, "
+            f"OOS net={oos_net:.2f}%, DD={metrics.get('max_drawdown_pct', 0):.2f}%, "
+            f"trades={oos_trades}, gate={'PASS' if decision.allowed else 'BLOCK: ' + decision.reason}"
+        )
+        return result

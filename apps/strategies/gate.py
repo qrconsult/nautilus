@@ -1,0 +1,123 @@
+from dataclasses import dataclass
+from datetime import timedelta
+
+from django.utils import timezone
+
+from apps.accounts.models import SystemGlobalSettings
+from apps.strategies.models import BacktestResult
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    allowed: bool
+    reason: str
+    result: BacktestResult | None = None
+
+
+class ResearchGate:
+    """
+    Единая точка допуска к реальным деньгам.
+
+    LIVE разрешён только если для пары есть свежий walk-forward результат,
+    у которого:
+    - статус PASSED и положительный OOS net return;
+    - достаточно OOS-сделок;
+    - OOS-просадка не выше лимита;
+    - deflated Sharpe не ниже порога;
+    - данные не старше research_max_age_days;
+    - версия движка совпадает с текущей.
+    """
+    ENGINE_VERSION = 'wf-v1'
+
+    STRATEGY_BY_MODE = {
+        'TRIPLE_SUPERTREND': 'triple_supertrend',
+        'MODERATE_TREND': 'moderate_trend',
+        'FUNDING_SQUEEZE': 'funding_squeeze',
+        'CARRY_ONLY': 'funding_squeeze',
+    }
+
+    @classmethod
+    def strategy_for_mode(cls, mode: str | None) -> str:
+        return cls.STRATEGY_BY_MODE.get(mode or '', 'moderate_trend')
+
+    @classmethod
+    def evaluate(cls, pair, settings: SystemGlobalSettings | None = None,
+                 now=None, strategy: str = 'funding_squeeze') -> GateDecision:
+        settings = settings or SystemGlobalSettings.get_settings()
+        if not settings.require_research_approval:
+            return GateDecision(True, "Research gate отключён администратором.")
+
+        result = (
+            BacktestResult.objects
+            .filter(pair=pair, strategy=strategy)
+            .order_by('-created_at')
+            .first()
+        )
+        if result is None:
+            return GateDecision(False, "Нет ни одного бэктеста для этой пары.")
+
+        return cls.evaluate_result(result, settings=settings, now=now)
+
+    @classmethod
+    def evaluate_result(cls, result: BacktestResult,
+                        settings: SystemGlobalSettings | None = None,
+                        now=None) -> GateDecision:
+        settings = settings or SystemGlobalSettings.get_settings()
+        if not settings.require_research_approval:
+            return GateDecision(True, "Research gate отключён администратором.", result)
+
+        if result.engine_version != cls.ENGINE_VERSION:
+            return GateDecision(
+                False,
+                f"Бэктест сделан устаревшим движком {result.engine_version}; нужен {cls.ENGINE_VERSION}.",
+                result,
+            )
+        if result.status != 'PASSED' or not result.is_oos_positive:
+            return GateDecision(False, f"Последний бэктест не прошёл OOS (статус {result.status}).", result)
+        if result.oos_trades < settings.min_oos_trades:
+            return GateDecision(
+                False,
+                f"Мало OOS-сделок: {result.oos_trades} < {settings.min_oos_trades}.",
+                result,
+            )
+        if result.oos_max_drawdown_pct > settings.max_oos_drawdown_pct:
+            return GateDecision(
+                False,
+                f"OOS-просадка {result.oos_max_drawdown_pct}% > {settings.max_oos_drawdown_pct}%.",
+                result,
+            )
+        if result.deflated_sharpe < settings.min_deflated_sharpe:
+            return GateDecision(
+                False,
+                f"Deflated Sharpe {result.deflated_sharpe} < {settings.min_deflated_sharpe}.",
+                result,
+            )
+        if result.data_end is None:
+            return GateDecision(False, "В бэктесте не зафиксирована дата окончания данных.", result)
+
+        now = now or timezone.now()
+        max_age = timedelta(days=int(settings.research_max_age_days))
+        if result.data_end < now - max_age:
+            return GateDecision(
+                False,
+                f"Данные бэктеста устарели: {result.data_end.date()} (лимит {settings.research_max_age_days} дней).",
+                result,
+            )
+        if result.oos_net_return_pct <= 0:
+            return GateDecision(False, "OOS net return не положительный.", result)
+
+        return GateDecision(True, "Research gate пройден: положительный свежий OOS.", result)
+
+    @classmethod
+    def status_for_pair(cls, pair, strategy: str = 'funding_squeeze') -> dict:
+        decision = cls.evaluate(pair, strategy=strategy)
+        result = decision.result
+        return {
+            "allowed": decision.allowed,
+            "reason": decision.reason,
+            "created_at": result.created_at.isoformat() if result else None,
+            "oos_net_return_pct": float(result.oos_net_return_pct) if result else None,
+            "oos_max_drawdown_pct": float(result.oos_max_drawdown_pct) if result else None,
+            "oos_trades": result.oos_trades if result else None,
+            "deflated_sharpe": float(result.deflated_sharpe) if result else None,
+        }

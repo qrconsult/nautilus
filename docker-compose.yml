@@ -1,0 +1,100 @@
+name: crypto-combine
+
+x-app-env: &app-env
+  DB_ENGINE: postgres
+  POSTGRES_HOST: db
+  POSTGRES_PORT: 5432
+  POSTGRES_DB: ${POSTGRES_DB:-crypto_combine}
+  POSTGRES_USER: ${POSTGRES_USER:-crypto_combine}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+  REDIS_URL: redis://redis:6379/0
+
+services:
+  db:
+    image: timescale/timescaledb:2.17.2-pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-crypto_combine}
+      POSTGRES_USER: ${POSTGRES_USER:-crypto_combine}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/00-timescale.sql:ro
+    ports:
+      - "${POSTGRES_PORT_FORWARD:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crypto_combine} -d ${POSTGRES_DB:-crypto_combine}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  web:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *app-env
+      DEBUG: "False"
+      ALLOWED_HOSTS: "*"
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py collectstatic --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8000
+             --workers 3 --timeout 120"
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  scheduler:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *app-env
+      DEBUG: "False"
+    command: python manage.py run_scheduler
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Realtime PAPER/Testnet stop mirroring. Requires API keys for --mode user.
+  stream:
+    build: .
+    profiles: ["realtime"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *app-env
+      DEBUG: "False"
+    command: python manage.py run_stream --account ${STREAM_ACCOUNT_ID:-1} --mode ${STREAM_MODE:-both}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

@@ -1,0 +1,271 @@
+"""In-process background service manager so users control scheduler, arbitrage/RSS, and history sync from the UI."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime, timezone
+
+from django.core.management import call_command
+
+logger = logging.getLogger(__name__)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class RuntimeServiceManager:
+    """Thread-safe manager for in-process daemon workers (no CLI needed)."""
+
+    _lock = threading.Lock()
+    _stop_events: dict[str, threading.Event] = {}
+    _threads: dict[str, threading.Thread] = {}
+    _state: dict[str, dict] = {
+        'scheduler': {
+            'running': False,
+            'interval_min': 5,
+            'last_run': None,
+            'last_status': 'Остановлен',
+            'last_error': None,
+        },
+        'arbitrage_rss': {
+            'running': False,
+            'interval_min': 15,
+            'last_run': None,
+            'last_status': 'Остановлен',
+            'last_error': None,
+        },
+        'sync_history': {
+            'running': False,
+            'interval_min': None,
+            'last_run': None,
+            'last_status': 'Не запускалась',
+            'last_error': None,
+        },
+        'telegram_advisor': {
+            'running': False,
+            'interval_min': 0,
+            'last_run': None,
+            'last_status': 'Остановлен',
+            'last_error': None,
+        },
+    }
+
+    @classmethod
+    def status(cls) -> dict:
+        with cls._lock:
+            return {k: dict(v) for k, v in cls._state.items()}
+
+    @classmethod
+    def _run_scheduler_once(cls) -> str:
+        from apps.market_data.tasks import run_market_data_scheduler
+
+        run_market_data_scheduler()
+        return "Цикл сигналов и трейлинга выполнен"
+
+    @classmethod
+    def _run_arbitrage_rss_once(cls) -> str:
+        from apps.decision.sources import KnowledgeSourcesService
+        from apps.decision.telegram import TelegramNotifier
+        from apps.strategies.arbitrage import (
+            DEFAULT_ARB_EXCHANGES,
+            DEFAULT_ARB_SYMBOLS,
+            CrossExchangeArbitrageScanner,
+        )
+
+        rss = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=15)
+        arb = CrossExchangeArbitrageScanner.scan(
+            exchanges=DEFAULT_ARB_EXCHANGES,
+            symbols=DEFAULT_ARB_SYMBOLS,
+            notional_usd=1000.0,
+        )
+        alerts = []
+        for p in arb['price_opportunities']:
+            if p['net_spread_pct'] >= 0.15:
+                alerts.append(
+                    f"• <b>{p['symbol']}</b>: {p['buy_exchange'].upper()} → {p['sell_exchange'].upper()} "
+                    f"(чистый спред <b>{p['net_spread_pct']}%</b>)"
+                )
+        for f in arb['funding_opportunities']:
+            if f['net_apr_pct'] >= 15.0:
+                alerts.append(
+                    f"• <b>{f['symbol']} (Funding)</b>: LONG {f['long_exchange'].upper()} / "
+                    f"SHORT {f['short_exchange'].upper()} (Net APR <b>{f['net_apr_pct']}%</b>)"
+                )
+        if alerts:
+            TelegramNotifier.send_message("⚡ <b>Nautilus Арбитраж</b>\n" + "\n".join(alerts[:6]))
+        return f"RSS: {len(rss['synced'])} лент · Котировок: {arb['quotes_count']} · Алертов: {len(alerts)}"
+
+    @classmethod
+    def start_loop(cls, service: str, interval_min: int | None = None) -> dict:
+        if service not in ('scheduler', 'arbitrage_rss'):
+            raise ValueError(f"Неизвестная фоновая служба: {service}")
+
+        with cls._lock:
+            if cls._state[service]['running']:
+                return dict(cls._state[service])
+            if interval_min is not None:
+                cls._state[service]['interval_min'] = max(1, min(int(interval_min), 120))
+            interval_sec = cls._state[service]['interval_min'] * 60
+            stop_event = threading.Event()
+            cls._stop_events[service] = stop_event
+            cls._state[service]['running'] = True
+            cls._state[service]['last_status'] = 'Запущена (ожидание первого цикла)'
+            cls._state[service]['last_error'] = None
+
+        runner = cls._run_scheduler_once if service == 'scheduler' else cls._run_arbitrage_rss_once
+
+        def _loop():
+            while not stop_event.is_set():
+                try:
+                    msg = runner()
+                    with cls._lock:
+                        cls._state[service]['last_run'] = _now_iso()
+                        cls._state[service]['last_status'] = msg
+                        cls._state[service]['last_error'] = None
+                except Exception as exc:
+                    logger.warning("Background service %s error: %s", service, exc)
+                    with cls._lock:
+                        cls._state[service]['last_run'] = _now_iso()
+                        cls._state[service]['last_error'] = str(exc)[:220]
+                        cls._state[service]['last_status'] = 'Ошибка цикла'
+                stop_event.wait(interval_sec)
+
+            with cls._lock:
+                cls._state[service]['running'] = False
+                cls._state[service]['last_status'] = 'Остановлена'
+
+        t = threading.Thread(target=_loop, name=f"nautilus-{service}", daemon=True)
+        with cls._lock:
+            cls._threads[service] = t
+        t.start()
+        return cls.status()[service]
+
+    @classmethod
+    def stop_loop(cls, service: str) -> dict:
+        if service not in ('scheduler', 'arbitrage_rss'):
+            raise ValueError(f"Неизвестная фоновая служба: {service}")
+        with cls._lock:
+            ev = cls._stop_events.get(service)
+            if ev is not None:
+                ev.set()
+            cls._state[service]['running'] = False
+            cls._state[service]['last_status'] = 'Остановлена'
+            return dict(cls._state[service])
+
+    @classmethod
+    def start_history_sync(cls, days: int = 365, timeframe: str = '4h') -> dict:
+        if timeframe not in ('15m', '1h', '4h', '1d'):
+            raise ValueError("Таймфрейм должен быть 15m, 1h, 4h или 1d.")
+        safe_days = max(7, min(int(days or 365), 730))
+
+        with cls._lock:
+            if cls._state['sync_history']['running']:
+                return dict(cls._state['sync_history'])
+            cls._state['sync_history']['running'] = True
+            cls._state['sync_history']['last_status'] = f"Загрузка {safe_days}д ({timeframe})…"
+            cls._state['sync_history']['last_error'] = None
+
+        def _worker():
+            try:
+                call_command('sync_history', days=safe_days, timeframe=timeframe)
+                with cls._lock:
+                    cls._state['sync_history']['last_run'] = _now_iso()
+                    cls._state['sync_history']['last_status'] = f"Готово: {safe_days}д ({timeframe})"
+                    cls._state['sync_history']['last_error'] = None
+            except Exception as exc:
+                logger.warning("sync_history background error: %s", exc)
+                with cls._lock:
+                    cls._state['sync_history']['last_run'] = _now_iso()
+                    cls._state['sync_history']['last_error'] = str(exc)[:220]
+                    cls._state['sync_history']['last_status'] = 'Ошибка загрузки'
+            finally:
+                with cls._lock:
+                    cls._state['sync_history']['running'] = False
+
+        t = threading.Thread(target=_worker, name='nautilus-sync-history', daemon=True)
+        with cls._lock:
+            cls._threads['sync_history'] = t
+        t.start()
+        return cls.status()['sync_history']
+
+    @classmethod
+    def start_telegram_advisor(cls, username: str | None = None) -> dict:
+        import json
+        import urllib.request
+
+        from django.contrib.auth.models import User
+        from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+        from apps.decision.advisor import NautilusAdvisorService
+        from apps.decision.telegram import TelegramNotifier
+        from apps.execution.terminal_api import _resolve_user_account
+
+        gs = SystemGlobalSettings.get_settings()
+        token = str(gs.telegram_bot_token or '').strip()
+        allowed_chat = str(gs.telegram_chat_id or '').strip()
+        if not token or not allowed_chat:
+            raise ValueError("Укажите Telegram Bot Token и Chat ID в настройках (⚙), чтобы включить Telegram-чат.")
+
+        with cls._lock:
+            if cls._state['telegram_advisor']['running']:
+                return dict(cls._state['telegram_advisor'])
+            stop_event = threading.Event()
+            cls._stop_events['telegram_advisor'] = stop_event
+            cls._state['telegram_advisor']['running'] = True
+            cls._state['telegram_advisor']['last_status'] = 'Слушает сообщения в Telegram…'
+            cls._state['telegram_advisor']['last_error'] = None
+
+        def _poll_tg():
+            offset = 0
+            user = User.objects.filter(username=username).first() if username else User.objects.order_by('id').first()
+            while not stop_event.is_set():
+                try:
+                    url = f"https://api.telegram.org/bot{token}/getUpdates?timeout=15&offset={offset}"
+                    with urllib.request.urlopen(url, timeout=22) as resp:
+                        data = json.loads(resp.read().decode('utf-8'))
+                    for upd in (data.get('result') or []):
+                        offset = max(offset, int(upd.get('update_id', 0)) + 1)
+                        msg = upd.get('message') or {}
+                        chat_id = str((msg.get('chat') or {}).get('id') or '')
+                        text = str(msg.get('text') or '').strip()
+                        if not text or chat_id != allowed_chat or user is None:
+                            continue
+                        _, account = _resolve_user_account(user)
+                        profile, _ = UserTradingProfile.objects.get_or_create(user=user)
+                        entry = NautilusAdvisorService.ask(
+                            question=text,
+                            account=account,
+                            user_profile=profile,
+                        )
+                        TelegramNotifier.send_message(
+                            f"<b>Nautilus Советник ({entry['mode']})</b>\n{entry['answer'][:3800]}"
+                        )
+                        with cls._lock:
+                            cls._state['telegram_advisor']['last_run'] = _now_iso()
+                            cls._state['telegram_advisor']['last_status'] = f"Ответил на: {text[:40]}"
+                            cls._state['telegram_advisor']['last_error'] = None
+                except Exception as exc:
+                    with cls._lock:
+                        cls._state['telegram_advisor']['last_error'] = str(exc)[:180]
+                    stop_event.wait(5)
+
+            with cls._lock:
+                cls._state['telegram_advisor']['running'] = False
+                cls._state['telegram_advisor']['last_status'] = 'Остановлен'
+
+        t = threading.Thread(target=_poll_tg, name='nautilus-tg-advisor', daemon=True)
+        with cls._lock:
+            cls._threads['telegram_advisor'] = t
+        t.start()
+        return cls.status()['telegram_advisor']
+
+    @classmethod
+    def stop_telegram_advisor(cls) -> dict:
+        with cls._lock:
+            ev = cls._stop_events.get('telegram_advisor')
+            if ev is not None:
+                ev.set()
+            cls._state['telegram_advisor']['running'] = False
+            cls._state['telegram_advisor']['last_status'] = 'Остановлен'
+            return dict(cls._state['telegram_advisor'])

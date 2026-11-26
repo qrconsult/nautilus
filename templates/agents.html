@@ -1,0 +1,103 @@
+{% extends 'base_app.html' %}
+
+{% block title %}MCP Агенты | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">MCP Агенты</h1>
+            <p class="saas-page-sub">Подключение OpenCode / Hermes к графикам, индикаторам, базе знаний RAG и сделкам Nautilus</p>
+        </div>
+        <span class="ds-badge ds-badge-long">Stdio MCP · JSON-RPC 2.0</span>
+    </div>
+
+    <div class="row g-3">
+        <div class="col-lg-6">
+            <div class="ds-card mb-3">
+                <div class="ds-card-header"><span>Конфигурация для OpenCode / Hermes</span></div>
+                <div class="ds-card-body">
+                    <p class="small text-muted-ds mb-2">
+                        Локальный MCP-сервер запускается без внешних зависимостей и строго соблюдает <code>RiskManager</code> и <code>ResearchGate</code>.
+                    </p>
+                    <pre class="p-3 rounded small mb-0" style="background:var(--bg-canvas);border:1px solid var(--border);color:#93c5fd;overflow-x:auto;">{{ mcp_config }}</pre>
+                </div>
+            </div>
+
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Доступные MCP-инструменты ({{ tools|length }})</span></div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    {% for t in tools %}
+                    <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                        <div class="fw-semibold small" style="font-family:var(--font-mono);color:#93c5fd;">{{ t.name }}</div>
+                        <div class="small text-muted-ds">{{ t.description }}</div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-6">
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Тест MCP-инструмента</span></div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    <div>
+                        <label class="small text-muted-ds mb-1 d-block">Инструмент</label>
+                        <select id="mcpTool" class="ds-select">
+                            <option value="nautilus_get_watchlist">nautilus_get_watchlist</option>
+                            <option value="nautilus_get_chart_indicators">nautilus_get_chart_indicators</option>
+                            <option value="nautilus_get_positions_signals">nautilus_get_positions_signals</option>
+                            <option value="nautilus_search_knowledge">nautilus_search_knowledge</option>
+                            <option value="nautilus_scan_arbitrage">nautilus_scan_arbitrage</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="small text-muted-ds mb-1 d-block">JSON-аргументы</label>
+                        <textarea id="mcpArgs" rows="3" class="ds-textarea">{}</textarea>
+                    </div>
+                    <button type="button" id="mcpRunBtn" class="ds-btn ds-btn-primary">Выполнить tool</button>
+                    <pre id="mcpOutput" class="p-3 rounded small mb-0 mt-2" style="background:var(--bg-canvas);border:1px solid var(--border);min-height:220px;max-height:420px;overflow:auto;">Нажмите «Выполнить tool» для проверки ответа.</pre>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    function csrf() {
+        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+    var toolEl = document.getElementById('mcpTool');
+    var argsEl = document.getElementById('mcpArgs');
+    var outEl = document.getElementById('mcpOutput');
+    var presets = {
+        nautilus_get_watchlist: '{}',
+        nautilus_get_chart_indicators: '{"symbol": "BTC/USDT:USDT", "timeframe": "4h"}',
+        nautilus_get_positions_signals: '{}',
+        nautilus_search_knowledge: '{"query": "ФРС"}',
+        nautilus_scan_arbitrage: '{"exchanges": ["bybit", "binance", "okx"], "symbols": ["BTC/USDT:USDT", "ETH/USDT:USDT"]}'
+    };
+    toolEl.addEventListener('change', function () {
+        argsEl.value = presets[toolEl.value] || '{}';
+    });
+    document.getElementById('mcpRunBtn').addEventListener('click', function () {
+        outEl.textContent = 'Выполнение…';
+        fetch('/api/agents/mcp-test/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ tool: toolEl.value, arguments: argsEl.value })
+        })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            outEl.textContent = JSON.stringify(d, null, 2);
+        })
+        .catch(function (err) { outEl.textContent = 'Ошибка: ' + err.message; });
+    });
+})();
+</script>
+{% endblock %}

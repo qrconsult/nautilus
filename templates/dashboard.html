@@ -1,0 +1,390 @@
+{% extends 'base_app.html' %}
+
+{% block title %}Сводка портфеля | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <!-- Header -->
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Сводка портфеля</h1>
+            <p class="saas-page-sub">Состояние счетов, открытых позиций и защитных контуров</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <form method="POST" class="d-inline">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="toggle_autopilot">
+                <button type="submit" class="ds-btn {% if profile.is_autopilot_enabled %}ds-btn-primary{% endif %}">
+                    <i class="bi bi-cpu"></i>
+                    {% if profile.is_autopilot_enabled %}Автопилот: включён{% else %}Автопилот: выкл{% endif %}
+                </button>
+            </form>
+            <a href="/?account_id={{ account.id }}" class="ds-btn ds-btn-primary">
+                <i class="bi bi-graph-up"></i> Открыть Терминал
+            </a>
+        </div>
+    </div>
+
+    <!-- Account Switcher -->
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div class="ds-pills">
+            {% for acc in accounts %}
+            <a href="/overview/?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
+                <span>{{ acc.name }}</span>
+                <span class="text-muted-ds">{{ acc.exchange_id|upper }}</span>
+                {% if acc.is_testnet %}<span class="ds-badge ds-badge-warn">Testnet</span>{% endif %}
+            </a>
+            {% endfor %}
+        </div>
+        <button type="button" class="ds-btn ds-btn-sm" data-bs-toggle="modal" data-bs-target="#exchangeModal">
+            <i class="bi bi-plus-lg"></i> Подключить / ключи биржи
+        </button>
+    </div>
+
+    <!-- 4 KPI Cards -->
+    <div class="ds-kpi-grid">
+        <div class="ds-kpi">
+            <div class="ds-kpi-label">Депозит счёта</div>
+            <div class="ds-kpi-value">{{ account.balance_usdt|floatformat:2 }} USDT</div>
+            <div class="ds-kpi-meta">
+                {% if account.api_key %}API-ключи подключены{% else %}Без API-ключей (режим сигналов){% endif %}
+            </div>
+        </div>
+        <div class="ds-kpi">
+            <div class="ds-kpi-label">Режим исполнения</div>
+            <div class="ds-kpi-value">{{ profile.trading_mode }}</div>
+            <div class="ds-kpi-meta">Глобально: {{ global_settings.execution_mode }}</div>
+        </div>
+        <div class="ds-kpi">
+            <div class="ds-kpi-label">Открытые позиции</div>
+            <div class="ds-kpi-value">{{ open_positions|length }}</div>
+            <div class="ds-kpi-meta">Лимит портфеля: {{ risk_policy.max_open_positions }} · Риск {{ risk_policy.max_risk_per_trade_pct }}%</div>
+        </div>
+        <div class="ds-kpi">
+            <div class="ds-kpi-label">Активная стратегия</div>
+            <div class="ds-kpi-value" style="font-size:16px;padding-top:4px;">{{ global_settings.strategy_mode }}</div>
+            <div class="ds-kpi-meta">
+                {% if heartbeat %}Пульс: {{ heartbeat.updated_at|timesince }} назад{% else %}Планировщик не запускался{% endif %}
+            </div>
+        </div>
+    </div>
+
+    <!-- Main 2-column SaaS Grid -->
+    <div class="row g-3">
+        <!-- Left 8 cols: Positions & Proposals -->
+        <div class="col-lg-8 d-flex flex-column gap-3">
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Открытые позиции</span>
+                    <span class="ds-badge ds-badge-muted">{{ open_positions|length }}</span>
+                </div>
+                {% if open_positions %}
+                <div class="table-responsive">
+                    <table class="ds-table">
+                        <thead>
+                            <tr>
+                                <th>Пара</th>
+                                <th>Режим</th>
+                                <th>Сторона</th>
+                                <th class="text-end">Вход</th>
+                                <th class="text-end">Текущая</th>
+                                <th class="text-end">Стоп</th>
+                                <th class="text-end">PnL</th>
+                                <th class="text-end">Действия</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for pos in open_positions %}
+                            <tr>
+                                <td class="fw-semibold">
+                                    <a href="/?account_id={{ account.id }}&symbol={{ pos.pair.symbol|urlencode }}" class="text-decoration-none text-reset">
+                                        {{ pos.pair.symbol }}
+                                    </a>
+                                </td>
+                                <td><span class="ds-badge ds-badge-info">{{ pos.mode }}</span></td>
+                                <td>
+                                    <span class="ds-badge {% if pos.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ pos.side }}</span>
+                                </td>
+                                <td class="text-end">{{ pos.entry_price|floatformat:4 }}</td>
+                                <td class="text-end">{{ pos.current_price|default:pos.entry_price|floatformat:4 }}</td>
+                                <td class="text-end">{{ pos.stop_loss_price|floatformat:4 }}</td>
+                                <td class="text-end fw-semibold {% if pos.unrealized_pnl >= 0 %}text-long{% else %}text-short{% endif %}">
+                                    {{ pos.unrealized_pnl|floatformat:2 }} $
+                                </td>
+                                <td class="text-end">
+                                    <div class="d-inline-flex gap-1">
+                                        <a href="/?account_id={{ account.id }}&symbol={{ pos.pair.symbol|urlencode }}" class="ds-btn ds-btn-sm">График</a>
+                                        <form method="POST" class="d-inline">
+                                            {% csrf_token %}
+                                            <input type="hidden" name="action" value="close_position">
+                                            <input type="hidden" name="position_id" value="{{ pos.id }}">
+                                            <button type="submit" class="ds-btn ds-btn-danger ds-btn-sm">Закрыть</button>
+                                        </form>
+                                    </div>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% else %}
+                <div class="ds-card-body text-muted-ds">
+                    Нет открытых позиций на этом счёте. Откройте <a href="/?account_id={{ account.id }}" class="text-decoration-none">Терминал</a> для анализа и входа.
+                </div>
+                {% endif %}
+            </div>
+
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Активные сигналы (ожидают подтверждения)</span>
+                    <a href="/signals/?account_id={{ account.id }}" class="ds-btn ds-btn-sm">Все сигналы</a>
+                </div>
+                {% if pending_proposals %}
+                <div class="table-responsive">
+                    <table class="ds-table">
+                        <thead>
+                            <tr>
+                                <th>Пара</th>
+                                <th>Сторона</th>
+                                <th class="text-end">Вход</th>
+                                <th class="text-end">Стоп</th>
+                                <th class="text-end">Объём</th>
+                                <th>Причина</th>
+                                <th class="text-end">Перейти</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for p in pending_proposals %}
+                            <tr>
+                                <td class="fw-semibold">{{ p.pair.symbol }}</td>
+                                <td><span class="ds-badge {% if p.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ p.side }}</span></td>
+                                <td class="text-end">{{ p.entry_price|floatformat:4 }}</td>
+                                <td class="text-end">{{ p.stop_loss_price|floatformat:4 }}</td>
+                                <td class="text-end">{{ p.size_usd|floatformat:2 }} $</td>
+                                <td class="text-muted-ds">{{ p.reason|truncatechars:56 }}</td>
+                                <td class="text-end">
+                                    <a href="/?account_id={{ account.id }}&symbol={{ p.pair.symbol|urlencode }}" class="ds-btn ds-btn-sm">Открыть</a>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% else %}
+                <div class="ds-card-body text-muted-ds">Ожидающих сигналов сейчас нет.</div>
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- Right 4 cols: System Health, ResearchGate & Safety -->
+        <div class="col-lg-4 d-flex flex-column gap-3">
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Состояние контура</span>
+                    {% if research_gate and research_gate.allowed %}
+                        <span class="ds-badge ds-badge-long">LIVE OK</span>
+                    {% else %}
+                        <span class="ds-badge ds-badge-warn">GATE LOCK</span>
+                    {% endif %}
+                </div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    <div class="d-flex justify-content-between">
+                        <span class="text-muted-ds">Пара фокуса</span>
+                        <span class="fw-semibold">{{ pair.symbol|default:"—" }}</span>
+                    </div>
+                    <div class="d-flex justify-content-between">
+                        <span class="text-muted-ds">Research Gate</span>
+                        <span class="text-end">{{ research_gate.reason|default:"Нет данных"|truncatechars:42 }}</span>
+                    </div>
+                    <div class="d-flex justify-content-between">
+                        <span class="text-muted-ds">Риск на сделку</span>
+                        <span class="num">{{ risk_policy.max_risk_per_trade_pct }}%</span>
+                    </div>
+                    <div class="d-flex justify-content-between">
+                        <span class="text-muted-ds">Макс. плечо</span>
+                        <span class="num">{{ risk_policy.max_leverage }}x</span>
+                    </div>
+                    <div class="pt-2 border-top" style="border-color:var(--border) !important;">
+                        <a href="/research/?account_id={{ account.id }}" class="ds-btn w-100">Перейти в Research Gate</a>
+                    </div>
+                </div>
+            </div>
+
+            {% if recent_events %}
+            <div class="ds-card">
+                <div class="ds-card-header"><span>События сверки</span></div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    {% for ev in recent_events %}
+                    <div class="small">
+                        <span class="ds-badge ds-badge-warn">{{ ev.severity }}</span>
+                        <span class="text-muted-ds">{{ ev.message|truncatechars:85 }}</span>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+            {% endif %}
+
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Фоновые службы (без терминала)</span>
+                    <span class="ds-badge ds-badge-info">24/7</span>
+                </div>
+                <div class="ds-card-body d-flex flex-column gap-2" id="bgServicesBox">
+                    <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                        <div class="d-flex align-items-center justify-content-between gap-2">
+                            <span class="small fw-semibold">Планировщик сигналов</span>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler">Включить</button>
+                        </div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">Проверка…</div>
+                    </div>
+
+                    <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                        <div class="d-flex align-items-center justify-content-between gap-2">
+                            <span class="small fw-semibold">Авто-арбитраж + RSS</span>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcArb" data-svc="arbitrage_rss">Включить</button>
+                        </div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcArb">Проверка…</div>
+                    </div>
+
+                    <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                        <div class="d-flex align-items-center justify-content-between gap-2">
+                            <span class="small fw-semibold">История 4h (365 дней)</span>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcHistory" data-svc="sync_history">Загрузить</button>
+                        </div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcHistory">Проверка…</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Аварийная защита</span></div>
+                <div class="ds-card-body">
+                    <p class="small text-muted-ds mb-2">
+                        Kill Switch немедленно закрывает все открытые позиции выбранного счёта и отменяет активные ордера.
+                    </p>
+                    <form method="POST" onsubmit="return confirm('Активировать KILL SWITCH для {{ account.name }}? Все открытые позиции будут закрыты.');">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="kill_switch">
+                        <button type="submit" class="ds-btn ds-btn-danger w-100">
+                            <i class="bi bi-exclamation-octagon"></i> Kill Switch
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal: Connect Exchange / Update API Keys (cleanly tucked away from Overview) -->
+<div class="modal fade" id="exchangeModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content" style="background:var(--bg-panel);border:1px solid var(--border);color:var(--text-primary);">
+            <div class="modal-header" style="border-color:var(--border);">
+                <h5 class="modal-title" style="font-size:15px;">Подключение биржи и API-ключи</h5>
+                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Закрыть"></button>
+            </div>
+            <div class="modal-body d-flex flex-column gap-3">
+                <form method="POST" class="d-flex flex-column gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="update_api_keys">
+                    <div class="small fw-semibold">Ключи для текущего счёта ({{ account.name }})</div>
+                    <input type="text" name="api_key" class="ds-input" placeholder="API Key (необязательно для сигналов)">
+                    <input type="password" name="api_secret" class="ds-input" placeholder="API Secret">
+                    <input type="password" name="api_password" class="ds-input" placeholder="Passphrase (если требуется)">
+                    <label class="d-flex align-items-center gap-2 small text-muted-ds">
+                        <input type="checkbox" name="is_testnet" {% if account.is_testnet %}checked{% endif %}> Testnet
+                    </label>
+                    <button type="submit" class="ds-btn ds-btn-primary">Сохранить ключи</button>
+                </form>
+
+                <hr style="border-color:var(--border);margin:4px 0;">
+
+                <form method="POST" class="d-flex flex-column gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="add_exchange">
+                    <div class="small fw-semibold">Добавить новый биржевой счёт</div>
+                    <input type="text" name="acc_name" class="ds-input" placeholder="Название (например, Bybit Main)">
+                    <select name="acc_exchange_id" class="ds-select">
+                        {% for ex in all_exchanges %}
+                        <option value="{{ ex }}">{{ ex|upper }}</option>
+                        {% endfor %}
+                    </select>
+                    <label class="d-flex align-items-center gap-2 small text-muted-ds">
+                        <input type="checkbox" name="acc_is_testnet" checked> Testnet
+                    </label>
+                    <button type="submit" class="ds-btn">Добавить счёт</button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    function csrf() {
+        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+    var state = {};
+
+    function paint(services) {
+        state = services || {};
+        var map = [
+            { key: 'scheduler', btn: 'btnSvcScheduler', st: 'stSvcScheduler', toggle: true },
+            { key: 'arbitrage_rss', btn: 'btnSvcArb', st: 'stSvcArb', toggle: true },
+            { key: 'sync_history', btn: 'btnSvcHistory', st: 'stSvcHistory', toggle: false }
+        ];
+        map.forEach(function (item) {
+            var s = state[item.key] || {};
+            var btn = document.getElementById(item.btn);
+            var st = document.getElementById(item.st);
+            if (st) {
+                st.textContent = (s.last_status || '—') + (s.last_error ? ' · ' + s.last_error : '');
+            }
+            if (btn) {
+                if (item.toggle) {
+                    btn.textContent = s.running ? 'Остановить' : 'Включить';
+                    btn.className = 'ds-btn ds-btn-sm ' + (s.running ? 'ds-btn-danger' : 'ds-btn-long');
+                } else {
+                    btn.disabled = !!s.running;
+                    btn.textContent = s.running ? 'Загрузка…' : 'Загрузить';
+                }
+            }
+        });
+    }
+
+    function refresh() {
+        fetch('/api/system/services/', { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (d) { if (d && d.ok) paint(d.services); })
+            .catch(function () {});
+    }
+
+    var box = document.getElementById('bgServicesBox');
+    if (box) {
+        box.addEventListener('click', function (ev) {
+            var btn = ev.target.closest('[data-svc]');
+            if (!btn) return;
+            var svc = btn.getAttribute('data-svc');
+            var cur = state[svc] || {};
+            var payload = svc === 'sync_history'
+                ? { service: 'sync_history', action: 'run_now', days: 365, timeframe: '4h' }
+                : { service: svc, action: cur.running ? 'stop' : 'start' };
+            fetch('/api/system/services/', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+                body: JSON.stringify(payload)
+            })
+            .then(function (r) { return r.json(); })
+            .then(function (d) { if (d && d.ok) paint(d.services); });
+        });
+        refresh();
+        window.setInterval(refresh, 10000);
+    }
+})();
+</script>
+{% endblock %}

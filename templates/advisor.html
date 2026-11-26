@@ -1,0 +1,463 @@
+{% extends 'base_app.html' %}
+
+{% block title %}ИИ-Советник | Nautilus{% endblock %}
+
+{% block extra_css %}
+<style>
+.adv-layout {
+    display: flex;
+    height: 100dvh;
+    width: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas);
+}
+.adv-chat-col {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+.adv-header {
+    height: 52px;
+    flex-shrink: 0;
+    padding: 0 18px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.adv-messages {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+.adv-turn {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 860px;
+    width: 100%;
+    margin: 0 auto;
+}
+.adv-bubble-user {
+    align-self: flex-end;
+    max-width: 78%;
+    background: rgba(59, 130, 246, 0.16);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    color: var(--text-primary);
+    border-radius: 12px 12px 2px 12px;
+    padding: 10px 14px;
+    font-size: 13px;
+    white-space: pre-wrap;
+}
+.adv-bubble-bot {
+    align-self: flex-start;
+    max-width: 88%;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border-radius: 12px 12px 12px 2px;
+    padding: 12px 16px;
+    font-size: 13px;
+    line-height: 1.55;
+}
+.adv-bubble-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.adv-composer {
+    flex-shrink: 0;
+    padding: 12px 20px 16px;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border);
+}
+.adv-composer-inner {
+    max-width: 860px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.adv-input-row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+}
+.adv-input-row textarea {
+    flex: 1;
+    resize: none;
+    min-height: 44px;
+    max-height: 140px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-primary);
+    padding: 10px 12px;
+    font-size: 13px;
+    outline: none;
+}
+.adv-input-row textarea:focus { border-color: var(--accent-focus); }
+
+.adv-side {
+    width: 320px;
+    flex-shrink: 0;
+    background: var(--bg-panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 16px;
+    gap: 16px;
+}
+.adv-side.hidden-side { display: none; }
+.adv-sec-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+    font-weight: 600;
+}
+@media (max-width: 980px) {
+    .adv-side { display: none; }
+    .adv-side.open-mobile { display: flex; position: fixed; right: 0; top: 0; bottom: 0; z-index: 60; }
+}
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="adv-layout">
+    <!-- ==================== DIALOGUE AREA ==================== -->
+    <section class="adv-chat-col">
+        <header class="adv-header">
+            <div class="d-flex align-items-center gap-2">
+                <span class="fw-semibold" style="font-size:14px;">ИИ-Советник</span>
+                <span id="advActiveBackendBadge" class="ds-badge ds-badge-info">{{ advisor_config.backend }}</span>
+                <select id="advSymbol" class="ds-select" style="width:165px;padding:4px 8px;">
+                    {% for p in pairs %}
+                    <option value="{{ p.symbol }}">{{ p.symbol }}</option>
+                    {% endfor %}
+                </select>
+                <select id="advTf" class="ds-select" style="width:74px;padding:4px 8px;">
+                    <option value="4h" selected>4h</option>
+                    <option value="1h">1h</option>
+                    <option value="15m">15m</option>
+                    <option value="1d">1d</option>
+                </select>
+            </div>
+            <div class="d-flex align-items-center gap-2">
+                <button type="button" id="advClearBtn" class="ds-btn ds-btn-sm" title="Очистить диалог">
+                    <i class="bi bi-trash3"></i> Очистить
+                </button>
+                <button type="button" id="advToggleSideBtn" class="ds-btn ds-btn-sm" title="Настройки провайдера и Telegram">
+                    <i class="bi bi-sliders"></i> Провайдер
+                </button>
+            </div>
+        </header>
+
+        <div class="adv-messages" id="advMessages">
+            {% if not history %}
+            <div class="adv-turn" id="advEmptyState">
+                <div class="adv-bubble-bot">
+                    <div class="adv-bubble-meta"><span>Nautilus Советник</span><span>Готов к диалогу</span></div>
+                    Задай вопрос по любому тикеру, стратегии, арбитражу или новостям.<br>
+                    Справа можно выбрать движок: <strong>Hermes Agent (CLI)</strong>, <strong>OpenCode (Free CLI)</strong>, <strong>Ollama / OpenRouter / OpenAI</strong>, <strong>Gemini</strong>, <strong>Anthropic</strong> или <strong>Quant Local</strong>, а также включить <strong>Telegram-чат</strong>.
+                </div>
+            </div>
+            {% endif %}
+
+            {% for item in history %}
+            <div class="adv-turn">
+                <div class="adv-bubble-user">{{ item.question }}</div>
+                <div class="adv-bubble-bot">
+                    <div class="adv-bubble-meta">
+                        <span>{{ item.symbol }} · {{ item.timeframe }}</span>
+                        <span class="ds-badge ds-badge-info">{{ item.mode }}</span>
+                    </div>
+                    <div style="white-space:pre-line;">{{ item.answer }}</div>
+                    {% if item.rag_hits %}
+                    <div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">
+                        {% for h in item.rag_hits %}
+                        <span class="ds-badge ds-badge-muted">{{ h.source }} · {{ h.title|truncatechars:32 }}</span>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+
+        <footer class="adv-composer">
+            <div class="adv-composer-inner">
+                <div class="d-flex flex-wrap gap-1">
+                    <button type="button" class="ds-pill" style="padding:3px 9px;font-size:11.5px;" data-prompt="Разбери текущий тикер на 4h: тренд, сигналы стратегии, стоп и риски">Разбор тикера 4h</button>
+                    <button type="button" class="ds-pill" style="padding:3px 9px;font-size:11.5px;" data-prompt="Что говорят инфлюенсеры (@crypto_frontman, @Pifagortrade) и новости RSS про рынок?">Сводка RAG и новостей</button>
+                    <button type="button" class="ds-pill" style="padding:3px 9px;font-size:11.5px;" data-prompt="Оцени риски моих открытых позиций и активных сигналов">Аудит позиций</button>
+                </div>
+                <div class="adv-input-row">
+                    <textarea id="advInput" rows="1" placeholder="Напиши сообщение… (Enter — отправить, Shift+Enter — перенос)"></textarea>
+                    <button type="button" id="advSendBtn" class="ds-btn ds-btn-primary" style="height:44px;padding:0 16px;">
+                        <i class="bi bi-send"></i>
+                    </button>
+                </div>
+            </div>
+        </footer>
+    </section>
+
+    <!-- ==================== PROVIDER & TELEGRAM PANEL ==================== -->
+    <aside class="adv-side" id="advSide">
+        <div>
+            <div class="adv-sec-title">Провайдер / Внешний агент</div>
+            <div class="d-flex flex-column gap-2">
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block">Движок ответа</label>
+                    <select id="cfgBackend" class="ds-select">
+                        <option value="quant_local">Quant Local (без ключей)</option>
+                        <option value="hermes_cli">Hermes Agent (локальный CLI){% if advisor_config.hermes_installed %} ✓{% endif %}</option>
+                        <option value="opencode_cli">OpenCode (локальный CLI / Free){% if advisor_config.opencode_installed %} ✓{% endif %}</option>
+                        <option value="openai_compat">OpenAI-совм. / Ollama / OpenRouter / DeepSeek</option>
+                        <option value="google">Google Gemini API</option>
+                        <option value="anthropic">Anthropic Claude API</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block">Модель</label>
+                    <input type="text" id="cfgModel" class="ds-input" placeholder="opencode/hy4-flash-free / llama3.1 / deepseek-chat">
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block">Base URL (для Ollama / OpenRouter / Hermes)</label>
+                    <input type="text" id="cfgBaseUrl" class="ds-input" placeholder="http://127.0.0.1:11434/v1">
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block">API Key <span id="cfgKeyHint" class="text-muted-ds"></span></label>
+                    <input type="password" id="cfgApiKey" class="ds-input" placeholder="Оставьте пустым, чтобы не менять">
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block">Системный промпт</label>
+                    <textarea id="cfgPrompt" rows="3" class="ds-textarea"></textarea>
+                </div>
+                <label class="d-flex align-items-center gap-2 small">
+                    <input type="checkbox" id="cfgAttachCtx">
+                    <span>Подмешивать свечи, стратегию и RAG</span>
+                </label>
+                <button type="button" id="cfgSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить провайдера</button>
+                <div id="cfgStatus" class="small text-muted-ds"></div>
+            </div>
+        </div>
+
+        <div class="pt-3 border-top" style="border-color:var(--border) !important;">
+            <div class="adv-sec-title">Telegram-чат с Советником</div>
+            <p class="small text-muted-ds mb-2">
+                Пиши вопросы своему Telegram-боту с телефона — Советник ответит через выбранный выше провайдер (включая Hermes / OpenCode / Ollama) с живыми данными Nautilus.
+            </p>
+            <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                <span class="small" id="tgAdvStatus">{{ tg_status.last_status|default:"Остановлен" }}</span>
+                <button type="button" id="tgAdvToggleBtn" class="ds-btn ds-btn-sm {% if tg_status.running %}ds-btn-danger{% else %}ds-btn-long{% endif %}">
+                    {% if tg_status.running %}Остановить{% else %}Включить{% endif %}
+                </button>
+            </div>
+            <div class="small text-muted-ds">
+                Токен бота и Chat ID задаются в <a href="/" class="text-decoration-none">Терминале (⚙)</a>.
+            </div>
+        </div>
+    </aside>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    var accountId = '{{ account.id|default:"" }}';
+    var cfg = {{ advisor_config_json|safe }};
+    var tgRunning = {{ tg_status.running|yesno:"true,false" }};
+
+    function esc(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function csrf() {
+        var meta = document.querySelector('meta[name="csrf-token"]');
+        if (meta && meta.content) return meta.content;
+        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+    function parseJsonResp(r) {
+        return r.text().then(function (txt) {
+            try { return JSON.parse(txt); }
+            catch (e) { throw new Error('HTTP ' + r.status + ': сервер вернул не JSON (обновите страницу)'); }
+        });
+    }
+    function scrollBottom() {
+        var box = document.getElementById('advMessages');
+        if (box) box.scrollTop = box.scrollHeight;
+    }
+
+    function applyConfigToForm(c) {
+        cfg = c || cfg;
+        document.getElementById('cfgBackend').value = cfg.backend || 'quant_local';
+        document.getElementById('cfgModel').value = cfg.model || '';
+        document.getElementById('cfgBaseUrl').value = cfg.base_url || '';
+        document.getElementById('cfgPrompt').value = cfg.system_prompt || '';
+        document.getElementById('cfgAttachCtx').checked = cfg.attach_market_context !== false;
+        document.getElementById('cfgKeyHint').textContent = cfg.has_api_key ? '(задан)' : '(не задан)';
+        document.getElementById('advActiveBackendBadge').textContent = cfg.backend || 'quant_local';
+    }
+
+    function appendTurn(question, entry) {
+        var empty = document.getElementById('advEmptyState');
+        if (empty) empty.remove();
+        var box = document.getElementById('advMessages');
+        var wrap = document.createElement('div');
+        wrap.className = 'adv-turn';
+        var hits = (entry.rag_hits || []).map(function (h) {
+            return '<span class="ds-badge ds-badge-muted">' + esc(h.source) + ' · ' + esc((h.title || '').slice(0, 32)) + '</span>';
+        }).join('');
+        wrap.innerHTML =
+            '<div class="adv-bubble-user">' + esc(question) + '</div>' +
+            '<div class="adv-bubble-bot">' +
+                '<div class="adv-bubble-meta"><span>' + esc(entry.symbol) + ' · ' + esc(entry.timeframe) + '</span>' +
+                '<span class="ds-badge ds-badge-info">' + esc(entry.mode) + '</span></div>' +
+                '<div style="white-space:pre-line;">' + esc(entry.answer) + '</div>' +
+                (hits ? '<div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">' + hits + '</div>' : '') +
+            '</div>';
+        box.appendChild(wrap);
+        scrollBottom();
+    }
+
+    function sendMessage(text) {
+        var q = String(text || '').trim();
+        if (!q) return;
+        var btn = document.getElementById('advSendBtn');
+        var inp = document.getElementById('advInput');
+        btn.disabled = true;
+        inp.value = '';
+
+        var box = document.getElementById('advMessages');
+        var pending = document.createElement('div');
+        pending.className = 'adv-turn';
+        pending.innerHTML = '<div class="adv-bubble-user">' + esc(q) + '</div>' +
+            '<div class="adv-bubble-bot text-muted-ds">Советник анализирует свечи, стратегию и RAG…</div>';
+        box.appendChild(pending);
+        scrollBottom();
+
+        fetch('/api/advisor/ask/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({
+                account_id: accountId,
+                symbol: document.getElementById('advSymbol').value,
+                timeframe: document.getElementById('advTf').value,
+                question: q
+            })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+            pending.remove();
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            appendTurn(q, d.entry);
+        }).catch(function (err) {
+            pending.querySelector('.adv-bubble-bot').textContent = 'Ошибка: ' + err.message;
+        }).finally(function () {
+            btn.disabled = false;
+            inp.focus();
+        });
+    }
+
+    document.getElementById('advSendBtn').addEventListener('click', function () {
+        sendMessage(document.getElementById('advInput').value);
+    });
+    document.getElementById('advInput').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendMessage(this.value);
+        }
+    });
+    document.querySelectorAll('[data-prompt]').forEach(function (b) {
+        b.addEventListener('click', function () { sendMessage(b.getAttribute('data-prompt')); });
+    });
+
+    document.getElementById('advClearBtn').addEventListener('click', function () {
+        fetch('/api/advisor/ask/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ action: 'clear' })
+        }).then(function () {
+            document.getElementById('advMessages').innerHTML =
+                '<div class="adv-turn" id="advEmptyState"><div class="adv-bubble-bot text-muted-ds">История диалога очищена.</div></div>';
+        });
+    });
+
+    document.getElementById('advToggleSideBtn').addEventListener('click', function () {
+        var side = document.getElementById('advSide');
+        if (window.innerWidth <= 980) side.classList.toggle('open-mobile');
+        else side.classList.toggle('hidden-side');
+    });
+
+    document.getElementById('cfgBackend').addEventListener('change', function () {
+        var b = this.value;
+        var modelEl = document.getElementById('cfgModel');
+        var urlEl = document.getElementById('cfgBaseUrl');
+        if (b === 'hermes_cli') {
+            if (modelEl.value === 'opencode/hy4-flash-free') modelEl.value = '';
+            if (urlEl.value === 'http://127.0.0.1:11434/v1') urlEl.value = '';
+        } else if (b === 'opencode_cli') {
+            if (!modelEl.value) modelEl.value = 'opencode/hy4-flash-free';
+            urlEl.value = '';
+        } else if (b === 'openai_compat') {
+            if (!urlEl.value) urlEl.value = 'http://127.0.0.1:11434/v1';
+        }
+    });
+
+    document.getElementById('cfgSaveBtn').addEventListener('click', function () {
+        var st = document.getElementById('cfgStatus');
+        fetch('/api/advisor/config/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({
+                backend: document.getElementById('cfgBackend').value,
+                model: document.getElementById('cfgModel').value,
+                base_url: document.getElementById('cfgBaseUrl').value,
+                api_key: document.getElementById('cfgApiKey').value,
+                system_prompt: document.getElementById('cfgPrompt').value,
+                attach_market_context: document.getElementById('cfgAttachCtx').checked
+            })
+        }).then(parseJsonResp).then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            document.getElementById('cfgApiKey').value = '';
+            applyConfigToForm(d.config);
+            st.textContent = 'Настройки провайдера сохранены.';
+        }).catch(function (err) { st.textContent = err.message; });
+    });
+
+    document.getElementById('tgAdvToggleBtn').addEventListener('click', function () {
+        var st = document.getElementById('tgAdvStatus');
+        var btn = this;
+        fetch('/api/system/services/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ service: 'telegram_advisor', action: tgRunning ? 'stop' : 'start' })
+        }).then(parseJsonResp).then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            var s = (d.services || {}).telegram_advisor || {};
+            tgRunning = !!s.running;
+            st.textContent = s.last_status || (tgRunning ? 'Активен' : 'Остановлен');
+            btn.textContent = tgRunning ? 'Остановить' : 'Включить';
+            btn.className = 'ds-btn ds-btn-sm ' + (tgRunning ? 'ds-btn-danger' : 'ds-btn-long');
+        }).catch(function (err) { st.textContent = err.message; });
+    });
+
+    applyConfigToForm(cfg);
+    scrollBottom();
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,24 @@
+[project]
+name = "nautilus"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=0.40.0",
+    "ccxt>=4.5.89",
+    "cryptography>=50.0.2",
+    "django>=5.1",
+    "django-apscheduler>=0.7",
+    "djangorestframework>=3.18.3",
+    "google-genai>=0.1.0",
+    "gunicorn>=23.0",
+    "openai>=1.50.0",
+    "optuna>=5.0.0",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.14.1",
+    "python-dotenv>=1.2.4",
+    "redis>=5.0",
+    "requests>=2.34.2",
+    "whitenoise>=6.7",
+]

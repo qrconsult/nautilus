@@ -1,0 +1,495 @@
+"""Integration tests for the unified terminal REST API (Task 2)."""
+
+import json
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+from django.conf import settings
+from django.contrib.auth.models import User
+from django.http import HttpResponse
+from django.test import RequestFactory, TestCase
+from django.urls import resolve
+from django.utils import timezone
+
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.execution.models import Position, TradeProposal
+from apps.execution.services import ExecutionEngine
+from apps.execution.terminal_api import terminal_view
+from apps.market_data.models import Candle, DerivativesMetric
+from apps.risk.models import RiskSettings
+
+
+class TerminalApiTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='terminal', password='secret')
+        self.profile = UserTradingProfile.objects.create(
+            user=self.user, has_completed_onboarding=True, trading_mode='PAPER',
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Futures (Сигналы)',
+            exchange_id='bybit',
+            balance_usdt=Decimal('2000.00'),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol='BTC/USDT:USDT',
+            base_asset='BTC',
+            quote_asset='USDT',
+            min_notional=Decimal('5.0'),
+            is_active=True,
+        )
+        RiskSettings.objects.create(
+            name='Terminal policy',
+            is_active=True,
+            max_risk_per_trade_pct=Decimal('1.0'),
+            max_position_pct=Decimal('50.0'),
+            max_leverage=3,
+            max_open_positions=5,
+            max_daily_drawdown_pct=Decimal('10.0'),
+            max_total_drawdown_pct=Decimal('20.0'),
+        )
+        self.client.force_login(self.user)
+
+    # ---------- helpers ----------
+
+    def _post(self, endpoint: str, payload: dict):
+        return self.client.post(
+            endpoint, data=json.dumps(payload), content_type='application/json',
+        )
+
+    def _action(self, payload: dict):
+        return self._post('/api/terminal/action/', payload)
+
+    def _proposal(self, **overrides):
+        fields = {
+            'account': self.account,
+            'pair': self.pair,
+            'mode': 'MANUAL',
+            'side': 'LONG',
+            'size_usd': Decimal('300.00'),
+            'entry_price': Decimal('100.00'),
+            'stop_loss_price': Decimal('95.00'),
+            'reason': 'Тестовый 4h сигнал',
+            'signal': {'strategy': 'triple_supertrend', 'step_r': 1.0},
+            'expires_at': timezone.now() + timedelta(hours=4),
+        }
+        fields.update(overrides)
+        return TradeProposal.objects.create(**fields)
+
+    @staticmethod
+    def _assert_no_secret_keys(value):
+        forbidden = {'api_key', 'api_secret', 'api_password', 'telegram_bot_token'}
+        if isinstance(value, dict):
+            for key, item in value.items():
+                assert key not in forbidden, f"Секретное поле в JSON: {key}"
+                TerminalApiTests._assert_no_secret_keys(item)
+        elif isinstance(value, list):
+            for item in value:
+                TerminalApiTests._assert_no_secret_keys(item)
+
+    # ---------- 1. Terminal page + keyless bootstrap ----------
+
+    def test_terminal_page_and_bootstrap_keyless(self):
+        match = resolve('/terminal/')
+        self.assertEqual(match.url_name, 'terminal')
+        self.assertEqual(match.func.__name__, 'terminal_view')
+        for name in (
+            'api_terminal_bootstrap', 'api_terminal_chart', 'api_terminal_preferences',
+            'api_terminal_watchlist', 'api_terminal_action',
+        ):
+            self.assertEqual(resolve(f'/api/terminal/{name.replace("api_terminal_", "")}/').url_name, name)
+
+        response = self.client.get(f'/api/terminal/bootstrap/?account_id={self.account.id}')
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['account']['id'], self.account.id)
+        self.assertFalse(data['account']['has_api_keys'])  # truly keyless account
+        self.assertEqual(data['selected_symbol'], 'BTC/USDT:USDT')
+        self.assertGreaterEqual(len(data['watchlist']), 1)
+        self.assertEqual(data['preferences']['timeframe'], '4h')
+        self._assert_no_secret_keys(data)
+
+        # Keys/token may exist in the DB, but must never appear in the JSON.
+        self.account.api_key = 'super-secret-api-key'
+        self.account.api_secret = 'super-secret-api-secret'
+        self.account.api_password = 'super-secret-password'
+        self.account.save()
+        gs = SystemGlobalSettings.get_settings()
+        gs.telegram_bot_token = 'super-secret-telegram-token'
+        gs.save()
+
+        response = self.client.get(f'/api/terminal/bootstrap/?account_id={self.account.id}')
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['account']['has_api_keys'])
+        self.assertTrue(data['global_settings']['telegram_configured'])
+        self._assert_no_secret_keys(data)
+        raw = response.content.decode('utf-8')
+        for secret in (
+            'super-secret-api-key', 'super-secret-api-secret',
+            'super-secret-password', 'super-secret-telegram-token',
+        ):
+            self.assertNotIn(secret, raw)
+
+        # Task 3 creates the template in parallel: render it when present,
+        # otherwise verify terminal_view's context with a mocked render().
+        if Path(settings.BASE_DIR, 'templates', 'terminal.html').exists():
+            page = self.client.get(f'/terminal/?account_id={self.account.id}')
+            self.assertEqual(page.status_code, 200)
+        else:
+            with patch('apps.execution.terminal_api.render', return_value=HttpResponse('ok')) as mock_render:
+                request = RequestFactory().get(f'/terminal/?account_id={self.account.id}')
+                request.user = self.user
+                terminal_view(request)
+                context = mock_render.call_args.args[2]
+                self.assertEqual(context['terminal_config']['account_id'], self.account.id)
+                self.assertEqual(context['terminal_config']['symbol'], 'BTC/USDT:USDT')
+                self.assertFalse(context['is_staff'])
+                self.assertEqual(context['username'], self.user.username)
+
+    # ---------- 2. Preferences persistence ----------
+
+    def test_preferences_persistence_and_trade_mode_sync(self):
+        response = self._post('/api/terminal/preferences/', {
+            'timeframe': '1h',
+            'chart_engine': 'tradingview',
+            'trade_mode': 'PAPER',
+            'indicators': ['ema200', 'not-an-indicator', 'ema200', 'volume'],
+            'bottom_tab': 'journal',
+            'right_tab': 'strategy',
+        })
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['preferences']['timeframe'], '1h')
+        self.assertEqual(data['preferences']['chart_engine'], 'tradingview')
+        self.assertEqual(data['preferences']['indicators'], ['ema200', 'volume'])
+        self.assertEqual(data['preferences']['bottom_tab'], 'journal')
+        self.assertEqual(data['preferences']['right_tab'], 'strategy')
+        self.assertEqual(data['trading_mode'], 'PAPER')
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.trading_mode, 'PAPER')
+        self.assertEqual(self.profile.get_terminal_preferences()['indicators'], ['ema200', 'volume'])
+
+        response = self._post('/api/terminal/preferences/', {'trade_mode': 'MANUAL'})
+        self.assertEqual(response.status_code, 200)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.trading_mode, 'PAPER')  # MANUAL leaves trading_mode intact
+        self.assertEqual(self.profile.get_terminal_preferences()['trade_mode'], 'MANUAL')
+
+    # ---------- 3. Watchlist add/remove ----------
+
+    @patch('apps.execution.terminal_api.CryptoCollector')
+    def test_watchlist_add_reuses_ensure_pair_and_remove_deactivates(self, mock_collector_cls):
+        sol = TradingPair.objects.create(
+            exchange=self.account, symbol='SOL/USDT:USDT', base_asset='SOL',
+            quote_asset='USDT', min_notional=Decimal('5.0'), is_active=False,
+        )
+        collector = mock_collector_cls.return_value
+        collector.ensure_pair.return_value = sol
+
+        response = self._post('/api/terminal/watchlist/', {
+            'action': 'add', 'account_id': self.account.id, 'symbol': 'sol',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['pair']['symbol'], 'SOL/USDT:USDT')
+        collector.ensure_pair.assert_called_once_with('SOL/USDT:USDT')
+        collector.fetch_and_save_candles.assert_called_once_with(
+            'SOL/USDT:USDT', '4h', 260, account=self.account,
+        )
+        collector.fetch_and_save_derivatives.assert_called_once_with('SOL/USDT:USDT', self.account)
+        sol.refresh_from_db()
+        self.assertTrue(sol.is_active)
+
+        candle = Candle.objects.create(
+            pair=sol, timeframe='4h', timestamp=timezone.now() - timedelta(hours=8),
+            open=Decimal('100'), high=Decimal('101'), low=Decimal('99'),
+            close=Decimal('100'), volume=Decimal('10'),
+        )
+        response = self._post('/api/terminal/watchlist/', {
+            'action': 'remove', 'account_id': self.account.id, 'symbol': 'SOL/USDT:USDT',
+        })
+        self.assertEqual(response.status_code, 200)
+        sol.refresh_from_db()
+        self.assertFalse(sol.is_active)
+        self.assertTrue(Candle.objects.filter(pk=candle.pk).exists())
+
+    # ---------- 4. Chart overlay precedence ----------
+
+    def test_chart_price_lines_open_position_overrides_pending_proposal(self):
+        closed_at = timezone.now() - timedelta(hours=8)
+        Candle.objects.create(
+            pair=self.pair, timeframe='4h', timestamp=closed_at,
+            open=Decimal('99'), high=Decimal('102'), low=Decimal('98'),
+            close=Decimal('100'), volume=Decimal('10'),
+        )
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='MANUAL', side='LONG', status='OPEN',
+            entry_price=Decimal('100.00'), current_price=Decimal('100.00'), size=Decimal('3.00'),
+            stop_loss_price=Decimal('95.00'), initial_stop_price=Decimal('95.00'),
+            trailing_step_r=Decimal('1.00'), strategy_name='triple_supertrend',
+        )
+        proposal = self._proposal(entry_price=Decimal('200.00'), stop_loss_price=Decimal('190.00'))
+
+        response = self.client.get(
+            f'/api/terminal/chart/?account_id={self.account.id}&symbol=BTC/USDT:USDT&fetch=0'
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload['ok'])
+        prices = [line['price'] for line in payload['price_lines']]
+        self.assertIn(100.0, prices)
+        self.assertIn(95.0, prices)
+        self.assertNotIn(200.0, prices)
+        self.assertTrue(any(line.get('kind') == 'ladder' for line in payload['price_lines']))
+        self.assertEqual(len(payload['markers']), 1)
+        self.assertLessEqual(payload['markers'][0]['time'], int(pos.opened_at.timestamp()))
+        self.assertIn('signal', payload)
+        self.assertIn('research_gate', payload)
+
+        ExecutionEngine.finalize_close(
+            pos, Decimal('100.00'), 'Тест', order_type='MARKET', apply_slippage=False,
+        )
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.status, 'PENDING')
+
+        response = self.client.get(
+            f'/api/terminal/chart/?account_id={self.account.id}&symbol=BTC/USDT:USDT&fetch=0'
+        )
+        self.assertEqual(response.status_code, 200)
+        prices = [line['price'] for line in response.json()['price_lines']]
+        self.assertIn(200.0, prices)
+        self.assertNotIn(100.0, prices)
+
+    # ---------- 5. Zero-key end-to-end MANUAL flow ----------
+
+    @patch('apps.execution.services.ExchangeGateway')
+    def test_zero_key_end_to_end_manual_flow(self, mock_gateway):
+        proposal = self._proposal()
+        response = self._action({
+            'action': 'take_signal', 'account_id': self.account.id, 'proposal_id': proposal.id,
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.status, 'CONFIRMED')
+        pos1 = Position.objects.get(pk=response.json()['position']['id'])
+        self.assertEqual(pos1.mode, 'MANUAL')
+        self.assertEqual(pos1.status, 'OPEN')
+
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id,
+            'symbol': 'BTC/USDT:USDT', 'side': 'LONG',
+            'entry_price': '100.00', 'stop_loss': '95.00', 'size_usd': '',
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        pos2 = Position.objects.get(pk=response.json()['position']['id'])
+        self.assertGreater(pos2.size, Decimal('0'))  # auto risk sizing
+        self.assertEqual(pos2.strategy_name, 'manual_custom')
+
+        response = self._action({
+            'action': 'close_position', 'account_id': self.account.id,
+            'position_id': pos1.id, 'actual_exit_price': '110.00',
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        pos1.refresh_from_db()
+        self.assertEqual(pos1.status, 'CLOSED')
+        self.assertGreater(pos1.realized_pnl, Decimal('0'))
+        self.assertEqual(response.json()['position']['exit_price'], 110.0)
+        mock_gateway.assert_not_called()
+
+    # ---------- 6. Skip + expired proposals ----------
+
+    def test_skip_signal_and_expired_proposal(self):
+        proposal = self._proposal()
+        response = self._action({
+            'action': 'skip_signal', 'account_id': self.account.id, 'proposal_id': proposal.id,
+        })
+        self.assertEqual(response.status_code, 200)
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.status, 'REJECTED')
+
+        expired = self._proposal(expires_at=timezone.now() - timedelta(minutes=5))
+        response = self._action({
+            'action': 'take_signal', 'account_id': self.account.id, 'proposal_id': expired.id,
+        })
+        self.assertEqual(response.status_code, 400)
+        expired.refresh_from_db()
+        self.assertEqual(expired.status, 'EXPIRED')
+        self.assertEqual(Position.objects.filter(account=self.account).count(), 0)
+
+    # ---------- 7. PAPER close single slippage ----------
+
+    def test_paper_close_applies_single_slippage(self):
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id,
+            'symbol': 'BTC/USDT:USDT', 'side': 'LONG', 'mode': 'PAPER',
+            'entry_price': '100.00', 'stop_loss': '95.00', 'size_usd': '100.00',
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        pos = Position.objects.get(pk=response.json()['position']['id'])
+        self.assertEqual(pos.mode, 'PAPER')
+
+        DerivativesMetric.objects.create(
+            pair=self.pair, timestamp=timezone.now(),
+            funding_rate=Decimal('0.0001'), open_interest=Decimal('1'),
+            mark_price=Decimal('100.00'),
+        )
+        response = self._action({
+            'action': 'close_position', 'account_id': self.account.id, 'position_id': pos.id,
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        pos.refresh_from_db()
+        expected = Decimal('100') * (Decimal('1') - ExecutionEngine.PAPER_SLIPPAGE_PCT)
+        self.assertEqual(pos.status, 'CLOSED')
+        self.assertEqual(pos.exit_price, expected)
+        self.assertEqual(response.json()['exit_price'], float(expected))
+
+    # ---------- 8. LIVE safety gates ----------
+
+    def test_live_order_blocked_by_research_gate_and_allow_live_flag(self):
+        self.account.is_testnet = True
+        self.account.save(update_fields=['is_testnet'])
+        proposal = self._proposal()
+
+        gs = SystemGlobalSettings.get_settings()
+        gs.allow_live_trading = False
+        gs.save(update_fields=['allow_live_trading'])
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id, 'symbol': 'BTC/USDT:USDT',
+            'side': 'LONG', 'mode': 'LIVE', 'entry_price': '100', 'stop_loss': '95',
+            'size_usd': '100',
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('LIVE', response.json()['error'])
+        self.assertEqual(Position.objects.count(), 0)
+
+        gs.allow_live_trading = True
+        gs.save(update_fields=['allow_live_trading'])
+        # No BacktestResult exists -> ResearchGate must refuse even on testnet.
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id, 'symbol': 'BTC/USDT:USDT',
+            'side': 'LONG', 'mode': 'LIVE', 'entry_price': '100', 'stop_loss': '95',
+            'size_usd': '100',
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('ResearchGate', response.json()['error'])
+
+        response = self._action({
+            'action': 'take_signal', 'account_id': self.account.id,
+            'proposal_id': proposal.id, 'mode': 'LIVE',
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('ResearchGate', response.json()['error'])
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.status, 'PENDING')
+        self.assertEqual(Position.objects.count(), 0)
+
+    # ---------- 9. Staff-only global settings ----------
+
+    def test_non_staff_cannot_update_global_settings(self):
+        response = self._action({
+            'action': 'update_settings', 'account_id': self.account.id,
+            'balance_usdt': '2500.00', 'max_risk_per_trade_pct': '1.5',
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance_usdt, Decimal('2500.00'))
+        self.assertEqual(RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, Decimal('1.50'))
+
+        gs = SystemGlobalSettings.get_settings()
+        original_mode, original_strategy = gs.execution_mode, gs.strategy_mode
+        for key, value in (('execution_mode', 'SIGNALS'), ('strategy_mode', 'TRIPLE_SUPERTREND')):
+            response = self._action({
+                'action': 'update_settings', 'account_id': self.account.id, key: value,
+            })
+            self.assertEqual(response.status_code, 403)
+            self.assertIn('staff', response.json()['error'])
+        gs.refresh_from_db()
+        self.assertEqual(gs.execution_mode, original_mode)
+        self.assertEqual(gs.strategy_mode, original_strategy)
+
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        response = self._action({
+            'action': 'update_settings', 'account_id': self.account.id,
+            'execution_mode': 'SIGNALS', 'strategy_mode': 'TRIPLE_SUPERTREND',
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        gs.refresh_from_db()
+        self.assertEqual(gs.execution_mode, 'SIGNALS')
+        self.assertEqual(gs.strategy_mode, 'TRIPLE_SUPERTREND')
+
+    # ---------- 10. Cross-user isolation ----------
+
+    def test_cross_user_isolation(self):
+        proposal = self._proposal()
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='MANUAL', side='LONG', status='OPEN',
+            entry_price=Decimal('100.00'), current_price=Decimal('100.00'), size=Decimal('3.00'),
+            stop_loss_price=Decimal('95.00'), initial_stop_price=Decimal('95.00'),
+        )
+        other = User.objects.create_user(username='other', password='secret')
+        UserTradingProfile.objects.create(user=other, trading_mode='PAPER')
+        other_account = ExchangeAccount.objects.create(
+            user=other, name='Other', exchange_id='binance',
+            balance_usdt=Decimal('1000.00'), is_testnet=True,
+        )
+        other_pair = TradingPair.objects.create(
+            exchange=other_account, symbol='BTC/USDT:USDT', base_asset='BTC',
+            quote_asset='USDT', is_active=True,
+        )
+        self.client.force_login(other)
+
+        response = self._action({
+            'action': 'take_signal', 'account_id': other_account.id, 'proposal_id': proposal.id,
+        })
+        self.assertEqual(response.status_code, 404)
+        response = self._action({
+            'action': 'skip_signal', 'account_id': other_account.id, 'proposal_id': proposal.id,
+        })
+        self.assertEqual(response.status_code, 404)
+        response = self._action({
+            'action': 'close_position', 'account_id': other_account.id, 'position_id': pos.id,
+        })
+        self.assertEqual(response.status_code, 404)
+
+        proposal.refresh_from_db()
+        pos.refresh_from_db()
+        self.assertEqual(proposal.status, 'PENDING')
+        self.assertEqual(pos.status, 'OPEN')
+
+        response = self._post('/api/terminal/watchlist/', {
+            'action': 'remove', 'account_id': other_account.id, 'symbol': 'BTC/USDT:USDT',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.pair.refresh_from_db()
+        other_pair.refresh_from_db()
+        self.assertTrue(self.pair.is_active)  # user B cannot deactivate user A's pair
+        self.assertFalse(other_pair.is_active)
+
+        response = self.client.get(f'/api/terminal/bootstrap/?account_id={self.account.id}')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['account']['id'], other_account.id)
+
+    def test_saas_shell_pages_render_cleanly(self):
+        UserTradingProfile.objects.update_or_create(
+            user=self.user, defaults={'has_completed_onboarding': True},
+        )
+        root_resp = self.client.get('/')
+        self.assertEqual(root_resp.status_code, 200)
+        self.assertContains(root_resp, 'saas-sidebar')
+        self.assertContains(root_resp, 'sidebar-collapsed')
+        self.assertContains(root_resp, 'terminal-config')
+
+        for path in ('/overview/', '/signals/', '/carry/', '/research/', '/profile/settings/'):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, f"{path} failed with {resp.status_code}")
+            self.assertContains(resp, 'saas-sidebar')
+            self.assertContains(resp, 'nautilus-ds.css')
+

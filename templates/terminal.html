@@ -1,0 +1,340 @@
+{% extends 'base_app.html' %}
+{% load static %}
+
+{% block title %}Терминал | Nautilus{% endblock %}
+{% block extra_meta %}<meta name="csrf-token" content="{{ csrf_token }}">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261126b">{% endblock %}
+{% block body_class %}term-body-root{% endblock %}
+
+{% block content %}
+<div class="term-shell">
+
+    <!-- ============================ TOP BAR (5 groups) ============================ -->
+    <header class="term-topbar">
+        <!-- Group 1: brand + account -->
+        <div class="tb-group g-1">
+            <button type="button" class="tb-icon-btn term-rail-toggle" data-action="toggle-rail" title="Список пар">
+                <i class="bi bi-list"></i>
+            </button>
+            <div class="tb-brand">
+                <span class="tb-brand-mark">N</span>
+                <span>NAUTILUS</span>
+            </div>
+            <select id="accountSelect" class="tb-account" aria-label="Счёт"></select>
+            <button type="button" class="tb-btn" id="exchangeBtn" title="Подключить или переключить любую биржу CCXT (без ключей)">+ Биржа</button>
+            <div id="exchangePopover" class="ind-popover hidden" style="width:230px;">
+                <div class="ind-popover-title">Выбор биржи (CCXT)</div>
+                <input id="exchangeSearch" type="text" class="rail-search" style="padding:5px 8px;margin-bottom:6px;" placeholder="binance, okx, bybit…">
+                <div id="exchangeList" class="subtle-scroll" style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;"></div>
+            </div>
+        </div>
+
+        <span class="tb-divider"></span>
+
+        <!-- Group 2: active symbol + live mark price / funding -->
+        <div class="tb-group g-2 tb-grow">
+            <span class="tb-sym" id="activeSymbol">BTC/USDT:USDT</span>
+            <span class="tb-price-badge" id="liveMarkBadge"></span>
+        </div>
+
+        <!-- Group 3: timeframe + indicators + TV toggle -->
+        <div class="tb-group g-3">
+            <div class="seg" id="timeframeSeg" role="group" aria-label="Таймфрейм">
+                <button type="button" class="seg-btn" data-action="set-tf" data-tf="15m">15m</button>
+                <button type="button" class="seg-btn" data-action="set-tf" data-tf="1h">1h</button>
+                <button type="button" class="seg-btn" data-action="set-tf" data-tf="4h">4h</button>
+                <button type="button" class="seg-btn" data-action="set-tf" data-tf="1d">1d</button>
+            </div>
+            <button type="button" class="tb-btn" id="indicatorBtn" title="Индикаторы">
+                <i class="bi bi-sliders"></i> Индикаторы
+            </button>
+            <button type="button" class="tb-btn" id="tvToggle" data-action="toggle-tv" title="График TradingView">TV</button>
+
+            <div id="indicatorPopover" class="ind-popover hidden">
+                <div class="ind-popover-title">Индикаторы</div>
+                <label class="ind-opt"><input type="checkbox" data-ind="ema20"> EMA 20</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="ema50"> EMA 50</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="ema200"> EMA 200</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="triple_supertrend"> Triple SuperTrend</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="bollinger"> Bollinger Bands</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="donchian"> Donchian</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="volume"> Volume</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="rsi14"> RSI 14</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="wavetrend"> WaveTrend</label>
+            </div>
+        </div>
+
+        <span class="tb-divider"></span>
+
+        <!-- Group 4: trade mode -->
+        <div class="tb-group g-4">
+            <div class="mode-pill" id="modePill" role="group" aria-label="Режим торговли">
+                <button type="button" class="mode-opt" data-action="set-mode" data-mode="MANUAL">Сигналы <span class="muted">MANUAL</span></button>
+                <button type="button" class="mode-opt" data-action="set-mode" data-mode="PAPER">PAPER</button>
+                <button type="button" class="mode-opt" data-action="set-mode" data-mode="LIVE">LIVE</button>
+            </div>
+        </div>
+
+        <span class="tb-divider"></span>
+
+        <!-- Group 5: deposit / risk + settings -->
+        <div class="tb-group g-5">
+            <div class="tb-meta" id="depositRisk"></div>
+            <button type="button" class="tb-icon-btn" id="settingsBtn" title="Настройки">
+                <i class="bi bi-gear"></i>
+            </button>
+        </div>
+    </header>
+
+    <!-- ============================ MAIN ROW ============================ -->
+    <div class="term-main">
+
+        <!-- LEFT RAIL ---------------------------------------------------- -->
+        <aside class="term-rail subtle-scroll" aria-label="Список тикеров">
+            <div class="rail-head">
+                <div class="rail-title">
+                    <span>Тикеры <span class="muted" id="railCount">0</span></span>
+                    <i class="bi bi-list-ul"></i>
+                </div>
+                <div class="rail-search-wrap">
+                    <i class="bi bi-search rail-search-icon"></i>
+                    <input id="railSearch" class="rail-search" type="text" autocomplete="off"
+                           placeholder="+ Добавить тикер" aria-label="Поиск тикера">
+                    <div id="marketResults" class="market-results subtle-scroll"></div>
+                </div>
+            </div>
+            <div id="watchList" class="watch-list subtle-scroll"></div>
+        </aside>
+
+        <!-- CENTER CANVAS ------------------------------------------------ -->
+        <main class="term-center">
+            <div class="chart-stage" id="chartStage">
+                <div class="chart-legend" id="chartLegend"></div>
+                <div class="chart-notice hidden" id="chartNotice"></div>
+
+                <div class="chart-pane">
+                    <div id="lwChartContainer"></div>
+                </div>
+                <div id="subpaneContainer" class="hidden"></div>
+                <div id="tvEmbedContainer"></div>
+            </div>
+        </main>
+
+        <!-- RIGHT PANEL -------------------------------------------------- -->
+        <aside class="term-right" aria-label="Панель действий">
+            <div class="panel-tabs" role="tablist">
+                <button type="button" class="panel-tab" data-action="set-panel-tab" data-tab="trade">Сделка</button>
+                <button type="button" class="panel-tab" data-action="set-panel-tab" data-tab="strategy">Стратегия</button>
+                <button type="button" class="panel-tab" data-action="set-panel-tab" data-tab="context">ИИ / Контекст</button>
+            </div>
+            <div class="panel-body subtle-scroll">
+
+                <!-- Trade tab -->
+                <section id="tradePanel" class="tab-panel">
+                    <div id="signalCard"></div>
+
+                    <div class="card">
+                        <div class="card-head">
+                            <span class="card-title">Ручная сделка</span>
+                            <span id="ticketModeBadge"></span>
+                        </div>
+                        <div class="btn-row" id="ticketSideGroup" style="margin-bottom:10px">
+                            <button type="button" class="btn-term btn-term-long" data-action="ticket-side" data-side="LONG">LONG</button>
+                            <button type="button" class="btn-term btn-term-short" data-action="ticket-side" data-side="SHORT">SHORT</button>
+                        </div>
+                        <div class="ticket-grid">
+                            <div class="field">
+                                <label for="ticketEntry">Вход</label>
+                                <input id="ticketEntry" type="number" step="any" placeholder="По рынку">
+                            </div>
+                            <div class="field">
+                                <label for="ticketStop">Стоп-лосс</label>
+                                <input id="ticketStop" type="number" step="any" placeholder="0.00">
+                            </div>
+                            <div class="field full">
+                                <button type="button" class="field-link" data-action="fill-market">
+                                    <i class="bi bi-cursor"></i> По рынку
+                                </button>
+                            </div>
+                            <div class="field">
+                                <label for="ticketSize">Размер $ <span class="muted">(необязательно)</span></label>
+                                <input id="ticketSize" type="number" step="any" placeholder="Авто по риску">
+                            </div>
+                            <div class="field">
+                                <label for="ticketStep">Шаг R</label>
+                                <input id="ticketStep" type="number" step="0.1" value="1.0">
+                            </div>
+                        </div>
+                        <div id="ticketSafety" class="stack" style="margin-top:10px"></div>
+                        <button type="button" id="ticketSubmit" class="btn-term btn-term-primary" data-action="submit-ticket"
+                                style="width:100%;margin-top:10px">Я вошёл (MANUAL)</button>
+                    </div>
+                </section>
+
+                <!-- Strategy tab -->
+                <section id="strategyPanel" class="tab-panel hidden">
+                    <div class="card">
+                        <div class="card-head">
+                            <span class="card-title">Активная стратегия</span>
+                            <span id="strategyExecBadge"></span>
+                        </div>
+                        <div class="section-label">Режим стратегии</div>
+                        <div class="kv-value" id="strategyName">—</div>
+                        <div class="divider"></div>
+                        <div class="section-label">Telemetрия пары</div>
+                        <div id="strategyTelemetry"></div>
+                        <div class="stack" style="margin-top:10px">
+                            <div id="strategyResearch"></div>
+                        </div>
+                    </div>
+                    <div class="btn-row">
+                        <button type="button" class="btn-term btn-term-primary" data-action="scan-pair">Сканировать пару</button>
+                        <button type="button" class="btn-term" data-action="scan-all">Сканировать все</button>
+                    </div>
+                </section>
+
+                <!-- Context tab -->
+                <section id="contextPanel" class="tab-panel hidden">
+                    <div class="card">
+                        <div class="card-head">
+                            <span class="card-title">Поиск по Базе знаний (RAG)</span>
+                            <a href="/knowledge/" class="field-link">Открыть всё</a>
+                        </div>
+                        <form id="termRagForm" class="btn-row" style="gap:6px;">
+                            <input id="termRagInput" type="text" placeholder="ФРС, 69000, альтсезон…"
+                                   style="flex:1;background:var(--bg-canvas);border:1px solid var(--border);color:var(--text-primary);border-radius:6px;padding:5px 8px;font-size:12px;">
+                            <button type="submit" class="btn-term btn-term-primary" style="flex:0 0 auto;padding:5px 10px;">Найти</button>
+                        </form>
+                        <div id="termRagResults" class="stack" style="margin-top:8px;"></div>
+                    </div>
+                    <div id="contextBody"></div>
+                </section>
+
+            </div>
+        </aside>
+    </div>
+
+    <!-- ============================ BOTTOM DOCK ============================ -->
+    <section class="term-dock" aria-label="позиции и сигналы">
+        <div class="dock-header">
+            <div class="dock-tabs" id="dockTabs">
+                <button type="button" class="dock-tab" data-action="set-dock-tab" data-tab="positions">
+                    Открытые позиции <span id="countPositions" class="muted">(0)</span>
+                </button>
+                <button type="button" class="dock-tab" data-action="set-dock-tab" data-tab="signals">
+                    Активные сигналы <span id="countSignals" class="muted">(0)</span>
+                </button>
+                <button type="button" class="dock-tab" data-action="set-dock-tab" data-tab="journal">
+                    Журнал сделок <span id="countJournal" class="muted">(0)</span>
+                </button>
+            </div>
+            <div class="dock-links">
+                <a class="dock-link" href="/carry/" target="_blank" rel="noopener noreferrer">
+                    <i class="bi bi-radar"></i> <span>Carry Radar</span>
+                </a>
+                <a class="dock-link" href="/research/" target="_blank" rel="noopener noreferrer">
+                    <i class="bi bi-graph-up-arrow"></i> <span>Research Gate</span>
+                </a>
+                <button type="button" class="dock-toggle" data-action="toggle-dock" title="Свернуть / развернуть">
+                    <i class="bi bi-chevron-down"></i>
+                </button>
+            </div>
+        </div>
+        <div id="dockBody" class="dock-body subtle-scroll"></div>
+    </section>
+
+</div>
+
+<!-- ============================ SETTINGS DRAWER ============================ -->
+<div class="offcanvas offcanvas-end settings-drawer" tabindex="-1" id="settingsDrawer"
+     aria-labelledby="settingsDrawerLabel">
+    <div class="offcanvas-header">
+        <h5 class="offcanvas-title" id="settingsDrawerLabel">Настройки терминала</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="offcanvas" aria-label="Закрыть"></button>
+    </div>
+    <div class="offcanvas-body subtle-scroll">
+        <div class="settings-section">
+            <h6>Профиль</h6>
+            <div class="muted" style="font-size:11.5px;margin-bottom:10px">
+                Пользователь: <span id="drawerUser"></span>
+            </div>
+            <div class="settings-row">
+                <label for="setBalance">Депозит, USDT</label>
+                <input id="setBalance" type="number" step="any" min="0">
+            </div>
+            <div class="settings-row">
+                <label for="setRisk">Риск на сделку, %</label>
+                <input id="setRisk" type="number" step="0.1" min="0.1" max="10">
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <h6>Глобальные режимы</h6>
+            <div id="staffHint" class="read-only-hint"></div>
+            <div class="settings-row">
+                <label for="setExecutionMode">Execution mode</label>
+                <select id="setExecutionMode" class="staff-only-field" disabled>
+                    <option value="SIGNALS">SIGNALS</option>
+                    <option value="EXPERT">EXPERT</option>
+                    <option value="HYBRID">HYBRID</option>
+                    <option value="YOLO">YOLO</option>
+                </select>
+            </div>
+            <div class="settings-row">
+                <label for="setStrategyMode">Strategy mode</label>
+                <select id="setStrategyMode" class="staff-only-field" disabled>
+                    <option value="TRIPLE_SUPERTREND">TRIPLE_SUPERTREND</option>
+                    <option value="MODERATE_TREND">MODERATE_TREND</option>
+                    <option value="FUNDING_SQUEEZE">FUNDING_SQUEEZE</option>
+                    <option value="CARRY_ONLY">CARRY_ONLY</option>
+                </select>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <h6>Telegram</h6>
+            <div class="settings-row">
+                <label for="setBotToken">Bot Token</label>
+                <input id="setBotToken" class="staff-only-field" type="password" autocomplete="new-password" disabled>
+            </div>
+            <div class="settings-row">
+                <label for="setChatId">Chat ID</label>
+                <input id="setChatId" class="staff-only-field" type="text" disabled>
+            </div>
+            <div class="settings-row">
+                <label class="row" style="gap:6px">
+                    <input id="setAlerts" class="staff-only-field" type="checkbox" disabled>
+                    <span>Включить алерты</span>
+                </label>
+            </div>
+            <div class="btn-row">
+                <button type="button" id="testTelegram" class="btn-term" data-action="test-telegram" disabled>Тест Telegram</button>
+                <button type="button" id="settingsSave" class="btn-term btn-term-primary" data-action="save-settings">Сохранить</button>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <h6>Разделы</h6>
+            <nav class="drawer-links">
+                <a class="drawer-link" href="/overview/"><i class="bi bi-grid-1x2"></i> Сводка портфеля</a>
+                <a class="drawer-link" href="/signals/"><i class="bi bi-broadcast"></i> Сигналы</a>
+                <a class="drawer-link" href="/carry/"><i class="bi bi-radar"></i> Carry Radar</a>
+                <a class="drawer-link" href="/research/"><i class="bi bi-shield-check"></i> Research Gate</a>
+                <a class="drawer-link" href="/profile/settings/"><i class="bi bi-sliders"></i> Настройки и API-ключи</a>
+                <a class="drawer-link" href="/logout/"><i class="bi bi-box-arrow-right"></i> Выход</a>
+            </nav>
+        </div>
+    </div>
+</div>
+
+<div id="toastContainer" aria-live="polite"></div>
+
+{{ terminal_config|json_script:"terminal-config" }}
+{% endblock %}
+
+{% block extra_js %}
+<script src="{% static 'js/lightweight-charts.js' %}"></script>
+<script src="{% static 'js/tv.js' %}"></script>
+<script src="{% static 'js/terminal/chart.js' %}?v=20261126d"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261126d"></script>
+{% endblock %}

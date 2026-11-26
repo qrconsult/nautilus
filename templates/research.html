@@ -1,0 +1,142 @@
+{% extends 'base_app.html' %}
+
+{% block title %}Research Gate | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Research Gate</h1>
+            <p class="saas-page-sub">Walk-forward бэктест: допуск к LIVE только при положительном Out-of-Sample</p>
+        </div>
+        <div class="ds-pills">
+            {% for acc in accounts %}
+            <a href="?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
+                {{ acc.name }} ({{ acc.exchange_id|upper }})
+            </a>
+            {% endfor %}
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-lg-5">
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Запустить walk-forward</span></div>
+                <div class="ds-card-body">
+                    <form method="POST" class="d-flex flex-column gap-2">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="run_backtest">
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">Пара</label>
+                            <select name="symbol" class="ds-select">
+                                {% for p in pairs %}
+                                    <option value="{{ p.symbol }}" {% if pair and p.symbol == pair.symbol %}selected{% endif %}>{{ p.symbol }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">Стратегия</label>
+                            <select name="strategy" class="ds-select">
+                                <option value="moderate_trend">Умеренный тренд (откат)</option>
+                                <option value="trend_breakout">Пробой канала (Donchian)</option>
+                                <option value="funding_squeeze">Funding/OI Squeeze</option>
+                            </select>
+                        </div>
+                        <div class="row g-2">
+                            <div class="col-4">
+                                <label class="small text-muted-ds mb-1 d-block">Train, дн.</label>
+                                <input type="number" name="train_days" value="90" min="14" max="365" class="ds-input">
+                            </div>
+                            <div class="col-4">
+                                <label class="small text-muted-ds mb-1 d-block">Test, дн.</label>
+                                <input type="number" name="test_days" value="30" min="7" max="180" class="ds-input">
+                            </div>
+                            <div class="col-4">
+                                <label class="small text-muted-ds mb-1 d-block">Step, дн.</label>
+                                <input type="number" name="step_days" value="30" min="7" max="180" class="ds-input">
+                            </div>
+                        </div>
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">Timeframe</label>
+                            <select name="timeframe" class="ds-select">
+                                <option value="1h">1h</option>
+                                <option value="4h">4h</option>
+                                <option value="1d">1d</option>
+                            </select>
+                        </div>
+                        <button type="submit" class="ds-btn ds-btn-primary mt-1" onclick="return confirm('Запустить walk-forward? Это может занять несколько минут.')">
+                            <i class="bi bi-play-fill"></i> Запустить бэктест
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-7">
+            <div class="ds-card h-100">
+                <div class="ds-card-header"><span>Статус LIVE-допуска{% if pair %} · {{ pair.symbol }}{% endif %}</span></div>
+                <div class="ds-card-body">
+                    {% if gate %}
+                        <div class="d-flex align-items-center gap-3 mb-3">
+                            {% if gate.allowed %}
+                                <span class="ds-badge ds-badge-long">LIVE РАЗРЕШЁН</span>
+                            {% else %}
+                                <span class="ds-badge ds-badge-short">LIVE ЗАБЛОКИРОВАН</span>
+                            {% endif %}
+                            <span class="small">{{ gate.reason }}</span>
+                        </div>
+                        <div class="ds-kpi-grid" style="grid-template-columns:repeat(4, minmax(0, 1fr));margin-bottom:0;">
+                            <div class="ds-kpi"><div class="ds-kpi-label">OOS net</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.oos_net_return_pct|default:"—" }}%</div></div>
+                            <div class="ds-kpi"><div class="ds-kpi-label">Max DD</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.oos_max_drawdown_pct|default:"—" }}%</div></div>
+                            <div class="ds-kpi"><div class="ds-kpi-label">Сделок</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.oos_trades|default:"—" }}</div></div>
+                            <div class="ds-kpi"><div class="ds-kpi-label">DSR</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.deflated_sharpe|default:"—" }}</div></div>
+                        </div>
+                    {% else %}
+                        <div class="text-muted-ds">Нет активной пары.</div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="ds-card">
+        <div class="ds-card-header"><span>История walk-forward запусков</span></div>
+        <div class="table-responsive">
+            <table class="ds-table">
+                <thead>
+                    <tr>
+                        <th>Дата</th>
+                        <th>Пара</th>
+                        <th>Стратегия</th>
+                        <th>TF</th>
+                        <th class="text-end">Сделок</th>
+                        <th class="text-end">OOS Return</th>
+                        <th class="text-end">Max DD</th>
+                        <th class="text-end">DSR</th>
+                        <th>Статус</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for r in results %}
+                    <tr>
+                        <td class="text-muted-ds">{{ r.created_at|date:"d.m H:i" }}</td>
+                        <td class="fw-semibold">{{ r.pair.symbol }}</td>
+                        <td>{{ r.strategy }}</td>
+                        <td>{{ r.timeframe }}</td>
+                        <td class="text-end">{{ r.oos_trades }}</td>
+                        <td class="text-end {% if r.oos_net_return_pct > 0 %}text-long{% else %}text-short{% endif %}">{{ r.oos_net_return_pct|floatformat:2 }}%</td>
+                        <td class="text-end">{{ r.oos_max_drawdown_pct|floatformat:2 }}%</td>
+                        <td class="text-end">{{ r.deflated_sharpe|floatformat:2 }}</td>
+                        <td>
+                            <span class="ds-badge {% if r.status == 'PASSED' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ r.status }}</span>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="9" class="text-center text-muted-ds py-4">Бэктесты ещё не запускались.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,400 @@
+{% extends 'base_app.html' %}
+
+{% block title %}База знаний (RAG) | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">База знаний и Рыночный контекст (RAG)</h1>
+            <p class="saas-page-sub">Агрегация YouTube-каналов, новостных лент RSS, загруженных файлов и ваших макро-заметок</p>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+            <span class="ds-badge ds-badge-info">Транскриптов: {{ initial.transcripts_count }}</span>
+            <span class="ds-badge ds-badge-warn">Новостей: {{ initial.news_count }}</span>
+            <span class="ds-badge ds-badge-long">Заметок: {{ initial.notes_count }}</span>
+        </div>
+    </div>
+
+    <!-- Консенсус по всем источникам (без хардкода одного канала) -->
+    {% if intel.available %}
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span>Консенсус по всем источникам</span>
+            <span class="ds-badge {% if intel.bias == 'BULLISH' %}ds-badge-long{% elif intel.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-warn{% endif %}">
+                {{ intel.bias_label }}
+            </span>
+        </div>
+        <div class="ds-card-body d-flex flex-column gap-3">
+            <div class="small text-muted-ds">{{ intel.summary_line }}</div>
+            {% if intel.sources_breakdown %}
+            <div class="d-flex flex-wrap gap-2">
+                {% for s in intel.sources_breakdown %}
+                <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">
+                    <span class="fw-semibold">{{ s.name }}</span>
+                    <span class="text-muted-ds ms-1">({{ s.doc_count }})</span>
+                    <span class="ds-badge ms-1 {% if s.bias == 'BULLISH' %}ds-badge-long{% elif s.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
+                        {{ s.bias_label }}
+                    </span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+            {% if intel.ticker_mentions %}
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <span class="small text-muted-ds">Упоминания монет:</span>
+                {% for tm in intel.ticker_mentions %}
+                <span class="ds-badge {% if tm.bias == 'BULLISH' %}ds-badge-long{% elif tm.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
+                    {{ tm.symbol }} · {{ tm.mentions }} упом. ({{ tm.bias }})
+                </span>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="row g-3">
+        <div class="col-lg-8">
+            <div class="ds-card mb-3">
+                <div class="ds-card-body">
+                    <form id="ragSearchForm" class="d-flex flex-column gap-2">
+                        <div class="d-flex gap-2">
+                            <input type="text" id="ragQuery" class="ds-input" placeholder="Поиск по всем источникам: ставка ФРС, SOL, 69000, альтсезон, ETF…">
+                            <button type="submit" class="ds-btn ds-btn-primary">Найти</button>
+                        </div>
+                        <div class="d-flex flex-wrap gap-2">
+                            <select id="ragSourceFilter" class="ds-select" style="max-width:220px;">
+                                <option value="">Все источники</option>
+                                {% for src in initial.available_sources %}
+                                <option value="{{ src }}">{{ src }}</option>
+                                {% endfor %}
+                            </select>
+                            <select id="ragCategoryFilter" class="ds-select" style="max-width:200px;">
+                                <option value="">Все категории</option>
+                                <option value="influencer">YouTube / Инфлюенсеры</option>
+                                <option value="news">Новости RSS</option>
+                                <option value="macro">Макроэкономика</option>
+                                <option value="thesis">Тезисы / Файлы</option>
+                            </select>
+                        </div>
+                    </form>
+                </div>
+            </div>
+
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Документы и результаты поиска</span>
+                    <span class="ds-badge ds-badge-muted" id="ragCount">{{ initial.results|length }}</span>
+                </div>
+                <div class="ds-card-body d-flex flex-column gap-3" id="ragResults">
+                    {% for item in initial.results %}
+                    <div class="p-3 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                        <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+                            <span class="fw-semibold">{{ item.title }}</span>
+                            <span class="ds-badge ds-badge-muted">{{ item.source }} · {{ item.date|default:"—" }}</span>
+                        </div>
+                        <div class="small text-muted-ds">{{ item.snippet }}</div>
+                        {% if item.url %}
+                        <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer" class="small text-decoration-none d-inline-block mt-1">Открыть источник</a>
+                        {% endif %}
+                    </div>
+                    {% empty %}
+                    <div class="text-muted-ds">Документов пока нет. Синхронизируйте RSS/YouTube справа или загрузите файл.</div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-4 d-flex flex-column gap-3">
+            <!-- Источники: YouTube и RSS -->
+            <div class="ds-card">
+                <div class="ds-card-header">
+                    <span>Источники (YouTube и RSS)</span>
+                </div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    <div class="d-flex gap-2 mb-1">
+                        <button type="button" id="syncRssBtn" class="ds-btn ds-btn-primary ds-btn-sm flex-fill">
+                            <i class="bi bi-rss"></i> Все новости
+                        </button>
+                        <button type="button" id="syncYtBtn" class="ds-btn ds-btn-sm flex-fill">
+                            <i class="bi bi-youtube"></i> Все YouTube
+                        </button>
+                    </div>
+                    <div id="sourceSyncStatus" class="small text-muted-ds"></div>
+
+                    <div id="sourcesList" class="d-flex flex-column gap-1" style="max-height:220px;overflow-y:auto;">
+                        {% for src in sources %}
+                        <div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">
+                            <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                <span class="ds-badge {% if src.kind == 'youtube' %}ds-badge-short{% else %}ds-badge-info{% endif %}">{{ src.kind|upper }}</span>
+                                <span class="ms-1">{{ src.name }}</span>
+                            </div>
+                            <div class="d-flex gap-1">
+                                <button type="button" class="ds-btn ds-btn-sm" data-sync-src="{{ src.id }}" title="Обновить этот источник">↻</button>
+                                {% if not src.builtin %}
+                                <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="{{ src.id }}" title="Удалить">×</button>
+                                {% endif %}
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </div>
+
+                    <form id="addSourceForm" class="d-flex flex-column gap-2 pt-2 border-top" style="border-color:var(--border) !important;">
+                        <div class="small fw-semibold">Добавить новый источник</div>
+                        <div class="d-flex gap-2">
+                            <select id="srcKind" class="ds-select" style="width:110px;">
+                                <option value="youtube">YouTube</option>
+                                <option value="rss">RSS СМИ</option>
+                            </select>
+                            <input type="text" id="srcName" class="ds-input" placeholder="Название (@channel / СМИ)" required>
+                        </div>
+                        <input type="text" id="srcUrl" class="ds-input" placeholder="https://www.youtube.com/@... или RSS URL" required>
+                        <button type="submit" class="ds-btn ds-btn-sm">Добавить источник</button>
+                    </form>
+                </div>
+            </div>
+
+            <!-- Загрузка своего файла -->
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Загрузить файл в RAG</span></div>
+                <div class="ds-card-body">
+                    <form id="uploadDocForm" class="d-flex flex-column gap-2">
+                        <input type="file" id="uploadDocFile" accept=".txt,.md,.vtt" class="ds-input" required>
+                        <div class="small text-muted-ds">Форматы: .txt, .md, .vtt (субтитры очищаются автоматически, до 2 МБ).</div>
+                        <button type="submit" class="ds-btn ds-btn-sm">Загрузить и проиндексировать</button>
+                    </form>
+                    <div id="uploadStatus" class="small text-muted-ds mt-2"></div>
+                </div>
+            </div>
+
+            <!-- Заметки -->
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Добавить заметку / макро-событие</span></div>
+                <div class="ds-card-body">
+                    <form id="ragNoteForm" class="d-flex flex-column gap-2">
+                        <input type="text" id="noteTitle" class="ds-input" placeholder="Заголовок (ФРС / IPO / Тезис)" required>
+                        <div class="d-flex gap-2">
+                            <select id="noteCategory" class="ds-select">
+                                <option value="macro">Макро / Ставки</option>
+                                <option value="news">Новости / IPO</option>
+                                <option value="influencer">Инсайт</option>
+                                <option value="thesis">Тезис</option>
+                            </select>
+                            <input type="text" id="noteTags" class="ds-input" placeholder="Теги (BTC, ФРС)">
+                        </div>
+                        <textarea id="noteBody" rows="3" class="ds-textarea" placeholder="Ключевые уровни, ожидания и влияние на рынок…" required></textarea>
+                        <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить заметку</button>
+                    </form>
+                    <div id="noteStatus" class="small text-muted-ds mt-2"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    function esc(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function csrf() {
+        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+
+    function runSearch() {
+        var q = document.getElementById('ragQuery').value || '';
+        var src = document.getElementById('ragSourceFilter').value || '';
+        var cat = document.getElementById('ragCategoryFilter').value || '';
+        var url = '/api/knowledge/search/?q=' + encodeURIComponent(q) +
+            '&source=' + encodeURIComponent(src) +
+            '&category=' + encodeURIComponent(cat) + '&limit=15';
+        fetch(url, { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                var list = data.results || [];
+                document.getElementById('ragCount').textContent = list.length;
+                document.getElementById('ragResults').innerHTML = list.length ? list.map(function (it) {
+                    var delBtn = it.source === 'note'
+                        ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm ms-2" data-del-note="' + esc(it.id.replace('note:', '')) + '">Удалить</button>'
+                        : '';
+                    var link = it.url && /^https?:\/\//i.test(it.url)
+                        ? '<a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer" class="small text-decoration-none d-inline-block mt-1">Открыть источник</a>'
+                        : '';
+                    return '<div class="p-3 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">' +
+                        '<div class="d-flex align-items-center justify-content-between gap-2 mb-1">' +
+                            '<span class="fw-semibold">' + esc(it.title) + '</span>' +
+                            '<div><span class="ds-badge ds-badge-muted">' + esc(it.source) + ' · ' + esc(it.date || '—') + '</span>' + delBtn + '</div>' +
+                        '</div>' +
+                        '<div class="small text-muted-ds">' + esc(it.snippet) + '</div>' +
+                        link +
+                    '</div>';
+                }).join('') : '<div class="text-muted-ds">Совпадений не найдено.</div>';
+            });
+    }
+
+    function renderSources(list) {
+        document.getElementById('sourcesList').innerHTML = (list || []).map(function (src) {
+            var cls = src.kind === 'youtube' ? 'ds-badge-short' : 'ds-badge-info';
+            var del = !src.builtin ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="' + esc(src.id) + '" title="Удалить">×</button>' : '';
+            return '<div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">' +
+                '<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+                '<span class="ds-badge ' + cls + '">' + esc((src.kind || '').toUpperCase()) + '</span> ' +
+                '<span class="ms-1">' + esc(src.name) + '</span></div>' +
+                '<div class="d-flex gap-1"><button type="button" class="ds-btn ds-btn-sm" data-sync-src="' + esc(src.id) + '" title="Обновить">↻</button>' + del + '</div></div>';
+        }).join('');
+    }
+
+    document.getElementById('ragSearchForm').addEventListener('submit', function (e) { e.preventDefault(); runSearch(); });
+    document.getElementById('ragSourceFilter').addEventListener('change', runSearch);
+    document.getElementById('ragCategoryFilter').addEventListener('change', runSearch);
+
+    document.getElementById('ragNoteForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var st = document.getElementById('noteStatus');
+        fetch('/api/knowledge/note/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({
+                action: 'add',
+                title: document.getElementById('noteTitle').value,
+                category: document.getElementById('noteCategory').value,
+                tags: document.getElementById('noteTags').value,
+                body: document.getElementById('noteBody').value
+            })
+        })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            document.getElementById('noteTitle').value = '';
+            document.getElementById('noteTags').value = '';
+            document.getElementById('noteBody').value = '';
+            st.textContent = 'Заметка добавлена.';
+            runSearch();
+        })
+        .catch(function (err) { st.textContent = err.message; });
+    });
+
+    document.getElementById('uploadDocForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var inp = document.getElementById('uploadDocFile');
+        var st = document.getElementById('uploadStatus');
+        if (!inp.files || !inp.files[0]) return;
+        var fd = new FormData();
+        fd.append('file', inp.files[0]);
+        st.textContent = 'Загрузка…';
+        fetch('/api/knowledge/upload/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'X-CSRFToken': csrf() },
+            body: fd
+        })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            inp.value = '';
+            st.textContent = 'Файл проиндексирован (' + d.file.chars + ' симв.).';
+            runSearch();
+        })
+        .catch(function (err) { st.textContent = err.message; });
+    });
+
+    document.getElementById('ragResults').addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-del-note]');
+        if (!btn) return;
+        fetch('/api/knowledge/note/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ action: 'delete', note_id: btn.getAttribute('data-del-note') })
+        }).then(runSearch);
+    });
+
+    document.getElementById('addSourceForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var st = document.getElementById('sourceSyncStatus');
+        fetch('/api/knowledge/sources/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({
+                action: 'add',
+                kind: document.getElementById('srcKind').value,
+                name: document.getElementById('srcName').value,
+                url: document.getElementById('srcUrl').value
+            })
+        })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            if (!d.ok) throw new Error(d.error || 'Ошибка');
+            document.getElementById('srcName').value = '';
+            document.getElementById('srcUrl').value = '';
+            renderSources(d.sources);
+            st.textContent = 'Источник добавлен.';
+        })
+        .catch(function (err) { st.textContent = err.message; });
+    });
+
+    document.getElementById('sourcesList').addEventListener('click', function (e) {
+        var delBtn = e.target.closest('[data-del-src]');
+        if (delBtn) {
+            fetch('/api/knowledge/sources/', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+                body: JSON.stringify({ action: 'remove', source_id: delBtn.getAttribute('data-del-src') })
+            }).then(function (r) { return r.json(); }).then(function (d) {
+                if (d.ok) renderSources(d.sources);
+            });
+            return;
+        }
+        var syncBtn = e.target.closest('[data-sync-src]');
+        if (syncBtn) {
+            var st = document.getElementById('sourceSyncStatus');
+            st.textContent = 'Обновление источника…';
+            fetch('/api/knowledge/sources/', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+                body: JSON.stringify({ action: 'sync_one', source_id: syncBtn.getAttribute('data-sync-src') })
+            })
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+                if (!d.ok) throw new Error(d.error || 'Ошибка');
+                st.textContent = 'Источник обновлён.';
+                runSearch();
+            })
+            .catch(function (err) { st.textContent = err.message; });
+        }
+    });
+
+    function syncKind(action, label) {
+        var st = document.getElementById('sourceSyncStatus');
+        st.textContent = label + '…';
+        fetch('/api/knowledge/sources/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ action: action })
+        })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            var okCnt = (d.synced || []).length;
+            var errTxt = (d.errors || []).length ? ' Ошибки: ' + d.errors.join('; ') : '';
+            st.textContent = 'Синхронизировано источников: ' + okCnt + '.' + errTxt;
+            runSearch();
+        })
+        .catch(function (err) { st.textContent = err.message; });
+    }
+
+    document.getElementById('syncRssBtn').addEventListener('click', function () { syncKind('sync_rss', 'Загрузка RSS новостей'); });
+    document.getElementById('syncYtBtn').addEventListener('click', function () { syncKind('sync_youtube', 'Загрузка субтитров YouTube'); });
+})();
+</script>
+{% endblock %}

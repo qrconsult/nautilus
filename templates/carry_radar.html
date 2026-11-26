@@ -1,0 +1,98 @@
+{% extends 'base_app.html' %}
+
+{% block title %}Carry Radar | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Carry Radar</h1>
+            <p class="saas-page-sub">Funding после комиссий, проскальзывания и деления капитала spot/perp</p>
+        </div>
+        <div class="ds-pills">
+            {% for acc in accounts %}
+            <a href="?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
+                {{ acc.name }} ({{ acc.exchange_id|upper }})
+            </a>
+            {% endfor %}
+        </div>
+    </div>
+
+    {% if not account %}
+        <div class="ds-alert ds-alert-warning">Нет биржевых аккаунтов. Подключите счёт в Сводке или Настройках.</div>
+    {% else %}
+        <div class="ds-kpi-grid" style="grid-template-columns:repeat(3, minmax(0, 1fr));">
+            <div class="ds-kpi">
+                <div class="ds-kpi-label">Actionable возможностей</div>
+                <div class="ds-kpi-value {% if actionable_count %}text-long{% endif %}">{{ actionable_count }}</div>
+                <div class="ds-kpi-meta">Порог net APR: {{ min_net_apr|floatformat:2 }}%</div>
+            </div>
+            <div class="ds-kpi">
+                <div class="ds-kpi-label">Модель капитала</div>
+                <div class="ds-kpi-value">50 / 50</div>
+                <div class="ds-kpi-meta">spot / perp; ребаланс 1 раз в месяц</div>
+            </div>
+            <div class="ds-kpi">
+                <div class="ds-kpi-label">Издержки</div>
+                <div class="ds-kpi-value">0.14%</div>
+                <div class="ds-kpi-meta">round trip taker + slippage</div>
+            </div>
+        </div>
+
+        <div class="ds-card">
+            <div class="ds-card-header">
+                <span>Возможности по парам</span>
+                <form method="POST" class="m-0">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="refresh_carry">
+                    <button type="submit" class="ds-btn ds-btn-sm"><i class="bi bi-arrow-clockwise"></i> Обновить</button>
+                </form>
+            </div>
+            <div class="table-responsive">
+                <table class="ds-table">
+                    <thead>
+                        <tr>
+                            <th>Пара</th>
+                            <th class="text-end">Funding</th>
+                            <th class="text-end">30d APR</th>
+                            <th class="text-end">Net APR</th>
+                            <th class="text-end">Дней истории</th>
+                            <th class="text-end">Отриц. funding</th>
+                            <th>Статус</th>
+                            <th>Комментарий</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for r in results %}
+                        <tr>
+                            <td class="fw-semibold">{{ r.pair }}</td>
+                            {% if r.error %}
+                                <td colspan="7" class="text-short">{{ r.error }}</td>
+                            {% else %}
+                                <td class="text-end">{{ r.funding_rate|floatformat:6 }}</td>
+                                <td class="text-end">{{ r.funding_30d_apr_pct|floatformat:2 }}%</td>
+                                <td class="text-end fw-semibold {% if r.net_apr_pct > 0 %}text-long{% else %}text-short{% endif %}">
+                                    {{ r.net_apr_pct|floatformat:2 }}%
+                                </td>
+                                <td class="text-end">{{ r.sample_days|floatformat:1 }}</td>
+                                <td class="text-end">{{ r.negative_funding_share_pct|floatformat:1 }}%</td>
+                                <td>
+                                    {% if r.is_actionable %}
+                                        <span class="ds-badge ds-badge-long">ACTIONABLE</span>
+                                    {% else %}
+                                        <span class="ds-badge ds-badge-muted">WAIT</span>
+                                    {% endif %}
+                                </td>
+                                <td class="text-muted-ds">{{ r.reason }}</td>
+                            {% endif %}
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="8" class="text-center text-muted-ds py-4">Нет активных пар. Добавьте пары в Терминале.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}
