@@ -519,21 +519,29 @@ def index_rag_documents(
                 KnowledgeChunk.objects.filter(doc_id=doc_id, chunk_index__gte=len(pieces)).delete()
             continue
 
+        embed_failed = False
         if can_embed and to_embed_texts:
             try:
                 vectors = resolved_provider.embed(to_embed_texts)
-                if vectors and len(vectors) == len(to_embed_indices):
+                if vectors is None:
+                    embed_failed = True
+                    error = error or 'Embedding provider returned None'
+                elif len(vectors) != len(to_embed_indices):
+                    embed_failed = True
+                    error = error or (
+                        f"Embedding provider returned {len(vectors)} vectors "
+                        f"for {len(to_embed_indices)} chunks"
+                    )
+                else:
                     for rec_pos, vec in zip(to_embed_indices, vectors):
                         chunk_records[rec_pos]['embedding'] = vec
-                elif vectors is None:
-                    error = error or 'Embedding provider returned None'
-                    for rec_pos in to_embed_indices:
-                        chunk_records[rec_pos]['embedding_model'] = 'none'
             except Exception as exc:
                 logger.warning("index_rag_documents embed failed for %s: %s", doc_id, exc)
+                embed_failed = True
                 error = str(exc)
-                for rec_pos in to_embed_indices:
-                    chunk_records[rec_pos]['embedding_model'] = 'none'
+
+        if embed_failed:
+            continue
 
         resolved_store.upsert_chunks(doc_id, chunk_records)
         chunks_indexed += len(to_embed_indices)

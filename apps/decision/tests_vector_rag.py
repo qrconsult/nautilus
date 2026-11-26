@@ -62,6 +62,24 @@ class FailingEmbeddingProvider(EmbeddingProvider):
         raise RuntimeError('Simulated embedding API timeout')
 
 
+class NoneReturningEmbeddingProvider(EmbeddingProvider):
+    """Embedding provider that returns None on transient failure."""
+
+    model_name = 'mock-semantic-v1'
+
+    def embed(self, texts: list[str]) -> list[list[float]] | None:
+        return None
+
+
+class WrongLengthEmbeddingProvider(EmbeddingProvider):
+    """Embedding provider that returns a mismatched vector count."""
+
+    model_name = 'mock-semantic-v1'
+
+    def embed(self, texts: list[str]) -> list[list[float]] | None:
+        return [[1.0, 0.0, 0.0, 0.0]] * (len(texts) + 1)
+
+
 class VectorStoreUtilsTests(TestCase):
     def test_pack_unpack_and_cosine_similarity(self):
         vec = [0.5, -1.25, 3.0, 0.0]
@@ -356,3 +374,93 @@ class HybridVectorRAGTests(TestCase):
         titles2 = [r['title'] for r in res2['results']]
         self.assertIn('User2 Private Fed Note', titles2)
         self.assertNotIn('User1 Private Fed Note', titles2)
+
+    def test_list_documents_and_search_as_of_not_truncated_by_500_newer_geo_events(self):
+        GeopoliticalEvent.objects.create(
+            external_id='geo-old-2024',
+            source='gdelt',
+            event_date=date(2024, 1, 15),
+            published_at=datetime(2024, 1, 15, 12, 0, tzinfo=timezone.utc),
+            region='middle_east',
+            topic='energy',
+            title='Historical Oil Embargo 2024',
+            summary='Shipping disruption in January 2024.',
+        )
+        newer_events = [
+            GeopoliticalEvent(
+                external_id=f'geo-new-{i}',
+                source='gdelt',
+                event_date=date(2026, 1, 10),
+                published_at=datetime(2026, 1, 10, 0, 0, tzinfo=timezone.utc),
+                region='global',
+                topic='other',
+                title=f'Newer Event {i}',
+                summary='Routine update.',
+            )
+            for i in range(505)
+        ]
+        GeopoliticalEvent.objects.bulk_create(newer_events)
+
+        cutoff = datetime(2024, 6, 1, 0, 0, tzinfo=timezone.utc)
+        docs = KnowledgeRAGService.list_documents(as_of=cutoff)
+        doc_titles = [d['title'] for d in docs]
+        self.assertIn('Historical Oil Embargo 2024', doc_titles)
+        self.assertFalse(any(t.startswith('Newer Event ') for t in doc_titles))
+
+        res = KnowledgeRAGService.search(
+            'Historical Oil Embargo',
+            limit=5,
+            as_of=cutoff,
+            embedding_provider=NoopEmbeddingProvider(),
+        )
+        self.assertEqual([r['title'] for r in res['results']], ['Historical Oil Embargo 2024'])
+
+    def test_force_reindex_embedding_failure_preserves_existing_embeddings(self):
+        KnowledgeRAGService.add_note(
+            title='Resilient Vector Note',
+            body='Bitcoin ETF inflows and liquidity.',
+            category='macro',
+        )
+        first = index_rag_documents(provider=self.provider, store=self.store)
+        self.assertEqual(first['chunks_indexed'], 1)
+        chunk_before = KnowledgeChunk.objects.get()
+        original_blob = bytes(chunk_before.embedding_blob)
+        self.assertTrue(len(original_blob) > 0)
+        self.assertEqual(chunk_before.embedding_model, 'mock-semantic-v1')
+
+        # 1) Provider exception during force=True reindex
+        err_res = index_rag_documents(force=True, provider=FailingEmbeddingProvider(), store=self.store)
+        self.assertIsNotNone(err_res['error'])
+        self.assertEqual(err_res['chunks_indexed'], 0)
+        chunk_after_exc = KnowledgeChunk.objects.get()
+        self.assertEqual(bytes(chunk_after_exc.embedding_blob), original_blob)
+        self.assertEqual(chunk_after_exc.embedding_model, 'mock-semantic-v1')
+
+        # 2) Provider returning None during force=True reindex
+        none_res = index_rag_documents(force=True, provider=NoneReturningEmbeddingProvider(), store=self.store)
+        self.assertIsNotNone(none_res['error'])
+        self.assertEqual(none_res['chunks_indexed'], 0)
+        chunk_after_none = KnowledgeChunk.objects.get()
+        self.assertEqual(bytes(chunk_after_none.embedding_blob), original_blob)
+        self.assertEqual(chunk_after_none.embedding_model, 'mock-semantic-v1')
+
+    def test_embedding_length_mismatch_treated_as_failure_and_preserves_existing(self):
+        KnowledgeRAGService.add_note(
+            title='Length Mismatch Guard',
+            body='Fed monetary policy rate outlook.',
+            category='macro',
+        )
+        index_rag_documents(provider=self.provider, store=self.store)
+        chunk_before = KnowledgeChunk.objects.get()
+        original_blob = bytes(chunk_before.embedding_blob)
+
+        mismatch_res = index_rag_documents(
+            force=True,
+            provider=WrongLengthEmbeddingProvider(),
+            store=self.store,
+        )
+        self.assertIsNotNone(mismatch_res['error'])
+        self.assertEqual(mismatch_res['chunks_indexed'], 0)
+        chunk_after = KnowledgeChunk.objects.get()
+        self.assertEqual(bytes(chunk_after.embedding_blob), original_blob)
+        self.assertEqual(chunk_after.embedding_model, 'mock-semantic-v1')

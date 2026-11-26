@@ -109,7 +109,7 @@ class KnowledgeRAGService:
         return True
 
     @classmethod
-    def list_documents(cls, user=None) -> list[dict]:
+    def list_documents(cls, user=None, as_of: datetime | date | None = None) -> list[dict]:
         docs: list[dict] = []
         isolate = False
         if user is not None and getattr(user, 'id', None):
@@ -203,9 +203,15 @@ class KnowledgeRAGService:
                     })
 
         try:
+            from apps.decision.vector_store import normalize_as_of
             from apps.market_data.models import GeopoliticalEvent
 
-            for ev in GeopoliticalEvent.objects.order_by('-published_at')[:500]:
+            geo_qs = GeopoliticalEvent.objects.all()
+            geo_cutoff = normalize_as_of(as_of)
+            if geo_cutoff is not None:
+                geo_qs = geo_qs.filter(published_at__lte=geo_cutoff)
+
+            for ev in geo_qs.order_by('-published_at')[:500]:
                 pub = ev.published_at
                 docs.append({
                     'id': f"geo:{ev.id}",
@@ -268,7 +274,7 @@ class KnowledgeRAGService:
             parse_doc_datetime,
         )
 
-        all_docs = cls.list_documents(user=user)
+        all_docs = cls.list_documents(user=user, as_of=as_of)
         as_of_cutoff = normalize_as_of(as_of)
         if as_of_cutoff is not None:
             filtered_by_time: list[dict] = []
