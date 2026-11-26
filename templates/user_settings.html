@@ -16,14 +16,16 @@
     <div class="ds-card mb-3">
         <div class="ds-card-header">
             <span>Режим работы терминала</span>
-            <span class="ds-badge {% if profile.trading_mode == 'LIVE' %}ds-badge-short{% else %}ds-badge-long{% endif %}">
-                {{ profile.trading_mode }}
+            <span class="ds-badge {% if effective_mode == 'LIVE' %}ds-badge-short{% else %}ds-badge-long{% endif %}">
+                {{ effective_mode }}
             </span>
         </div>
         <div class="ds-card-body">
             <p class="small text-muted-ds mb-3">
-                Выберите базовый режим исполнения. Для ручной торговли по сигналам без API-ключей используйте режим <strong>MANUAL</strong> в Терминале.
+                Действующий режим: <strong>{{ effective_mode }}</strong>; глобальный контур: <strong>{{ global_settings.execution_mode }}</strong>.
+                Для ручной торговли по сигналам без API-ключей используйте режим <strong>MANUAL</strong> в Терминале.
             </p>
+            {% if can_switch_mode %}
             <form method="POST" class="d-flex flex-wrap gap-2">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="switch_trading_mode">
@@ -37,6 +39,9 @@
                     <i class="bi bi-lightning"></i> Живые деньги (LIVE)
                 </button>
             </form>
+            {% else %}
+            <p class="small text-muted-ds mb-0">Смену режима может выполнять только администратор.</p>
+            {% endif %}
         </div>
     </div>
 

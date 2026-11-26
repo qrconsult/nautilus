@@ -1,10 +1,35 @@
 from decimal import Decimal
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from .models import SystemGlobalSettings
+from .models import SystemGlobalSettings, UserTradingProfile
+
+
+class TradingModeGateTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='mode-user', password='x')
+        self.client.force_login(self.user)
+        UserTradingProfile.objects.create(user=self.user, trading_mode='PAPER')
+
+    @override_settings(SINGLE_ADMIN_MODE=False)
+    def test_switch_requires_staff(self):
+        resp = self.client.post(reverse('user_settings'), {
+            'action': 'switch_trading_mode', 'trading_mode': 'LIVE',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.user.profile.refresh_from_db()
+        self.assertEqual(self.user.profile.trading_mode, 'PAPER')
+
+    @override_settings(SINGLE_ADMIN_MODE=True)
+    def test_single_admin_can_switch_with_explicit_opt_in(self):
+        resp = self.client.post(reverse('user_settings'), {
+            'action': 'switch_trading_mode', 'trading_mode': 'LIVE',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.user.profile.refresh_from_db()
+        self.assertEqual(self.user.profile.trading_mode, 'LIVE')
 
 
 class AllowLiveTradingDefaultTests(TestCase):

@@ -1,10 +1,28 @@
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
+from django.contrib.auth.models import User
 from django.shortcuts import render, redirect
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from .models import UserTradingProfile, SystemGlobalSettings
+
+
+def effective_mode(user) -> str:
+    """Действующий режим торговли пользователя (для UI и гейтов)."""
+    profile = getattr(user, 'profile', None)
+    if profile is None:
+        profile = UserTradingProfile.objects.filter(user=user).first()
+    return profile.trading_mode if profile else 'PAPER'
+
+
+def can_switch_trading_mode(user) -> bool:
+    if user.is_staff:
+        return True
+    if not getattr(settings, 'SINGLE_ADMIN_MODE', False):
+        return False
+    return user.id == User.objects.order_by('id').values_list('id', flat=True).first()
 
 
 def login_view(request):
@@ -85,7 +103,16 @@ def user_settings_view(request):
         action = request.POST.get("action")
 
         if action == "switch_trading_mode":
+            if not can_switch_trading_mode(request.user):
+                messages.error(
+                    request,
+                    "Смену режима торговли может выполнять только администратор.",
+                )
+                return redirect('user_settings')
             new_mode = request.POST.get("trading_mode")
+            if new_mode not in {'PAPER', 'LIVE'}:
+                messages.error(request, "Недопустимый режим торговли.")
+                return redirect('user_settings')
             profile.trading_mode = new_mode
             profile.save()
             mode_name = "Тестовый режим (Paper)" if new_mode == "PAPER" else "Живые деньги (LIVE)"
@@ -193,6 +220,8 @@ def user_settings_view(request):
     context = {
         'nav_active': 'settings',
         'profile': profile,
+        'effective_mode': effective_mode(request.user),
+        'can_switch_mode': can_switch_trading_mode(request.user),
         'global_settings': global_settings,
         'providers': SystemGlobalSettings.PROVIDER_CHOICES,
         'execution_modes': SystemGlobalSettings.EXECUTION_MODE_CHOICES,

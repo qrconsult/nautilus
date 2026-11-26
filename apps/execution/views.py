@@ -504,6 +504,7 @@ def dashboard_view(request):
     context = {
         'nav_active': 'overview',
         'profile': profile,
+        'effective_mode': profile.trading_mode,
         'global_settings': global_settings,
         'account': account,
         'accounts': accounts,
