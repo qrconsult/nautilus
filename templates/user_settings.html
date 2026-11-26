@@ -1,4 +1,5 @@
 {% extends 'base_app.html' %}
+{% load l10n %}
 
 {% block title %}Настройки | Nautilus{% endblock %}
 
@@ -71,17 +72,17 @@
                     <div class="col-md-6">
                         <label class="small text-muted-ds mb-1 d-block">Cash-буфер, %</label>
                         <input type="number" step="0.01" min="0" max="100" name="yolo_cash_buffer_pct"
-                               value="{{ global_settings.yolo_cash_buffer_pct }}" class="ds-input">
+                               value="{{ global_settings.yolo_cash_buffer_pct|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-6">
                         <label class="small text-muted-ds mb-1 d-block">Максимальный gross, %</label>
                         <input type="number" step="0.01" min="0" max="100" name="yolo_max_gross_pct"
-                               value="{{ global_settings.yolo_max_gross_pct }}" class="ds-input">
+                               value="{{ global_settings.yolo_max_gross_pct|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-6">
                         <label class="small text-muted-ds mb-1 d-block">Максимум на один путь, %</label>
                         <input type="number" step="0.01" min="0" max="100" name="yolo_max_path_pct"
-                               value="{{ global_settings.yolo_max_path_pct }}" class="ds-input">
+                               value="{{ global_settings.yolo_max_path_pct|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-12"><hr style="border-color:var(--border);margin:4px 0;"></div>
                     <div class="col-md-6 d-flex align-items-center">
@@ -94,32 +95,32 @@
                     <div class="col-md-3">
                         <label class="small text-muted-ds mb-1 d-block">Carry min net APR, %</label>
                         <input type="number" step="0.1" min="0" max="1000" name="carry_min_net_apr_pct"
-                               value="{{ global_settings.carry_min_net_apr_pct }}" class="ds-input">
+                               value="{{ global_settings.carry_min_net_apr_pct|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-3">
                         <label class="small text-muted-ds mb-1 d-block">Max basis, %</label>
                         <input type="number" step="0.01" min="0" max="5" name="carry_max_basis_pct"
-                               value="{{ global_settings.carry_max_basis_pct }}" class="ds-input">
+                               value="{{ global_settings.carry_max_basis_pct|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-3">
                         <label class="small text-muted-ds mb-1 d-block">Max leverage</label>
                         <input type="number" step="0.1" min="1" max="2" name="carry_max_leverage"
-                               value="{{ global_settings.carry_max_leverage }}" class="ds-input">
+                               value="{{ global_settings.carry_max_leverage|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-3">
                         <label class="small text-muted-ds mb-1 d-block">Margin buffer, %</label>
                         <input type="number" step="0.1" min="0" max="90" name="carry_margin_buffer_pct"
-                               value="{{ global_settings.carry_margin_buffer_pct }}" class="ds-input">
+                               value="{{ global_settings.carry_margin_buffer_pct|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-3">
                         <label class="small text-muted-ds mb-1 d-block">Max carry positions</label>
                         <input type="number" step="1" min="0" max="5" name="carry_max_positions"
-                               value="{{ global_settings.carry_max_positions }}" class="ds-input">
+                               value="{{ global_settings.carry_max_positions|unlocalize }}" class="ds-input">
                     </div>
                     <div class="col-md-3">
                         <label class="small text-muted-ds mb-1 d-block">Max quote age, min</label>
                         <input type="number" step="1" min="1" max="1440" name="carry_max_price_age_minutes"
-                               value="{{ global_settings.carry_max_price_age_minutes }}" class="ds-input">
+                               value="{{ global_settings.carry_max_price_age_minutes|unlocalize }}" class="ds-input">
                     </div>
                 </div>
                 <div class="ds-alert ds-alert-warning mt-3 mb-3">

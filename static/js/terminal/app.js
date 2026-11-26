@@ -350,7 +350,11 @@
         });
         var bootstrap = state.bootstrap || {};
         var emptyText = bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.';
-        host.innerHTML = html || '<div class="rail-empty">' + escapeHtml(emptyText) + '</div>';
+        var emptyBlock = '<div class="rail-empty">' +
+            '<div style="margin-bottom:10px;">' + escapeHtml(emptyText) + '</div>' +
+            '<button type="button" class="btn-term btn-term-primary btn-term-sm" data-action="add-market" data-symbol="BTC/USDT:USDT" style="width:100%;">+ Добавить BTC/USDT:USDT</button>' +
+            '</div>';
+        host.innerHTML = html || emptyBlock;
         var count = $('#railCount');
         if (count) count.textContent = String(items.length);
     }
@@ -821,6 +825,26 @@
     }
 
     function loadChart() {
+        var watchlist = toArray((state.bootstrap || {}).watchlist);
+        var notice = $('#chartNotice');
+        if (!watchlist.length) {
+            state.chartPayload = {};
+            if (chart && state.chartEngine === 'tradingview' && (state.bootstrap || {}).tv_symbol) {
+                if (notice) notice.classList.add('hidden');
+                chart.setEngine('tradingview', {
+                    symbol: state.symbol,
+                    exchange: activeExchangeId(),
+                    timeframe: state.timeframe,
+                    tv_symbol: state.bootstrap.tv_symbol
+                });
+            } else if (notice) {
+                notice.textContent = 'Нет активных пар. Нажмите «+ Добавить BTC/USDT:USDT» слева или выберите тикер через поиск.';
+                notice.classList.remove('hidden');
+            }
+            renderRightPanel();
+            return Promise.resolve();
+        }
+        if (notice) notice.classList.add('hidden');
         return apiGet(chartUrl()).then(function (payload) {
             state.chartPayload = payload || {};
             if (chart) {

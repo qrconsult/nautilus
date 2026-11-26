@@ -34,6 +34,28 @@ html, body {
     font-size: 13px;
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
+    color-scheme: dark;
+}
+
+/* Global subtle dark scrollbars across all pages & textareas */
+* {
+    scrollbar-width: thin;
+    scrollbar-color: #323a4d transparent;
+}
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+    background: #323a4d;
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover { background: #47536b; background-clip: padding-box; }
+
+.card, .card-body, .form-check-label { color: var(--text-primary); }
+.form-control::placeholder, .ds-input::placeholder, .ds-textarea::placeholder {
+    color: var(--text-muted) !important;
+    opacity: 0.8;
 }
 
 .num, .tabular {

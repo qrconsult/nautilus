@@ -124,14 +124,14 @@
                     </div>
                     <div id="sourceSyncStatus" class="small text-muted-ds"></div>
 
-                    <div id="sourcesList" class="d-flex flex-column gap-1" style="max-height:220px;overflow-y:auto;">
+                    <div id="sourcesList" class="d-flex flex-column gap-1" style="max-height:220px;overflow-y:auto;padding-right:4px;margin-bottom:4px;">
                         {% for src in sources %}
-                        <div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">
+                        <div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;flex-shrink:0;">
                             <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                                 <span class="ds-badge {% if src.kind == 'youtube' %}ds-badge-short{% else %}ds-badge-info{% endif %}">{{ src.kind|upper }}</span>
                                 <span class="ms-1">{{ src.name }}</span>
                             </div>
-                            <div class="d-flex gap-1">
+                            <div class="d-flex gap-1" style="flex-shrink:0;">
                                 <button type="button" class="ds-btn ds-btn-sm" data-sync-src="{{ src.id }}" title="Обновить этот источник">↻</button>
                                 {% if not src.builtin %}
                                 <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="{{ src.id }}" title="Удалить">×</button>
@@ -144,11 +144,11 @@
                     <form id="addSourceForm" class="d-flex flex-column gap-2 pt-2 border-top" style="border-color:var(--border) !important;">
                         <div class="small fw-semibold">Добавить новый источник</div>
                         <div class="d-flex gap-2">
-                            <select id="srcKind" class="ds-select" style="width:110px;">
+                            <select id="srcKind" class="ds-select" style="width:105px;flex-shrink:0;">
                                 <option value="youtube">YouTube</option>
                                 <option value="rss">RSS СМИ</option>
                             </select>
-                            <input type="text" id="srcName" class="ds-input" placeholder="Название (@channel / СМИ)" required>
+                            <input type="text" id="srcName" class="ds-input" placeholder="@channel / СМИ" required>
                         </div>
                         <input type="text" id="srcUrl" class="ds-input" placeholder="https://www.youtube.com/@... или RSS URL" required>
                         <button type="submit" class="ds-btn ds-btn-sm">Добавить источник</button>

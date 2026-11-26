@@ -85,6 +85,13 @@ def _call_openai_compat(base_url: str, api_key: str, model: str, messages: list[
     return str(((choices[0].get('message') or {}).get('content')) or '').strip()
 
 
+ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
+
+
+def _strip_ansi(text: str) -> str:
+    return ANSI_RE.sub('', str(text or '')).strip()
+
+
 def _call_hermes_cli(prompt: str, model: str = '', base_url: str = '') -> str:
     hermes_bin = shutil.which('hermes')
     if not hermes_bin:
@@ -102,9 +109,9 @@ def _call_hermes_cli(prompt: str, model: str = '', base_url: str = '') -> str:
             cmd, capture_output=True, text=True,
             encoding='utf-8', errors='replace', timeout=90,
         )
-        out = (proc.stdout or '').strip()
+        out = _strip_ansi(proc.stdout)
         if proc.returncode != 0 or not out:
-            err = (proc.stderr or out or f'exit {proc.returncode}').strip()
+            err = _strip_ansi(proc.stderr) or out or f'пустой ответ (код {proc.returncode})'
             raise RuntimeError(f"Hermes CLI: {err[:280]}")
         return out
     finally:
@@ -131,9 +138,11 @@ def _call_opencode_cli(prompt: str, model: str = '') -> str:
         errors='replace',
         timeout=90,
     )
-    out = (proc.stdout or '').strip()
+    out = _strip_ansi(proc.stdout)
     if proc.returncode != 0 or not out:
-        err = (proc.stderr or out or f'exit {proc.returncode}').strip()
+        err = _strip_ansi(proc.stderr) or out
+        if not err:
+            err = f'вернул пустой ответ (код {proc.returncode}; проверьте имя модели)'
         raise RuntimeError(f"OpenCode CLI: {err[:280]}")
     return out
 

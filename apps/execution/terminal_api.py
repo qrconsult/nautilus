@@ -424,15 +424,25 @@ def root_view(request):
     return terminal_view(request)
 
 
-def _tv_symbol_for(pair, account) -> str | None:
-    """Символ TradingView для supported perpetuals; None — использовать локальный график."""
-    if not pair or not account:
+TV_SUPPORTED_EXCHANGES = frozenset({'BYBIT', 'BINANCE', 'OKX', 'BITGET', 'GATEIO', 'KUCOIN'})
+
+
+def _tv_symbol_for(pair, account, fallback_symbol: str = '') -> str | None:
+    """Символ TradingView для поддерживаемых бирж; None — использовать локальный график."""
+    if not account:
         return None
     exchange = str(account.exchange_id or '').upper()
-    if exchange != 'BYBIT':
+    if exchange not in TV_SUPPORTED_EXCHANGES:
         return None
-    base = ''.join(c for c in str(pair.base_asset or '').upper() if c.isalnum())
-    quote = ''.join(c for c in str(pair.quote_asset or '').upper() if c.isalnum())
+    if pair is not None:
+        base = ''.join(c for c in str(pair.base_asset or '').upper() if c.isalnum())
+        quote = ''.join(c for c in str(pair.quote_asset or '').upper() if c.isalnum())
+    elif fallback_symbol and '/' in fallback_symbol:
+        left, _, right = fallback_symbol.partition('/')
+        base = ''.join(c for c in left.upper() if c.isalnum())
+        quote = ''.join(c for c in right.split(':')[0].upper() if c.isalnum())
+    else:
+        return None
     if not base or not quote:
         return None
     return f"{exchange}:{base}{quote}"
@@ -517,7 +527,7 @@ def api_terminal_bootstrap(request):
         'accounts': [_account_summary(acc) for acc in accounts],
         'account': _account_summary(account),
         'selected_symbol': pair.symbol if pair else 'BTC/USDT:USDT',
-        'tv_symbol': _tv_symbol_for(pair, account),
+        'tv_symbol': _tv_symbol_for(pair, account, fallback_symbol='BTC/USDT:USDT'),
         'active_pair': (
             {'symbol': pair.symbol, 'base_asset': pair.base_asset, 'quote_asset': pair.quote_asset}
             if pair else None

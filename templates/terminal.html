@@ -3,7 +3,7 @@
 
 {% block title %}Терминал | Nautilus{% endblock %}
 {% block extra_meta %}<meta name="csrf-token" content="{{ csrf_token }}">{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261126b">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261126c">{% endblock %}
 {% block body_class %}term-body-root{% endblock %}
 
 {% block content %}
@@ -11,15 +11,11 @@
 
     <!-- ============================ TOP BAR (5 groups) ============================ -->
     <header class="term-topbar">
-        <!-- Group 1: brand + account -->
+        <!-- Group 1: account + exchange switcher -->
         <div class="tb-group g-1">
             <button type="button" class="tb-icon-btn term-rail-toggle" data-action="toggle-rail" title="Список пар">
                 <i class="bi bi-list"></i>
             </button>
-            <div class="tb-brand">
-                <span class="tb-brand-mark">N</span>
-                <span>NAUTILUS</span>
-            </div>
             <select id="accountSelect" class="tb-account" aria-label="Счёт"></select>
             <button type="button" class="tb-btn" id="exchangeBtn" title="Подключить или переключить любую биржу CCXT (без ключей)">+ Биржа</button>
             <div id="exchangePopover" class="ind-popover hidden" style="width:230px;">
@@ -181,7 +177,7 @@
                         <div class="section-label">Режим стратегии</div>
                         <div class="kv-value" id="strategyName">—</div>
                         <div class="divider"></div>
-                        <div class="section-label">Telemetрия пары</div>
+                        <div class="section-label">Телеметрия пары</div>
                         <div id="strategyTelemetry"></div>
                         <div class="stack" style="margin-top:10px">
                             <div id="strategyResearch"></div>

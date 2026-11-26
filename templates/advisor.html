@@ -141,26 +141,28 @@
     <!-- ==================== DIALOGUE AREA ==================== -->
     <section class="adv-chat-col">
         <header class="adv-header">
-            <div class="d-flex align-items-center gap-2">
-                <span class="fw-semibold" style="font-size:14px;">ИИ-Советник</span>
-                <span id="advActiveBackendBadge" class="ds-badge ds-badge-info">{{ advisor_config.backend }}</span>
-                <select id="advSymbol" class="ds-select" style="width:165px;padding:4px 8px;">
+            <div class="d-flex align-items-center gap-2" style="min-width:0;overflow:hidden;">
+                <span class="fw-semibold" style="font-size:13.5px;white-space:nowrap;">Советник</span>
+                <span id="advActiveBackendBadge" class="ds-badge ds-badge-info" style="white-space:nowrap;">{{ advisor_config.backend }}</span>
+                <select id="advSymbol" class="ds-select" style="width:142px;min-width:110px;padding:4px 8px;">
                     {% for p in pairs %}
                     <option value="{{ p.symbol }}">{{ p.symbol }}</option>
+                    {% empty %}
+                    <option value="BTC/USDT:USDT">BTC/USDT:USDT</option>
                     {% endfor %}
                 </select>
-                <select id="advTf" class="ds-select" style="width:74px;padding:4px 8px;">
+                <select id="advTf" class="ds-select" style="width:68px;flex-shrink:0;padding:4px 8px;">
                     <option value="4h" selected>4h</option>
                     <option value="1h">1h</option>
                     <option value="15m">15m</option>
                     <option value="1d">1d</option>
                 </select>
             </div>
-            <div class="d-flex align-items-center gap-2">
-                <button type="button" id="advClearBtn" class="ds-btn ds-btn-sm" title="Очистить диалог">
+            <div class="d-flex align-items-center gap-2" style="flex-shrink:0;">
+                <button type="button" id="advClearBtn" class="ds-btn ds-btn-sm" title="Очистить диалог" style="white-space:nowrap;">
                     <i class="bi bi-trash3"></i> Очистить
                 </button>
-                <button type="button" id="advToggleSideBtn" class="ds-btn ds-btn-sm" title="Настройки провайдера и Telegram">
+                <button type="button" id="advToggleSideBtn" class="ds-btn ds-btn-sm" title="Настройки провайдера и Telegram" style="white-space:nowrap;">
                     <i class="bi bi-sliders"></i> Провайдер
                 </button>
             </div>

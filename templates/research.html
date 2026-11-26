@@ -84,7 +84,7 @@
                                 <span class="ds-badge ds-badge-short">LIVE ЗАБЛОКИРОВАН</span>
                             {% endif %}
                             <span class="small">{{ gate.reason }}</span>
-                            {% if gate.live_blocked_reason %}
+                            {% if gate.live_blocked_reason and gate.live_blocked_reason != gate.reason %}
                             <div class="small text-muted-ds mt-1">Почему LIVE закрыт: {{ gate.live_blocked_reason }}</div>
                             {% endif %}
                         </div>

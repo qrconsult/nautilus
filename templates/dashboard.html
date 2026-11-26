@@ -53,8 +53,16 @@
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Режим исполнения</div>
-            <div class="ds-kpi-value">{{ effective_mode }}</div>
-            <div class="ds-kpi-meta">Глобальный контур: {{ global_settings.execution_mode }}</div>
+            <div class="ds-kpi-value">
+                {% if effective_mode == 'LIVE' and not account.api_key %}SIGNALS{% else %}{{ effective_mode }}{% endif %}
+            </div>
+            <div class="ds-kpi-meta">
+                {% if effective_mode == 'LIVE' and not account.api_key %}
+                    Профиль: LIVE (без ключей → SIGNALS)
+                {% else %}
+                    Глобальный контур: {{ global_settings.execution_mode }}
+                {% endif %}
+            </div>
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Открытые позиции</div>

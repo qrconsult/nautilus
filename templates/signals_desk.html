@@ -1,4 +1,5 @@
 {% extends 'base_app.html' %}
+{% load l10n %}
 
 {% block title %}Сигналы и Стратегии | Nautilus{% endblock %}
 
@@ -107,11 +108,11 @@
                         <input type="hidden" name="account_id" value="{{ account.id }}">
                         <div class="col-6">
                             <label class="form-label small muted mb-1">Депозит (USDT)</label>
-                            <input type="number" step="0.01" min="1" name="balance_usdt" value="{{ account.balance_usdt }}" class="form-control form-control-sm mono" required>
+                            <input type="number" step="0.01" min="1" name="balance_usdt" value="{{ account.balance_usdt|unlocalize }}" class="form-control form-control-sm mono" required>
                         </div>
                         <div class="col-6">
                             <label class="form-label small muted mb-1">Риск / сделку (%)</label>
-                            <input type="number" step="0.1" min="0.1" max="10" name="max_risk_per_trade_pct" value="{{ risk_policy.max_risk_per_trade_pct }}" class="form-control form-control-sm mono" required>
+                            <input type="number" step="0.1" min="0.1" max="10" name="max_risk_per_trade_pct" value="{{ risk_policy.max_risk_per_trade_pct|unlocalize }}" class="form-control form-control-sm mono" required>
                         </div>
                         <div class="col-12 d-grid mt-2">
                             <button type="submit" class="btn btn-outline-info btn-sm">

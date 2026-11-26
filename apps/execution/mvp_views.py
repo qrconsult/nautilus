@@ -409,8 +409,13 @@ def api_system_services(request):
 
 @login_required
 def strategies_studio_view(request):
+    from apps.exchanges.models import TradingPair
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
     pairs = _ensure_default_pairs(account)
+    if not pairs.exists():
+        all_p = TradingPair.objects.filter(exchange=account).order_by('symbol')
+        clean_ids = [p.id for p in all_p if '-' not in p.symbol and p.symbol.count('/') == 1]
+        pairs = all_p.filter(id__in=clean_ids) if clean_ids else all_p
     strategies = StrategyStudioService.list_strategies()
     return render(request, 'strategies_studio.html', {
         'nav_active': 'strategies',
@@ -454,6 +459,7 @@ def api_studio_strategies(request):
 @login_required
 @require_POST
 def api_studio_run(request):
+    from apps.exchanges.models import TradingPair
     try:
         data = _parse_json_body(request)
     except ValueError as exc:
@@ -461,8 +467,12 @@ def api_studio_run(request):
 
     _, account = _resolve_user_account(request.user, data.get('account_id'))
     pairs = _ensure_default_pairs(account)
+    all_pairs = TradingPair.objects.filter(exchange=account).order_by('symbol')
     symbol = str(data.get('symbol') or '').strip()
-    pair = pairs.filter(symbol=symbol).first() if symbol else pairs.first()
+    pair = (
+        (pairs.filter(symbol=symbol).first() or all_pairs.filter(symbol=symbol).first())
+        if symbol else (pairs.first() or all_pairs.first())
+    )
     if pair is None:
         return _error("Добавьте хотя бы одну пару в Терминале для проверки стратегии.", 400)
 
@@ -482,8 +492,13 @@ def api_studio_run(request):
 
 @login_required
 def advisor_view(request):
+    from apps.exchanges.models import TradingPair
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
     pairs = _ensure_default_pairs(account)
+    if not pairs.exists():
+        all_p = TradingPair.objects.filter(exchange=account).order_by('symbol')
+        clean_ids = [p.id for p in all_p if '-' not in p.symbol and p.symbol.count('/') == 1]
+        pairs = all_p.filter(id__in=clean_ids) if clean_ids else all_p
     return render(request, 'advisor.html', {
         'nav_active': 'advisor',
         'accounts': accounts,

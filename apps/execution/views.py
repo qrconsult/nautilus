@@ -593,12 +593,28 @@ def research_view(request):
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
     account_id = request.GET.get('account_id')
     account = accounts.filter(id=account_id).first() if account_id else accounts.first()
-    pairs = TradingPair.objects.filter(exchange=account).order_by('symbol') if account else TradingPair.objects.none()
+    pairs_qs = TradingPair.objects.filter(exchange=account).order_by('symbol') if account else TradingPair.objects.none()
+    clean_pair_ids = [
+        p.id for p in pairs_qs
+        if '-' not in p.symbol and p.symbol.count('/') == 1
+    ]
+    pairs = pairs_qs.filter(id__in=clean_pair_ids) if clean_pair_ids else pairs_qs
     selected_symbol = request.GET.get('symbol')
-    pair = (
-        pairs.filter(symbol=selected_symbol).first() if selected_symbol
-        else (pairs.filter(is_active=True).first() or pairs.first())
-    )
+    if selected_symbol:
+        pair = pairs_qs.filter(symbol=selected_symbol).first()
+    else:
+        latest_bt = (
+            BacktestResult.objects.filter(pair__exchange=account, pair_id__in=clean_pair_ids)
+            .select_related('pair')
+            .order_by('-created_at')
+            .first()
+            if account else None
+        )
+        pair = (
+            pairs.filter(is_active=True).first()
+            or (latest_bt.pair if latest_bt else None)
+            or pairs.first()
+        )
 
     if request.method == 'POST' and request.POST.get('action') == 'run_backtest':
         target_symbol = request.POST.get('symbol') or (pair.symbol if pair else '')
@@ -1073,7 +1089,7 @@ def signals_desk_view(request):
     heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
 
     context = {
-        'nav_active': 'research',
+        'nav_active': 'signals',
         'accounts': accounts,
         'account': account,
         'pairs': pairs,

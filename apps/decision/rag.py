@@ -20,7 +20,7 @@ def _freshness_weight(value) -> float:
 
 
 TOKEN_RE = re.compile(r'[a-zа-яё0-9]{2,}', re.IGNORECASE)
-FILENAME_RE = re.compile(r'^(?P<date>\d{8})_(?P<vid>[A-Za-z0-9_-]{6,})_(?P<title>.+)$')
+FILENAME_RE = re.compile(r'^(?P<date>\d{8})_\[?(?P<vid>[A-Za-z0-9_-]{6,})\]?_(?P<title>.+?)(?:\.txt)?$')
 
 
 def _memory_root() -> Path:
