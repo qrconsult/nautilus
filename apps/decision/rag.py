@@ -121,7 +121,7 @@ class KnowledgeRAGService:
         for folder, source_label in yt_folders:
             if not folder.exists():
                 continue
-            for path in sorted(folder.glob('*.txt'), key=lambda p: p.name, reverse=True):
+            for path in sorted(folder.rglob('*.txt'), key=lambda p: p.name, reverse=True):
                 try:
                     raw = path.read_text(encoding='utf-8', errors='replace')
                 except Exception:

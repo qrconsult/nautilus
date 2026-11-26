@@ -56,8 +56,22 @@ DEFAULT_SOURCES = [
     {
         'id': 'rss_forklog',
         'kind': 'rss',
-        'name': 'ForkLog',
+        'name': 'ForkLog (RU)',
         'url': 'https://forklog.com/feed/',
+        'builtin': True,
+    },
+    {
+        'id': 'rss_bitsmedia',
+        'kind': 'rss',
+        'name': 'Bits.media (RU)',
+        'url': 'https://bits.media/rss2/',
+        'builtin': True,
+    },
+    {
+        'id': 'rss_incrypted',
+        'kind': 'rss',
+        'name': 'Incrypted (RU)',
+        'url': 'https://incrypted.com/feed/',
         'builtin': True,
     },
 ]
@@ -168,7 +182,14 @@ class KnowledgeSourcesService:
             return [dict(s) for s in DEFAULT_SOURCES]
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
-            return data if isinstance(data, list) else [dict(s) for s in DEFAULT_SOURCES]
+            if not isinstance(data, list):
+                return [dict(s) for s in DEFAULT_SOURCES]
+            existing_ids = {s.get('id') for s in data if isinstance(s, dict)}
+            merged = list(data)
+            for default_src in DEFAULT_SOURCES:
+                if default_src['id'] not in existing_ids:
+                    merged.append(dict(default_src))
+            return merged
         except Exception:
             return [dict(s) for s in DEFAULT_SOURCES]
 
