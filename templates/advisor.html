@@ -58,15 +58,19 @@
 }
 .adv-bubble-bot {
     align-self: flex-start;
-    max-width: 88%;
+    max-width: 90%;
     background: var(--bg-panel);
     border: 1px solid var(--border);
+    border-left: 3px solid var(--accent-focus);
     color: var(--text-primary);
-    border-radius: 12px 12px 12px 2px;
+    border-radius: 10px 10px 10px 2px;
     padding: 12px 16px;
     font-size: 13px;
     line-height: 1.55;
 }
+.adv-bubble-bot.v-long { border-left-color: var(--accent-long); }
+.adv-bubble-bot.v-short { border-left-color: var(--accent-short); }
+.adv-bubble-bot.v-wait { border-left-color: var(--accent-warn); }
 .adv-bubble-meta {
     display: flex;
     align-items: center;
@@ -182,16 +186,24 @@
             {% for item in history %}
             <div class="adv-turn">
                 <div class="adv-bubble-user">{{ item.question }}</div>
-                <div class="adv-bubble-bot">
+                <div class="adv-bubble-bot {% if item.verdict == 'LONG' %}v-long{% elif item.verdict == 'SHORT' %}v-short{% else %}v-wait{% endif %}">
                     <div class="adv-bubble-meta">
-                        <span>{{ item.symbol }} · {{ item.timeframe }}</span>
-                        <span class="ds-badge ds-badge-info">{{ item.mode }}</span>
+                        <span class="num fw-semibold">{{ item.symbol }} · {{ item.timeframe }}</span>
+                        <div class="d-flex align-items-center gap-1">
+                            {% if item.verdict %}
+                            <span class="ds-badge {% if item.verdict == 'LONG' %}ds-badge-long{% elif item.verdict == 'SHORT' %}ds-badge-short{% else %}ds-badge-warn{% endif %}">{{ item.verdict }}</span>
+                            {% endif %}
+                            {% if item.confidence %}
+                            <span class="ds-badge ds-badge-muted">{{ item.confidence }}</span>
+                            {% endif %}
+                            <span class="ds-badge ds-badge-info">{{ item.mode }}</span>
+                        </div>
                     </div>
                     <div style="white-space:pre-line;">{{ item.answer }}</div>
                     {% if item.rag_hits %}
                     <div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">
                         {% for h in item.rag_hits %}
-                        <span class="ds-badge ds-badge-muted">{{ h.source }} · {{ h.title|truncatechars:32 }}</span>
+                        <a href="{% if h.url %}{{ h.url }}{% else %}/knowledge/{% endif %}" target="_blank" rel="noopener noreferrer" class="ds-badge ds-badge-muted text-decoration-none">{{ h.source }} · {{ h.title|truncatechars:32 }}</a>
                         {% endfor %}
                     </div>
                     {% endif %}
@@ -330,13 +342,18 @@
         var wrap = document.createElement('div');
         wrap.className = 'adv-turn';
         var hits = (entry.rag_hits || []).map(function (h) {
-            return '<span class="ds-badge ds-badge-muted">' + esc(h.source) + ' · ' + esc((h.title || '').slice(0, 32)) + '</span>';
+            var href = h.url && /^https?:\/\//i.test(h.url) ? esc(h.url) : '/knowledge/';
+            return '<a href="' + href + '" target="_blank" rel="noopener noreferrer" class="ds-badge ds-badge-muted text-decoration-none">' + esc(h.source) + ' · ' + esc((h.title || '').slice(0, 32)) + '</a>';
         }).join('');
+        var v = String(entry.verdict || '').toUpperCase();
+        var vCls = v === 'LONG' ? 'v-long' : (v === 'SHORT' ? 'v-short' : 'v-wait');
+        var vBadge = v ? '<span class="ds-badge ' + (v === 'LONG' ? 'ds-badge-long' : (v === 'SHORT' ? 'ds-badge-short' : 'ds-badge-warn')) + '">' + esc(v) + '</span>' : '';
+        var cBadge = entry.confidence ? '<span class="ds-badge ds-badge-muted">' + esc(entry.confidence) + '</span>' : '';
         wrap.innerHTML =
             '<div class="adv-bubble-user">' + esc(question) + '</div>' +
-            '<div class="adv-bubble-bot">' +
-                '<div class="adv-bubble-meta"><span>' + esc(entry.symbol) + ' · ' + esc(entry.timeframe) + '</span>' +
-                '<span class="ds-badge ds-badge-info">' + esc(entry.mode) + '</span></div>' +
+            '<div class="adv-bubble-bot ' + vCls + '">' +
+                '<div class="adv-bubble-meta"><span class="num fw-semibold">' + esc(entry.symbol) + ' · ' + esc(entry.timeframe) + '</span>' +
+                '<div class="d-flex align-items-center gap-1">' + vBadge + cBadge + '<span class="ds-badge ds-badge-info">' + esc(entry.mode) + '</span></div></div>' +
                 '<div style="white-space:pre-line;">' + esc(entry.answer) + '</div>' +
                 (hits ? '<div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">' + hits + '</div>' : '') +
             '</div>';

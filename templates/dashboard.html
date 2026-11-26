@@ -30,10 +30,11 @@
     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
         <div class="ds-pills">
             {% for acc in accounts %}
-            <a href="/overview/?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
+            <a href="/overview/?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}"
+               {% if 'research' in acc.name|lower %}style="opacity:0.72;"{% endif %}>
                 <span>{{ acc.name }}</span>
                 <span class="text-muted-ds">{{ acc.exchange_id|upper }}</span>
-                {% if acc.is_testnet %}<span class="ds-badge ds-badge-warn">Testnet</span>{% endif %}
+                {% if 'research' in acc.name|lower %}<span class="ds-badge ds-badge-muted">Research</span>{% elif acc.is_testnet %}<span class="ds-badge ds-badge-warn">Testnet</span>{% endif %}
             </a>
             {% endfor %}
         </div>
@@ -42,18 +43,18 @@
         </button>
     </div>
 
-    <!-- 4 KPI Cards -->
+    <!-- 4 KPI Cards (Pro Trading Desk ribbon) -->
     <div class="ds-kpi-grid">
         <div class="ds-kpi">
             <div class="ds-kpi-label">Депозит счёта</div>
-            <div class="ds-kpi-value">{{ account.balance_usdt|floatformat:2 }} USDT</div>
+            <div class="ds-kpi-value num">{{ account.balance_usdt|floatformat:2 }} USDT</div>
             <div class="ds-kpi-meta">
                 {% if account.api_key %}API-ключи подключены{% else %}Без API-ключей (режим сигналов){% endif %}
             </div>
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Режим исполнения</div>
-            <div class="ds-kpi-value">
+            <div class="ds-kpi-value num">
                 {% if effective_mode == 'LIVE' and not account.api_key %}SIGNALS{% else %}{{ effective_mode }}{% endif %}
             </div>
             <div class="ds-kpi-meta">
@@ -66,14 +67,14 @@
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Открытые позиции</div>
-            <div class="ds-kpi-value">{{ open_positions|length }}</div>
-            <div class="ds-kpi-meta">Лимит портфеля: {{ risk_policy.max_open_positions }} · Риск {{ risk_policy.max_risk_per_trade_pct }}%</div>
+            <div class="ds-kpi-value num">{{ open_positions|length }}</div>
+            <div class="ds-kpi-meta num">Лимит портфеля: {{ risk_policy.max_open_positions }} · Риск {{ risk_policy.max_risk_per_trade_pct }}%</div>
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Активная стратегия</div>
-            <div class="ds-kpi-value" style="font-size:16px;padding-top:4px;">{{ global_settings.strategy_mode }}</div>
+            <div class="ds-kpi-value" style="font-size:15px;padding-top:4px;">{{ global_settings.strategy_mode }}</div>
             <div class="ds-kpi-meta">
-                {% if heartbeat %}Пульс: {{ heartbeat.updated_at|timesince }} назад{% else %}Планировщик не запускался{% endif %}
+                {% if heartbeat and heartbeat.last_seen %}Пульс: {{ heartbeat.last_seen|timesince }} назад{% else %}Планировщик не запускался{% endif %}
             </div>
         </div>
     </div>
