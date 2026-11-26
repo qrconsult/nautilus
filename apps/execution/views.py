@@ -592,7 +592,10 @@ def research_view(request):
     account = accounts.filter(id=account_id).first() if account_id else accounts.first()
     pairs = TradingPair.objects.filter(exchange=account).order_by('symbol') if account else TradingPair.objects.none()
     selected_symbol = request.GET.get('symbol')
-    pair = pairs.filter(symbol=selected_symbol).first() if selected_symbol else pairs.first()
+    pair = (
+        pairs.filter(symbol=selected_symbol).first() if selected_symbol
+        else (pairs.filter(is_active=True).first() or pairs.first())
+    )
 
     if request.method == 'POST' and request.POST.get('action') == 'run_backtest':
         target_symbol = request.POST.get('symbol') or (pair.symbol if pair else '')
