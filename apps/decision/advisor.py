@@ -281,6 +281,7 @@ class NautilusAdvisorService:
         pair_symbol = pair.symbol if pair else '—'
 
         fundamentals = None
+        macro_analogs = None
         try:
             from apps.decision.fundamentals import FundamentalRegimeService
 
@@ -370,6 +371,13 @@ class NautilusAdvisorService:
             except Exception as exc:
                 logger.debug("Advisor historical stats unavailable for %s: %s", pair.symbol, exc)
 
+            try:
+                from apps.decision.macro_analogs import MacroAnalogService
+
+                macro_analogs = MacroAnalogService.find_similar_regimes(pair)
+            except Exception as exc:
+                logger.debug("Advisor macro analogs unavailable for %s: %s", pair.symbol, exc)
+
         open_positions = list(Position.objects.filter(account=account, status='OPEN').select_related('pair'))
         pending = list(TradeProposal.objects.filter(account=account, status='PENDING').select_related('pair'))
         pos_summary = (
@@ -392,6 +400,8 @@ class NautilusAdvisorService:
         ]
         if fundamentals and fundamentals.get('available') and fundamentals.get('summary_line'):
             facts_lines.append(f"Фундаментальный режим: {fundamentals['summary_line']}")
+        if macro_analogs and macro_analogs.get('available') and macro_analogs.get('summary_line'):
+            facts_lines.append(macro_analogs['summary_line'])
         if arbiter:
             facts_lines.append(f"ИИ-Арбитр (RAG): {arbiter['label']} — {'; '.join(arbiter.get('reasons') or [])}")
         if rag_hits:
@@ -406,6 +416,7 @@ class NautilusAdvisorService:
             'pos_summary': pos_summary,
             'intel': intel,
             'fundamentals': fundamentals,
+            'macro_analogs': macro_analogs,
             'arbiter': arbiter,
             'studio_live': studio_live,
             'rag_hits': rag_hits,

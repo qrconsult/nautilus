@@ -28,6 +28,7 @@ from django.contrib.auth.models import User  # noqa: E402
 from apps.accounts.models import SystemGlobalSettings  # noqa: E402
 from apps.decision.advisor import NautilusAdvisorService  # noqa: E402
 from apps.decision.fundamentals import ALL_TRACKED_SERIES, FundamentalRegimeService  # noqa: E402
+from apps.decision.macro_analogs import MacroAnalogService  # noqa: E402
 from apps.decision.rag import KnowledgeRAGService  # noqa: E402
 from apps.execution.models import Position, TradeProposal  # noqa: E402
 from apps.execution.services import ExecutionEngine  # noqa: E402
@@ -285,14 +286,15 @@ def call_tool(name: str, args: dict, username: str | None = None) -> dict:
         }
 
     if name == 'nautilus_similar_historical_regimes':
-        return {
-            'available': False,
-            'status': 'stage2_pending',
-            'symbol': str(args.get('symbol') or 'BTC/USDT:USDT'),
-            'horizon_days': int(args.get('horizon_days') or 14),
-            'as_of': args.get('as_of'),
-            'detail': 'Historical analog engine (Stage 2) not yet enabled.',
-        }
+        symbol = str(args.get('symbol') or 'BTC/USDT:USDT')
+        as_of_dt = _parse_as_of(args.get('as_of'))
+        horizon_days = max(1, min(int(args.get('horizon_days') or 14), 90))
+        horizons = tuple(sorted({3, 7, horizon_days}))
+        return MacroAnalogService.find_similar_regimes(
+            symbol,
+            as_of=as_of_dt,
+            horizons=horizons,
+        )
 
     user = _resolve_user(username)
     accounts, account = _resolve_user_account(user, args.get('account_id'))

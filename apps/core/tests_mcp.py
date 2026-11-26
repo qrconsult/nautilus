@@ -79,7 +79,7 @@ class FundamentalMcpAndRuntimeTests(TestCase):
             {'symbol': 'BTC/USDT:USDT', 'horizon_days': 14},
         )
         self.assertFalse(sim_res['available'])
-        self.assertEqual(sim_res['status'], 'stage2_pending')
+        self.assertEqual(sim_res['match_level'], 'insufficient')
         self.assertEqual(sim_res['symbol'], 'BTC/USDT:USDT')
 
     def test_runtime_manager_fundamentals_service(self):
