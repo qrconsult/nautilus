@@ -14,6 +14,16 @@
 </head>
 <body class="{% block body_class %}{% endblock %}">
 <div class="saas-shell {% if shell_compact %}is-terminal sidebar-collapsed{% endif %}" id="saasShell">
+<script>
+(function () {
+    try {
+        var saved = localStorage.getItem('nautilus_sidebar_collapsed');
+        var sh = document.getElementById('saasShell');
+        if (sh && saved === '1') sh.classList.add('sidebar-collapsed');
+        else if (sh && saved === '0') sh.classList.remove('sidebar-collapsed');
+    } catch (e) {}
+})();
+</script>
 
     <!-- ======================== LEFT SAAS SIDEBAR (220px / 56px) ======================== -->
     <aside class="saas-sidebar" aria-label="Навигация приложения">
@@ -148,7 +158,9 @@
             if (window.innerWidth <= 900) {
                 shell.classList.toggle('sidebar-mobile-open');
             } else {
-                shell.classList.toggle('sidebar-collapsed');
+                var isCollapsed = shell.classList.toggle('sidebar-collapsed');
+                try { localStorage.setItem('nautilus_sidebar_collapsed', isCollapsed ? '1' : '0'); } catch (e) {}
+                window.setTimeout(function () { window.dispatchEvent(new Event('resize')); }, 200);
             }
         });
     }
