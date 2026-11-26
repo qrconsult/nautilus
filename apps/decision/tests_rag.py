@@ -2,10 +2,52 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
 from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService, parse_rss_or_atom
+
+
+class PerUserRAGTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.user1 = User.objects.create_user('rag_user_1', password='pw')
+        self.user2 = User.objects.create_user('rag_user_2', password='pw')
+        self.settings = SystemGlobalSettings.get_settings()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        recent = root / 'recent_frontman'
+        recent.mkdir(parents=True)
+        (recent / '20261121_abc12345_BTC Breakdown.txt').write_text(
+            'РазборFunding и ставки ФРС по биткоину.', encoding='utf-8',
+        )
+        patcher = patch('apps.decision.rag._memory_root', return_value=root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_shared_corpus_by_default(self):
+        self.settings.rag_per_user = False
+        self.settings.save(update_fields=['rag_per_user'])
+        docs = KnowledgeRAGService.list_documents(user=self.user1)
+        self.assertTrue(any(d['source'] != 'note' for d in docs))
+
+    def test_flag_isolates_new_notes_without_retroactive_change(self):
+        self.settings.rag_per_user = True
+        self.settings.save(update_fields=['rag_per_user'])
+        KnowledgeRAGService.add_note(
+            title='Private one', body='COREML', category='macro', user_id=self.user1.id,
+        )
+        KnowledgeRAGService.add_note(
+            title='Private two', body='COREML', category='macro', user_id=self.user2.id,
+        )
+        titles = [d['title'] for d in KnowledgeRAGService.list_documents(user=self.user1)]
+        self.assertIn('Private one', titles)
+        self.assertNotIn('Private two', titles)
+        self.assertTrue(any(d['source'] != 'note' for d in titles and KnowledgeRAGService.list_documents(user=self.user1)))
 
 
 class KnowledgeRAGCitationTests(SimpleTestCase):

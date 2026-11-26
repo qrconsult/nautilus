@@ -70,7 +70,8 @@ class KnowledgeRAGService:
             return []
 
     @classmethod
-    def add_note(cls, title: str, body: str, category: str = 'macro', tags: str = '') -> dict:
+    def add_note(cls, title: str, body: str, category: str = 'macro',
+                 tags: str = '', user_id: int | None = None) -> dict:
         title = str(title or '').strip()
         body = str(body or '').strip()
         if not title or not body:
@@ -82,6 +83,7 @@ class KnowledgeRAGService:
             'category': cat,
             'tags': [t.strip() for t in str(tags or '').split(',') if t.strip()],
             'body': body,
+            'user_id': user_id,
             'created_at': datetime.now(timezone.utc).isoformat(),
         }
         path = _notes_path()
@@ -101,9 +103,16 @@ class KnowledgeRAGService:
         return True
 
     @classmethod
-    def list_documents(cls) -> list[dict]:
+    def list_documents(cls, user=None) -> list[dict]:
         docs: list[dict] = []
+        isolate = False
+        if user is not None and getattr(user, 'id', None):
+            from apps.accounts.models import SystemGlobalSettings
+
+            isolate = SystemGlobalSettings.get_settings().rag_per_user
         for note in cls._load_notes():
+            if isolate and note.get('user_id') not in (None, user.id):
+                continue
             docs.append({
                 'id': f"note:{note['id']}",
                 'source': 'note',
