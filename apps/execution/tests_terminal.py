@@ -23,6 +23,12 @@ from apps.risk.models import RiskSettings
 
 
 class TerminalApiTests(TestCase):
+    def test_bootstrap_returns_valid_tv_symbol(self):
+        self.client.force_login(self.user)
+        data = self.client.get('/api/terminal/bootstrap/').json()
+        self.assertNotIn('BYBIT:BTCUSDT.P', str(data))
+        self.assertTrue(data['tv_symbol'] is None or data['tv_symbol'].endswith('BTCUSDT'))
+
     def setUp(self):
         self.user = User.objects.create_user(username='terminal', password='secret')
         self.profile = UserTradingProfile.objects.create(

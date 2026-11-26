@@ -822,6 +822,9 @@
         return apiGet(chartUrl()).then(function (payload) {
             state.chartPayload = payload || {};
             if (chart) {
+                if (state.chartEngine === 'tradingview' && !(state.bootstrap || {}).tv_symbol) {
+                    state.chartEngine = 'lightweight';
+                }
                 chart.engine = state.chartEngine === 'tradingview' ? 'tradingview' : 'lightweight';
                 chart.setIndicators(state.indicators);
                 chart.render(payload || {});
@@ -960,6 +963,12 @@
     }
 
     function toggleTv() {
+        var tvSymbol = (state.bootstrap || {}).tv_symbol;
+        if (state.chartEngine !== 'tradingview' && !tvSymbol) {
+            var tBtn = $('#tvToggle');
+            if (tBtn) tBtn.title = 'TradingView недоступен для этой биржи';
+            return;
+        }
         state.chartEngine = state.chartEngine === 'tradingview' ? 'lightweight' : 'tradingview';
         var btn = $('#tvToggle');
         if (btn) btn.classList.toggle('active', state.chartEngine === 'tradingview');
@@ -967,7 +976,8 @@
             chart.setEngine(state.chartEngine, {
                 symbol: state.symbol,
                 exchange: activeExchangeId(),
-                timeframe: state.timeframe
+                timeframe: state.timeframe,
+                tv_symbol: tvSymbol
             });
         }
         persistPrefs({ chart_engine: state.chartEngine });
