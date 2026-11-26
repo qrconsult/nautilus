@@ -8,8 +8,46 @@ from django.utils import timezone
 from apps.accounts.models import UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.indicators import ALLOWED_INDICATORS, compute_chart_payload
-from apps.market_data.models import Candle, DerivativesMetric
+from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
+from apps.market_data.quality import DataQualityChecker
 from apps.strategies.backtest import Bar, _supertrend, _wavetrend
+
+
+class FundingQualityTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='quality_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT', base_asset='BTC',
+            quote_asset='USDT', is_active=True,
+        )
+        self.now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        objs = []
+        for i in range(100):
+            ts = self.now - timedelta(hours=100 - i)
+            objs.append(Candle(
+                pair=self.pair, timeframe='1h', timestamp=ts,
+                open=100, high=102, low=99, close=101, volume=1000,
+            ))
+        Candle.objects.bulk_create(objs)
+
+    def test_no_funding_is_warning_not_error(self):
+        result = DataQualityChecker.check_pair(self.pair, '1h', 100)
+        sev = {i['code']: i['severity'] for i in result['issues']}
+        self.assertEqual(sev.get('NO_FUNDING'), 'WARN')
+        self.assertTrue(result['ok'])
+
+    def test_stale_funding_is_error(self):
+        FundingHistory.objects.create(
+            pair=self.pair, timestamp=timezone.now() - timedelta(hours=100),
+            rate=Decimal('0.0001'), interval_hours=8,
+        )
+        result = DataQualityChecker.check_pair(self.pair, '1h', 100)
+        sev = {i['code']: i['severity'] for i in result['issues']}
+        self.assertEqual(sev.get('STALE_FUNDING'), 'ERROR')
+        self.assertFalse(result['ok'])
 
 
 class IndicatorsServiceTests(TestCase):
