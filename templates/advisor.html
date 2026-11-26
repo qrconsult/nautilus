@@ -252,7 +252,10 @@
                     <input type="checkbox" id="cfgAttachCtx">
                     <span>Подмешивать свечи, стратегию и RAG</span>
                 </label>
-                <button type="button" id="cfgSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить провайдера</button>
+                <div class="d-flex gap-2">
+                    <button type="button" id="cfgSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить провайдера</button>
+                    <button type="button" id="cfgTestBtn" class="ds-btn ds-btn-sm">Проверить подключение</button>
+                </div>
                 <div id="cfgStatus" class="small text-muted-ds"></div>
             </div>
         </div>
@@ -440,6 +443,18 @@
             document.getElementById('cfgApiKey').value = '';
             applyConfigToForm(d.config);
             st.textContent = 'Настройки провайдера сохранены.';
+        }).catch(function (err) { st.textContent = err.message; });
+    });
+
+    var cfgTestBtn = document.getElementById('cfgTestBtn');
+    if (cfgTestBtn) cfgTestBtn.addEventListener('click', function () {
+        var st = document.getElementById('cfgStatus');
+        fetch('/api/advisor/config/', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
+            body: JSON.stringify({ action: 'test', backend: document.getElementById('cfgBackend').value })
+        }).then(parseJsonResp).then(function (d) {
+            st.textContent = (d.check && d.check.detail) || 'Проверка выполнена.';
         }).catch(function (err) { st.textContent = err.message; });
     });
 

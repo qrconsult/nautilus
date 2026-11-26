@@ -156,6 +156,13 @@ class NautilusAdvisorService:
                 pass
         if cfg['backend'] not in ALLOWED_BACKENDS:
             cfg['backend'] = 'quant_local'
+        if not cfg.get('api_key'):
+            from apps.decision.models import AdvisorCredential
+
+            cfg['api_key'] = AdvisorCredential.get_key()
+        env_key = os.getenv('NAUTILUS_ADVISOR_API_KEY', '')
+        if env_key:
+            cfg['api_key'] = env_key
         if mask_secret:
             out = dict(cfg)
             out['has_api_key'] = bool(cfg.get('api_key'))
@@ -183,10 +190,41 @@ class NautilusAdvisorService:
         if patch.get('clear_api_key'):
             cur['api_key'] = ''
 
+        if 'api_key' in patch or patch.get('clear_api_key'):
+            from apps.decision.models import AdvisorCredential
+
+            AdvisorCredential.set_key(cur.get('api_key', ''))
+
         path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding='utf-8')
+        file_cfg = dict(cur)
+        file_cfg['api_key'] = ''
+        path.write_text(json.dumps(file_cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         return cls.get_config(mask_secret=True)
+
+    @classmethod
+    def check_connection(cls, backend: str) -> dict:
+        """Проверить доступность провайдера без платной генерации."""
+        if backend not in ALLOWED_BACKENDS:
+            return {'ok': False, 'detail': f'Неизвестный бэкенд: {backend}'}
+        if backend == 'quant_local':
+            return {'ok': True, 'detail': 'Локальный разбор доступен без ключей.'}
+        if backend in ('hermes_cli', 'opencode_cli'):
+            binary = 'hermes' if backend == 'hermes_cli' else 'opencode'
+            if not shutil.which(binary):
+                return {'ok': False, 'detail': f'CLI {binary} не найден в PATH.'}
+            return {'ok': True, 'detail': f'CLI {binary} найден.'}
+        cfg = cls.get_config(mask_secret=False)
+        key = cfg.get('api_key') or ''
+        if backend == 'openai_compat':
+            if not key:
+                return {'ok': False, 'detail': 'API-ключ не задан.'}
+            return {'ok': True, 'detail': 'Ключ задан; тестовая генерация не выполнялась.'}
+        if backend in ('google', 'anthropic'):
+            if not key and not os.getenv('GEMINI_API_KEY' if backend == 'google' else 'ANTHROPIC_API_KEY'):
+                return {'ok': False, 'detail': 'API-ключ не задан.'}
+            return {'ok': True, 'detail': 'Ключ задан; тестовая генерация не выполнялась.'}
+        return {'ok': True, 'detail': 'Проверка не требует ключа.'}
 
     @classmethod
     def get_history(cls, limit: int = 30) -> list[dict]:

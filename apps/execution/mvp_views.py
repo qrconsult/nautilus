@@ -508,6 +508,9 @@ def api_advisor_config(request):
         data = _parse_json_body(request)
     except ValueError as exc:
         return _error(exc, 400)
+    if str(data.get('action') or '').strip().lower() == 'test':
+        result = NautilusAdvisorService.check_connection(str(data.get('backend') or ''))
+        return JsonResponse({'ok': result['ok'], 'check': result})
     saved = NautilusAdvisorService.save_config(data)
     return JsonResponse({'ok': True, 'config': saved})
 
