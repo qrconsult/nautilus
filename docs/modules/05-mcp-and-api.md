@@ -28,7 +28,7 @@
 4. `nautilus_search_knowledge` — поиск по RAG (YouTube, RSS, файлы, заметки).
 5. `nautilus_ask_advisor` — сводный разбор тикера через ИИ-Советника.
 6. `nautilus_scan_arbitrage` — публичный скан ценовых и фандинг-спредов между биржами.
-7. `nautilus_open_trade` — открытие `MANUAL` или `PAPER` сделки строго через `RiskManager`. `LIVE` дополнительно гейтится `ResearchGate`, `allow_live_trading` и `LIVE_TRADING_CONFIRM=YES`. В `inputSchema` перечислены только `MANUAL`/`PAPER`, но обработчик принимает любое значение: не передавайте `LIVE`, пока схема и обработчик не согласованы.
+7. `nautilus_open_trade` — открытие `MANUAL`, `PAPER` или `LIVE` сделки строго через `RiskManager`. `LIVE` дополнительно гейтится `ResearchGate`, `allow_live_trading` и `LIVE_TRADING_CONFIRM=YES`. `inputSchema` согласован с обработчиком, но это не снимает гейты: прохождение валидации режима не означает допуск к реальным деньгам.
 
 На странице **`/agents/`** доступен интерактивный тестер read-only MCP-инструментов прямо в браузере (`nautilus_open_trade` в нём заблокирован).
 

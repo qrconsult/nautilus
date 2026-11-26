@@ -13,6 +13,40 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle
 
 
+class AdvisorStructuredAnswerTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('structured_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT', base_asset='BTC', quote_asset='USDT',
+        )
+
+    def test_answer_has_structured_fields(self):
+        entry = NautilusAdvisorService.ask(
+            'разбор', account=self.account, save_history=False,
+        )
+        for key in ('verdict', 'risk_level', 'confidence', 'sources', 'gates'):
+            self.assertIn(key, entry)
+        self.assertIn(entry['confidence'], ('low', 'medium', 'high'))
+
+
+class AdvisorConnectionTests(TestCase):
+    def test_connection_check_does_not_call_llm(self):
+        with patch('apps.decision.advisor._call_openai_compat') as call:
+            result = NautilusAdvisorService.check_connection('openai_compat')
+        call.assert_not_called()
+        self.assertIn('ok', result)
+        self.assertFalse(result['ok'])
+
+    def test_connection_check_cli_without_binary(self):
+        with patch('apps.decision.advisor.shutil.which', return_value=None):
+            result = NautilusAdvisorService.check_connection('hermes_cli')
+        self.assertFalse(result['ok'])
+        self.assertIn('hermes', result['detail'].lower())
+
+
 class AdvisorTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username='adv_user', password='pw')

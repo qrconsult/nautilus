@@ -8,6 +8,7 @@ from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from apps.accounts.models import UserTradingProfile, SystemGlobalSettings
+from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
 from apps.market_data.quality import DataQualityChecker
@@ -504,6 +505,7 @@ def dashboard_view(request):
     context = {
         'nav_active': 'overview',
         'profile': profile,
+        'effective_mode': profile.trading_mode,
         'global_settings': global_settings,
         'account': account,
         'accounts': accounts,
@@ -526,6 +528,11 @@ def dashboard_view(request):
         ).select_related('pair').order_by('created_at'),
         'recent_events': recent_events,
         'heartbeat': heartbeat,
+        'scheduler_external': RuntimeServiceManager.external_scheduler_active(),
+        'scheduler_heartbeat_age': (
+            round((timezone.now() - heartbeat.last_seen).total_seconds() / 60.0, 1)
+            if heartbeat else None
+        ),
         'latest_backtest': BacktestResult.objects.filter(pair=pair).order_by('-created_at').first() if pair else None,
         'exchange_health': [ExchangeHealth.summary(acc) for acc in accounts],
     }
@@ -588,7 +595,10 @@ def research_view(request):
     account = accounts.filter(id=account_id).first() if account_id else accounts.first()
     pairs = TradingPair.objects.filter(exchange=account).order_by('symbol') if account else TradingPair.objects.none()
     selected_symbol = request.GET.get('symbol')
-    pair = pairs.filter(symbol=selected_symbol).first() if selected_symbol else pairs.first()
+    pair = (
+        pairs.filter(symbol=selected_symbol).first() if selected_symbol
+        else (pairs.filter(is_active=True).first() or pairs.first())
+    )
 
     if request.method == 'POST' and request.POST.get('action') == 'run_backtest':
         target_symbol = request.POST.get('symbol') or (pair.symbol if pair else '')

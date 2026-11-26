@@ -7,7 +7,8 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 
 from apps.accounts.models import UserTradingProfile
-from apps.exchanges.models import ExchangeAccount
+from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.core.runtime_manager import RuntimeServiceManager
 from scripts.nautilus_mcp import handle_rpc
 
 
@@ -132,6 +133,29 @@ class MVPIntegrationTests(TestCase):
             self.assertEqual(r3.status_code, 200)
             self.assertTrue(r3.json()['ok'])
 
+    def test_sync_history_accepts_symbol_list(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit',
+        )
+        pair = TradingPair.objects.create(
+            exchange=account, symbol='BTC/USDT:USDT', base_asset='BTC', quote_asset='USDT',
+        )
+        with patch('apps.execution.mvp_views.RuntimeServiceManager.start_history_sync') as mock_start:
+            mock_start.return_value = {'running': False, 'last_status': 'Ожидает'}
+            resp = self.client.post(
+                '/api/system/services/',
+                data=json.dumps({
+                    'service': 'sync_history', 'days': 30,
+                    'symbols': [pair.symbol],
+                }),
+                content_type='application/json',
+            )
+        mock_start.assert_called_once_with(days=30, timeframe='4h', symbols=[pair.symbol])
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('running', resp.json()['services']['sync_history'])
+
 
 class GlobalAdminEndpointPermissionTests(TestCase):
     """Global controls must not be reachable by an ordinary authenticated user."""
@@ -144,6 +168,15 @@ class GlobalAdminEndpointPermissionTests(TestCase):
         return self.client.post(
             url, data=json.dumps(payload), content_type='application/json',
         )
+
+    def test_staff_controls_hidden_from_regular_user(self):
+        UserTradingProfile.objects.update_or_create(
+            user=self.user, defaults={'has_completed_onboarding': True},
+        )
+        html = self.client.get('/overview/').content.decode('utf-8', 'replace')
+        self.assertNotIn('id="btnSvcScheduler"', html)
+        self.assertNotIn('id="btnSvcArb"', html)
+        self.assertNotIn('id="btnSvcHistory"', html)
 
     def test_non_staff_cannot_control_background_services(self):
         response = self._post_json(

@@ -156,6 +156,13 @@ class NautilusAdvisorService:
                 pass
         if cfg['backend'] not in ALLOWED_BACKENDS:
             cfg['backend'] = 'quant_local'
+        if not cfg.get('api_key'):
+            from apps.decision.models import AdvisorCredential
+
+            cfg['api_key'] = AdvisorCredential.get_key()
+        env_key = os.getenv('NAUTILUS_ADVISOR_API_KEY', '')
+        if env_key:
+            cfg['api_key'] = env_key
         if mask_secret:
             out = dict(cfg)
             out['has_api_key'] = bool(cfg.get('api_key'))
@@ -183,10 +190,41 @@ class NautilusAdvisorService:
         if patch.get('clear_api_key'):
             cur['api_key'] = ''
 
+        if 'api_key' in patch or patch.get('clear_api_key'):
+            from apps.decision.models import AdvisorCredential
+
+            AdvisorCredential.set_key(cur.get('api_key', ''))
+
         path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding='utf-8')
+        file_cfg = dict(cur)
+        file_cfg['api_key'] = ''
+        path.write_text(json.dumps(file_cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         return cls.get_config(mask_secret=True)
+
+    @classmethod
+    def check_connection(cls, backend: str) -> dict:
+        """Проверить доступность провайдера без платной генерации."""
+        if backend not in ALLOWED_BACKENDS:
+            return {'ok': False, 'detail': f'Неизвестный бэкенд: {backend}'}
+        if backend == 'quant_local':
+            return {'ok': True, 'detail': 'Локальный разбор доступен без ключей.'}
+        if backend in ('hermes_cli', 'opencode_cli'):
+            binary = 'hermes' if backend == 'hermes_cli' else 'opencode'
+            if not shutil.which(binary):
+                return {'ok': False, 'detail': f'CLI {binary} не найден в PATH.'}
+            return {'ok': True, 'detail': f'CLI {binary} найден.'}
+        cfg = cls.get_config(mask_secret=False)
+        key = cfg.get('api_key') or ''
+        if backend == 'openai_compat':
+            if not key:
+                return {'ok': False, 'detail': 'API-ключ не задан.'}
+            return {'ok': True, 'detail': 'Ключ задан; тестовая генерация не выполнялась.'}
+        if backend in ('google', 'anthropic'):
+            if not key and not os.getenv('GEMINI_API_KEY' if backend == 'google' else 'ANTHROPIC_API_KEY'):
+                return {'ok': False, 'detail': 'API-ключ не задан.'}
+            return {'ok': True, 'detail': 'Ключ задан; тестовая генерация не выполнялась.'}
+        return {'ok': True, 'detail': 'Проверка не требует ключа.'}
 
     @classmethod
     def get_history(cls, limit: int = 30) -> list[dict]:
@@ -279,7 +317,9 @@ class NautilusAdvisorService:
         bases = list(pairs.values_list('base_asset', flat=True))
         intel = InfluencerContextService.get_multi_source_context(limit=20, watchlist_bases=bases or None)
         rag_query = f"{pair.base_asset if pair else ''} {q}".strip()
-        rag = KnowledgeRAGService.search(rag_query, limit=4)
+        rag = KnowledgeRAGService.search(
+            rag_query, limit=4, user=getattr(account, 'user', None),
+        )
         rag_hits = rag.get('results') or []
 
         facts_lines = [
@@ -296,6 +336,7 @@ class NautilusAdvisorService:
 
         return {
             'pair_symbol': pair_symbol,
+            'pair': pair,
             'tech_lines': tech_lines,
             'pos_summary': pos_summary,
             'intel': intel,
@@ -408,7 +449,35 @@ class NautilusAdvisorService:
                 + f"\n• {verdict_line}"
             )
 
+        quality = None
+        if ctx.get('pair'):
+            try:
+                from apps.market_data.quality import DataQualityChecker
+
+                quality = DataQualityChecker.check_pair(ctx['pair'], tf, lookback=100)
+            except Exception as exc:
+                logger.warning("Advisor quality context unavailable: %s", exc)
+        score = 0.4
+        if ctx['rag_hits']:
+            score += 0.2
+        if quality and quality.get('ok'):
+            score += 0.2
+        if ctx['arbiter'] and ctx['arbiter'].get('verdict') not in (None, 'HOLD'):
+            score += 0.2
+        confidence = 'high' if score >= 0.8 else ('medium' if score >= 0.6 else 'low')
+
         entry = {
+            'verdict': (ctx['studio_live'] or {}).get('action', 'HOLD'),
+            'risk_level': (ctx['arbiter'] or {}).get('risk_level', 'LOW'),
+            'confidence': confidence,
+            'sources': [
+                {'title': h.get('title', ''), 'source': h.get('source', ''), 'date': h.get('date', '')}
+                for h in ctx['rag_hits'][:4]
+            ],
+            'gates': {
+                'quality_ok': bool(quality and quality.get('ok')),
+                'research_allowed': bool((ctx['arbiter'] or {}).get('verdict') not in (None, 'HOLD')),
+            },
             'timestamp': datetime.now(timezone.utc).isoformat(),
             'question': q,
             'symbol': ctx['pair_symbol'],

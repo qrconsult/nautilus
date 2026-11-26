@@ -2,10 +2,81 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
 from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService, parse_rss_or_atom
+
+
+class PerUserRAGTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.user1 = User.objects.create_user('rag_user_1', password='pw')
+        self.user2 = User.objects.create_user('rag_user_2', password='pw')
+        self.settings = SystemGlobalSettings.get_settings()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        recent = root / 'recent_frontman'
+        recent.mkdir(parents=True)
+        (recent / '20261121_abc12345_BTC Breakdown.txt').write_text(
+            'РазборFunding и ставки ФРС по биткоину.', encoding='utf-8',
+        )
+        patcher = patch('apps.decision.rag._memory_root', return_value=root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_shared_corpus_by_default(self):
+        self.settings.rag_per_user = False
+        self.settings.save(update_fields=['rag_per_user'])
+        docs = KnowledgeRAGService.list_documents(user=self.user1)
+        self.assertTrue(any(d['source'] != 'note' for d in docs))
+
+    def test_search_respects_per_user_filter(self):
+        self.settings.rag_per_user = True
+        self.settings.save(update_fields=['rag_per_user'])
+        KnowledgeRAGService.add_note(
+            title='Private searchable', body='COREMLSEARCH', category='macro',
+            user_id=self.user1.id,
+        )
+        own = KnowledgeRAGService.search('COREMLSEARCH', user=self.user1)
+        foreign = KnowledgeRAGService.search('COREMLSEARCH', user=self.user2)
+        self.assertTrue(any(r['title'] == 'Private searchable' for r in own['results']))
+        self.assertFalse(any(r['title'] == 'Private searchable' for r in foreign['results']))
+
+    def test_flag_isolates_new_notes_without_retroactive_change(self):
+        self.settings.rag_per_user = True
+        self.settings.save(update_fields=['rag_per_user'])
+        KnowledgeRAGService.add_note(
+            title='Private one', body='COREML', category='macro', user_id=self.user1.id,
+        )
+        KnowledgeRAGService.add_note(
+            title='Private two', body='COREML', category='macro', user_id=self.user2.id,
+        )
+        titles = [d['title'] for d in KnowledgeRAGService.list_documents(user=self.user1)]
+        self.assertIn('Private one', titles)
+        self.assertNotIn('Private two', titles)
+        self.assertTrue(any(d['source'] != 'note' for d in titles and KnowledgeRAGService.list_documents(user=self.user1)))
+
+
+class KnowledgeRAGCitationTests(SimpleTestCase):
+    def test_search_returns_citations_with_dates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                KnowledgeRAGService.add_note(
+                    title='Funding note',
+                    body='funding — ключевой показатель carry',
+                    category='macro',
+                    tags='funding',
+                )
+                res = KnowledgeRAGService.search('funding', limit=5)
+            self.assertIn('citations', res)
+            self.assertTrue(all('date' in c and 'title' in c for c in res['citations']))
+            self.assertTrue(all('freshness_weight' in r for r in res['results']))
 
 
 class KnowledgeRAGTests(SimpleTestCase):

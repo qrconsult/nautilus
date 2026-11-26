@@ -197,3 +197,6 @@ REST_FRAMEWORK = {
         'rest_framework.renderers.BrowsableAPIRenderer',
     ],
 }
+
+# Явный opt-in для смены режима единственным администратором.
+SINGLE_ADMIN_MODE = os.environ.get('NAUTILUS_SINGLE_ADMIN', '') == 'YES'

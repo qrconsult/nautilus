@@ -424,6 +424,20 @@ def root_view(request):
     return terminal_view(request)
 
 
+def _tv_symbol_for(pair, account) -> str | None:
+    """Символ TradingView для supported perpetuals; None — использовать локальный график."""
+    if not pair or not account:
+        return None
+    exchange = str(account.exchange_id or '').upper()
+    if exchange != 'BYBIT':
+        return None
+    base = ''.join(c for c in str(pair.base_asset or '').upper() if c.isalnum())
+    quote = ''.join(c for c in str(pair.quote_asset or '').upper() if c.isalnum())
+    if not base or not quote:
+        return None
+    return f"{exchange}:{base}{quote}"
+
+
 @login_required
 @require_GET
 def api_terminal_bootstrap(request):
@@ -503,6 +517,16 @@ def api_terminal_bootstrap(request):
         'accounts': [_account_summary(acc) for acc in accounts],
         'account': _account_summary(account),
         'selected_symbol': pair.symbol if pair else 'BTC/USDT:USDT',
+        'tv_symbol': _tv_symbol_for(pair, account),
+        'active_pair': (
+            {'symbol': pair.symbol, 'base_asset': pair.base_asset, 'quote_asset': pair.quote_asset}
+            if pair else None
+        ),
+        'empty_reason': (
+            None if pair else
+            'Нет активных пар. Добавьте тикер через поиск или нажмите «Обновить данные».'
+        ),
+        'empty_action': None if pair else 'refresh_data',
         'watchlist': watchlist,
         'preferences': profile.get_terminal_preferences(),
         'is_staff': bool(request.user.is_staff),
@@ -624,7 +648,10 @@ def api_terminal_preferences(request):
     trade_mode_synced = False
     if 'trade_mode' in data and data['trade_mode'] in UserTradingProfile.ALLOWED_TERMINAL_TRADE_MODES:
         updated['trade_mode'] = data['trade_mode']
-        if data['trade_mode'] in ('PAPER', 'LIVE'):
+        from apps.accounts.views import can_switch_trading_mode
+
+        if (data['trade_mode'] in ('PAPER', 'LIVE')
+                and can_switch_trading_mode(request.user)):
             profile.trading_mode = data['trade_mode']
             trade_mode_synced = True
 
@@ -676,6 +703,11 @@ def api_terminal_watchlist(request):
         if not pair.is_active:
             pair.is_active = True
             pair.save(update_fields=['is_active'])
+
+        try:
+            collector.backfill_funding_for_pair(pair, days=30)
+        except Exception as exc:
+            logger.warning("Terminal funding backfill failed for %s: %s", pair.symbol, exc)
 
         try:
             collector.fetch_and_save_candles(pair.symbol, '4h', 260, account=account)

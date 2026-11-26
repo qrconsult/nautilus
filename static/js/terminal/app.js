@@ -348,7 +348,9 @@
                 '<button type="button" class="watch-remove" data-action="remove-watch" data-symbol="' + symbol + '" title="Убрать из списка">×</button>' +
                 '</div>';
         });
-        host.innerHTML = html || '<div class="rail-empty">Нет активных пар. Добавьте тикер через поиск выше.</div>';
+        var bootstrap = state.bootstrap || {};
+        var emptyText = bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.';
+        host.innerHTML = html || '<div class="rail-empty">' + escapeHtml(emptyText) + '</div>';
         var count = $('#railCount');
         if (count) count.textContent = String(items.length);
     }
@@ -822,6 +824,9 @@
         return apiGet(chartUrl()).then(function (payload) {
             state.chartPayload = payload || {};
             if (chart) {
+                if (state.chartEngine === 'tradingview' && !(state.bootstrap || {}).tv_symbol) {
+                    state.chartEngine = 'lightweight';
+                }
                 chart.engine = state.chartEngine === 'tradingview' ? 'tradingview' : 'lightweight';
                 chart.setIndicators(state.indicators);
                 chart.render(payload || {});
@@ -960,6 +965,12 @@
     }
 
     function toggleTv() {
+        var tvSymbol = (state.bootstrap || {}).tv_symbol;
+        if (state.chartEngine !== 'tradingview' && !tvSymbol) {
+            var tBtn = $('#tvToggle');
+            if (tBtn) tBtn.title = 'TradingView недоступен для этой биржи';
+            return;
+        }
         state.chartEngine = state.chartEngine === 'tradingview' ? 'lightweight' : 'tradingview';
         var btn = $('#tvToggle');
         if (btn) btn.classList.toggle('active', state.chartEngine === 'tradingview');
@@ -967,7 +978,8 @@
             chart.setEngine(state.chartEngine, {
                 symbol: state.symbol,
                 exchange: activeExchangeId(),
-                timeframe: state.timeframe
+                timeframe: state.timeframe,
+                tv_symbol: tvSymbol
             });
         }
         persistPrefs({ chart_engine: state.chartEngine });

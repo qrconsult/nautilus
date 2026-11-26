@@ -53,8 +53,8 @@
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Режим исполнения</div>
-            <div class="ds-kpi-value">{{ profile.trading_mode }}</div>
-            <div class="ds-kpi-meta">Глобально: {{ global_settings.execution_mode }}</div>
+            <div class="ds-kpi-value">{{ effective_mode }}</div>
+            <div class="ds-kpi-meta">Глобальный контур: {{ global_settings.execution_mode }}</div>
         </div>
         <div class="ds-kpi">
             <div class="ds-kpi-label">Открытые позиции</div>
@@ -225,6 +225,7 @@
             </div>
             {% endif %}
 
+            {% if request.user.is_staff %}
             <div class="ds-card">
                 <div class="ds-card-header">
                     <span>Фоновые службы (без терминала)</span>
@@ -234,9 +235,9 @@
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
                         <div class="d-flex align-items-center justify-content-between gap-2">
                             <span class="small fw-semibold">Планировщик сигналов</span>
-                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler">Включить</button>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler" {% if scheduler_external %}disabled title="Планировщик запущен внешним процессом"{% endif %}>Включить</button>
                         </div>
-                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">Проверка…</div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">{% if scheduler_external %}Управляется внешним процессом (heartbeat {{ scheduler_heartbeat_age }} мин назад){% else %}Проверка…{% endif %}</div>
                     </div>
 
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
@@ -250,12 +251,13 @@
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
                         <div class="d-flex align-items-center justify-content-between gap-2">
                             <span class="small fw-semibold">История 4h (365 дней)</span>
-                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcHistory" data-svc="sync_history">Загрузить</button>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcHistory" data-svc="sync_history" data-symbols="{% if pair %}{{ pair.symbol }}{% endif %}">Обновить данные</button>
                         </div>
                         <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcHistory">Проверка…</div>
                     </div>
                 </div>
             </div>
+            {% endif %}
 
             <div class="ds-card">
                 <div class="ds-card-header"><span>Аварийная защита</span></div>
@@ -371,7 +373,10 @@
             var svc = btn.getAttribute('data-svc');
             var cur = state[svc] || {};
             var payload = svc === 'sync_history'
-                ? { service: 'sync_history', action: 'run_now', days: 365, timeframe: '4h' }
+                ? {
+                    service: 'sync_history', action: 'run_now', days: 365, timeframe: '4h',
+                    symbols: (btn.getAttribute('data-symbols') || '').split(',').filter(Boolean)
+                }
                 : { service: svc, action: cur.running ? 'stop' : 'start' };
             fetch('/api/system/services/', {
                 method: 'POST',

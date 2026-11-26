@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from decimal import Decimal
 
@@ -17,6 +18,30 @@ from apps.strategies.models import (
 from apps.strategies.orchestrator import Orchestrator
 from apps.strategies.optimizer import StrategyOptimizer
 from apps.strategies.services import FundingOISqueezeStrategy, ModerateTrendStrategy
+
+
+class ResearchGateStatusTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='gate-user', password='x')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Gate', exchange_id='bybit',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC',
+        )
+
+    def test_status_explains_low_dsr(self):
+        BacktestResult.objects.create(
+            pair=self.pair, strategy='moderate_trend', engine_version=ResearchGate.ENGINE_VERSION,
+            status='PASSED', is_oos_positive=True, oos_trades=50,
+            oos_max_drawdown_pct=Decimal('5'), deflated_sharpe=Decimal('0.02'),
+            oos_net_return_pct=Decimal('3'), data_end=timezone.now(),
+        )
+        result = ResearchGate.status_for_pair(self.pair, strategy='moderate_trend')
+        self.assertIn('dsr', json.dumps(result, ensure_ascii=False).lower())
+        self.assertIn('live_blocked_reason', result)
+        self.assertFalse(result['allowed'])
 
 
 class StrategyParamsTests(TestCase):

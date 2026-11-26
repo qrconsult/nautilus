@@ -638,7 +638,7 @@
         if (this.el.stage) this.el.stage.classList.add('embed-mode');
         var container = this.el.tv;
         if (!container) return;
-        var tvSymbol = this.toTvSymbol(symbol, exchange);
+        var tvSymbol = context.tv_symbol || this.toTvSymbol(symbol, exchange);
         var interval = TF_TV[timeframe] || '240';
         var tvKey = tvSymbol + '|' + interval;
         var tvBtn = document.getElementById('tvToggle');

@@ -112,6 +112,15 @@ class ResearchGate:
     def status_for_pair(cls, pair, strategy: str = 'funding_squeeze') -> dict:
         decision = cls.evaluate(pair, strategy=strategy)
         result = decision.result
+        settings = SystemGlobalSettings.get_settings()
+        blocked = None
+        if not decision.allowed:
+            blocked = decision.reason
+            if result and result.deflated_sharpe < settings.min_deflated_sharpe:
+                blocked = (
+                    f"DSR {float(result.deflated_sharpe):.4f} < "
+                    f"{float(settings.min_deflated_sharpe):.4f}: {decision.reason}"
+                )
         return {
             "allowed": decision.allowed,
             "reason": decision.reason,
@@ -120,4 +129,5 @@ class ResearchGate:
             "oos_max_drawdown_pct": float(result.oos_max_drawdown_pct) if result else None,
             "oos_trades": result.oos_trades if result else None,
             "deflated_sharpe": float(result.deflated_sharpe) if result else None,
+            "live_blocked_reason": blocked,
         }

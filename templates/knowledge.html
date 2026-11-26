@@ -108,6 +108,7 @@
 
         <div class="col-lg-4 d-flex flex-column gap-3">
             <!-- Источники: YouTube и RSS -->
+            {% if request.user.is_staff %}
             <div class="ds-card">
                 <div class="ds-card-header">
                     <span>Источники (YouTube и RSS)</span>
@@ -154,6 +155,7 @@
                     </form>
                 </div>
             </div>
+            {% endif %}
 
             <!-- Загрузка своего файла -->
             <div class="ds-card">
@@ -239,6 +241,7 @@
     }
 
     function renderSources(list) {
+        if (!document.getElementById('sourcesList')) return;
         document.getElementById('sourcesList').innerHTML = (list || []).map(function (src) {
             var cls = src.kind === 'youtube' ? 'ds-badge-short' : 'ds-badge-info';
             var del = !src.builtin ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="' + esc(src.id) + '" title="Удалить">×</button>' : '';
@@ -316,7 +319,8 @@
         }).then(runSearch);
     });
 
-    document.getElementById('addSourceForm').addEventListener('submit', function (e) {
+    var addSourceForm = document.getElementById('addSourceForm');
+    if (addSourceForm) addSourceForm.addEventListener('submit', function (e) {
         e.preventDefault();
         var st = document.getElementById('sourceSyncStatus');
         fetch('/api/knowledge/sources/', {
@@ -393,8 +397,10 @@
         .catch(function (err) { st.textContent = err.message; });
     }
 
-    document.getElementById('syncRssBtn').addEventListener('click', function () { syncKind('sync_rss', 'Загрузка RSS новостей'); });
-    document.getElementById('syncYtBtn').addEventListener('click', function () { syncKind('sync_youtube', 'Загрузка субтитров YouTube'); });
+    var syncRssBtn = document.getElementById('syncRssBtn');
+    if (syncRssBtn) syncRssBtn.addEventListener('click', function () { syncKind('sync_rss', 'Загрузка RSS новостей'); });
+    var syncYtBtn = document.getElementById('syncYtBtn');
+    if (syncYtBtn) syncYtBtn.addEventListener('click', function () { syncKind('sync_youtube', 'Загрузка субтитров YouTube'); });
 })();
 </script>
 {% endblock %}

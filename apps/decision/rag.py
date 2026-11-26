@@ -5,10 +5,19 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from django.conf import settings
+
+def _freshness_weight(value) -> float:
+    raw = str(value or '')[:10]
+    try:
+        parsed = datetime.strptime(raw, '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return 0.0
+    return round(max(0.0, 1.0 - (date.today() - parsed).days / 365.0), 3)
+
 
 TOKEN_RE = re.compile(r'[a-zа-яё0-9]{2,}', re.IGNORECASE)
 FILENAME_RE = re.compile(r'^(?P<date>\d{8})_(?P<vid>[A-Za-z0-9_-]{6,})_(?P<title>.+)$')
@@ -61,7 +70,8 @@ class KnowledgeRAGService:
             return []
 
     @classmethod
-    def add_note(cls, title: str, body: str, category: str = 'macro', tags: str = '') -> dict:
+    def add_note(cls, title: str, body: str, category: str = 'macro',
+                 tags: str = '', user_id: int | None = None) -> dict:
         title = str(title or '').strip()
         body = str(body or '').strip()
         if not title or not body:
@@ -73,6 +83,7 @@ class KnowledgeRAGService:
             'category': cat,
             'tags': [t.strip() for t in str(tags or '').split(',') if t.strip()],
             'body': body,
+            'user_id': user_id,
             'created_at': datetime.now(timezone.utc).isoformat(),
         }
         path = _notes_path()
@@ -92,9 +103,16 @@ class KnowledgeRAGService:
         return True
 
     @classmethod
-    def list_documents(cls) -> list[dict]:
+    def list_documents(cls, user=None) -> list[dict]:
         docs: list[dict] = []
+        isolate = False
+        if user is not None and getattr(user, 'id', None):
+            from apps.accounts.models import SystemGlobalSettings
+
+            isolate = SystemGlobalSettings.get_settings().rag_per_user
         for note in cls._load_notes():
+            if isolate and note.get('user_id') not in (None, user.id):
+                continue
             docs.append({
                 'id': f"note:{note['id']}",
                 'source': 'note',
@@ -203,8 +221,9 @@ class KnowledgeRAGService:
         limit: int = 8,
         source: str | None = None,
         category: str | None = None,
+        user=None,
     ) -> dict:
-        all_docs = cls.list_documents()
+        all_docs = cls.list_documents(user=user)
         available_sources = sorted({str(d.get('source') or '') for d in all_docs if d.get('source')})
         available_categories = sorted({str(d.get('category') or '') for d in all_docs if d.get('category')})
 
@@ -236,8 +255,14 @@ class KnowledgeRAGService:
                         'date': d['date'],
                         'url': d['url'],
                         'score': 1.0,
+                        'freshness_weight': _freshness_weight(d['date']),
                         'snippet': _make_snippet(d['text'], [], 240),
                     }
+                    for d in docs[:limit]
+                ],
+                'deduped': 0,
+                'citations': [
+                    {'title': d['title'], 'source': d['source'], 'date': d['date'], 'url': d['url']}
                     for d in docs[:limit]
                 ],
             }
@@ -274,7 +299,17 @@ class KnowledgeRAGService:
 
             scored.append((score, doc))
 
-        scored.sort(key=lambda item: item[0], reverse=True)
+        original_count = len(scored)
+        seen = set()
+        deduped = []
+        for score, doc in sorted(scored, key=lambda item: item[0], reverse=True):
+            key = (str(doc.get('title') or '').lower().strip(), str(doc.get('source') or ''))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append((score, doc))
+        scored = deduped
+        deduped_count = original_count - len(scored)
         return {
             'query': q,
             'source_filter': source or '',
@@ -295,8 +330,17 @@ class KnowledgeRAGService:
                     'date': doc['date'],
                     'url': doc['url'],
                     'score': round(score, 2),
+                    'freshness_weight': _freshness_weight(doc['date']),
                     'snippet': _make_snippet(doc['text'], terms, 280),
                 }
                 for score, doc in scored[:limit]
+            ],
+            'deduped': deduped_count,
+            'citations': [
+                {
+                    'title': doc['title'], 'source': doc['source'],
+                    'date': doc['date'], 'url': doc['url'],
+                }
+                for _, doc in scored[:limit]
             ],
         }

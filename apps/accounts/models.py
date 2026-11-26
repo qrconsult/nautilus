@@ -126,6 +126,10 @@ class SystemGlobalSettings(models.Model):
         default=30,
         help_text="Максимальный возраст spot/perp-котировки для входа в carry, минуты",
     )
+    rag_per_user = models.BooleanField(
+        default=False,
+        help_text="Разделять новые заметки базы знаний по пользователям; старые остаются общими.",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

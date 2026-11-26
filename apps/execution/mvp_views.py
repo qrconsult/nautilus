@@ -10,8 +10,10 @@ from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
+from django.utils import timezone
 
 from apps.accounts.models import UserTradingProfile
+from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.decision.advisor import NautilusAdvisorService
 from apps.decision.influencer_context import InfluencerContextService
@@ -173,7 +175,10 @@ def api_knowledge_search(request):
         limit = 15
     return JsonResponse({
         'ok': True,
-        **KnowledgeRAGService.search(query, limit=limit, source=source, category=category),
+        **KnowledgeRAGService.search(
+            query, limit=limit, source=source, category=category,
+            user=request.user,
+        ),
     })
 
 
@@ -211,6 +216,7 @@ def api_knowledge_note(request):
             body=data.get('body', ''),
             category=data.get('category', 'macro'),
             tags=data.get('tags', ''),
+            user_id=request.user.id,
         )
     except ValueError as exc:
         return _error(exc, 400)
@@ -331,7 +337,19 @@ def api_agents_mcp_test(request):
 @login_required
 def api_system_services(request):
     if request.method == 'GET':
-        return JsonResponse({'ok': True, 'services': RuntimeServiceManager.status()})
+        services = RuntimeServiceManager.status()
+        hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+        if hb:
+            age_minutes = max(0.0, (timezone.now() - hb.last_seen).total_seconds() / 60.0)
+            heartbeat = {
+                'last_seen': hb.last_seen.isoformat(),
+                'age_minutes': round(age_minutes, 1),
+                'authoritative': RuntimeServiceManager.external_scheduler_active(),
+            }
+        else:
+            heartbeat = {'last_seen': None, 'age_minutes': None, 'authoritative': False}
+        services['scheduler_heartbeat'] = heartbeat
+        return JsonResponse({'ok': True, 'services': services})
     if request.method != 'POST':
         return _error("Метод не поддерживается.", 405)
     if not request.user.is_staff:
@@ -351,15 +369,24 @@ def api_system_services(request):
     try:
         if service in ('scheduler', 'arbitrage_rss'):
             if action == 'start':
+                if service == 'scheduler' and RuntimeServiceManager.external_scheduler_active():
+                    return _error(
+                        "Планировщик уже работает внешним процессом; повторный запуск заблокирован.",
+                        409,
+                    )
                 RuntimeServiceManager.start_loop(service, interval_min=data.get('interval_min'))
             elif action == 'stop':
                 RuntimeServiceManager.stop_loop(service)
             else:
                 return _error("Для фоновой службы используйте action='start' или 'stop'.", 400)
         elif service == 'sync_history':
+            symbols = data.get('symbols') or []
+            if not isinstance(symbols, list):
+                symbols = [symbols]
             RuntimeServiceManager.start_history_sync(
                 days=int(data.get('days') or 365),
                 timeframe=str(data.get('timeframe') or '4h'),
+                symbols=[str(s) for s in symbols if s],
             )
         elif service == 'telegram_advisor':
             if action == 'start':
@@ -488,6 +515,9 @@ def api_advisor_config(request):
         data = _parse_json_body(request)
     except ValueError as exc:
         return _error(exc, 400)
+    if str(data.get('action') or '').strip().lower() == 'test':
+        result = NautilusAdvisorService.check_connection(str(data.get('backend') or ''))
+        return JsonResponse({'ok': result['ok'], 'check': result})
     saved = NautilusAdvisorService.save_config(data)
     return JsonResponse({'ok': True, 'config': saved})
 
