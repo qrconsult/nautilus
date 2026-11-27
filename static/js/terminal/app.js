@@ -345,7 +345,23 @@
 
     /* --------------------------------------------------------- watchlist   */
 
+    function renderSnapshotStaleBadge() {
+        var el = $('#radarStaleBadge');
+        if (!el) return;
+        var b = state.bootstrap || {};
+        if (b.snapshots_stale === true) {
+            var rawAge = Number(b.snapshots_age_minutes);
+            var ageStr = isFinite(rawAge) ? String(Math.round(rawAge)) : '?';
+            el.textContent = 'Снимки радара от ' + ageStr + ' мин назад — обновите или запустите start_dev.ps1';
+            el.classList.remove('hidden');
+        } else {
+            el.textContent = '';
+            el.classList.add('hidden');
+        }
+    }
+
     function renderWatchlist() {
+        renderSnapshotStaleBadge();
         var host = $('#watchList');
         if (!host) return;
         var allItems = toArray((state.bootstrap || {}).watchlist);

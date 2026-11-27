@@ -873,6 +873,7 @@ def api_terminal_watchlist(request):
         if pair is not None and pair.is_active:
             pair.is_active = False
             pair.save(update_fields=['is_active'])
+            RadarSnapshotService.invalidate(account=account, pair=pair)
         return JsonResponse({'ok': True, 'symbol': symbol, 'removed': pair is not None})
 
     return _error("Неизвестное действие watchlist. Ожидалось 'add', 'remove' или 'seed_liquid_pool'.", 400)
@@ -1196,6 +1197,7 @@ def _update_settings(data: dict, user, account) -> JsonResponse:
         )
 
     global_settings = SystemGlobalSettings.get_settings()
+    prev_strategy_mode = global_settings.strategy_mode
     policy = RiskManager.get_active_policy()
     updated: list[str] = []
 
@@ -1238,6 +1240,9 @@ def _update_settings(data: dict, user, account) -> JsonResponse:
             global_settings.save(update_fields=[k for k in ('execution_mode', 'strategy_mode') if k in updated])
         if 'strategy_mode' in updated:
             StrategyStudioService.sync_from_global_mode(global_settings.strategy_mode)
+            if global_settings.strategy_mode != prev_strategy_mode:
+                RadarSnapshotService.invalidate(strategy_mode=global_settings.strategy_mode)
+                RadarSnapshotService.invalidate(account=account)
 
     return JsonResponse({
         'ok': True,

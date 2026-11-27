@@ -112,3 +112,63 @@ class SchedulerHeartbeatTests(TestCase):
         self.assertTrue(hb['snapshots_stale'])
         self.assertIsNotNone(hb['snapshots_age_minutes'])
         self.assertGreaterEqual(hb['snapshots_age_minutes'], 15.0)
+
+    def test_services_endpoint_ignores_deactivated_pairs_and_uses_oldest_active_snapshot(self):
+        account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Freshness Consistency',
+            exchange_id='bybit',
+            balance_usdt=Decimal('1000'),
+            is_testnet=True,
+        )
+        active_fresh_pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT',
+            exchange=account,
+            base_asset='BTC',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        active_stale_pair = TradingPair.objects.create(
+            symbol='ETH/USDT:USDT',
+            exchange=account,
+            base_asset='ETH',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        inactive_pair = TradingPair.objects.create(
+            symbol='SOL/USDT:USDT',
+            exchange=account,
+            base_asset='SOL',
+            quote_asset='USDT',
+            is_active=False,
+        )
+        now = timezone.now()
+        snap_fresh = RadarSnapshot.objects.create(
+            account=account, pair=active_fresh_pair, strategy_mode='AUTO', action='HOLD', timeframe='4h',
+        )
+        snap_inactive = RadarSnapshot.objects.create(
+            account=account, pair=inactive_pair, strategy_mode='AUTO', action='HOLD', timeframe='4h',
+        )
+        RadarSnapshot.objects.filter(pk=snap_fresh.pk).update(computed_at=now - timedelta(minutes=2))
+        RadarSnapshot.objects.filter(pk=snap_inactive.pk).update(computed_at=now - timedelta(minutes=60))
+
+        # Only fresh active snapshot + stale deactivated snapshot -> must be fresh (~2 min), NOT stale
+        resp_fresh = self.client.get(f'/api/system/services/?account_id={account.id}')
+        self.assertEqual(resp_fresh.status_code, 200)
+        hb_fresh = resp_fresh.json()['services']['scheduler_heartbeat']
+        self.assertFalse(hb_fresh['snapshots_stale'])
+        self.assertIsNotNone(hb_fresh['snapshots_age_minutes'])
+        self.assertLess(hb_fresh['snapshots_age_minutes'], 5.0)
+
+        # Adding an active stale snapshot (25 min old) alongside the 2-min fresh one -> must report oldest (stale)
+        snap_active_stale = RadarSnapshot.objects.create(
+            account=account, pair=active_stale_pair, strategy_mode='AUTO', action='HOLD', timeframe='4h',
+        )
+        RadarSnapshot.objects.filter(pk=snap_active_stale.pk).update(computed_at=now - timedelta(minutes=25))
+
+        resp_stale = self.client.get(f'/api/system/services/?account_id={account.id}')
+        self.assertEqual(resp_stale.status_code, 200)
+        hb_stale = resp_stale.json()['services']['scheduler_heartbeat']
+        self.assertTrue(hb_stale['snapshots_stale'])
+        self.assertGreaterEqual(hb_stale['snapshots_age_minutes'], 20.0)
+        self.assertLess(hb_stale['snapshots_age_minutes'], 40.0)

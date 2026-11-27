@@ -63,18 +63,8 @@ def _pair_or_empty(pair) -> str:
 
 
 def _snapshot_freshness_for_account(account, global_settings=None) -> tuple[float | None, bool]:
-    """Return (age_minutes, is_stale) for the account's RadarSnapshots without recomputation."""
-    if account is None:
-        return None, False
-    active_mode = RadarSnapshotService.effective_strategy_mode(global_settings)
-    snap_qs = RadarSnapshot.objects.filter(account=account, strategy_mode=active_mode)
-    if not snap_qs.exists():
-        snap_qs = RadarSnapshot.objects.filter(account=account)
-    oldest_snap_at = snap_qs.order_by('computed_at').values_list('computed_at', flat=True).first()
-    if oldest_snap_at is None:
-        return None, False
-    age_minutes = max(0.0, (timezone.now() - oldest_snap_at).total_seconds() / 60.0)
-    return round(age_minutes, 1), age_minutes > RadarSnapshotService.STALE_AFTER_MINUTES
+    """Return (age_minutes, is_stale) for the account's active RadarSnapshots without recomputation."""
+    return RadarSnapshotService.account_freshness(account, global_settings=global_settings)
 
 
 @login_required
@@ -270,6 +260,7 @@ def dashboard_view(request):
                     f"(min notional ${p.min_notional})."
                 )
             else:
+                RadarSnapshotService.invalidate(account=account, pair=p)
                 messages.info(request, f"Монета {symbol} отключена от торговли.")
             return redirect(f"/overview/?account_id={account.id}&symbol={symbol}")
 
@@ -1248,6 +1239,7 @@ def signals_desk_view(request):
                 global_settings.strategy_mode = chosen
                 global_settings.save(update_fields=['strategy_mode'])
                 StrategyStudioService.sync_from_global_mode(chosen)
+                RadarSnapshotService.invalidate(strategy_mode=chosen)
                 RadarSnapshotService.invalidate(account=account)
                 messages.success(request, f"Активная стратегия переключена на {chosen}.")
                 return _signals_redirect(r_strat=chosen)

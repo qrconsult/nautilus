@@ -199,3 +199,47 @@ class RadarSnapshotServiceTests(TestCase):
         self.assertEqual(by_pair, {})
         self.assertFalse(meta['is_stale'])
         self.assertEqual(meta['recomputed_missing_count'], 0)
+
+    def test_refresh_deduplicates_pairs_and_handles_concurrent_insert_conflict(self):
+        fake_market = {
+            'mark_price': 95000.0,
+            'change_24h_pct': 1.5,
+            'volume_24h_usd': 1e8,
+            'open_interest_usd': 5e7,
+            'funding_pct': 0.01,
+            'has_candles': True,
+        }
+        calls = 0
+
+        def eval_with_concurrent_insert(pair, account, global_settings, *, strategy_mode=None):
+            nonlocal calls
+            calls += 1
+            # Simulate a concurrent worker inserting the same unique key mid-flight
+            if calls == 1:
+                RadarSnapshot.objects.get_or_create(
+                    account=account,
+                    pair=pair,
+                    strategy_mode=strategy_mode or 'AUTO',
+                    defaults={
+                        'action': 'HOLD',
+                        'timeframe': '4h',
+                        'scan_payload': {'source': 'concurrent_worker'},
+                    },
+                )
+            return self._fake_eval('LONG')
+
+        with patch('apps.strategies.snapshots.evaluate_active_strategy_multitf', side_effect=eval_with_concurrent_insert), \
+             patch('apps.strategies.snapshots.get_pair_market_snapshot', return_value=fake_market):
+            snaps = RadarSnapshotService.refresh_for_account(
+                self.account,
+                pairs=[self.pair, self.pair, self.pair2, self.pair],
+                strategy_modes={'AUTO'},
+                global_settings=self.gs,
+            )
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(snaps), 2)
+        self.assertEqual(RadarSnapshot.objects.filter(account=self.account, strategy_mode='AUTO').count(), 2)
+        updated_pair1 = RadarSnapshot.objects.get(account=self.account, pair=self.pair, strategy_mode='AUTO')
+        self.assertEqual(updated_pair1.action, 'LONG')
+        self.assertEqual(updated_pair1.scan_payload.get('reason'), '3/3 bull')

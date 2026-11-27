@@ -10,8 +10,9 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
-from django.db.models import Count, Max
+from django.db.models import Count, Max, Sum
 
 from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint
 
@@ -192,14 +193,29 @@ class FundamentalRegimeService:
 
     @staticmethod
     def _live_cache_key(freshness_hours: int) -> tuple:
-        macro_agg = MacroSeriesPoint.objects.aggregate(max_id=Max('id'), cnt=Count('id'))
-        geo_agg = GeopoliticalEvent.objects.aggregate(max_id=Max('id'), cnt=Count('id'))
+        macro_agg = MacroSeriesPoint.objects.aggregate(
+            max_id=Max('id'),
+            cnt=Count('id'),
+            max_pub=Max('published_at'),
+            sum_val=Sum('value'),
+        )
+        geo_agg = GeopoliticalEvent.objects.aggregate(
+            max_id=Max('id'),
+            cnt=Count('id'),
+            max_pub=Max('published_at'),
+        )
+        macro_pub = macro_agg['max_pub']
+        geo_pub = geo_agg['max_pub']
+        sum_val = macro_agg['sum_val']
         return (
-            freshness_hours,
+            int(freshness_hours),
             macro_agg['max_id'],
             macro_agg['cnt'],
+            _to_utc(macro_pub).isoformat() if isinstance(macro_pub, datetime) else (str(macro_pub) if macro_pub is not None else None),
+            str(sum_val.normalize()) if isinstance(sum_val, Decimal) else (str(sum_val) if sum_val is not None else None),
             geo_agg['max_id'],
             geo_agg['cnt'],
+            _to_utc(geo_pub).isoformat() if isinstance(geo_pub, datetime) else (str(geo_pub) if geo_pub is not None else None),
         )
 
     @classmethod

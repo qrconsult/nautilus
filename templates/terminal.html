@@ -2,7 +2,7 @@
 {% load static %}
 
 {% block title %}Терминал | Nautilus{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261127b">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261127c">{% endblock %}
 {% block body_class %}term-body-root{% endblock %}
 
 {% block content %}
@@ -96,6 +96,7 @@
                     <span>Тикеры <span class="muted" id="railCount">0</span></span>
                     <i class="bi bi-list-ul"></i>
                 </div>
+                <div id="radarStaleBadge" class="rail-stale-badge hidden" role="status"></div>
                 <div class="rail-search-wrap">
                     <i class="bi bi-search rail-search-icon"></i>
                     <input id="railSearch" class="rail-search" type="text" autocomplete="off"
@@ -345,5 +346,5 @@
 <script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script src="{% static 'js/tv.js' %}"></script>
 <script src="{% static 'js/terminal/chart.js' %}?v=20261127c"></script>
-<script src="{% static 'js/terminal/app.js' %}?v=20261127g"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261127h"></script>
 {% endblock %}

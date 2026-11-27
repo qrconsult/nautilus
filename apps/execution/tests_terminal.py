@@ -586,3 +586,52 @@ class TerminalApiTests(TestCase):
         self.assertEqual(btc_item['bear_supertrends'], 3)
         self.assertEqual(btc_item['change_24h_pct'], -4.2)
 
+    def test_terminal_template_exposes_stale_snapshot_hook_and_updated_js_cachebuster(self):
+        page = self.client.get(f'/terminal/?account_id={self.account.id}')
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, 'id="radarStaleBadge"')
+        self.assertContains(page, 'terminal/app.js?v=20261127h')
+
+        js_text = Path(settings.BASE_DIR, 'static', 'js', 'terminal', 'app.js').read_text(encoding='utf-8')
+        self.assertIn('snapshots_stale', js_text)
+        self.assertIn('start_dev.ps1', js_text)
+
+    def test_watchlist_remove_invalidates_snapshots_and_strategy_mode_change_invalidates_rows(self):
+        sol = TradingPair.objects.create(
+            exchange=self.account, symbol='SOL/USDT:USDT', base_asset='SOL',
+            quote_asset='USDT', min_notional=Decimal('5.0'), is_active=True,
+        )
+        RadarSnapshot.objects.create(
+            account=self.account, pair=sol, strategy_mode='AUTO', action='LONG', timeframe='4h',
+        )
+        RadarSnapshot.objects.create(
+            account=self.account, pair=self.pair, strategy_mode='AUTO', action='HOLD', timeframe='4h',
+        )
+
+        # Removing pair from watchlist invalidates its snapshots so it cannot poison freshness
+        rem_resp = self._post('/api/terminal/watchlist/', {
+            'action': 'remove', 'account_id': self.account.id, 'symbol': 'SOL/USDT:USDT',
+        })
+        self.assertEqual(rem_resp.status_code, 200)
+        self.assertFalse(RadarSnapshot.objects.filter(account=self.account, pair=sol).exists())
+        self.assertTrue(RadarSnapshot.objects.filter(account=self.account, pair=self.pair).exists())
+
+        # Switching strategy_mode via terminal update_settings invalidates stale snapshots
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'AUTO'
+        gs.save(update_fields=['strategy_mode'])
+        RadarSnapshot.objects.create(
+            account=self.account, pair=self.pair, strategy_mode='TRIPLE_SUPERTREND', action='SHORT', timeframe='4h',
+        )
+
+        upd_resp = self._action({
+            'action': 'update_settings',
+            'account_id': self.account.id,
+            'strategy_mode': 'TRIPLE_SUPERTREND',
+        })
+        self.assertEqual(upd_resp.status_code, 200)
+        self.assertFalse(RadarSnapshot.objects.filter(account=self.account).exists())
+        self.assertFalse(RadarSnapshot.objects.filter(strategy_mode='TRIPLE_SUPERTREND').exists())
+

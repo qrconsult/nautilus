@@ -618,18 +618,9 @@ def api_system_services(request):
         snapshots_age_minutes = None
         snapshots_stale = False
         if acc is not None:
-            from apps.strategies.models import RadarSnapshot
             from apps.strategies.snapshots import RadarSnapshotService
 
-            active_mode = RadarSnapshotService.effective_strategy_mode()
-            snap_qs = RadarSnapshot.objects.filter(account=acc, strategy_mode=active_mode)
-            if not snap_qs.exists():
-                snap_qs = RadarSnapshot.objects.filter(account=acc)
-            latest_snap_at = snap_qs.order_by('-computed_at').values_list('computed_at', flat=True).first()
-            if latest_snap_at is not None:
-                snap_age = max(0.0, (timezone.now() - latest_snap_at).total_seconds() / 60.0)
-                snapshots_age_minutes = round(snap_age, 1)
-                snapshots_stale = snap_age > RadarSnapshotService.STALE_AFTER_MINUTES
+            snapshots_age_minutes, snapshots_stale = RadarSnapshotService.account_freshness(acc)
 
         if hb:
             age_minutes = max(0.0, (timezone.now() - hb.last_seen).total_seconds() / 60.0)

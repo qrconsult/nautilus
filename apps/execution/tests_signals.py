@@ -851,3 +851,39 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(old_snap.action, "LONG")
         self.assertGreater(old_snap.computed_at, stale_ts)
         self.assertIn("4h", (old_snap.scan_payload or {}).get("evals_by_tf", {}))
+
+    def test_set_strategy_mode_invalidates_target_mode_and_account_snapshots(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+
+        other_account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Other Account",
+            exchange_id="binance",
+            balance_usdt=Decimal("1000.00"),
+            is_testnet=True,
+            is_active=True,
+        )
+        other_pair = TradingPair.objects.create(
+            exchange=other_account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            is_active=True,
+        )
+        RadarSnapshot.objects.create(
+            account=self.account, pair=self.pair, strategy_mode="AUTO", action="HOLD", timeframe="4h",
+        )
+        RadarSnapshot.objects.create(
+            account=other_account, pair=other_pair, strategy_mode="TRIPLE_SUPERTREND", action="SHORT", timeframe="4h",
+        )
+
+        resp = self.client.post("/signals/", {
+            "action": "set_strategy_mode",
+            "account_id": self.account.id,
+            "scan_strategy": "TRIPLE_SUPERTREND",
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertFalse(RadarSnapshot.objects.filter(account=self.account).exists())
+        self.assertFalse(RadarSnapshot.objects.filter(strategy_mode="TRIPLE_SUPERTREND").exists())

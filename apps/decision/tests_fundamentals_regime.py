@@ -361,3 +361,9 @@ class FundamentalRegimeServiceTests(TestCase):
             FundamentalRegimeService.get_snapshot(as_of=past_as_of)
             FundamentalRegimeService.get_snapshot(as_of=past_as_of)
             self.assertEqual(load_spy.call_count, 5)
+
+            # In-place .update(value=...) on MacroSeriesPoint invalidates live cache immediately
+            MacroSeriesPoint.objects.filter(series_code='VIXCLS').update(value=Decimal('35.000000'))
+            snap_after_update = FundamentalRegimeService.get_snapshot()
+            self.assertEqual(load_spy.call_count, 6)
+            self.assertEqual(snap_after_update['macro_regime'], 'RISK_OFF')

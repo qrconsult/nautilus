@@ -160,6 +160,16 @@ class RadarSnapshotService:
             'scan_payload': cls.build_scan_payload(multi_scan),
         }
 
+    @staticmethod
+    def _dedupe_pairs(pairs) -> list[TradingPair]:
+        deduped: list[TradingPair] = []
+        seen_ids: set[int] = set()
+        for pair in pairs:
+            if pair is not None and pair.id not in seen_ids:
+                seen_ids.add(pair.id)
+                deduped.append(pair)
+        return deduped
+
     @classmethod
     def refresh_for_account(
         cls,
@@ -179,7 +189,7 @@ class RadarSnapshotService:
                 TradingPair.objects.filter(exchange=account, is_active=True).order_by('id')
             )
         else:
-            pair_list = list(pairs)
+            pair_list = cls._dedupe_pairs(pairs)
 
         if not pair_list:
             return []
@@ -198,15 +208,6 @@ class RadarSnapshotService:
         if metric_by_pair is None:
             metric_by_pair = fetch_latest_metrics_for_pairs(pair_list)
 
-        existing_map = {
-            (s.pair_id, s.strategy_mode): s
-            for s in RadarSnapshot.objects.filter(
-                account=account,
-                pair__in=pair_list,
-                strategy_mode__in=modes,
-            )
-        }
-
         computed_rows: list[tuple[TradingPair, str, dict]] = []
         with evaluation_cache():
             for mode in modes:
@@ -221,29 +222,16 @@ class RadarSnapshotService:
                     computed_rows.append((pair, mode, fields))
 
         now = timezone.now()
-        to_update: list[RadarSnapshot] = []
-        to_create: list[RadarSnapshot] = []
-        ordered_results: list[RadarSnapshot] = []
-
-        for pair, mode, fields in computed_rows:
-            existing = existing_map.get((pair.id, mode))
-            if existing is not None:
-                for field_name, field_val in fields.items():
-                    setattr(existing, field_name, field_val)
-                # bulk_update does not auto-trigger auto_now=True on computed_at
-                existing.computed_at = now
-                to_update.append(existing)
-                ordered_results.append(existing)
-            else:
-                obj = RadarSnapshot(
-                    account=account,
-                    pair=pair,
-                    strategy_mode=mode,
-                    computed_at=now,
-                    **fields,
-                )
-                to_create.append(obj)
-                ordered_results.append(obj)
+        rows = [
+            RadarSnapshot(
+                account=account,
+                pair=pair,
+                strategy_mode=mode,
+                computed_at=now,
+                **fields,
+            )
+            for pair, mode, fields in computed_rows
+        ]
 
         update_fields = [
             'action',
@@ -260,12 +248,14 @@ class RadarSnapshotService:
             'computed_at',
         ]
         with transaction.atomic():
-            if to_update:
-                RadarSnapshot.objects.bulk_update(to_update, update_fields)
-            if to_create:
-                RadarSnapshot.objects.bulk_create(to_create)
-
-        return ordered_results
+            return list(
+                RadarSnapshot.objects.bulk_create(
+                    rows,
+                    update_conflicts=True,
+                    unique_fields=['account', 'pair', 'strategy_mode'],
+                    update_fields=update_fields,
+                )
+            )
 
     @classmethod
     def get_or_compute_for_account(
@@ -278,7 +268,7 @@ class RadarSnapshotService:
         metric_by_pair=None,
     ) -> tuple[dict[int, RadarSnapshot], dict]:
         """Return snapshots in O(1) even when stale; write-through only missing rows."""
-        pair_list = list(pairs)
+        pair_list = cls._dedupe_pairs(pairs)
         mode = str(strategy_mode or 'AUTO').strip().upper() or 'AUTO'
 
         if not pair_list:
@@ -342,6 +332,47 @@ class RadarSnapshotService:
             'total_count': len(by_pair),
         }
         return by_pair, meta
+
+    @classmethod
+    def account_freshness(
+        cls,
+        account: ExchangeAccount | None,
+        *,
+        global_settings=None,
+        strategy_mode: str | None = None,
+    ) -> tuple[float | None, bool]:
+        """Return (age_minutes, is_stale) from oldest active RadarSnapshot without recomputation."""
+        if account is None:
+            return None, False
+        mode = (
+            str(strategy_mode).strip().upper()
+            if strategy_mode is not None
+            else cls.effective_strategy_mode(global_settings)
+        )
+        oldest_snap_at = (
+            RadarSnapshot.objects.filter(
+                account=account,
+                strategy_mode=mode,
+                pair__is_active=True,
+            )
+            .order_by('computed_at')
+            .values_list('computed_at', flat=True)
+            .first()
+        )
+        if oldest_snap_at is None:
+            oldest_snap_at = (
+                RadarSnapshot.objects.filter(
+                    account=account,
+                    pair__is_active=True,
+                )
+                .order_by('computed_at')
+                .values_list('computed_at', flat=True)
+                .first()
+            )
+        if oldest_snap_at is None:
+            return None, False
+        age_minutes = max(0.0, (timezone.now() - oldest_snap_at).total_seconds() / 60.0)
+        return round(age_minutes, 1), age_minutes > cls.STALE_AFTER_MINUTES
 
     @classmethod
     def invalidate(cls, *, account=None, pair=None, strategy_mode=None) -> int:
