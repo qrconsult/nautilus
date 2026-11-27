@@ -414,7 +414,7 @@ def dashboard_view(request):
 
                 try:
                     sig_meta = proposal.signal if isinstance(proposal.signal, dict) else {}
-                    ExecutionEngine.open_position(
+                    pos = ExecutionEngine.open_position(
                         account=proposal.account,
                         pair=proposal.pair,
                         side=proposal.side,
@@ -426,9 +426,10 @@ def dashboard_view(request):
                         trailing_step_r=sig_meta.get('step_r'),
                         strategy_name=str(sig_meta.get('strategy') or ''),
                     )
+                    proposal.position = pos
                     proposal.status = "CONFIRMED"
                     proposal.decided_at = timezone.now()
-                    proposal.save(update_fields=["status", "decided_at"])
+                    proposal.save(update_fields=["status", "decided_at", "position"])
                     messages.success(request, "Proposal confirmed and executed through RiskGuard.")
                 except Exception as exc:
                     proposal.status = "FAILED"
@@ -1558,9 +1559,10 @@ def signals_desk_view(request):
                         trailing_step_r=step_r,
                         strategy_name=strategy_name,
                     )
+                    proposal.position = pos
                     proposal.status = 'CONFIRMED'
                     proposal.decided_at = timezone.now()
-                    proposal.save(update_fields=['status', 'decided_at'])
+                    proposal.save(update_fields=['status', 'decided_at', 'position'])
                     messages.success(
                         request,
                         f"Сделка взята на сопровождение: {pos.side} {pos.pair.symbol} @ ${pos.entry_price}, "

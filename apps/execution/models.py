@@ -182,11 +182,31 @@ class TradeProposal(models.Model):
     expires_at = models.DateTimeField(db_index=True)
     decided_at = models.DateTimeField(null=True, blank=True)
 
+    position = models.ForeignKey(
+        Position,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='source_proposals',
+    )
+    outcome_status = models.CharField(max_length=24, blank=True, default='', db_index=True)
+    outcome_mode = models.CharField(max_length=16, blank=True, default='')
+    outcome_is_final = models.BooleanField(default=False, db_index=True)
+    outcome_pnl_usd = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
+    outcome_pnl_pct = models.FloatField(null=True, blank=True)
+    outcome_r = models.FloatField(null=True, blank=True)
+    outcome_exit_price = models.DecimalField(max_digits=18, decimal_places=8, null=True, blank=True)
+    outcome_mfe_r = models.FloatField(null=True, blank=True)
+    outcome_mae_r = models.FloatField(null=True, blank=True)
+    outcome_bars_checked = models.PositiveIntegerField(default=0)
+    outcome_evaluated_at = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         ordering = ('-created_at',)
         indexes = [
             models.Index(fields=['account', 'status', '-created_at']),
             models.Index(fields=['status', 'expires_at']),
+            models.Index(fields=['account', 'status', 'outcome_is_final']),
         ]
 
     def __str__(self):

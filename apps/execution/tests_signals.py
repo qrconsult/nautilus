@@ -287,6 +287,7 @@ class SignalCoPilotTests(TestCase):
         prop.refresh_from_db()
         self.assertEqual(prop.status, "CONFIRMED")
         pos = Position.objects.get(account=self.account, mode="MANUAL", status="OPEN")
+        self.assertEqual(prop.position, pos)
         self.assertEqual(pos.entry_price, Decimal("90100.00"))
         self.assertEqual(pos.trailing_step_r, Decimal("1.00"))
         self.assertEqual(pos.strategy_name, "triple_supertrend")
@@ -887,3 +888,40 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 302)
         self.assertFalse(RadarSnapshot.objects.filter(account=self.account).exists())
         self.assertFalse(RadarSnapshot.objects.filter(strategy_mode="TRIPLE_SUPERTREND").exists())
+
+    def test_trade_proposal_outcome_defaults_and_dashboard_confirm_links_position(self):
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="PAPER",
+            side="LONG",
+            size_usd=Decimal("300.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            take_profit_price=Decimal("110.00"),
+            expires_at=timezone.now() + timedelta(hours=2),
+        )
+        self.assertIsNone(prop.position)
+        self.assertEqual(prop.outcome_status, "")
+        self.assertEqual(prop.outcome_mode, "")
+        self.assertFalse(prop.outcome_is_final)
+        self.assertEqual(prop.outcome_bars_checked, 0)
+        self.assertIsNone(prop.outcome_pnl_usd)
+        self.assertIsNone(prop.outcome_pnl_pct)
+        self.assertIsNone(prop.outcome_r)
+        self.assertIsNone(prop.outcome_exit_price)
+        self.assertIsNone(prop.outcome_mfe_r)
+        self.assertIsNone(prop.outcome_mae_r)
+        self.assertIsNone(prop.outcome_evaluated_at)
+
+        self.client.force_login(self.user)
+        resp = self.client.post(f"/overview/?account_id={self.account.id}", {
+            "action": "confirm_proposal",
+            "proposal_id": prop.id,
+        })
+        self.assertEqual(resp.status_code, 302)
+        prop.refresh_from_db()
+        self.assertEqual(prop.status, "CONFIRMED")
+        pos = Position.objects.get(account=self.account, pair=self.pair, mode="PAPER", status="OPEN")
+        self.assertEqual(prop.position, pos)
+        self.assertIn(prop, pos.source_proposals.all())

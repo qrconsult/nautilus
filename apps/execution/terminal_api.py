@@ -1045,9 +1045,10 @@ def _take_signal(data: dict, user, global_settings) -> JsonResponse:
         except Exception as exc:
             return _error(f"Не удалось открыть позицию: {exc}", 400)
 
+        proposal.position = pos
         proposal.status = 'CONFIRMED'
         proposal.decided_at = timezone.now()
-        proposal.save(update_fields=['status', 'decided_at'])
+        proposal.save(update_fields=['status', 'decided_at', 'position'])
         return JsonResponse({'ok': True, 'position': _serialize_position(pos), 'mode': target_mode})
 
 

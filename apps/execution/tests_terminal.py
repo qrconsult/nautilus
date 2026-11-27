@@ -306,6 +306,7 @@ class TerminalApiTests(TestCase):
         proposal.refresh_from_db()
         self.assertEqual(proposal.status, 'CONFIRMED')
         pos1 = Position.objects.get(pk=response.json()['position']['id'])
+        self.assertEqual(proposal.position, pos1)
         self.assertEqual(pos1.mode, 'MANUAL')
         self.assertEqual(pos1.status, 'OPEN')
 
