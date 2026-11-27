@@ -18,12 +18,13 @@ from apps.decision.rag import KnowledgeRAGService
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import Position, TradeProposal
 from apps.execution.services import ExecutionEngine
-from apps.market_data.models import Candle, DerivativesMetric
+from apps.market_data.models import Candle, CarrySnapshot, DerivativesMetric
 from apps.market_data.patterns import TF_SECONDS
 from apps.risk.models import RiskSettings
 from apps.risk.services import RiskManager
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.gate import ResearchGate
+from apps.strategies.models import BacktestResult
 from apps.strategies.resolver import evaluate_active_strategy
 
 
@@ -462,3 +463,39 @@ class CrossPageWiringQATests(TestCase):
             self.client.get(f'/research/?account_id=abc&cs_lookback=bad&cs_top_k=xyz').status_code,
             200,
         )
+
+    def test_lab_pages_expose_data_as_of(self):
+        self.client.force_login(self.admin)
+        with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
+            for url in ('/strategies/', '/carry/', '/arbitrage/', '/research/'):
+                resp = self.client.get(url + '?account_id=1')
+                self.assertContains(resp, 'Данные:')
+                self.assertIn('data_as_of', resp.context)
+                self.assertIsInstance(resp.context['freshness_warning'], str)
+
+    def test_lab_pages_honest_labels_and_stale_badge(self):
+        self.client.force_login(self.admin)
+        old = timezone.now() - timedelta(days=3)
+        CarrySnapshot.objects.create(
+            pair=self.pair, timestamp=old,
+            funding_rate=Decimal('0.0001'), gross_apr_pct=Decimal('1'),
+            net_apr_pct=Decimal('1'), fee_drag_pct=Decimal('0.1'),
+            funding_30d_apr_pct=Decimal('1'), negative_funding_share_pct=Decimal('0'),
+            capital_split_pct=Decimal('50'), sample_days=Decimal('30'),
+            is_actionable=False, note='',
+        )
+        BacktestResult.objects.create(pair=self.pair, strategy='moderate_trend')
+        BacktestResult.objects.filter(pair=self.pair).update(created_at=old)
+
+        with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
+            carry = self.client.get('/carry/?account_id=1')
+            research = self.client.get('/research/?account_id=1')
+        self.assertContains(carry, 'устарело')
+        self.assertContains(research, 'устарело')
+        self.assertTrue(carry.context['freshness_warning'])
+        self.assertTrue(research.context['freshness_warning'])
+
+        studio = self.client.get('/strategies/?account_id=1')
+        self.assertContains(studio, 'проверка на 500 свечах')
+        arb = self.client.get('/arbitrage/?account_id=1')
+        self.assertContains(arb, 'нетто без вывода/перевода')

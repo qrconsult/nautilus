@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal
 
 import ccxt
@@ -27,7 +28,10 @@ from apps.execution.terminal_api import (
     _parse_json_body,
     _resolve_user_account,
 )
+from apps.execution.views import _as_of_iso, _freshness_warning
 from apps.exchanges.models import ExchangeAccount
+from apps.market_data.models import Candle
+from apps.market_data.quality import closed_candle_cutoff
 from apps.strategies.arbitrage import (
     DEFAULT_ARB_EXCHANGES,
     DEFAULT_ARB_SYMBOLS,
@@ -117,6 +121,16 @@ def arbitrage_view(request):
         *(s for s in account_syms if '/' in s and '-' not in s),
     ]))[:10]
     cached_scan = CrossExchangeArbitrageScanner.get_cached_scan(max_age_sec=300)
+    data_as_of = None
+    if isinstance(cached_scan, dict) and cached_scan.get('scanned_at'):
+        raw = str(cached_scan['scanned_at'])
+        try:
+            clock = datetime.strptime(raw, '%H:%M:%S UTC').time()
+            data_as_of = datetime.combine(
+                datetime.now(dt_timezone.utc).date(), clock, tzinfo=dt_timezone.utc,
+            ).isoformat()
+        except ValueError:
+            data_as_of = _as_of_iso(raw)
     return render(request, 'arbitrage.html', {
         'nav_active': 'arbitrage',
         'accounts': accounts,
@@ -124,6 +138,8 @@ def arbitrage_view(request):
         'default_exchanges': list(DEFAULT_ARB_EXCHANGES),
         'default_symbols': ', '.join(merged_syms),
         'cached_scan_json': json.dumps(cached_scan, ensure_ascii=False) if cached_scan else 'null',
+        'data_as_of': data_as_of,
+        'freshness_warning': _freshness_warning(data_as_of),
     })
 
 
@@ -877,6 +893,23 @@ def strategies_studio_view(request):
         pairs = all_p.filter(id__in=clean_ids) if clean_ids else all_p
     strategies = StrategyStudioService.list_strategies()
     global_settings = SystemGlobalSettings.get_settings()
+    requested_symbol = str(request.GET.get('symbol') or '').strip()
+    studio_pair = (
+        pairs.filter(symbol=requested_symbol).first() if requested_symbol else pairs.first()
+    )
+    data_as_of = None
+    if studio_pair is not None:
+        last_candle_ts = (
+            Candle.objects.filter(
+                pair=studio_pair,
+                timeframe='4h',
+                timestamp__lte=closed_candle_cutoff('4h'),
+            )
+            .order_by('-timestamp')
+            .values_list('timestamp', flat=True)
+            .first()
+        )
+        data_as_of = _as_of_iso(last_candle_ts)
     return render(request, 'strategies_studio.html', {
         'nav_active': 'strategies',
         'accounts': accounts,
@@ -884,6 +917,8 @@ def strategies_studio_view(request):
         'pairs': pairs,
         'global_settings': global_settings,
         'strategies_json': json.dumps(strategies, ensure_ascii=False),
+        'data_as_of': data_as_of,
+        'freshness_warning': _freshness_warning(data_as_of),
     })
 
 

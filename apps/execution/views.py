@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 import ccxt
 from django.conf import settings as django_settings
@@ -20,7 +20,7 @@ from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
 from apps.market_data.quality import DataQualityChecker, fetch_latest_metrics_for_pairs
-from apps.market_data.models import DerivativesMetric
+from apps.market_data.models import CarrySnapshot, DerivativesMetric
 from apps.market_data.services import CryptoCollector
 from apps.execution.models import Position, Order, TradeProposal
 from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutcomeEvaluator
@@ -56,6 +56,35 @@ from apps.market_data.tasks import _create_manual_signal_proposal, rotate_stale_
 
 
 logger = logging.getLogger(__name__)
+
+
+# Lab pages must say how old the data behind their numbers is. One day is the
+# shared threshold for the «устарело» badge on all four lab pages.
+FRESHNESS_MAX_AGE = timedelta(days=1)
+
+
+def _as_of_iso(value) -> str | None:
+    """Normalise a datetime-like value into the ISO string exposed to templates."""
+    if value is None:
+        return None
+    if hasattr(value, 'isoformat'):
+        return value.isoformat()
+    return str(value) or None
+
+
+def _freshness_warning(data_as_of: str | None, now=None) -> str:
+    """Return a warning when the data is older than one day, otherwise ''."""
+    if not data_as_of:
+        return ''
+    try:
+        ts = datetime.fromisoformat(data_as_of)
+    except (TypeError, ValueError):
+        return ''
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt_timezone.utc)
+    if ((now or timezone.now()) - ts) > FRESHNESS_MAX_AGE:
+        return 'Данные старше 1 суток — обновите источник перед принятием решения.'
+    return ''
 
 
 def _pair_or_empty(pair) -> str:
@@ -654,6 +683,11 @@ def carry_radar_view(request):
             account, min_net_apr_pct=min_net, save=True,
         )
 
+    data_as_of = _as_of_iso(
+        CarrySnapshot.objects.order_by('-timestamp')
+        .values_list('timestamp', flat=True)
+        .first()
+    )
     context = {
         'nav_active': 'carry',
         'accounts': accounts,
@@ -662,6 +696,8 @@ def carry_radar_view(request):
         'min_net_apr': min_net,
         'actionable_count': sum(1 for r in results if r.get('is_actionable')),
         'settings': settings,
+        'data_as_of': data_as_of,
+        'freshness_warning': _freshness_warning(data_as_of),
     }
     return render(request, 'carry_radar.html', context)
 
@@ -746,6 +782,11 @@ def research_view(request):
     except Exception:
         cs_ranking = {'available': False}
 
+    data_as_of = _as_of_iso(
+        BacktestResult.objects.order_by('-created_at')
+        .values_list('created_at', flat=True)
+        .first()
+    )
     context = {
         'nav_active': 'research',
         'accounts': accounts,
@@ -756,6 +797,8 @@ def research_view(request):
         'cs_ranking': cs_ranking,
         'cs_lookback': cs_lookback,
         'cs_top_k': cs_top_k,
+        'data_as_of': data_as_of,
+        'freshness_warning': _freshness_warning(data_as_of),
         'settings': SystemGlobalSettings.get_settings(),
         'gate': ResearchGate.status_for_pair(
             pair,

@@ -18,6 +18,14 @@
         </div>
     </div>
 
+    <div class="ds-alert ds-alert-info small mb-3">
+        Данные: {{ data_as_of|default:"нет" }}
+        {% if freshness_warning %}
+        <span class="ds-badge ds-badge-warn ms-2">устарело</span>
+        <span class="ms-1">{{ freshness_warning }}</span>
+        {% endif %}
+    </div>
+
     {% if not account %}
         <div class="ds-alert ds-alert-warning">Нет биржевых аккаунтов. Подключите счёт в Сводке или Настройках.</div>
     {% else %}

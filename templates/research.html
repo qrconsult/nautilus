@@ -18,6 +18,14 @@
         </div>
     </div>
 
+    <div class="ds-alert ds-alert-info small mb-3">
+        Данные: {{ data_as_of|default:"нет" }}
+        {% if freshness_warning %}
+        <span class="ds-badge ds-badge-warn ms-2">устарело</span>
+        <span class="ms-1">{{ freshness_warning }}</span>
+        {% endif %}
+    </div>
+
     <div class="row g-3 mb-3">
         <div class="col-lg-5">
             <div class="ds-card">

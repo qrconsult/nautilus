@@ -14,6 +14,16 @@
         </button>
     </div>
 
+    <div class="ds-alert ds-alert-info small mb-3">
+        <div>Данные: {{ data_as_of|default:"нет" }}
+            {% if freshness_warning %}
+            <span class="ds-badge ds-badge-warn ms-2">устарело</span>
+            <span class="ms-1">{{ freshness_warning }}</span>
+            {% endif %}
+        </div>
+        <div class="text-muted-ds mt-1">Ориентировочный нетто без вывода/перевода.</div>
+    </div>
+
     <div class="ds-card mb-3">
         <div class="ds-card-body">
             <div class="row g-3 align-items-end">
