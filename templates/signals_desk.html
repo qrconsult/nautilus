@@ -82,8 +82,99 @@
     .bad { color: var(--accent-short); }
     .warn { color: var(--accent-warn); }
     .muted { color: var(--text-muted); }
+    .sig-filter-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        background: var(--bg-canvas);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 10px 12px;
+        margin-bottom: 12px;
+    }
+    .sig-filter-bar .form-control,
+    .sig-filter-bar .form-select {
+        width: auto;
+        min-width: 125px;
+        font-size: 12.5px;
+    }
+    .sig-acc-list {
+        max-height: 580px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding-right: 4px;
+    }
+    .sig-acc-item {
+        background: var(--bg-panel);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        overflow: hidden;
+        flex-shrink: 0;
+    }
+    .sig-acc-item.sig-card-long { border-left: 3px solid var(--accent-long); }
+    .sig-acc-item.sig-card-short { border-left: 3px solid var(--accent-short); }
+    .sig-acc-summary {
+        width: 100%;
+        background: transparent;
+        border: 0;
+        color: var(--text-primary);
+        text-align: left;
+        padding: 10px 12px;
+        display: grid;
+        grid-template-columns: minmax(210px, 1.45fr) minmax(185px, 1.2fr) minmax(175px, 1.15fr) auto;
+        gap: 10px;
+        align-items: center;
+        cursor: pointer;
+    }
+    .sig-acc-summary:hover { background: rgba(255, 255, 255, 0.03); }
+    .sig-acc-chevron {
+        display: inline-flex;
+        align-items: center;
+        transition: transform 0.16s ease;
+    }
+    .sig-acc-summary[aria-expanded="true"] .sig-acc-chevron {
+        transform: rotate(180deg);
+    }
+    .sig-acc-body {
+        padding: 12px 14px 14px;
+        border-top: 1px solid var(--border);
+        background: rgba(15, 19, 28, 0.45);
+    }
+    .sig-kpi-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+        gap: 10px;
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--border);
+        background: rgba(15, 19, 28, 0.45);
+    }
+    .sig-kpi-cell {
+        background: var(--bg-canvas);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 8px 10px;
+    }
+    .sig-arch-tab.active {
+        background-color: rgba(59, 130, 246, 0.18);
+        color: #93c5fd;
+        border-color: rgba(59, 130, 246, 0.5);
+    }
+    .sig-arch-scroll {
+        max-height: 440px;
+        overflow-y: auto;
+    }
+    .sig-arch-scroll thead th {
+        position: sticky;
+        top: 0;
+        background: var(--bg-panel);
+        z-index: 1;
+    }
     @media (max-width: 960px) {
         .sig-climate-grid { grid-template-columns: 1fr; }
+        .sig-acc-summary { grid-template-columns: 1fr; gap: 6px; }
     }
 </style>
 {% endblock %}
@@ -356,14 +447,49 @@
         </div>
         <div class="ds-card-body">
             {% if pending_proposals %}
-                <div class="d-flex flex-column gap-3">
+                <div id="activeSignalsToolbar" class="sig-filter-bar">
+                    <input type="search" class="form-control form-control-sm" data-sig-filter="symbol" placeholder="Пара (BTC, ETH…)" aria-label="Фильтр по паре">
+                    <select class="form-select form-select-sm" data-sig-filter="risk" aria-label="Фильтр по риску">
+                        <option value="">Риск / фильтр: все</option>
+                        <option value="APPROVE">Одобрено (100% лота)</option>
+                        <option value="REDUCE_50">Сниженный лот (×0.5)</option>
+                        <option value="STOP_LE_2">Стоп ≤ 2%</option>
+                        <option value="STOP_LE_3">Стоп ≤ 3%</option>
+                    </select>
+                    <input type="number" min="0" step="1" class="form-control form-control-sm mono" data-sig-filter="min_reward" placeholder="Мин. цель ($)" aria-label="Минимальная цель прибыли">
+                    <input type="number" min="0" step="10" class="form-control form-control-sm mono" data-sig-filter="max_size" placeholder="Макс. лот ($)" aria-label="Максимальный размер позиции">
+                    <select class="form-select form-select-sm" data-sig-filter="sort" aria-label="Сортировка сигналов">
+                        <option value="newest">Сначала новые</option>
+                        <option value="reward_desc">Цель прибыли ↓</option>
+                        <option value="rr_desc">R:R ↓</option>
+                        <option value="size_asc">Размер лота ↑</option>
+                        <option value="stop_asc">Стоп % ↑</option>
+                    </select>
+                    <span id="activeSignalsCountBadge" class="ds-badge ds-badge-info mono ms-auto">Показано {{ pending_proposals|length }} из {{ pending_proposals|length }}</span>
+                    <button type="button" id="activeSignalsResetBtn" class="ds-btn ds-btn-sm">Сбросить</button>
+                </div>
+
+                <div class="sig-acc-list" id="activeSignalsList">
                     {% for item in pending_proposals %}
                         {% with prop=item.obj %}
-                        <div class="sig-card {% if prop.side == 'LONG' %}sig-card-long{% else %}sig-card-short{% endif %}">
-                            <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+                        <div class="sig-acc-item {% if prop.side == 'LONG' %}sig-card-long{% else %}sig-card-short{% endif %}"
+                             data-prop-id="{{ prop.id|unlocalize }}"
+                             data-symbol="{{ item.display_symbol|upper }} {{ prop.pair.symbol|upper }}"
+                             data-verdict="{{ item.arbiter_verdict|default:'' }}"
+                             data-stop-pct="{{ item.stop_pct_val|unlocalize }}"
+                             data-risk-usd="{{ item.risk_usd_val|unlocalize }}"
+                             data-reward-usd="{{ item.reward_usd_val|unlocalize }}"
+                             data-size-usd="{{ item.size_usd_val|unlocalize }}"
+                             data-rr="{{ item.rr_ratio_val|unlocalize }}"
+                             data-created-ts="{{ item.created_ts|unlocalize }}">
+                            <button type="button"
+                                    class="sig-acc-summary"
+                                    aria-expanded="false"
+                                    aria-controls="sigAccBody-{{ prop.id|unlocalize }}"
+                                    data-sig-toggle="{{ prop.id|unlocalize }}">
                                 <div class="d-flex align-items-center gap-2 flex-wrap">
-                                    <span class="ds-badge {% if prop.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}" style="font-size:13px;padding:4px 9px;">{{ prop.side }}</span>
-                                    <strong class="fs-5 text-white mono" title="{{ prop.pair.symbol }}">{{ item.display_symbol }}</strong>
+                                    <span class="ds-badge {% if prop.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}" style="font-size:12.5px;padding:3px 8px;">{{ prop.side }}</span>
+                                    <strong class="text-white mono" title="{{ prop.pair.symbol }}">{{ item.display_symbol }}</strong>
                                     {% if item.is_futures %}
                                     <span class="ds-badge ds-badge-muted">USDT-фьючерс</span>
                                     {% endif %}
@@ -374,126 +500,164 @@
                                     </span>
                                     {% endif %}
                                 </div>
-                                <span class="small muted mono">{% if item.created_display %}Создан {{ item.created_display }} {{ item.tz_label }} · {% endif %}Действует до {{ item.expires_display }} {{ item.tz_label }}{% if item.expires_in_label %} (<span data-live-ttl="{{ prop.id }}">{{ item.expires_in_label }}</span>){% endif %}</span>
-                            </div>
-
-                            <div class="row g-2 mb-3">
-                                <div class="col-6 col-md-3">
-                                    <div class="sig-metric-pill h-100">
-                                        <div class="muted small">Ориентир входа / Текущая цена</div>
-                                        <div class="d-flex align-items-baseline gap-2 flex-wrap">
-                                            <span class="fs-6 fw-bold text-white mono">{{ item.entry_fmt }}</span>
-                                            <span class="small muted">→ сейчас</span>
-                                            <span class="fs-6 fw-bold text-info mono" data-live-price="{{ prop.id }}">{{ item.current_price_fmt|default:"—" }}</span>
-                                        </div>
-                                        <div class="{% if item.entry_diff_tone == 'good' %}good{% elif item.entry_diff_tone == 'warn' %}warn{% else %}muted{% endif %}" style="font-size:11px;" data-live-diff="{{ prop.id }}">
-                                            {% if item.entry_diff_label %}{{ item.entry_diff_label }}{% if item.price_age_label %} · {{ item.price_age_label }}{% endif %}{% else %}Лимиткой или по рынку{% endif %}
-                                        </div>
+                                <div>
+                                    <div class="d-flex align-items-baseline gap-1 flex-wrap mono">
+                                        <span class="fw-semibold text-white">{{ item.entry_fmt }}</span>
+                                        <span class="small muted">→</span>
+                                        <span class="fw-bold text-info" data-live-price="{{ prop.id|unlocalize }}">{{ item.current_price_fmt|default:"—" }}</span>
+                                    </div>
+                                    <div class="{% if item.entry_diff_tone == 'good' %}good{% elif item.entry_diff_tone == 'warn' %}warn{% else %}muted{% endif %}" style="font-size:11px;" data-live-diff="{{ prop.id|unlocalize }}">
+                                        {% if item.entry_diff_label %}{{ item.entry_diff_label }}{% if item.price_age_label %} · {{ item.price_age_label }}{% endif %}{% else %}Лимиткой или по рынку{% endif %}
                                     </div>
                                 </div>
-                                <div class="col-6 col-md-3">
-                                    <div class="sig-metric-pill h-100">
-                                        <div class="muted small">Stop-Loss (защита)</div>
-                                        <div class="fs-6 fw-bold bad mono">{{ item.stop_fmt }} {% if item.stop_pct %}<span class="small">({{ item.stop_pct }}%)</span>{% endif %}</div>
-                                        <div class="muted" style="font-size:11px;">Макс. убыток: <strong class="bad">−{{ item.risk_usd_fmt }}</strong></div>
+                                <div class="mono">
+                                    <div class="small">
+                                        <strong class="text-white">{{ item.size_usd_fmt }}</strong>
+                                        <span class="muted">·</span>
+                                        <span class="bad">−{{ item.risk_usd_fmt }}</span>
+                                        <span class="muted">/</span>
+                                        {% if item.reward_usd_fmt %}<span class="good">+{{ item.reward_usd_fmt }}</span>{% else %}<span class="muted">по лесенке</span>{% endif %}
+                                    </div>
+                                    <div class="muted" style="font-size:11px;">
+                                        SL {{ item.stop_fmt }}{% if item.tp_fmt %} · TP {{ item.tp_fmt }}{% endif %}{% if item.rr_ratio %} · 1:{{ item.rr_ratio }}{% endif %}
                                     </div>
                                 </div>
-                                <div class="col-6 col-md-3">
-                                    <div class="sig-metric-pill h-100">
-                                        <div class="muted small">Take-Profit (цель)</div>
-                                        {% if item.tp_fmt %}
-                                            <div class="fs-6 fw-bold good mono">{{ item.tp_fmt }} {% if item.tp_pct %}<span class="small">({{ item.tp_pct }}%)</span>{% endif %}</div>
-                                            <div class="muted" style="font-size:11px;">Цель: <strong class="good">+{{ item.reward_usd_fmt }}</strong>{% if item.rr_ratio %} · R:R 1:{{ item.rr_ratio }}{% endif %}</div>
-                                        {% else %}
-                                            <div class="fs-6 fw-bold text-white">По лесенке стопа</div>
-                                            <div class="muted" style="font-size:11px;">Тейк не ограничен</div>
-                                        {% endif %}
-                                    </div>
+                                <div class="d-flex align-items-center justify-content-end gap-2">
+                                    <span class="small muted mono" data-live-ttl="{{ prop.id|unlocalize }}">{{ item.expires_in_label|default:item.expires_display }}</span>
+                                    <span class="sig-acc-chevron muted"><i class="bi bi-chevron-down"></i></span>
                                 </div>
-                                <div class="col-6 col-md-3">
-                                    <div class="sig-metric-pill h-100">
-                                        <div class="muted small">Ордер на бирже (ввести)</div>
-                                        <div class="fs-6 fw-bold text-info mono">{{ item.qty_fmt }} {{ item.base_asset }}</div>
-                                        <div class="muted" style="font-size:11px;">Сумма: <strong class="text-white">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %} · {{ item.leverage_hint }}{% endif %}</div>
-                                    </div>
+                            </button>
+
+                            <div id="sigAccBody-{{ prop.id|unlocalize }}" class="sig-acc-body d-none">
+                                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2 small muted mono">
+                                    <span>{% if item.created_display %}Создан {{ item.created_display }} {{ item.tz_label }} · {% endif %}Действует до {{ item.expires_display }} {{ item.tz_label }}</span>
+                                    {% if item.sizing_formula_hint %}
+                                        <span>{{ item.sizing_formula_hint }}</span>
+                                    {% endif %}
                                 </div>
-                            </div>
 
-                            <!-- Пошаговая инструкция для человека -->
-                            <div class="sig-explain-box mb-3" style="border-left: 3px solid rgba(59, 130, 246, 0.55);">
-                                <div class="fw-semibold text-white"><i class="bi bi-list-check text-info"></i> Что сделать на бирже вручную:</div>
-                                <div>1. Откройте <strong>{{ item.display_symbol }}</strong>{% if item.is_futures %} (фьючерс){% endif %} и выберите направление <strong>{{ prop.side }}</strong> ({{ item.side_human }}).</div>
-                                <div>2. В поле «Количество / Размер ордера» введите <strong class="mono text-white">{{ item.qty_fmt }} {{ item.base_asset }}</strong> (позиция на <strong class="mono">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %}, {{ item.leverage_hint }}{% endif %}).</div>
-                                <div>3. Выставьте <strong>Stop-Loss {{ item.stop_fmt }}</strong> (макс. убыток <strong class="bad">−{{ item.risk_usd_fmt }}</strong>){% if item.tp_fmt %} и <strong>Take-Profit {{ item.tp_fmt }}</strong> (прибыль <strong class="good">+{{ item.reward_usd_fmt }}</strong>){% else %}; прибыль фиксируем по лесенке переноса стопа{% endif %}.</div>
-                            </div>
-
-                            <!-- Объяснимость и прослеживаемость -->
-                            <div class="sig-explain-box mb-3">
-                                <div><strong>Логика стратегии:</strong> {{ item.strategy_hint }}</div>
-                                {% if prop.reason %}
-                                    <div><strong>Почему сигнал сработал:</strong> {{ prop.reason }}</div>
-                                {% endif %}
-                                {% if item.arbiter_reasons %}
-                                    <div><strong>Оценка фильтра (Arbiter):</strong> {{ item.arbiter_reasons|join:" · " }}</div>
-                                {% endif %}
-                                {% if item.analog_plain %}
-                                    <div><strong>Как вела себя монета раньше:</strong> {{ item.analog_plain }}</div>
-                                {% endif %}
-                                {% if item.influencer_summary %}
-                                    <div class="text-info"><strong>Фон новостей и обзоров:</strong> {{ item.influencer_summary }}</div>
-                                {% endif %}
-                            </div>
-
-                            {% if item.ladder %}
-                                <div class="mb-3">
-                                    <div class="small muted mb-1"><i class="bi bi-ladder"></i> Лесенка переноса стопа (шаг {{ item.step_r }}R — когда сдвигать стоп руками):</div>
-                                    <div class="d-flex flex-wrap gap-2">
-                                        {% for st in item.ladder %}
-                                            <div class="sig-metric-pill mono" style="padding:5px 9px;font-size:12px;">
-                                                <span class="good">+{{ st.trigger_r }}R</span> @ ${{ st.trigger_price }} → стоп <strong class="text-white">${{ st.new_stop }}</strong> <span class="muted">({{ st.label }})</span>
+                                <div class="row g-2 mb-3">
+                                    <div class="col-6 col-md-3">
+                                        <div class="sig-metric-pill h-100">
+                                            <div class="muted small">Ориентир входа / Текущая цена</div>
+                                            <div class="d-flex align-items-baseline gap-2 flex-wrap">
+                                                <span class="fs-6 fw-bold text-white mono">{{ item.entry_fmt }}</span>
+                                                <span class="small muted">→ сейчас</span>
+                                                <span class="fs-6 fw-bold text-info mono" data-live-price="{{ prop.id|unlocalize }}">{{ item.current_price_fmt|default:"—" }}</span>
                                             </div>
-                                        {% endfor %}
+                                            <div class="{% if item.entry_diff_tone == 'good' %}good{% elif item.entry_diff_tone == 'warn' %}warn{% else %}muted{% endif %}" style="font-size:11px;" data-live-diff="{{ prop.id|unlocalize }}">
+                                                {% if item.entry_diff_label %}{{ item.entry_diff_label }}{% if item.price_age_label %} · {{ item.price_age_label }}{% endif %}{% else %}Лимиткой или по рынку{% endif %}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="col-6 col-md-3">
+                                        <div class="sig-metric-pill h-100">
+                                            <div class="muted small">Stop-Loss (защита)</div>
+                                            <div class="fs-6 fw-bold bad mono">{{ item.stop_fmt }} {% if item.stop_pct %}<span class="small">({{ item.stop_pct }}%)</span>{% endif %}</div>
+                                            <div class="muted" style="font-size:11px;">Макс. убыток: <strong class="bad">−{{ item.risk_usd_fmt }}</strong></div>
+                                        </div>
+                                    </div>
+                                    <div class="col-6 col-md-3">
+                                        <div class="sig-metric-pill h-100">
+                                            <div class="muted small">Take-Profit (цель)</div>
+                                            {% if item.tp_fmt %}
+                                                <div class="fs-6 fw-bold good mono">{{ item.tp_fmt }} {% if item.tp_pct %}<span class="small">({{ item.tp_pct }}%)</span>{% endif %}</div>
+                                                <div class="muted" style="font-size:11px;">Цель: <strong class="good">+{{ item.reward_usd_fmt }}</strong>{% if item.rr_ratio %} · R:R 1:{{ item.rr_ratio }}{% endif %}</div>
+                                            {% else %}
+                                                <div class="fs-6 fw-bold text-white">По лесенке стопа</div>
+                                                <div class="muted" style="font-size:11px;">Тейк не ограничен</div>
+                                            {% endif %}
+                                        </div>
+                                    </div>
+                                    <div class="col-6 col-md-3">
+                                        <div class="sig-metric-pill h-100">
+                                            <div class="muted small">Ордер на бирже (ввести)</div>
+                                            <div class="fs-6 fw-bold text-info mono">{{ item.qty_fmt }} {{ item.base_asset }}</div>
+                                            <div class="muted" style="font-size:11px;">Сумма: <strong class="text-white">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %} · {{ item.leverage_hint }}{% endif %}</div>
+                                        </div>
                                     </div>
                                 </div>
-                            {% else %}
-                                <div class="small muted mb-3">
-                                    <i class="bi bi-bullseye text-info"></i> Сопровождение: фиксированный Take-Profit у средней цены — двигать стоп-лосс вручную не требуется.
-                                </div>
-                            {% endif %}
 
-                            <form method="POST" class="row g-2 align-items-end">
-                                {% csrf_token %}
-                                <input type="hidden" name="account_id" value="{{ account.id }}">
-                                <input type="hidden" name="proposal_id" value="{{ prop.id }}">
-                                <div class="col-6 col-md-2">
-                                    <label class="form-label small muted mb-1">Факт. цена входа</label>
-                                    <input type="number" step="any" name="actual_entry_price" placeholder="{{ item.entry_input }}" class="form-control form-control-sm mono">
+                                <!-- Пошаговая инструкция для человека -->
+                                <div class="sig-explain-box mb-3" style="border-left: 3px solid rgba(59, 130, 246, 0.55);">
+                                    <div class="fw-semibold text-white"><i class="bi bi-list-check text-info"></i> Что сделать на бирже вручную:</div>
+                                    <div>1. Откройте <strong>{{ item.display_symbol }}</strong>{% if item.is_futures %} (фьючерс){% endif %} и выберите направление <strong>{{ prop.side }}</strong> ({{ item.side_human }}).</div>
+                                    <div>2. В поле «Количество / Размер ордера» введите <strong class="mono text-white">{{ item.qty_fmt }} {{ item.base_asset }}</strong> (позиция на <strong class="mono">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %}, {{ item.leverage_hint }}{% endif %}).</div>
+                                    <div>3. Выставьте <strong>Stop-Loss {{ item.stop_fmt }}</strong> (макс. убыток <strong class="bad">−{{ item.risk_usd_fmt }}</strong>){% if item.tp_fmt %} и <strong>Take-Profit {{ item.tp_fmt }}</strong> (прибыль <strong class="good">+{{ item.reward_usd_fmt }}</strong>){% else %}; прибыль фиксируем по лесенке переноса стопа{% endif %}.</div>
                                 </div>
-                                <div class="col-6 col-md-2">
-                                    <label class="form-label small muted mb-1">Факт. Stop-Loss</label>
-                                    <input type="number" step="any" name="actual_stop_loss" placeholder="{{ item.stop_input }}" class="form-control form-control-sm mono">
+
+                                <!-- Объяснимость и прослеживаемость -->
+                                <div class="sig-explain-box mb-3">
+                                    <div><strong>Логика стратегии:</strong> {{ item.strategy_hint }}</div>
+                                    {% if prop.reason %}
+                                        <div><strong>Почему сигнал сработал:</strong> {{ prop.reason }}</div>
+                                    {% endif %}
+                                    {% if item.arbiter_reasons %}
+                                        <div><strong>Оценка фильтра (Arbiter):</strong> {{ item.arbiter_reasons|join:" · " }}</div>
+                                    {% endif %}
+                                    {% if item.analog_plain %}
+                                        <div><strong>Как вела себя монета раньше:</strong> {{ item.analog_plain }}</div>
+                                    {% endif %}
+                                    {% if item.influencer_summary %}
+                                        <div class="text-info"><strong>Фон новостей и обзоров:</strong> {{ item.influencer_summary }}</div>
+                                    {% endif %}
                                 </div>
-                                <div class="col-6 col-md-2">
-                                    <label class="form-label small muted mb-1">Факт. сумма ($)</label>
-                                    <input type="number" step="any" name="actual_size_usd" placeholder="{{ item.size_input }}" class="form-control form-control-sm mono">
+
+                                {% if item.ladder %}
+                                    <div class="mb-3">
+                                        <div class="small muted mb-1"><i class="bi bi-ladder"></i> Лесенка переноса стопа (шаг {{ item.step_r }}R — когда сдвигать стоп руками):</div>
+                                        <div class="d-flex flex-wrap gap-2">
+                                            {% for st in item.ladder %}
+                                                <div class="sig-metric-pill mono" style="padding:5px 9px;font-size:12px;">
+                                                    <span class="good">+{{ st.trigger_r }}R</span> @ ${{ st.trigger_price }} → стоп <strong class="text-white">${{ st.new_stop }}</strong> <span class="muted">({{ st.label }})</span>
+                                                </div>
+                                            {% endfor %}
+                                        </div>
+                                    </div>
+                                {% else %}
+                                    <div class="small muted mb-3">
+                                        <i class="bi bi-bullseye text-info"></i> Сопровождение: фиксированный Take-Profit у средней цены — двигать стоп-лосс вручную не требуется.
+                                    </div>
+                                {% endif %}
+
+                                <form method="POST" class="row g-2 align-items-end">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                                    <input type="hidden" name="proposal_id" value="{{ prop.id }}">
+                                    <div class="col-6 col-md-2">
+                                        <label class="form-label small muted mb-1">Факт. цена входа</label>
+                                        <input type="number" step="any" name="actual_entry_price" placeholder="{{ item.entry_input }}" class="form-control form-control-sm mono">
+                                    </div>
+                                    <div class="col-6 col-md-2">
+                                        <label class="form-label small muted mb-1">Факт. Stop-Loss</label>
+                                        <input type="number" step="any" name="actual_stop_loss" placeholder="{{ item.stop_input }}" class="form-control form-control-sm mono">
+                                    </div>
+                                    <div class="col-6 col-md-2">
+                                        <label class="form-label small muted mb-1">Факт. сумма ($)</label>
+                                        <input type="number" step="any" name="actual_size_usd" placeholder="{{ item.size_input }}" class="form-control form-control-sm mono">
+                                    </div>
+                                    <div class="col-6 col-md-4 d-grid">
+                                        <button type="submit" name="action" value="take_signal" class="btn btn-success btn-sm fw-bold">
+                                            <i class="bi bi-check-lg"></i> Я вошёл (взять на сопровождение)
+                                        </button>
+                                    </div>
+                                    <div class="col-12 col-md-2 d-grid">
+                                        <button type="submit" name="action" value="skip_signal" class="btn btn-outline-secondary btn-sm">
+                                            Пропустить
+                                        </button>
+                                    </div>
+                                </form>
+                                <div class="muted mt-2" style="font-size:11.5px;">
+                                    Поля выше заполнять не обязательно — если вошли по другой цене, впишите её, иначе оставьте пустыми и нажмите «Я вошёл».
                                 </div>
-                                <div class="col-6 col-md-4 d-grid">
-                                    <button type="submit" name="action" value="take_signal" class="btn btn-success btn-sm fw-bold">
-                                        <i class="bi bi-check-lg"></i> Я вошёл (взять на сопровождение)
-                                    </button>
-                                </div>
-                                <div class="col-12 col-md-2 d-grid">
-                                    <button type="submit" name="action" value="skip_signal" class="btn btn-outline-secondary btn-sm">
-                                        Пропустить
-                                    </button>
-                                </div>
-                            </form>
-                            <div class="muted mt-2" style="font-size:11.5px;">
-                                Поля выше заполнять не обязательно — если вошли по другой цене, впишите её, иначе оставьте пустыми и нажмите «Я вошёл».
                             </div>
                         </div>
                         {% endwith %}
                     {% endfor %}
+                </div>
+
+                <div id="activeFilterEmptyMsg" class="text-center py-3 muted small d-none">
+                    Нет сигналов, подходящих под выбранные фильтры. Нажмите «Сбросить», чтобы показать все активные сигналы.
                 </div>
             {% else %}
                 <div class="text-center py-3 muted">
@@ -890,14 +1054,82 @@
     </div>
 
     <!-- Signal Rotation Archive -->
-    <div class="ds-card mb-4">
+    <div class="ds-card mb-4" id="archiveSignalsBox">
         <div class="ds-card-header flex-wrap gap-2">
-            <span><i class="bi bi-clock-history text-secondary"></i> Архив и ротация сигналов ({{ archived_proposals|length }})</span>
-            <span class="small muted">Сюда автоматически уходят сигналы после окончания срока, пробоя стопа, достижения цели без входа или замены более свежим сетапом</span>
+            <div>
+                <span><i class="bi bi-clock-history text-secondary"></i> Архив и ротация сигналов ({{ archived_proposals|length }})</span>
+                <div class="small muted mt-1">
+                    Сюда автоматически уходят сигналы после окончания срока, пробоя стопа, достижения цели без входа или замены более свежим сетапом
+                </div>
+            </div>
+            <form method="POST" class="m-0">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="recompute_archive_outcomes">
+                <input type="hidden" name="account_id" value="{{ account.id|unlocalize }}">
+                <button type="submit" class="ds-btn ds-btn-sm" title="Проверить по свечам и фактическим сделкам, как отработали архивные сигналы">
+                    <i class="bi bi-calculator"></i> Пересчитать итоги архива
+                </button>
+            </form>
         </div>
         <div class="ds-card-body p-0">
+            {% if archive_stats %}
+                <div class="sig-kpi-strip">
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Оценено / Всего</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ archive_stats.evaluated_count|default:0 }} / {{ archive_stats.total_archived|default:0 }}</div>
+                        <div class="muted" style="font-size:11px;">в работе {{ archive_stats.tracking_count|default:0 }} · не дошла {{ archive_stats.not_filled_count|default:0 }}</div>
+                    </div>
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Win Rate</div>
+                        <div class="fs-6 fw-bold mono {% if archive_stats.win_rate_pct is not None and archive_stats.win_rate_pct >= 50 %}good{% elif archive_stats.win_rate_pct is not None %}warn{% else %}muted{% endif %}">
+                            {% if archive_stats.win_rate_pct is not None %}{{ archive_stats.win_rate_pct|floatformat:1 }}%{% else %}—{% endif %}
+                        </div>
+                        <div class="muted mono" style="font-size:11px;">{{ archive_stats.wins_count|default:0 }}W / {{ archive_stats.losses_count|default:0 }}L / {{ archive_stats.breakeven_count|default:0 }}BE</div>
+                    </div>
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Итог PnL ($)</div>
+                        <div class="fs-6 fw-bold mono {% if archive_stats.evaluated_count %}{% if archive_stats.total_pnl_usd >= 0 %}good{% else %}bad{% endif %}{% else %}muted{% endif %}">
+                            {% if archive_stats.evaluated_count %}{% if archive_stats.total_pnl_usd >= 0 %}+${{ archive_stats.total_pnl_usd|floatformat:2 }}{% else %}−${{ archive_stats.total_pnl_usd|floatformat:2|cut:"-" }}{% endif %}{% else %}—{% endif %}
+                        </div>
+                        <div class="muted" style="font-size:11px;">по финальным исходам</div>
+                    </div>
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Средний R</div>
+                        <div class="fs-6 fw-bold mono {% if archive_stats.avg_r is not None %}{% if archive_stats.avg_r >= 0 %}good{% else %}bad{% endif %}{% else %}muted{% endif %}">
+                            {% if archive_stats.avg_r is not None %}{% if archive_stats.avg_r > 0 %}+{% endif %}{{ archive_stats.avg_r|floatformat:2 }}R{% else %}—{% endif %}
+                        </div>
+                        <div class="muted" style="font-size:11px;">на 1 сигнал с риском</div>
+                    </div>
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Profit Factor</div>
+                        <div class="fs-6 fw-bold mono {% if archive_stats.profit_factor is not None and archive_stats.profit_factor >= 1.2 %}good{% elif archive_stats.profit_factor is not None %}warn{% else %}muted{% endif %}">
+                            {% if archive_stats.profit_factor is not None %}{{ archive_stats.profit_factor|floatformat:2 }}{% else %}—{% endif %}
+                        </div>
+                        <div class="muted" style="font-size:11px;">прибыль / убыток</div>
+                    </div>
+                </div>
+                {% if archive_stats.by_strategy %}
+                    <div class="px-3 py-2 border-bottom border-secondary d-flex flex-wrap align-items-center gap-2">
+                        <span class="small muted">По стратегиям:</span>
+                        {% for strat_key, st_data in archive_stats.by_strategy.items %}
+                            <span class="ds-badge ds-badge-muted mono">
+                                {{ strat_key }}: {{ st_data.wins }}W/{{ st_data.losses }}L{% if st_data.win_rate_pct is not None %} ({{ st_data.win_rate_pct|floatformat:0 }}%){% endif %} · {% if st_data.total_pnl_usd >= 0 %}+${{ st_data.total_pnl_usd|floatformat:2 }}{% else %}−${{ st_data.total_pnl_usd|floatformat:2|cut:"-" }}{% endif %}
+                            </span>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+            {% endif %}
+
             {% if archived_proposals %}
-                <div class="table-responsive">
+                <div class="px-3 py-2 border-bottom border-secondary d-flex flex-wrap align-items-center gap-2" id="archiveFilterTabs">
+                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab active" data-arch-filter="all">Все ({{ archived_proposals|length }})</button>
+                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="win">Прибыльные</button>
+                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="loss">Убыточные</button>
+                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="taken">Взятые</button>
+                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="missed">Не вошёл / отмена</button>
+                    <span class="ms-auto small muted mono" id="archiveFilterCountBadge">Показано {{ archived_proposals|length }}</span>
+                </div>
+                <div class="table-responsive sig-arch-scroll">
                     <table class="ds-table">
                         <thead>
                             <tr>
@@ -906,11 +1138,15 @@
                                 <th>Стратегия</th>
                                 <th>Вход / Стоп / Цель</th>
                                 <th>Статус и причина ротации</th>
+                                <th>Самооценка (итог $ / R)</th>
                             </tr>
                         </thead>
                         <tbody>
                             {% for arch in archived_proposals %}
-                                <tr>
+                                <tr class="sig-arch-row"
+                                    data-arch-win="{% if arch.outcome_is_win %}1{% else %}0{% endif %}"
+                                    data-arch-loss="{% if arch.outcome_is_loss %}1{% else %}0{% endif %}"
+                                    data-arch-status="{{ arch.obj.status }}">
                                     <td class="mono muted text-nowrap">
                                         <div>{{ arch.created_display }} → {{ arch.decided_display }}</div>
                                     </td>
@@ -930,10 +1166,26 @@
                                         <span class="ds-badge {{ arch.status_badge_cls }}">{{ arch.status_label }}</span>
                                         <span class="small muted ms-1">{{ arch.archive_reason }}</span>
                                     </td>
+                                    <td>
+                                        <span class="ds-badge {{ arch.outcome_badge_cls }}">{{ arch.outcome_label }}</span>
+                                        {% if arch.outcome_pnl_fmt or arch.outcome_r_fmt %}
+                                            <div class="mono fw-semibold mt-1 {% if arch.outcome_is_win %}good{% elif arch.outcome_is_loss %}bad{% else %}muted{% endif %}">
+                                                {{ arch.outcome_pnl_fmt }}{% if arch.outcome_pnl_fmt and arch.outcome_r_fmt %} · {% endif %}{{ arch.outcome_r_fmt }}
+                                            </div>
+                                        {% endif %}
+                                        {% if arch.outcome_mode_label or arch.outcome_mfe_mae_hint %}
+                                            <div class="small muted">
+                                                {% if arch.outcome_mode_label %}{{ arch.outcome_mode_label }}{% endif %}{% if arch.outcome_mode_label and arch.outcome_mfe_mae_hint %} · {% endif %}{% if arch.outcome_mfe_mae_hint %}{{ arch.outcome_mfe_mae_hint }}{% endif %}
+                                            </div>
+                                        {% endif %}
+                                    </td>
                                 </tr>
                             {% endfor %}
                         </tbody>
                     </table>
+                </div>
+                <div id="archiveFilterEmptyMsg" class="text-center py-3 muted small d-none">
+                    В этой категории архивных сигналов пока нет.
                 </div>
             {% else %}
                 <div class="text-center py-3 muted small">Архив ротации пока пуст.</div>
@@ -987,8 +1239,225 @@
 {% block extra_js %}
 <script>
 (function () {
-    var accountId = {{ account.id }};
-    var currentIds = [{% for item in pending_proposals %}{{ item.obj.id }}{% if not forloop.last %},{% endif %}{% endfor %}];
+    var accountId = {{ account.id|unlocalize }};
+    var currentIds = [{% for item in pending_proposals %}{{ item.obj.id|unlocalize }}{% if not forloop.last %},{% endif %}{% endfor %}];
+    var openStorageKey = 'nautilus.signals.acc.open.' + accountId;
+    var filterStorageKey = 'nautilus.signals.acc.filters.' + accountId;
+
+    function readJsonStorage(key, fallback) {
+        try {
+            var raw = window.sessionStorage.getItem(key);
+            return raw ? JSON.parse(raw) : fallback;
+        } catch (e) {
+            return fallback;
+        }
+    }
+
+    function writeJsonStorage(key, value) {
+        try {
+            window.sessionStorage.setItem(key, JSON.stringify(value));
+        } catch (e) {}
+    }
+
+    function removeStorage(key) {
+        try {
+            window.sessionStorage.removeItem(key);
+        } catch (e) {}
+    }
+
+    // --- 1. Accordion toggle + sessionStorage persistence per accountId ---
+    var openSet = {};
+    var savedOpen = readJsonStorage(openStorageKey, []);
+    if (Array.isArray(savedOpen)) {
+        savedOpen.forEach(function (id) {
+            openSet[String(id)] = true;
+        });
+    }
+
+    function setAccordionState(propId, isOpen) {
+        var btn = document.querySelector('[data-sig-toggle="' + propId + '"]');
+        var body = document.getElementById('sigAccBody-' + propId);
+        if (!btn || !body) return false;
+        btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        body.classList.toggle('d-none', !isOpen);
+        return true;
+    }
+
+    function persistOpenState() {
+        var activeIds = Object.keys(openSet).filter(function (id) { return !!openSet[id]; });
+        writeJsonStorage(openStorageKey, activeIds);
+    }
+
+    var toggleButtons = document.querySelectorAll('[data-sig-toggle]');
+    var prunedOpen = {};
+    toggleButtons.forEach(function (btn) {
+        var pid = String(btn.getAttribute('data-sig-toggle') || '');
+        if (!pid) return;
+        if (openSet[pid]) {
+            prunedOpen[pid] = true;
+            setAccordionState(pid, true);
+        } else {
+            setAccordionState(pid, false);
+        }
+        btn.addEventListener('click', function () {
+            var currentlyOpen = btn.getAttribute('aria-expanded') === 'true';
+            var nextOpen = !currentlyOpen;
+            setAccordionState(pid, nextOpen);
+            if (nextOpen) {
+                openSet[pid] = true;
+            } else {
+                delete openSet[pid];
+            }
+            persistOpenState();
+        });
+    });
+    openSet = prunedOpen;
+    persistOpenState();
+
+    // --- 2. Active Signals Multi-Facet Filters & Sort ---
+    var listEl = document.getElementById('activeSignalsList');
+    var countBadge = document.getElementById('activeSignalsCountBadge');
+    var emptyFilterMsg = document.getElementById('activeFilterEmptyMsg');
+    var resetBtn = document.getElementById('activeSignalsResetBtn');
+    var filterEls = {
+        symbol: document.querySelector('[data-sig-filter="symbol"]'),
+        risk: document.querySelector('[data-sig-filter="risk"]'),
+        min_reward: document.querySelector('[data-sig-filter="min_reward"]'),
+        max_size: document.querySelector('[data-sig-filter="max_size"]'),
+        sort: document.querySelector('[data-sig-filter="sort"]')
+    };
+
+    function getFilterState() {
+        return {
+            symbol: filterEls.symbol ? String(filterEls.symbol.value || '').trim() : '',
+            risk: filterEls.risk ? String(filterEls.risk.value || '') : '',
+            min_reward: filterEls.min_reward ? String(filterEls.min_reward.value || '').trim() : '',
+            max_size: filterEls.max_size ? String(filterEls.max_size.value || '').trim() : '',
+            sort: filterEls.sort ? String(filterEls.sort.value || 'newest') : 'newest'
+        };
+    }
+
+    function restoreFilterState() {
+        var saved = readJsonStorage(filterStorageKey, null);
+        if (!saved || typeof saved !== 'object') return;
+        if (filterEls.symbol && saved.symbol !== undefined) filterEls.symbol.value = saved.symbol;
+        if (filterEls.risk && saved.risk !== undefined) filterEls.risk.value = saved.risk;
+        if (filterEls.min_reward && saved.min_reward !== undefined) filterEls.min_reward.value = saved.min_reward;
+        if (filterEls.max_size && saved.max_size !== undefined) filterEls.max_size.value = saved.max_size;
+        if (filterEls.sort && saved.sort !== undefined) filterEls.sort.value = saved.sort;
+    }
+
+    function numAttr(el, name) {
+        var v = parseFloat(el.getAttribute(name));
+        return isNaN(v) ? 0 : v;
+    }
+
+    function applyActiveFilters() {
+        if (!listEl) return;
+        var items = Array.prototype.slice.call(listEl.querySelectorAll('.sig-acc-item'));
+        var st = getFilterState();
+        var symNeedle = st.symbol.toUpperCase();
+        var minReward = st.min_reward !== '' ? parseFloat(st.min_reward) : null;
+        var maxSize = st.max_size !== '' ? parseFloat(st.max_size) : null;
+
+        items.sort(function (a, b) {
+            if (st.sort === 'reward_desc') return numAttr(b, 'data-reward-usd') - numAttr(a, 'data-reward-usd');
+            if (st.sort === 'rr_desc') return numAttr(b, 'data-rr') - numAttr(a, 'data-rr');
+            if (st.sort === 'size_asc') return numAttr(a, 'data-size-usd') - numAttr(b, 'data-size-usd');
+            if (st.sort === 'stop_asc') return numAttr(a, 'data-stop-pct') - numAttr(b, 'data-stop-pct');
+            return numAttr(b, 'data-created-ts') - numAttr(a, 'data-created-ts');
+        });
+
+        var visibleCount = 0;
+        items.forEach(function (card) {
+            listEl.appendChild(card);
+            var symText = String(card.getAttribute('data-symbol') || '').toUpperCase();
+            var verdict = String(card.getAttribute('data-verdict') || '');
+            var stopPct = numAttr(card, 'data-stop-pct');
+            var rewardUsd = numAttr(card, 'data-reward-usd');
+            var sizeUsd = numAttr(card, 'data-size-usd');
+
+            var ok = true;
+            if (symNeedle && symText.indexOf(symNeedle) === -1) ok = false;
+            if (ok && st.risk === 'APPROVE' && verdict !== 'APPROVE') ok = false;
+            if (ok && st.risk === 'REDUCE_50' && verdict !== 'REDUCE_50') ok = false;
+            if (ok && st.risk === 'STOP_LE_2' && !(stopPct > 0 && stopPct <= 2.0)) ok = false;
+            if (ok && st.risk === 'STOP_LE_3' && !(stopPct > 0 && stopPct <= 3.0)) ok = false;
+            if (ok && minReward !== null && !isNaN(minReward) && rewardUsd < minReward) ok = false;
+            if (ok && maxSize !== null && !isNaN(maxSize) && sizeUsd > maxSize) ok = false;
+
+            card.classList.toggle('d-none', !ok);
+            if (ok) visibleCount += 1;
+        });
+
+        if (countBadge) {
+            countBadge.textContent = 'Показано ' + visibleCount + ' из ' + items.length;
+        }
+        if (emptyFilterMsg) {
+            emptyFilterMsg.classList.toggle('d-none', !(items.length > 0 && visibleCount === 0));
+        }
+        writeJsonStorage(filterStorageKey, st);
+    }
+
+    Object.keys(filterEls).forEach(function (key) {
+        var el = filterEls[key];
+        if (!el) return;
+        var evt = el.tagName === 'SELECT' ? 'change' : 'input';
+        el.addEventListener(evt, applyActiveFilters);
+    });
+
+    if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+            if (filterEls.symbol) filterEls.symbol.value = '';
+            if (filterEls.risk) filterEls.risk.value = '';
+            if (filterEls.min_reward) filterEls.min_reward.value = '';
+            if (filterEls.max_size) filterEls.max_size.value = '';
+            if (filterEls.sort) filterEls.sort.value = 'newest';
+            removeStorage(filterStorageKey);
+            applyActiveFilters();
+        });
+    }
+
+    if (listEl) {
+        restoreFilterState();
+        applyActiveFilters();
+    }
+
+    // --- 3. Archive Filter Tabs ---
+    var archTabs = document.querySelectorAll('[data-arch-filter]');
+    var archRows = document.querySelectorAll('.sig-arch-row');
+    var archCountBadge = document.getElementById('archiveFilterCountBadge');
+    var archEmptyMsg = document.getElementById('archiveFilterEmptyMsg');
+
+    function applyArchiveTab(mode) {
+        var shown = 0;
+        archRows.forEach(function (row) {
+            var isWin = row.getAttribute('data-arch-win') === '1';
+            var isLoss = row.getAttribute('data-arch-loss') === '1';
+            var st = String(row.getAttribute('data-arch-status') || '');
+            var match = true;
+            if (mode === 'win') match = isWin;
+            else if (mode === 'loss') match = isLoss;
+            else if (mode === 'taken') match = (st === 'CONFIRMED');
+            else if (mode === 'missed') match = (st !== 'CONFIRMED');
+            row.classList.toggle('d-none', !match);
+            if (match) shown += 1;
+        });
+        if (archCountBadge) archCountBadge.textContent = 'Показано ' + shown;
+        if (archEmptyMsg) archEmptyMsg.classList.toggle('d-none', !(archRows.length > 0 && shown === 0));
+    }
+
+    archTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+            var mode = String(tab.getAttribute('data-arch-filter') || 'all');
+            archTabs.forEach(function (other) {
+                other.classList.toggle('active', other === tab);
+            });
+            applyArchiveTab(mode);
+        });
+    });
+
+    // --- 4. Live price & rotation polling (preserves sessionStorage on reload) ---
     var refreshBtn = document.getElementById('refreshLiveSignalsBtn');
     var autoToggle = document.getElementById('autoRotateToggle');
     var msgEl = document.getElementById('liveRotateMsg');
@@ -1010,15 +1479,22 @@
         var props = data.proposals || {};
         Object.keys(props).forEach(function (pid) {
             var info = props[pid];
-            var pxEl = document.querySelector('[data-live-price="' + pid + '"]');
-            if (pxEl && info.current_price_fmt) pxEl.textContent = info.current_price_fmt;
-            var diffEl = document.querySelector('[data-live-diff="' + pid + '"]');
-            if (diffEl && info.entry_diff_label) {
-                diffEl.textContent = info.entry_diff_label + (info.price_age_label ? ' · ' + info.price_age_label : '');
-                diffEl.className = info.entry_diff_tone === 'good' ? 'good' : (info.entry_diff_tone === 'warn' ? 'warn' : 'muted');
+            if (info.current_price_fmt) {
+                document.querySelectorAll('[data-live-price="' + pid + '"]').forEach(function (pxEl) {
+                    pxEl.textContent = info.current_price_fmt;
+                });
             }
-            var ttlEl = document.querySelector('[data-live-ttl="' + pid + '"]');
-            if (ttlEl && info.expires_in_label) ttlEl.textContent = info.expires_in_label;
+            if (info.entry_diff_label) {
+                document.querySelectorAll('[data-live-diff="' + pid + '"]').forEach(function (diffEl) {
+                    diffEl.textContent = info.entry_diff_label + (info.price_age_label ? ' · ' + info.price_age_label : '');
+                    diffEl.className = info.entry_diff_tone === 'good' ? 'good' : (info.entry_diff_tone === 'warn' ? 'warn' : 'muted');
+                });
+            }
+            if (info.expires_in_label) {
+                document.querySelectorAll('[data-live-ttl="' + pid + '"]').forEach(function (ttlEl) {
+                    ttlEl.textContent = info.expires_in_label;
+                });
+            }
         });
         if (msgEl) {
             var now = new Date();

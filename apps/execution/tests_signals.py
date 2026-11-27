@@ -1120,3 +1120,111 @@ class SignalCoPilotTests(TestCase):
         self.assertTrue(prop.outcome_is_final)
         self.assertEqual(prop.outcome_status, "TP_HIT")
 
+    def test_signals_accordion_filters_and_archive_outcome_markup(self):
+        now = timezone.now()
+        eth_pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="ETH/USDT:USDT",
+            base_asset="ETH",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("108.00"),
+            signal={"strategy": "triple_supertrend", "timeframe": "4h", "step_r": 1.0},
+            expires_at=now + timedelta(hours=4),
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=eth_pair,
+            mode="MANUAL",
+            side="SHORT",
+            size_usd=Decimal("400.00"),
+            entry_price=Decimal("200.00"),
+            stop_loss_price=Decimal("204.00"),
+            take_profit_price=Decimal("190.00"),
+            signal={
+                "strategy": "trend_breakout",
+                "timeframe": "1h",
+                "step_r": 1.0,
+                "arbiter": {"verdict": "REDUCE_50", "label": "Снизить объём ×0.5"},
+            },
+            expires_at=now + timedelta(hours=3),
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="CONFIRMED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=1),
+            decided_at=now - timedelta(hours=1),
+            outcome_status="TP_HIT",
+            outcome_mode="ACTUAL",
+            outcome_is_final=True,
+            outcome_pnl_usd=Decimal("58.0000"),
+            outcome_pnl_pct=5.8,
+            outcome_r=2.9,
+            outcome_mfe_r=3.1,
+            outcome_mae_r=-0.2,
+            outcome_bars_checked=6,
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=eth_pair,
+            mode="MANUAL",
+            side="SHORT",
+            size_usd=Decimal("500.00"),
+            entry_price=Decimal("200.00"),
+            stop_loss_price=Decimal("204.00"),
+            take_profit_price=Decimal("192.00"),
+            status="EXPIRED",
+            signal={"strategy": "trend_breakout", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=2),
+            decided_at=now - timedelta(hours=2),
+            outcome_status="NOT_FILLED",
+            outcome_mode="SIMULATED",
+            outcome_is_final=True,
+            outcome_bars_checked=4,
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+
+        self.assertIn('id="activeSignalsToolbar"', html)
+        self.assertIn('data-sig-filter="symbol"', html)
+        self.assertIn('data-sig-filter="risk"', html)
+        self.assertIn('data-sig-filter="min_reward"', html)
+        self.assertIn('data-sig-filter="max_size"', html)
+        self.assertIn('data-sig-filter="sort"', html)
+        self.assertIn('id="activeSignalsCountBadge"', html)
+        self.assertIn('id="activeSignalsResetBtn"', html)
+        self.assertIn('sig-acc-list', html)
+        self.assertIn('aria-expanded="false"', html)
+        self.assertIn('sig-acc-body d-none', html)
+        self.assertIn("Расчёт лота: допустимый убыток", html)
+        self.assertIn('id="archiveSignalsBox"', html)
+        self.assertIn('value="recompute_archive_outcomes"', html)
+        self.assertIn("Самооценка (итог $ / R)", html)
+        self.assertIn("Win Rate", html)
+        self.assertIn("Profit Factor", html)
+        self.assertIn("+$58.00", html)
+        self.assertIn("+2.90R", html)
+        self.assertIn("Цена не дошла", html)
+
+
