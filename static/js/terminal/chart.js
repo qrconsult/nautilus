@@ -396,6 +396,9 @@
         // --- 5Y empirical forecast cone (P10 / P25 / P50 / P75 / P90) ------
         this._renderForecastCone(this.payload.forecast_cone || null);
 
+        // --- Multi-factor Macro+Narrative scenario cone --------------------
+        this._renderMacroForecastCone(this.payload.macro_forecast_cone || null);
+
         // --- lower oscillator sub-pane -------------------------------------
         this._renderSubpane(sub);
 
@@ -539,6 +542,38 @@
             });
             series.setData(pts);
             self.overlaySeries['cone_' + sp.key] = series;
+        });
+    };
+
+    NautilusChart.prototype._renderMacroForecastCone = function (cone) {
+        if (!this.chart || !cone || !cone.available || !Array.isArray(cone.points) || cone.points.length < 2) return;
+        var self = this;
+        var specs = [
+            { key: 'p50', color: '#f59e0b', width: 2, style: 'Dashed', lastVal: true },
+            { key: 'p75', color: 'rgba(6,182,212,0.75)', width: 1, style: 'Dashed', lastVal: false },
+            { key: 'p25', color: 'rgba(249,115,22,0.75)', width: 1, style: 'Dashed', lastVal: false },
+            { key: 'p90', color: 'rgba(6,182,212,0.35)', width: 1, style: 'Dotted', lastVal: false },
+            { key: 'p10', color: 'rgba(249,115,22,0.35)', width: 1, style: 'Dotted', lastVal: false }
+        ];
+        specs.forEach(function (sp) {
+            var pts = [];
+            cone.points.forEach(function (pt) {
+                var t = asNum(pt && pt.time);
+                var v = asNum(pt && pt[sp.key]);
+                if (t !== null && v !== null) pts.push({ time: t, value: v });
+            });
+            if (pts.length < 2) return;
+            var series = self.chart.addLineSeries({
+                color: sp.color,
+                lineWidth: sp.width,
+                lineStyle: lineStyle(sp.style),
+                priceLineVisible: false,
+                lastValueVisible: sp.lastVal,
+                crosshairMarkerVisible: sp.key === 'p50',
+                title: sp.key === 'p50' ? 'Макро P50' : ''
+            });
+            series.setData(pts);
+            self.overlaySeries['macro_cone_' + sp.key] = series;
         });
     };
 

@@ -248,24 +248,46 @@ class KnowledgeRAGService:
                     raw = path.read_text(encoding='utf-8', errors='replace')
                 except Exception:
                     continue
+                meta: dict = {}
+                meta_path = path.with_suffix('.meta.json')
+                if meta_path.exists():
+                    try:
+                        loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                        if isinstance(loaded_meta, dict):
+                            meta = loaded_meta
+                    except Exception:
+                        meta = {}
                 m = FILENAME_RE.match(path.name)
-                if m:
-                    d_raw = m.group('date')
-                    date_str = f"{d_raw[:4]}-{d_raw[4:6]}-{d_raw[6:8]}"
-                    vid_id = m.group('vid')
-                    title = m.group('title').strip()
-                    url = f"https://www.youtube.com/watch?v={vid_id}"
+                vid_id = str(meta.get('video_id') or (m.group('vid') if m else '')).strip()
+                pub_iso = str(meta.get('published_at_iso') or '').strip()
+                up_date = str(meta.get('upload_date') or (m.group('date') if m else '')).strip()
+                if pub_iso:
+                    date_str = pub_iso[:10]
+                    published_val = pub_iso
+                    date_precision = 'exact'
+                elif up_date and len(up_date) == 8 and up_date != '00000000' and up_date.isdigit():
+                    date_str = f"{up_date[:4]}-{up_date[4:6]}-{up_date[6:8]}"
+                    published_val = date_str
+                    date_precision = 'day'
                 else:
                     date_str = ''
-                    title = path.stem
-                    url = ''
+                    published_val = ''
+                    date_precision = 'approx'
+                title = str(meta.get('title') or (m.group('title').strip() if m else path.stem)).strip()
+                url = str(meta.get('url') or (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else '')).strip()
                 docs.append({
                     'id': f"file:{folder.name}/{path.name}",
                     'source': source_label,
+                    'source_id': (
+                        'yt_crypto_frontman' if folder.name == 'recent_frontman'
+                        else ('yt_pifagortrade' if folder.name == 'recent_pifagortrade' else folder.name)
+                    ),
+                    'video_id': vid_id,
                     'category': 'thesis' if source_label == 'knowledge_file' else 'influencer',
                     'title': title,
                     'date': date_str,
-                    'published_at': date_str,
+                    'published_at': published_val,
+                    'date_precision': date_precision,
                     'url': url,
                     'tags': [],
                     'text': raw,
@@ -281,16 +303,19 @@ class KnowledgeRAGService:
                     continue
                 items = payload.get('items') if isinstance(payload, dict) else []
                 src_name = payload.get('source_name', 'RSS') if isinstance(payload, dict) else 'RSS'
+                src_id = payload.get('source_id', path.stem) if isinstance(payload, dict) else path.stem
                 for idx, art in enumerate(items or []):
                     if not isinstance(art, dict):
                         continue
                     docs.append({
                         'id': f"news:{path.stem}:{idx}",
                         'source': art.get('source') or src_name,
+                        'source_id': src_id,
                         'category': 'news',
                         'title': art.get('title', ''),
                         'date': str(art.get('published', ''))[:16],
                         'published_at': art.get('published', ''),
+                        'date_precision': 'exact' if len(str(art.get('published', ''))) > 12 else 'day',
                         'url': art.get('url', ''),
                         'tags': ['новости', src_name],
                         'text': f"{art.get('title', '')}. {art.get('summary', '')}",

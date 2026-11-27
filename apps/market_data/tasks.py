@@ -149,13 +149,14 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     size_usd = ExecutionEngine.calculate_position_size(
         account, pair, entry, stop, policy=RiskManager.get_active_policy(),
     )
-    arbiter = SignalArbiter.evaluate(signal, influencer_ctx=influencer_ctx)
+    arbiter = SignalArbiter.evaluate(signal, influencer_ctx=influencer_ctx, account=account)
     if arbiter.get('verdict') == 'REDUCE_50' and size_usd > 0:
         reduced = (size_usd * Decimal('0.5')).quantize(Decimal('0.01'))
         min_notional = Decimal(str(pair.min_notional or 0))
         if reduced >= min_notional:
             size_usd = reduced
     qty = (size_usd / entry).quantize(Decimal('0.000001')) if entry > 0 and size_usd > 0 else Decimal('0')
+    macro_regime_val = str(((arbiter.get('fundamental_regime') or {}).get('macro_regime')) or '')[:16]
 
     ttl_hours = {'15m': 1, '1h': 1, '4h': 4, '12h': 12, '1d': 24}.get(new_tf, 1)
     proposal = TradeProposal.objects.create(
@@ -167,6 +168,7 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
         entry_price=entry,
         stop_loss_price=stop,
         take_profit_price=Decimal(str(signal['take_profit'])) if signal.get('take_profit') else None,
+        macro_regime=macro_regime_val,
         reason=str(signal.get('reason', '')),
         signal={
             'strategy': new_strategy,

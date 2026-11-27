@@ -20,7 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 PRESETS = {
@@ -136,7 +136,49 @@ def clean_vtt_to_text(vtt_content: str) -> str:
     return '\n'.join(lines_out)
 
 
-def convert_folder_vtt_to_txt(raw_dir: Path, txt_dir: Path) -> list[dict]:
+FILENAME_META_RE = re.compile(r'^(?P<date>\d{8})_\[(?P<vid>[^\]]+)\]_(?P<title>.+)$')
+
+
+def _existing_video_ids(txt_dir: Path) -> set[str]:
+    ids: set[str] = set()
+    if not txt_dir.exists():
+        return ids
+    for p in txt_dir.glob('*.txt'):
+        m = FILENAME_META_RE.match(p.stem)
+        if m:
+            ids.add(m.group('vid'))
+    return ids
+
+
+def _write_meta_json(
+    txt_path: Path,
+    video_id: str,
+    title: str,
+    upload_date: str,
+    channel: str = '',
+    url: str = '',
+    duration_sec: int | None = None,
+) -> Path:
+    clean_date = upload_date if (upload_date and len(upload_date) == 8 and upload_date != '00000000' and upload_date.isdigit()) else ''
+    published_at_iso = ''
+    if clean_date:
+        published_at_iso = f"{clean_date[:4]}-{clean_date[4:6]}-{clean_date[6:8]}T00:00:00+00:00"
+    meta_payload = {
+        'video_id': video_id,
+        'channel': channel,
+        'url': url or (f"https://www.youtube.com/watch?v={video_id}" if video_id else ''),
+        'title': title,
+        'upload_date': clean_date,
+        'published_at_iso': published_at_iso,
+        'duration_sec': duration_sec,
+        'fetched_at': datetime.now(timezone.utc).isoformat(),
+    }
+    meta_path = txt_path.with_suffix('.meta.json')
+    meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    return meta_path
+
+
+def convert_folder_vtt_to_txt(raw_dir: Path, txt_dir: Path, channel: str = '') -> list[dict]:
     txt_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict] = []
 
@@ -152,12 +194,44 @@ def convert_folder_vtt_to_txt(raw_dir: Path, txt_dir: Path) -> list[dict]:
         txt_path = txt_dir / f'{stem}.txt'
         txt_path.write_text(cleaned, encoding='utf-8')
 
+        m = FILENAME_META_RE.match(stem)
+        vid = m.group('vid') if m else ''
+        up_date = m.group('date') if m else ''
+        title_str = m.group('title') if m else stem
+        duration_sec = None
+        info_path = raw_dir / f'{stem}.info.json'
+        info_channel = channel
+        info_url = ''
+        if info_path.exists():
+            try:
+                info = json.loads(info_path.read_text(encoding='utf-8'))
+                vid = str(info.get('id') or vid)
+                up_date = str(info.get('upload_date') or up_date)
+                title_str = str(info.get('title') or title_str)
+                info_channel = str(info.get('channel') or info.get('uploader') or info_channel)
+                info_url = str(info.get('webpage_url') or info_url)
+                if info.get('duration') is not None:
+                    duration_sec = int(info['duration'])
+            except Exception:
+                pass
+        _write_meta_json(
+            txt_path=txt_path,
+            video_id=vid,
+            title=title_str,
+            upload_date=up_date,
+            channel=info_channel,
+            url=info_url,
+            duration_sec=duration_sec,
+        )
+
         word_count = len(cleaned.split())
         records.append({
             'file': str(txt_path.relative_to(txt_dir.parent)),
             'chars': len(cleaned),
             'words': word_count,
+            'video_id': vid,
         })
+        print(f"[YT] saved {txt_path.name}", flush=True)
 
     return records
 
@@ -283,8 +357,11 @@ def fetch_via_transcript_api(
 
     txt_dir = target_dir / 'clean_txt'
     txt_dir.mkdir(parents=True, exist_ok=True)
+    existing_ids = _existing_video_ids(txt_dir)
     records: list[dict] = []
     for video in videos:
+        if video['id'] in existing_ids:
+            continue
         item = transcripts.get(video['id']) or {}
         vtt = item.get('vtt')
         segments = item.get('segments') or []
@@ -300,11 +377,21 @@ def fetch_via_transcript_api(
         out_name = f"{video['date']}_[{video['id']}]_{safe_title[:90]}.txt"
         txt_path = txt_dir / out_name
         txt_path.write_text(cleaned, encoding='utf-8')
+        _write_meta_json(
+            txt_path=txt_path,
+            video_id=video['id'],
+            title=video['title'],
+            upload_date=video['date'],
+            channel=url,
+            url=f"https://www.youtube.com/watch?v={video['id']}",
+        )
         records.append({
             'file': str(txt_path.relative_to(target_dir)),
             'chars': len(cleaned),
             'words': len(cleaned.split()),
+            'video_id': video['id'],
         })
+        print(f"[YT] saved {txt_path.name}", flush=True)
     return records
 
 

@@ -358,7 +358,10 @@ def knowledge_view(request):
     pair_symbols = list(pairs.values_list('symbol', flat=True))
     analog_symbols = list(dict.fromkeys([*pair_symbols, 'BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT']))[:12]
     default_symbol = next((s for s in analog_symbols if s.startswith('BTC/')), analog_symbols[0] if analog_symbols else 'BTC/USDT:USDT')
+    from apps.decision.event_extractor import LLMExtractorClient
+
     fund_ctx = _build_knowledge_fundamental_context(symbol=default_symbol)
+    extractor_status = LLMExtractorClient.status_summary()
 
     return render(request, 'knowledge.html', {
         'nav_active': 'knowledge',
@@ -371,6 +374,7 @@ def knowledge_view(request):
         'analog_symbols': analog_symbols,
         'default_analog_symbol': default_symbol,
         'fund_json': json.dumps(fund_ctx, ensure_ascii=False),
+        'extractor_status': extractor_status,
     })
 
 
@@ -415,6 +419,16 @@ def api_knowledge_fundamentals(request):
 
     sync_res = FundamentalIngestionService.sync_all(backfill_days=30, include_daily=True)
     rag_res = index_rag_documents()
+    try:
+        from apps.decision.clustering import NarrativeClusteringService
+        from apps.decision.event_extractor import EventExtractionService
+        from apps.decision.event_impact import EventImpactService
+
+        EventExtractionService.extract_pending(source_kinds=('geo', 'macro'), use_llm=False)
+        NarrativeClusteringService.cluster_recent()
+        EventImpactService.backfill_pending(limit=60)
+    except Exception:
+        pass
     symbol = str(data.get('symbol') or 'BTC/USDT:USDT').strip()
     ctx = _build_knowledge_fundamental_context(symbol=symbol)
     return JsonResponse({
@@ -523,22 +537,126 @@ def api_knowledge_sources(request):
             return _error("Источник не найден.", 404)
         return JsonResponse({'ok': True, 'sources': KnowledgeSourcesService.list_sources()})
 
-    if action == 'sync_one':
-        try:
-            res = KnowledgeSourcesService.sync_one(str(data.get('source_id') or ''), limit=15)
-            return JsonResponse({'ok': True, 'synced': [res], 'errors': []})
-        except Exception as exc:
-            return _error(exc, 400)
+    if action in ('sync_one', 'sync_rss', 'sync_youtube', 'sync_all', 'backfill_youtube', 'reextract_llm'):
+        from apps.decision.pipeline import KnowledgeJobManager
 
-    if action == 'sync_rss':
-        res = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=15)
-        return JsonResponse({'ok': True, **res})
+        kind_map = {
+            'sync_rss': 'rss',
+            'sync_youtube': 'youtube',
+            'sync_all': 'all',
+            'backfill_youtube': 'youtube_backfill',
+            'reextract_llm': 'extract_llm',
+        }
+        src_id = str(data.get('source_id') or '').strip() if action == 'sync_one' else str(data.get('source_id') or '').strip()
+        if action == 'sync_one':
+            if not src_id:
+                return _error("Укажите source_id.", 400)
+            sources = KnowledgeSourcesService.list_sources()
+            src_obj = next((s for s in sources if s.get('id') == src_id), None)
+            if not src_obj:
+                return _error(f"Источник '{src_id}' не найден.", 404)
+            job_kind = 'youtube' if src_obj.get('kind') == 'youtube' else 'rss'
+        else:
+            job_kind = kind_map[action]
 
-    if action == 'sync_youtube':
-        res = KnowledgeSourcesService.sync_all(kinds=('youtube',), limit=5)
-        return JsonResponse({'ok': True, **res})
+        if action == 'reextract_llm':
+            from apps.decision.event_extractor import LLMExtractorClient
+            cfg = LLMExtractorClient.resolve_runtime_config(force_llm=True)
+            if not cfg.get('enabled'):
+                return _error(
+                    "LLM-провайдер не настроен. Выберите OpenAI-compat / Gemini / Anthropic и укажите ключ в настройках Советника.",
+                    400,
+                )
+
+        run_sync = bool(data.get('sync'))
+        days_arg = safe_int(data.get('days'))
+        limit_arg = safe_int(data.get('limit'))
+        batch_arg = safe_int(data.get('batch_size')) or 30
+
+        job, reused = KnowledgeJobManager.enqueue_or_reuse(
+            kind=job_kind,
+            source_id=src_id,
+            user_id=request.user.id,
+            sync=run_sync,
+            days=days_arg,
+            limit=limit_arg,
+            batch_size=batch_arg,
+        )
+        job_data = KnowledgeJobManager.serialize_job(job)
+        status_code = 200 if (reused or run_sync) else 202
+        return JsonResponse({
+            'ok': True,
+            'reused': reused,
+            'job_id': str(job.id),
+            'job': job_data,
+            'synced': (job_data.get('summary') or {}).get('synced', []),
+            'errors': (job_data.get('summary') or {}).get('errors', []),
+        }, status=status_code)
 
     return _error(f"Неизвестное действие: {action}", 400)
+
+
+@login_required
+@require_GET
+def api_knowledge_jobs(request):
+    from apps.decision.event_extractor import LLMExtractorClient
+    from apps.decision.models import KnowledgeSyncJob
+    from apps.decision.pipeline import KnowledgeJobManager
+
+    job_id = str(request.GET.get('job_id') or '').strip()
+    if job_id:
+        job = KnowledgeSyncJob.objects.filter(id=job_id).first()
+        if job is None:
+            return _error("Задача не найдена.", 404)
+        return JsonResponse({
+            'ok': True,
+            'job': KnowledgeJobManager.serialize_job(job),
+            'extractor': LLMExtractorClient.status_summary(),
+        })
+    return JsonResponse({
+        'ok': True,
+        'jobs': KnowledgeJobManager.list_recent(limit=5),
+        'extractor': LLMExtractorClient.status_summary(),
+    })
+
+
+@login_required
+@require_GET
+def api_knowledge_timeline(request):
+    from apps.decision.timeline_api import build_timeline_payload
+
+    gran = str(request.GET.get('granularity') or 'month').strip().lower()
+    year_v = safe_int(request.GET.get('year'))
+    month_v = safe_int(request.GET.get('month'))
+    day_v = safe_int(request.GET.get('day'))
+    similar_v = safe_int(request.GET.get('similar_to_cluster_id'))
+    limit_v = safe_int(request.GET.get('limit')) or 40
+
+    payload = build_timeline_payload(
+        granularity=gran,
+        year=year_v,
+        month=month_v,
+        day=day_v,
+        asset=str(request.GET.get('asset') or '').strip(),
+        source_id=str(request.GET.get('source_id') or '').strip(),
+        topic=str(request.GET.get('topic') or '').strip(),
+        sentiment=str(request.GET.get('sentiment') or '').strip(),
+        as_of=request.GET.get('as_of'),
+        similar_to_cluster_id=similar_v,
+        limit=limit_v,
+    )
+    return JsonResponse({'ok': True, **payload})
+
+
+@login_required
+@require_GET
+def api_knowledge_intelligence(request):
+    from apps.decision.timeline_api import build_intelligence_payload
+
+    asset = str(request.GET.get('asset') or 'BTC').strip().upper()
+    as_of = request.GET.get('as_of')
+    payload = build_intelligence_payload(asset=asset, as_of=as_of)
+    return JsonResponse({'ok': True, **payload})
 
 
 # ---------------------------------------------------------------------------

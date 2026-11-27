@@ -269,6 +269,14 @@
                     </span>
                 </div>
                 <div class="small text-muted-ds">{{ arbiter_explain.explanation }}</div>
+                {% if btc_divergence %}
+                <div class="small mt-2 pt-2 border-top d-flex flex-wrap align-items-center gap-2" style="border-color:var(--border) !important;">
+                    <span class="text-muted-ds">3-слойный срез (BTC):</span>
+                    <span class="ds-badge {% if 'CROWDED' in btc_divergence.pattern_code or 'BEAR' in btc_divergence.pattern_code %}ds-badge-short{% elif 'ALIGNED_BULL' in btc_divergence.pattern_code %}ds-badge-long{% else %}ds-badge-info{% endif %}">
+                        {{ btc_divergence.pattern_code }} ({{ btc_divergence.divergence_index|floatformat:0 }}%)
+                    </span>
+                </div>
+                {% endif %}
             </div>
         </div>
     </section>

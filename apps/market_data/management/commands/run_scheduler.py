@@ -30,10 +30,16 @@ def backfill_funding():
 
 
 def sync_rss():
-    """Обновить RSS-источники базы знаний."""
+    """Обновить RSS-источники базы знаний и прогнать событийный конвейер."""
+    from apps.decision.pipeline import run_knowledge_post_sync_pipeline
     from apps.decision.sources import KnowledgeSourcesService
 
-    return KnowledgeSourcesService.sync_all(kinds=('rss',), limit=15)
+    res = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=15)
+    try:
+        run_knowledge_post_sync_pipeline(source_kinds=('rss', 'geo', 'macro'))
+    except Exception as exc:
+        logger.warning("Post-RSS knowledge pipeline failed: %s", exc)
+    return res
 
 
 def run_full_cycle(force_secondary: bool = False):

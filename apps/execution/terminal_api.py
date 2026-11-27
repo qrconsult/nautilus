@@ -724,7 +724,7 @@ def api_terminal_chart(request):
         gate = ResearchGate.status_for_pair(
             pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
         )
-        arbiter = SignalArbiter.evaluate(signal)
+        arbiter = SignalArbiter.evaluate(signal, account=account)
         snapshot = get_pair_market_snapshot(pair)
         policy = RiskManager.get_active_policy()
         trade_card = _json_safe(

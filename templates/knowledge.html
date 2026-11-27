@@ -301,6 +301,12 @@
                 <button type="button" class="kn-tab" data-kn-tab="geo" role="tab" aria-selected="false">
                     <i class="bi bi-globe2"></i> События мира (<span id="tabGeoBadge">{{ fund.geo_events|length }}</span>)
                 </button>
+                <button type="button" class="kn-tab" data-kn-tab="timeline" role="tab" aria-selected="false">
+                    <i class="bi bi-calendar3"></i> Хронология (Год/Месяц/День)
+                </button>
+                <button type="button" class="kn-tab" data-kn-tab="intelligence" role="tab" aria-selected="false">
+                    <i class="bi bi-diagram-3"></i> Дивергенции и Каскады
+                </button>
                 <button type="button" class="kn-tab" data-kn-tab="rag" role="tab" aria-selected="false">
                     <i class="bi bi-search"></i> Поиск по базе знаний
                 </button>
@@ -531,7 +537,175 @@
                 </div>
             </div>
 
-            <!-- ВКЛАДКА 4: ПОИСК ПО БАЗЕ ЗНАНИЙ -->
+            <!-- ВКЛАДКА 4: ХРОНОЛОГИЯ (ГОД -> МЕСЯЦ -> ДЕНЬ) -->
+            <div class="kn-pane" data-kn-pane="timeline">
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Битемпоральная хронология событий</span>
+                        <div class="d-flex flex-wrap align-items-center gap-2">
+                            <span id="tlBreadcrumb" class="small kn-mono text-muted-ds">Все годы</span>
+                            <button type="button" id="tlResetZoomBtn" class="ds-btn ds-btn-sm">Сбросить</button>
+                        </div>
+                    </div>
+                    <div class="ds-card-body">
+                        <div class="row g-2 align-items-end mb-2">
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="tlGranularity">Масштаб</label>
+                                <select id="tlGranularity" class="ds-select">
+                                    <option value="year">Год</option>
+                                    <option value="month" selected>Месяц</option>
+                                    <option value="day">День</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="tlAssetFilter">Актив</label>
+                                <select id="tlAssetFilter" class="ds-select">
+                                    <option value="">Все активы</option>
+                                    <option value="BTC">BTC</option>
+                                    <option value="ETH">ETH</option>
+                                    <option value="SOL">SOL</option>
+                                    <option value="GLOBAL">GLOBAL</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="tlTopicFilter">Тема</label>
+                                <select id="tlTopicFilter" class="ds-select">
+                                    <option value="">Все темы</option>
+                                    <option value="macro_rates">Макро / ставки</option>
+                                    <option value="geopolitics">Геополитика</option>
+                                    <option value="etf_regulation">ETF / регулятор</option>
+                                    <option value="exchange_flow">Биржи / потоки</option>
+                                    <option value="hack_exploit">Взломы</option>
+                                    <option value="technical_call">Техобзоры</option>
+                                    <option value="narrative_hype">Нарратив</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="tlSentimentFilter">Уклон</label>
+                                <select id="tlSentimentFilter" class="ds-select">
+                                    <option value="">Любой</option>
+                                    <option value="BULLISH">Бычий</option>
+                                    <option value="BEARISH">Медвежий</option>
+                                    <option value="NEUTRAL">Нейтральный</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="tlAsOf">As-Of (Машина времени)</label>
+                                <input type="date" id="tlAsOf" class="ds-input" title="Показать рынок и события строго до выбранной даты">
+                            </div>
+                            <div class="col-sm-2">
+                                <button type="button" id="tlApplyBtn" class="ds-btn ds-btn-primary w-100">Обновить</button>
+                            </div>
+                        </div>
+                        <div id="tlChartBox" style="width:100%;min-height:170px;background:var(--bg-canvas);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;">
+                            <div class="small text-muted-ds">Нажмите «Обновить» или выберите вкладку для загрузки графика событий.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Периоды</span>
+                        <span class="ds-badge ds-badge-muted tabular" id="tlTotalEvents">0 событий</span>
+                    </div>
+                    <div class="ds-card-body">
+                        <div id="tlBuckets" class="d-flex flex-wrap gap-2"></div>
+                    </div>
+                </div>
+
+                <div class="ds-card">
+                    <div class="ds-card-header">
+                        <span>Кластеры событий и реакция рынка (+4ч / +24ч / +72ч / +7д)</span>
+                        <button type="button" id="tlClearSimilarBtn" class="ds-btn ds-btn-sm" style="display:none;">Показать все кластеры</button>
+                    </div>
+                    <div class="ds-card-body d-flex flex-column gap-2" id="tlClusters">
+                        <div class="small text-muted-ds">Загрузка хронологии…</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ВКЛАДКА 5: ДИВЕРГЕНЦИИ, ТОЧНОСТЬ ИСТОЧНИКОВ И КАСКАДЫ -->
+            <div class="kn-pane" data-kn-pane="intelligence">
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>3-слойная матрица: Нарратив ↔ Деривативы ↔ Макро</span>
+                        <div class="d-flex flex-wrap align-items-center gap-2">
+                            <select id="intelAssetSelect" class="ds-select" style="width:120px;">
+                                <option value="BTC">BTC</option>
+                                <option value="ETH">ETH</option>
+                                <option value="SOL">SOL</option>
+                            </select>
+                            <input type="date" id="intelAsOf" class="ds-input" style="width:155px;" title="Срез As-Of">
+                            <button type="button" id="intelRefreshBtn" class="ds-btn ds-btn-primary ds-btn-sm">Обновить</button>
+                        </div>
+                    </div>
+                    <div class="ds-card-body">
+                        <div id="intelDivCards" class="d-flex flex-column gap-2">
+                            <div class="small text-muted-ds">Откройте вкладку для загрузки 3-слойной аналитики.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Точность источников (Skill Lift против базовой ставки)</span>
+                    </div>
+                    <div class="ds-card-body" style="overflow-x:auto;">
+                        <table class="ds-table">
+                            <thead>
+                                <tr>
+                                    <th>Источник</th>
+                                    <th>Выборка</th>
+                                    <th>Win-Rate</th>
+                                    <th>База</th>
+                                    <th>Skill Lift</th>
+                                    <th>Вес</th>
+                                    <th>Флаг</th>
+                                </tr>
+                            </thead>
+                            <tbody id="intelCredBody">
+                                <tr><td colspan="7" class="text-muted-ds small">Нет оцененных тезисов.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Сценарный конус (Макро + Нарратив, квантили)</span>
+                    </div>
+                    <div class="ds-card-body" id="intelConeBox">
+                        <div class="small text-muted-ds">—</div>
+                    </div>
+                </div>
+
+                <div class="ds-card">
+                    <div class="ds-card-header">
+                        <span>Кросс-рыночные каскады (Lead-Lag)</span>
+                        <span class="ds-badge ds-badge-muted" id="intelCascadeMode">—</span>
+                    </div>
+                    <div class="ds-card-body" style="overflow-x:auto;">
+                        <table class="ds-table">
+                            <thead>
+                                <tr>
+                                    <th>Лидер</th>
+                                    <th>Ведомый</th>
+                                    <th>Лаг</th>
+                                    <th>Выборка</th>
+                                    <th>Совпадение</th>
+                                    <th>Медиана хода</th>
+                                    <th>Бета</th>
+                                </tr>
+                            </thead>
+                            <tbody id="intelCascadeBody">
+                                <tr><td colspan="7" class="text-muted-ds small">—</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ВКЛАДКА 6: ПОИСК ПО БАЗЕ ЗНАНИЙ -->
             <div class="kn-pane" data-kn-pane="rag">
                 <div class="ds-card mb-3">
                     <div class="ds-card-body">
@@ -666,7 +840,12 @@
 
                     {% if request.user.is_staff %}
                     <div class="kn-side-pane" data-side-pane="sources">
-                        <div class="fw-semibold mb-2" style="font-size:13px;">Источники (YouTube и СМИ)</div>
+                        <div class="d-flex align-items-center justify-content-between mb-2">
+                            <span class="fw-semibold" style="font-size:13px;">Источники (YouTube и СМИ)</span>
+                            <span id="extractorModeBadge" class="ds-badge {% if extractor_status.mode == 'llm' %}ds-badge-long{% else %}ds-badge-muted{% endif %}">
+                                {{ extractor_status.label|default:"Rule Baseline" }}
+                            </span>
+                        </div>
                         <div class="d-flex flex-column gap-2">
                             <div class="d-flex gap-2">
                                 <button type="button" id="syncRssBtn" class="ds-btn ds-btn-primary ds-btn-sm flex-fill">
@@ -675,6 +854,23 @@
                                 <button type="button" id="syncYtBtn" class="ds-btn ds-btn-sm flex-fill">
                                     <i class="bi bi-youtube"></i> Все YouTube
                                 </button>
+                            </div>
+                            <div class="d-flex gap-2">
+                                <button type="button" id="backfillYtBtn" class="ds-btn ds-btn-sm flex-fill" title="Выгрузить субтитры за последние 2 года">
+                                    <i class="bi bi-clock-history"></i> Глубокий архив YouTube (2 года)
+                                </button>
+                                <button type="button" id="reextractLlmBtn" class="ds-btn ds-btn-sm flex-fill" title="Переразобрать накопленные события через настроенный LLM">
+                                    <i class="bi bi-stars"></i> Переразобрать LLM
+                                </button>
+                            </div>
+                            <div id="sourceJobBox" style="display:none;background:var(--bg-canvas);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;">
+                                <div class="d-flex justify-content-between small mb-1">
+                                    <span id="sourceJobStage" class="fw-semibold">—</span>
+                                    <span id="sourceJobPct" class="kn-mono">0%</span>
+                                </div>
+                                <div class="kn-meter-track" style="margin-top:0;">
+                                    <div id="sourceJobBar" class="kn-meter-fill" style="width:0%;background:var(--accent-focus);"></div>
+                                </div>
                             </div>
                             <div id="sourceSyncStatus" class="small text-muted-ds"></div>
                             <div id="sourcesList" class="d-flex flex-column gap-1" style="max-height:240px;overflow-y:auto;padding-right:4px;">
@@ -740,6 +936,9 @@
         }
     })();
 
+    var tlState = { year: null, month: null, day: null, similarClusterId: null, loaded: false };
+    var intelLoaded = false;
+
     function activateMainTab(tabName) {
         document.querySelectorAll('[data-kn-tab]').forEach(function (btn) {
             var active = btn.getAttribute('data-kn-tab') === tabName;
@@ -749,6 +948,14 @@
         document.querySelectorAll('[data-kn-pane]').forEach(function (pane) {
             pane.classList.toggle('active', pane.getAttribute('data-kn-pane') === tabName);
         });
+        if (tabName === 'timeline' && !tlState.loaded) {
+            tlState.loaded = true;
+            loadTimeline();
+        }
+        if (tabName === 'intelligence' && !intelLoaded) {
+            intelLoaded = true;
+            loadIntelligence();
+        }
     }
     document.querySelectorAll('[data-kn-tab]').forEach(function (btn) {
         btn.addEventListener('click', function () { activateMainTab(btn.getAttribute('data-kn-tab')); });
@@ -1106,6 +1313,80 @@
         .catch(function (err) { st.textContent = err.message; });
     });
 
+    var activeJobTimer = null;
+    var activeSourceSpinnerId = null;
+
+    var STAGE_LABELS = {
+        queued: 'В очереди…',
+        starting: 'Запуск задачи…',
+        fetching_rss: 'Загрузка RSS новостей…',
+        fetching_youtube: 'Загрузка субтитров YouTube…',
+        indexing_rag: 'Индексация в RAG…',
+        extracting_events: 'Экстракция событий и тезисов…',
+        clustering: 'Кластеризация нарративов…',
+        scoring_impacts: 'Расчёт реакции рынка…',
+        done: 'Готово',
+        failed: 'Ошибка выполнения'
+    };
+
+    function setSourceSpinner(srcId) {
+        activeSourceSpinnerId = srcId || null;
+        document.querySelectorAll('[data-sync-src]').forEach(function (btn) {
+            var sid = btn.getAttribute('data-sync-src');
+            var busy = activeSourceSpinnerId && sid === activeSourceSpinnerId;
+            btn.disabled = !!busy;
+            btn.textContent = busy ? '⟳' : '↻';
+        });
+    }
+
+    function renderJobState(job) {
+        if (!job) return;
+        var box = document.getElementById('sourceJobBox');
+        var stEl = document.getElementById('sourceJobStage');
+        var pctEl = document.getElementById('sourceJobPct');
+        var barEl = document.getElementById('sourceJobBar');
+        var msgEl = document.getElementById('sourceSyncStatus');
+        if (job.extractor && document.getElementById('extractorModeBadge')) {
+            var eb = document.getElementById('extractorModeBadge');
+            eb.textContent = job.extractor.label || 'Rule Baseline';
+            eb.className = 'ds-badge ' + (job.extractor.mode === 'llm' ? 'ds-badge-long' : 'ds-badge-muted');
+        }
+        if (box) box.style.display = 'block';
+        if (stEl) stEl.textContent = STAGE_LABELS[job.stage] || job.stage || job.status;
+        if (pctEl) pctEl.textContent = (job.progress_pct || 0) + '%';
+        if (barEl) barEl.style.width = (job.progress_pct || 0) + '%';
+
+        if (job.status === 'DONE') {
+            if (activeJobTimer) { clearInterval(activeJobTimer); activeJobTimer = null; }
+            setSourceSpinner(null);
+            var sum = job.summary || {};
+            var ext = sum.extraction || {};
+            var okCnt = (sum.synced || []).length;
+            if (msgEl) {
+                msgEl.textContent = 'Готово: источников ' + okCnt + ' · событий ' + (ext.processed || 0) +
+                    (ext.llm_used ? ' (LLM: ' + ext.llm_used + ')' : '');
+            }
+            runSearch();
+            if (tlState.loaded) loadTimeline();
+            if (intelLoaded) loadIntelligence();
+        } else if (job.status === 'FAILED') {
+            if (activeJobTimer) { clearInterval(activeJobTimer); activeJobTimer = null; }
+            setSourceSpinner(null);
+            if (msgEl) msgEl.textContent = 'Ошибка задачи: ' + (job.error_text || 'неизвестная ошибка');
+        }
+    }
+
+    function pollJob(jobId) {
+        if (activeJobTimer) clearInterval(activeJobTimer);
+        var tick = function () {
+            window.NautilusHTTP.fetchJson('/api/knowledge/jobs/?job_id=' + encodeURIComponent(jobId))
+                .then(function (d) { if (d && d.job) renderJobState(d.job); })
+                .catch(function () {});
+        };
+        tick();
+        activeJobTimer = setInterval(tick, 1800);
+    }
+
     var sourcesList = document.getElementById('sourcesList');
     if (sourcesList) sourcesList.addEventListener('click', function (e) {
         var delBtn = e.target.closest('[data-del-src]');
@@ -1121,16 +1402,21 @@
         }
         var syncBtn = e.target.closest('[data-sync-src]');
         if (syncBtn) {
-            if (st) st.textContent = 'Обновление источника…';
+            var sid = syncBtn.getAttribute('data-sync-src');
+            setSourceSpinner(sid);
+            if (st) st.textContent = 'Запуск фонового обновления источника…';
             window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
                 method: 'POST',
-                body: { action: 'sync_one', source_id: syncBtn.getAttribute('data-sync-src') }
+                body: { action: 'sync_one', source_id: sid }
             })
-            .then(function () {
-                if (st) st.textContent = 'Источник обновлён.';
-                runSearch();
+            .then(function (d) {
+                if (d.job) renderJobState(d.job);
+                if (d.job_id) pollJob(d.job_id);
             })
-            .catch(function (err) { if (st) st.textContent = err.message; });
+            .catch(function (err) {
+                setSourceSpinner(null);
+                if (st) st.textContent = err.message;
+            });
         }
     });
 
@@ -1142,10 +1428,9 @@
             body: { action: action }
         })
         .then(function (d) {
-            var okCnt = (d.synced || []).length;
-            var errTxt = (d.errors || []).length ? ' Ошибки: ' + d.errors.join('; ') : '';
-            st.textContent = 'Синхронизировано источников: ' + okCnt + '.' + errTxt;
-            runSearch();
+            if (d.reused && st) st.textContent = 'Подключено к уже выполняющейся задаче…';
+            if (d.job) renderJobState(d.job);
+            if (d.job_id) pollJob(d.job_id);
         })
         .catch(function (err) { st.textContent = err.message; });
     }
@@ -1154,6 +1439,267 @@
     if (syncRssBtn) syncRssBtn.addEventListener('click', function () { syncKind('sync_rss', 'Загрузка RSS новостей'); });
     var syncYtBtn = document.getElementById('syncYtBtn');
     if (syncYtBtn) syncYtBtn.addEventListener('click', function () { syncKind('sync_youtube', 'Загрузка субтитров YouTube'); });
+    var backfillYtBtn = document.getElementById('backfillYtBtn');
+    if (backfillYtBtn) backfillYtBtn.addEventListener('click', function () { syncKind('backfill_youtube', 'Глубокий архив YouTube (2 года)'); });
+    var reextractLlmBtn = document.getElementById('reextractLlmBtn');
+    if (reextractLlmBtn) reextractLlmBtn.addEventListener('click', function () { syncKind('reextract_llm', 'Переразбор событий через LLM'); });
+
+    // Reconnect active job if page reloaded during sync
+    if (document.getElementById('sourcesList')) {
+        window.NautilusHTTP.fetchJson('/api/knowledge/jobs/')
+            .then(function (d) {
+                var active = (d.jobs || []).find(function (j) { return j.status === 'QUEUED' || j.status === 'RUNNING'; });
+                if (active) {
+                    renderJobState(active);
+                    pollJob(active.id);
+                }
+            })
+            .catch(function () {});
+    }
+
+    // ---- ХРОНОЛОГИЯ (ГОД -> МЕСЯЦ -> ДЕНЬ) ----
+    function fmtRetBadge(label, val) {
+        if (val == null) return '';
+        var cls = val > 0 ? 'ds-badge-long' : (val < 0 ? 'ds-badge-short' : 'ds-badge-muted');
+        return '<span class="ds-badge ' + cls + ' kn-mono">' + esc(label) + ': ' + (val > 0 ? '+' : '') + Number(val).toFixed(2) + '%</span>';
+    }
+
+    function renderTimelineChart(series, markers) {
+        var box = document.getElementById('tlChartBox');
+        if (!box) return;
+        if (!series || series.length < 2) {
+            box.innerHTML = '<div class="small text-muted-ds">Недостаточно закрытых свечей для построения графика за выбранный период (события доступны ниже).</div>';
+            return;
+        }
+        var w = 780, h = 165, pad = 24;
+        var minT = series[0].time, maxT = series[series.length - 1].time;
+        var spanT = Math.max(1, maxT - minT);
+        var closes = series.map(function (p) { return p.close; });
+        var minP = Math.min.apply(null, closes), maxP = Math.max.apply(null, closes);
+        var spanP = Math.max(1e-6, maxP - minP);
+        function xOf(t) { return pad + ((t - minT) / spanT) * (w - pad * 2); }
+        function yOf(p) { return (h - pad) - ((p - minP) / spanP) * (h - pad * 2); }
+
+        var pts = series.map(function (p) { return xOf(p.time).toFixed(1) + ',' + yOf(p.close).toFixed(1); }).join(' ');
+        var dots = (markers || []).slice(0, 60).map(function (m) {
+            var clampedT = Math.max(minT, Math.min(maxT, m.time));
+            // Find nearest candle close
+            var nearest = series[0];
+            var bestD = Math.abs(series[0].time - clampedT);
+            for (var i = 1; i < series.length; i++) {
+                var d = Math.abs(series[i].time - clampedT);
+                if (d < bestD) { bestD = d; nearest = series[i]; }
+            }
+            var cx = xOf(nearest.time).toFixed(1);
+            var cy = yOf(nearest.close).toFixed(1);
+            var fill = m.sentiment === 'BULLISH' ? '#0ecb81' : (m.sentiment === 'BEARISH' ? '#f6465d' : '#94a3b8');
+            var r = Math.min(7, 3 + Number(m.importance || 1));
+            return '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + fill + '" stroke="#0b0e14" stroke-width="1.2" ' +
+                'style="cursor:pointer;" data-tl-marker="' + esc(m.cluster_key) + '"><title>' + esc(m.title) + ' (' + esc(m.source_label) + ')</title></circle>';
+        }).join('');
+
+        box.innerHTML = '<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:170px;display:block;">' +
+            '<polyline fill="none" stroke="#3b82f6" stroke-width="1.8" points="' + pts + '"/>' +
+            dots +
+            '<text x="' + pad + '" y="14" fill="#94a3b8" font-size="11">Max: $' + maxP.toFixed(0) + ' · Min: $' + minP.toFixed(0) + '</text>' +
+        '</svg>';
+    }
+
+    function loadTimeline() {
+        var gran = document.getElementById('tlGranularity').value || 'month';
+        var asset = document.getElementById('tlAssetFilter').value || '';
+        var topic = document.getElementById('tlTopicFilter').value || '';
+        var sent = document.getElementById('tlSentimentFilter').value || '';
+        var asOf = document.getElementById('tlAsOf').value || '';
+        var url = '/api/knowledge/timeline/?granularity=' + encodeURIComponent(gran) +
+            '&asset=' + encodeURIComponent(asset) +
+            '&topic=' + encodeURIComponent(topic) +
+            '&sentiment=' + encodeURIComponent(sent) +
+            (asOf ? '&as_of=' + encodeURIComponent(asOf) : '') +
+            (tlState.year ? '&year=' + tlState.year : '') +
+            (tlState.month ? '&month=' + tlState.month : '') +
+            (tlState.day ? '&day=' + tlState.day : '') +
+            (tlState.similarClusterId ? '&similar_to_cluster_id=' + tlState.similarClusterId : '');
+
+        var bc = ['Все годы'];
+        if (tlState.year) bc.push(String(tlState.year));
+        if (tlState.month) bc.push(String(tlState.month).padStart(2, '0'));
+        if (tlState.day) bc.push(String(tlState.day).padStart(2, '0'));
+        document.getElementById('tlBreadcrumb').textContent = bc.join(' → ');
+        document.getElementById('tlClearSimilarBtn').style.display = tlState.similarClusterId ? 'inline-flex' : 'none';
+
+        window.NautilusHTTP.fetchJson(url).then(function (d) {
+            document.getElementById('tlTotalEvents').textContent = (d.total_events || 0) + ' событий';
+            renderTimelineChart(d.chart_series || [], d.markers || []);
+
+            var buckets = d.buckets || [];
+            document.getElementById('tlBuckets').innerHTML = buckets.length ? buckets.map(function (b) {
+                var retTxt = b.median_ret_7d_pct != null ? (' · 7д: ' + (b.median_ret_7d_pct > 0 ? '+' : '') + b.median_ret_7d_pct + '%') : '';
+                return '<button type="button" class="ds-btn ds-btn-sm" data-tl-bucket-y="' + esc(b.year) + '" data-tl-bucket-m="' + esc(b.month || '') + '" data-tl-bucket-d="' + esc(b.day || '') + '">' +
+                    '<span class="kn-mono fw-semibold">' + esc(b.label) + '</span> ' +
+                    '<span class="text-muted-ds">(' + esc(b.event_count) + esc(retTxt) + ')</span>' +
+                '</button>';
+            }).join('') : '<div class="small text-muted-ds">Нет периодов по фильтру.</div>';
+
+            var clusters = d.clusters || [];
+            document.getElementById('tlClusters').innerHTML = clusters.length ? clusters.map(function (cl) {
+                var dirCls = cl.direction === 'BULLISH' ? 'ds-badge-long' : (cl.direction === 'BEARISH' ? 'ds-badge-short' : 'ds-badge-muted');
+                var cidKey = cl.cluster_id ? ('c:' + cl.cluster_id) : ('e:' + (cl.events[0] && cl.events[0].id));
+                var evHtml = (cl.events || []).map(function (ev) {
+                    var impHtml = (ev.impacts || []).map(function (im) {
+                        return '<div class="d-flex flex-wrap gap-1 mt-1">' +
+                            '<span class="ds-badge ds-badge-muted">' + esc(im.asset) + (im.is_global_proxy ? ' proxy' : '') + '</span>' +
+                            fmtRetBadge('+4ч', im.ret_4h_pct) +
+                            fmtRetBadge('+24ч', im.ret_24h_pct) +
+                            fmtRetBadge('+72ч', im.ret_72h_pct) +
+                            fmtRetBadge('+7д', im.ret_7d_pct) +
+                        '</div>';
+                    }).join('');
+                    var claimsHtml = (ev.claims || []).map(function (cm) {
+                        var lvl = cm.target_price_usd ? (' цель $' + cm.target_price_usd) : '';
+                        return '<span class="ds-badge ds-badge-info">' + esc(cm.asset) + ' ' + esc(cm.stance) + esc(lvl) + '</span>';
+                    }).join(' ');
+                    return '<div class="mt-2 pt-2 border-top" style="border-color:var(--border) !important;">' +
+                        '<div class="small fw-semibold">' + esc(ev.title) + ' <span class="text-muted-ds">[' + esc(ev.source_label) + ' · ' + esc(String(ev.published_at || '').slice(0, 10)) + ' · ' + esc(ev.extractor_mode) + ']</span></div>' +
+                        (ev.summary ? '<div class="small text-muted-ds mt-1">' + esc(ev.summary) + '</div>' : '') +
+                        (claimsHtml ? '<div class="d-flex flex-wrap gap-1 mt-1">' + claimsHtml + '</div>' : '') +
+                        impHtml +
+                    '</div>';
+                }).join('');
+
+                var simBtn = cl.cluster_id
+                    ? '<button type="button" class="ds-btn ds-btn-sm" data-tl-similar="' + esc(cl.cluster_id) + '">Похожие кластеры в прошлом</button>'
+                    : '';
+
+                return '<div class="kn-item" data-cluster-card="' + esc(cidKey) + '">' +
+                    '<div class="d-flex flex-wrap align-items-center justify-content-between gap-2">' +
+                        '<div><span class="ds-badge ' + dirCls + '">' + esc(cl.direction) + '</span> ' +
+                        '<span class="ds-badge ds-badge-muted">' + esc(cl.primary_asset) + ' · ' + esc(cl.topic) + '</span> ' +
+                        '<span class="fw-semibold ms-1">' + esc(cl.canonical_title) + '</span></div>' +
+                        '<div class="d-flex align-items-center gap-2">' +
+                            '<span class="small text-muted-ds">событий: ' + esc(cl.event_count) + '</span>' + simBtn +
+                        '</div>' +
+                    '</div>' +
+                    evHtml +
+                '</div>';
+            }).join('') : '<div class="small text-muted-ds">Событий по фильтру пока нет. Синхронизируйте RSS / YouTube или Фундаментал.</div>';
+        }).catch(function (err) {
+            document.getElementById('tlClusters').innerHTML = '<div class="text-short small">' + esc(err.message) + '</div>';
+        });
+    }
+
+    document.getElementById('tlApplyBtn').addEventListener('click', loadTimeline);
+    document.getElementById('tlResetZoomBtn').addEventListener('click', function () {
+        tlState.year = null; tlState.month = null; tlState.day = null; tlState.similarClusterId = null;
+        document.getElementById('tlGranularity').value = 'month';
+        loadTimeline();
+    });
+    document.getElementById('tlClearSimilarBtn').addEventListener('click', function () {
+        tlState.similarClusterId = null;
+        loadTimeline();
+    });
+    document.getElementById('tlBuckets').addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-tl-bucket-y]');
+        if (!btn) return;
+        var y = btn.getAttribute('data-tl-bucket-y');
+        var m = btn.getAttribute('data-tl-bucket-m');
+        var day = btn.getAttribute('data-tl-bucket-d');
+        tlState.year = y ? Number(y) : null;
+        tlState.month = m ? Number(m) : null;
+        tlState.day = day ? Number(day) : null;
+        if (day) document.getElementById('tlGranularity').value = 'day';
+        else if (m) document.getElementById('tlGranularity').value = 'day';
+        else document.getElementById('tlGranularity').value = 'month';
+        loadTimeline();
+    });
+    document.getElementById('tlClusters').addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-tl-similar]');
+        if (!btn) return;
+        tlState.similarClusterId = Number(btn.getAttribute('data-tl-similar'));
+        tlState.year = null; tlState.month = null; tlState.day = null;
+        loadTimeline();
+    });
+    document.getElementById('tlChartBox').addEventListener('click', function (e) {
+        var marker = e.target.closest('[data-tl-marker]');
+        if (!marker) return;
+        var key = marker.getAttribute('data-tl-marker');
+        var card = document.querySelector('[data-cluster-card="' + key + '"]');
+        if (card) {
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            card.style.borderColor = '#3b82f6';
+            setTimeout(function () { card.style.borderColor = ''; }, 2000);
+        }
+    });
+
+    // ---- ДИВЕРГЕНЦИИ, ТОЧНОСТЬ И КАСКАДЫ ----
+    function loadIntelligence() {
+        var asset = document.getElementById('intelAssetSelect').value || 'BTC';
+        var asOf = document.getElementById('intelAsOf').value || '';
+        var url = '/api/knowledge/intelligence/?asset=' + encodeURIComponent(asset) + (asOf ? '&as_of=' + encodeURIComponent(asOf) : '');
+        window.NautilusHTTP.fetchJson(url).then(function (d) {
+            var divs = d.divergences || [];
+            document.getElementById('intelDivCards').innerHTML = divs.length ? divs.map(function (dv) {
+                var pCls = (dv.pattern_code || '').indexOf('CROWDED') !== -1 || dv.pattern_code === 'ALIGNED_BEAR'
+                    ? 'ds-badge-short'
+                    : (dv.pattern_code === 'ALIGNED_BULL' ? 'ds-badge-long' : 'ds-badge-info');
+                return '<div class="kn-item">' +
+                    '<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-1">' +
+                        '<span class="fw-semibold">' + esc(dv.asset) + ' · Индекс расхождения: <span class="kn-mono">' + esc(dv.divergence_index) + '%</span></span>' +
+                        '<span class="ds-badge ' + pCls + '">' + esc(dv.pattern_code) + '</span>' +
+                    '</div>' +
+                    '<div class="small kn-mono text-muted-ds">Нарратив: ' + esc(dv.narrative_score) + ' · Деривативы: ' + esc(dv.derivatives_score) + ' · Макро: ' + esc(dv.macro_score) + '</div>' +
+                    '<div class="small text-muted-ds mt-1">' + esc((dv.details && dv.details.explain) || '') + '</div>' +
+                '</div>';
+            }).join('') : '<div class="small text-muted-ds">Снимков дивергенций пока нет.</div>';
+
+            var creds = d.credibility || [];
+            document.getElementById('intelCredBody').innerHTML = creds.length ? creds.map(function (c) {
+                var flagBadge = c.contrarian_flag ? '<span class="ds-badge ds-badge-short">CROWD_FADE</span>' : '<span class="ds-badge ds-badge-muted">OK</span>';
+                return '<tr>' +
+                    '<td>' + esc(c.source_label || c.source_id) + '</td>' +
+                    '<td class="kn-mono">' + esc(c.sample_size) + '</td>' +
+                    '<td class="kn-mono">' + esc(c.win_rate_pct) + '%</td>' +
+                    '<td class="kn-mono">' + esc(c.base_rate_pct) + '%</td>' +
+                    '<td class="kn-mono">' + (c.skill_lift_pp > 0 ? '+' : '') + esc(c.skill_lift_pp) + ' п.п.</td>' +
+                    '<td class="kn-mono fw-semibold">' + esc(c.effective_weight) + 'x</td>' +
+                    '<td>' + flagBadge + '</td>' +
+                '</tr>';
+            }).join('') : '<tr><td colspan="7" class="text-muted-ds small">Недостаточно закрытых тезисов для оценки источников.</td></tr>';
+
+            var cone = d.scenario_cone || {};
+            var coneBox = document.getElementById('intelConeBox');
+            if (cone.available && cone.quantiles) {
+                var qRows = Object.keys(cone.quantiles).sort(function (a, b) { return Number(a) - Number(b); }).map(function (k) {
+                    var q = cone.quantiles[k];
+                    return '<span class="ds-badge ds-badge-muted kn-mono">+' + esc(q.horizon_days) + 'д: P25 ' + esc(q.p25_pct) + '% / P50 ' + esc(q.p50_pct) + '% / P75 ' + esc(q.p75_pct) + '%</span>';
+                }).join(' ');
+                coneBox.innerHTML = '<div class="small mb-2">' + esc(cone.summary_line) + '</div><div class="d-flex flex-wrap gap-2">' + qRows + '</div>';
+            } else {
+                coneBox.innerHTML = '<div class="small text-muted-ds">Недостаточно истории для сценарного конуса.</div>';
+            }
+
+            document.getElementById('intelCascadeMode').textContent = d.cascade_mode === 'unavailable_historical' ? 'Исторический срез (скрыто)' : 'Live 365d';
+            var edges = d.cascade_edges || [];
+            document.getElementById('intelCascadeBody').innerHTML = d.cascade_mode === 'unavailable_historical'
+                ? '<tr><td colspan="7" class="text-muted-ds small">В режиме As-Of исторические каскады отключены (во избежание lookahead-утечки).</td></tr>'
+                : (edges.length ? edges.map(function (ed) {
+                    return '<tr>' +
+                        '<td class="fw-semibold">' + esc(ed.leader_key) + '</td>' +
+                        '<td>' + esc(ed.follower_asset) + '</td>' +
+                        '<td class="kn-mono">+' + esc(ed.lag_hours) + 'ч</td>' +
+                        '<td class="kn-mono">' + esc(ed.sample_size) + '</td>' +
+                        '<td class="kn-mono">' + esc(ed.hit_rate_pct) + '%</td>' +
+                        '<td class="kn-mono">' + (ed.median_follower_move_pct > 0 ? '+' : '') + esc(ed.median_follower_move_pct) + '%</td>' +
+                        '<td class="kn-mono">' + esc(ed.beta_coef) + '</td>' +
+                    '</tr>';
+                }).join('') : '<tr><td colspan="7" class="text-muted-ds small">Каскадных связей пока не накоплено.</td></tr>');
+        }).catch(function (err) {
+            document.getElementById('intelDivCards').innerHTML = '<div class="text-short small">' + esc(err.message) + '</div>';
+        });
+    }
+
+    document.getElementById('intelRefreshBtn').addEventListener('click', loadIntelligence);
+    document.getElementById('intelAssetSelect').addEventListener('change', loadIntelligence);
 })();
 </script>
 {% endblock %}

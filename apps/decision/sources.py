@@ -284,10 +284,62 @@ class KnowledgeSourcesService:
         return len(articles)
 
     @classmethod
-    def sync_youtube_source(cls, source: dict, limit: int = 5) -> str:
+    def _existing_youtube_video_ids(cls, out_dir: Path) -> set[str]:
+        ids: set[str] = set()
+        clean_dir = out_dir / 'clean_txt'
+        if clean_dir.exists():
+            for p in clean_dir.glob('*.txt'):
+                m = re.search(r'_\[([^\]]+)\]_', p.name)
+                if m:
+                    ids.add(m.group(1))
+        try:
+            from apps.decision.models import TimelineEvent
+            for ext_key in TimelineEvent.objects.filter(
+                source_kind='youtube', external_key__startswith='yt:'
+            ).values_list('external_key', flat=True):
+                ids.add(str(ext_key)[3:])
+        except Exception:
+            pass
+        return ids
+
+    @classmethod
+    def sync_youtube_source(
+        cls,
+        source: dict,
+        limit: int = 25,
+        days: int = 90,
+        mode: str = 'incremental',
+        progress_cb=None,
+    ) -> str:
         folder = source.get('folder') or f"youtube/{source['id']}"
         out_dir = _memory_root() / folder
         script_path = Path(settings.BASE_DIR) / 'scripts' / 'fetch_youtube_subs.py'
+        is_backfill = (mode == 'backfill')
+        max_limit = 200 if is_backfill else 25
+        eff_limit = max(1, min(int(limit or (150 if is_backfill else 25)), max_limit))
+        eff_days = max(1, min(int(days or (730 if is_backfill else 90)), 1825))
+        timeout_sec = 900 if is_backfill else 240
+
+        if not is_backfill:
+            existing_ids = cls._existing_youtube_video_ids(out_dir)
+            if existing_ids:
+                archive_file = out_dir / 'downloaded_archive.txt'
+                archive_file.parent.mkdir(parents=True, exist_ok=True)
+                existing_lines: set[str] = set()
+                if archive_file.exists():
+                    try:
+                        existing_lines = set(archive_file.read_text(encoding='utf-8').splitlines())
+                    except Exception:
+                        existing_lines = set()
+                missing_lines = [f"youtube {vid}" for vid in sorted(existing_ids) if f"youtube {vid}" not in existing_lines]
+                if missing_lines:
+                    try:
+                        with archive_file.open('a', encoding='utf-8') as fh:
+                            for ln in missing_lines:
+                                fh.write(ln + '\n')
+                    except Exception:
+                        pass
+
         cmd = [
             sys.executable,
             str(script_path),
@@ -296,22 +348,58 @@ class KnowledgeSourcesService:
             '--out',
             str(out_dir),
             '--limit',
-            str(max(1, min(int(limit), 25))),
+            str(eff_limit),
+            '--days',
+            str(eff_days),
         ]
         if source.get('api_only'):
             cmd.append('--api-only')
+
+        if progress_cb is not None:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            tail_lines: list[str] = []
+            saved_count = 0
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if line:
+                        tail_lines.append(line)
+                        if len(tail_lines) > 20:
+                            tail_lines.pop(0)
+                        if '[YT] saved' in line:
+                            saved_count += 1
+                        try:
+                            progress_cb(line, saved_count)
+                        except Exception:
+                            pass
+                rc = proc.wait(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise RuntimeError("Таймаут загрузки субтитров YouTube")
+            if rc != 0:
+                raise RuntimeError(('\n'.join(tail_lines) or 'Ошибка yt-dlp').strip()[:300])
+            return ('\n'.join(tail_lines) or 'OK').strip()[-240:]
+
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=240,
+            timeout=timeout_sec,
         )
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or 'Ошибка yt-dlp').strip()[:300])
         return (proc.stdout or 'OK').strip()[-240:]
 
     @classmethod
-    def sync_one(cls, source_id: str, limit: int = 15) -> dict:
+    def sync_one(cls, source_id: str, limit: int = 15, mode: str = 'incremental', days: int = 90, progress_cb=None) -> dict:
         sources = cls.list_sources()
         src = next((s for s in sources if s.get('id') == source_id), None)
         if not src:
@@ -320,25 +408,45 @@ class KnowledgeSourcesService:
             cnt = cls.sync_rss_source(src, limit=limit)
             return {'id': src['id'], 'name': src['name'], 'count': cnt}
         if src['kind'] == 'youtube':
-            msg = cls.sync_youtube_source(src, limit=min(limit, 8))
+            yt_limit = limit if mode == 'backfill' else min(int(limit or 25), 25)
+            msg = cls.sync_youtube_source(src, limit=yt_limit, days=days, mode=mode, progress_cb=progress_cb)
             return {'id': src['id'], 'name': src['name'], 'status': msg}
         raise ValueError(f"Неизвестный тип источника: {src['kind']}")
 
     @classmethod
-    def sync_all(cls, kinds: tuple[str, ...] = ('rss',), limit: int = 15) -> dict:
+    def sync_all(
+        cls,
+        kinds: tuple[str, ...] = ('rss',),
+        limit: int = 15,
+        mode: str = 'incremental',
+        days: int = 90,
+        progress_cb=None,
+    ) -> dict:
         sources = cls.list_sources()
         synced = []
         errors = []
-        for src in sources:
-            if src.get('kind') not in kinds:
-                continue
+        target_sources = [s for s in sources if s.get('kind') in kinds]
+        total = len(target_sources)
+        for idx, src in enumerate(target_sources, start=1):
             try:
                 if src['kind'] == 'rss':
                     cnt = cls.sync_rss_source(src, limit=limit)
                     synced.append({'id': src['id'], 'name': src['name'], 'count': cnt})
                 elif src['kind'] == 'youtube':
-                    msg = cls.sync_youtube_source(src, limit=min(limit, 8))
+                    yt_limit = (150 if mode == 'backfill' else 25) if limit == 15 else limit
+                    msg = cls.sync_youtube_source(
+                        src,
+                        limit=yt_limit,
+                        days=730 if mode == 'backfill' else days,
+                        mode=mode,
+                        progress_cb=progress_cb,
+                    )
                     synced.append({'id': src['id'], 'name': src['name'], 'status': msg})
+                if progress_cb is not None:
+                    try:
+                        progress_cb(f"synced:{src['id']}", idx, total)
+                    except TypeError:
+                        pass
             except Exception as exc:
                 errors.append(f"{src.get('name')}: {exc}")
         return {'synced': synced, 'errors': errors}

@@ -2002,6 +2002,13 @@ def signals_desk_view(request):
     scheduler_external = RuntimeServiceManager.external_scheduler_active()
     tz_label = _tz_short_label()
 
+    btc_div = None
+    try:
+        from apps.decision.models import DivergenceSnapshot
+        btc_div = DivergenceSnapshot.objects.filter(asset='BTC').order_by('-computed_at').first()
+    except Exception:
+        btc_div = None
+
     context = {
         'nav_active': 'signals',
         'accounts': accounts,
@@ -2025,6 +2032,7 @@ def signals_desk_view(request):
         'fund_snapshot': fund_snapshot,
         'fund_human': fund_human,
         'arbiter_explain': arbiter_explain,
+        'btc_divergence': btc_div,
         'heartbeat': heartbeat,
         'scheduler_status': scheduler_status,
         'scheduler_external': scheduler_external,

@@ -23,6 +23,7 @@ ALLOWED_INDICATORS = (
     'patterns',
     'figures',
     'forecast_cone',
+    'macro_forecast_cone',
 )
 ALLOWED_TIMEFRAMES = ('15m', '1h', '4h', '12h', '1d')
 
@@ -235,6 +236,7 @@ def compute_chart_payload(
     pattern_markers: list[dict] = []
     chart_patterns: list[dict] = []
     forecast_cone: dict = {'available': False, 'sample_size': 0, 'points': [], 'summary_line': ''}
+    macro_forecast_cone: dict = {'available': False, 'sample_size': 0, 'points': [], 'quantiles': {}, 'summary_line': ''}
     if candle_rows:
         from apps.market_data.patterns import (
             compute_forecast_cone,
@@ -248,6 +250,12 @@ def compute_chart_payload(
             chart_patterns = detect_chart_patterns(candle_rows)
         if 'forecast_cone' in requested:
             forecast_cone = compute_forecast_cone(pair, candle_rows, timeframe=timeframe)
+        if 'macro_forecast_cone' in requested:
+            try:
+                from apps.decision.macro_analogs import MacroAnalogService
+                macro_forecast_cone = MacroAnalogService.build_scenario_cone(pair, multi_factor=True)
+            except Exception:
+                pass
 
     return {
         'symbol': pair.symbol,
@@ -262,5 +270,6 @@ def compute_chart_payload(
         'pattern_markers': pattern_markers,
         'chart_patterns': chart_patterns,
         'forecast_cone': forecast_cone,
+        'macro_forecast_cone': macro_forecast_cone,
         'last_bar_ts': last_ts,
     }

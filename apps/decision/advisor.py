@@ -639,8 +639,9 @@ class NautilusAdvisorService:
                 + (f" — {resolved_sig['reason']}" if resolved_sig.get('reason') else '')
             )
             arbiter = SignalArbiter.evaluate(
-                {'action': sig_action, 'pair': pair.symbol, 'metrics': resolved_sig.get('metrics') or {}},
+                {'action': sig_action, 'pair': pair.symbol, 'strategy': resolved_sig.get('strategy', ''), 'metrics': resolved_sig.get('metrics') or {}},
                 fundamental_snapshot=fundamentals,
+                account=account,
             )
 
             try:
@@ -681,6 +682,9 @@ class NautilusAdvisorService:
                 from apps.decision.macro_analogs import MacroAnalogService
 
                 macro_analogs = MacroAnalogService.find_similar_regimes(pair)
+                sc_cone = MacroAnalogService.build_scenario_cone(pair, multi_factor=True)
+                if sc_cone.get('available') and sc_cone.get('summary_line'):
+                    tech_lines.append(sc_cone['summary_line'])
             except Exception as exc:
                 logger.debug("Advisor macro analogs unavailable for %s: %s", pair.symbol, exc)
         elif explicit_all and pairs.exists():

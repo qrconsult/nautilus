@@ -29,7 +29,8 @@
         { key: 'wavetrend', label: 'WaveTrend' },
         { key: 'patterns', label: 'Свечные паттерны' },
         { key: 'figures', label: 'Графические фигуры' },
-        { key: 'forecast_cone', label: 'Конус 5Y' }
+        { key: 'forecast_cone', label: 'Конус 5Y' },
+        { key: 'macro_forecast_cone', label: 'Макро+Нарратив конус' }
     ];
 
     var cfg = {};

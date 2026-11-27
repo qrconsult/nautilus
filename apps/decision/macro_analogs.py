@@ -541,3 +541,244 @@ class MacroAnalogService:
             'episodes': episodes_out,
             'summary_line': summary_line,
         }
+
+    @classmethod
+    def build_scenario_cone(
+        cls,
+        symbol_or_pair,
+        *,
+        as_of: datetime | None = None,
+        horizons: tuple[int, ...] = (1, 3, 7, 14),
+        min_spacing_days: int = 7,
+        min_sample_size: int = 5,
+        multi_factor: bool = True,
+    ) -> dict:
+        """
+        Многофакторный сценарный конус (макро-режим + нефть + нарратив/фандинг) с проекцией в USD.
+        Не конфликтует с patterns.compute_forecast_cone() и отдаётся под ключом macro_forecast_cone.
+        """
+        as_of_utc = _to_utc(as_of)
+        as_of_date = as_of_utc.date()
+        clean_horizons = tuple(sorted({int(h) for h in (horizons or (1, 3, 7, 14)) if int(h) > 0})) or (1, 3, 7, 14)
+
+        base_res = cls.find_similar_regimes(
+            symbol_or_pair,
+            as_of=as_of_utc,
+            horizons=clean_horizons,
+            min_spacing_days=min_spacing_days,
+            min_sample_size=min_sample_size,
+        )
+        pair = _resolve_deepest_pair(symbol_or_pair)
+        if not base_res.get('available') or pair is None:
+            return {
+                'available': False,
+                'symbol': base_res.get('symbol') or (pair.symbol if pair else str(symbol_or_pair or '')),
+                'match_level': base_res.get('match_level', 'insufficient'),
+                'sample_size': base_res.get('sample_size', 0),
+                'quantiles': {},
+                'points': [],
+                'factors': {},
+                'summary_line': '',
+            }
+
+        bars = _load_closed_daily_bars(pair, as_of_utc)
+        if not bars:
+            return {
+                'available': False,
+                'symbol': pair.symbol,
+                'match_level': 'insufficient',
+                'sample_size': 0,
+                'quantiles': {},
+                'points': [],
+                'factors': {},
+                'summary_line': '',
+            }
+        date_to_idx = {b.bar_date: i for i, b in enumerate(bars)}
+        anchor_bar = bars[-1]
+        anchor_price = anchor_bar.close
+        anchor_ts = int(datetime(
+            anchor_bar.bar_date.year, anchor_bar.bar_date.month, anchor_bar.bar_date.day, tzinfo=timezone.utc
+        ).timestamp())
+
+        # Определяем доминирующий нарратив и фандинг-корзину на as_of
+        dominant_topic = ''
+        funding_bucket = 'NEUTRAL'
+        if multi_factor:
+            try:
+                from apps.decision.models import TimelineEvent
+                from apps.market_data.models import FundingHistory
+
+                ev_topics = list(
+                    TimelineEvent.objects.filter(
+                        published_at__gte=as_of_utc - timedelta(hours=72),
+                        published_at__lte=as_of_utc,
+                    ).values_list('topic', flat=True)
+                )
+                if ev_topics:
+                    dominant_topic = max(set(ev_topics), key=ev_topics.count)
+                latest_fr = (
+                    FundingHistory.objects.filter(pair=pair, timestamp__lte=as_of_utc)
+                    .order_by('-timestamp')
+                    .values_list('rate', flat=True)
+                    .first()
+                )
+                if latest_fr is not None:
+                    fr_val = float(latest_fr)
+                    if fr_val >= 0.0003:
+                        funding_bucket = 'HIGH_POS'
+                    elif fr_val <= -0.0001:
+                        funding_bucket = 'HIGH_NEG'
+            except Exception:
+                pass
+
+        # Пересчитываем квантили по matched датам из find_similar_regimes (если нужно уточнить — используем полные daily bars)
+        # Восстанавливаем исторических кандидатов того же режима для честных p10/p25/p50/p75/p90
+        preloaded_macro = _preload_core_macro_points(as_of_utc)
+        preloaded_events = _preload_geo_events(as_of_utc)
+        active_macro: dict[str, list[_SeriesPoint]] = {code: [] for code in CORE_SERIES}
+        macro_ptrs: dict[str, int] = {code: 0 for code in CORE_SERIES}
+        ev_ptr = 0
+        events_90d: deque[tuple[datetime, float]] = deque()
+        candidates: list[_HistoricalCandidate] = []
+        bucket = base_res['current_bucket']
+
+        for idx, bar in enumerate(bars):
+            d_end = min(
+                datetime(bar.bar_date.year, bar.bar_date.month, bar.bar_date.day, 23, 59, 59, tzinfo=timezone.utc),
+                as_of_utc,
+            )
+            for code in CORE_SERIES:
+                pts = preloaded_macro.get(code) or []
+                ptr = macro_ptrs[code]
+                active_list = active_macro[code]
+                while ptr < len(pts) and pts[ptr].published_at <= d_end:
+                    _insert_by_obs_date(active_list, pts[ptr])
+                    ptr += 1
+                macro_ptrs[code] = ptr
+            while ev_ptr < len(preloaded_events) and preloaded_events[ev_ptr][0] <= d_end:
+                events_90d.append(preloaded_events[ev_ptr])
+                ev_ptr += 1
+            cutoff_90d = d_end - timedelta(days=90)
+            while events_90d and events_90d[0][0] <= cutoff_90d:
+                events_90d.popleft()
+            if not _has_valid_horizon(bar.bar_date, clean_horizons, date_to_idx, as_of_date):
+                continue
+            if not any(bool(active_macro[code]) for code in CORE_SERIES):
+                continue
+            oil_shock = FundamentalRegimeService._evaluate_oil_shock(active_macro)
+            geo_stress = _evaluate_geo_stress_from_preloaded(active_macro, events_90d, d_end)
+            _, macro_regime, _ = FundamentalRegimeService._evaluate_macro_regime(
+                series_map=active_macro,
+                oil_shock=oil_shock,
+                geo_stress=geo_stress,
+                crypto_liquidity={},
+                available=True,
+            )
+            candidates.append(
+                _HistoricalCandidate(
+                    idx=idx,
+                    bar_date=bar.bar_date,
+                    macro_regime=macro_regime,
+                    oil_shock=oil_shock['status'],
+                    geo_stress=geo_stress['level'],
+                )
+            )
+
+        match_level = base_res['match_level']
+        if match_level == 'strict':
+            matched = [
+                c for c in candidates
+                if c.macro_regime == bucket['macro_regime']
+                and c.oil_shock == bucket['oil_shock']
+                and c.geo_stress == bucket['geo_stress']
+            ]
+        elif match_level == 'relaxed_macro_oil':
+            matched = [
+                c for c in candidates
+                if c.macro_regime == bucket['macro_regime'] and c.oil_shock == bucket['oil_shock']
+            ]
+        else:
+            matched = [c for c in candidates if c.macro_regime == bucket['macro_regime']]
+        selected = _dedupe_by_spacing(matched, min_spacing_days=min_spacing_days)
+
+        def _pct_quantile(vals: list[float], q: float) -> float:
+            s = sorted(vals)
+            if len(s) == 1:
+                return s[0]
+            pos = (len(s) - 1) * q
+            lo = int(math.floor(pos))
+            hi = min(len(s) - 1, lo + 1)
+            frac = pos - lo
+            return s[lo] * (1.0 - frac) + s[hi] * frac
+
+        quantiles: dict[int, dict] = {}
+        points: list[dict] = [{
+            'time': anchor_ts,
+            'horizon_h': 0,
+            'p10': round(anchor_price, 6),
+            'p25': round(anchor_price, 6),
+            'p50': round(anchor_price, 6),
+            'p75': round(anchor_price, 6),
+            'p90': round(anchor_price, 6),
+        }]
+
+        for h in clean_horizons:
+            rets: list[float] = []
+            for ep in selected:
+                t_date = ep.bar_date + timedelta(days=h)
+                if t_date > as_of_date:
+                    continue
+                ex_idx = date_to_idx.get(t_date)
+                if ex_idx is not None and ex_idx > ep.idx and bars[ep.idx].close > 0:
+                    r = ((bars[ex_idx].close - bars[ep.idx].close) / bars[ep.idx].close) * 100.0
+                    if math.isfinite(r):
+                        rets.append(r)
+            if not rets:
+                continue
+            q10 = round(_pct_quantile(rets, 0.10), 2)
+            q25 = round(_pct_quantile(rets, 0.25), 2)
+            q50 = round(_pct_quantile(rets, 0.50), 2)
+            q75 = round(_pct_quantile(rets, 0.75), 2)
+            q90 = round(_pct_quantile(rets, 0.90), 2)
+            quantiles[h] = {
+                'horizon_days': h,
+                'sample_size': len(rets),
+                'p10_pct': q10,
+                'p25_pct': q25,
+                'p50_pct': q50,
+                'p75_pct': q75,
+                'p90_pct': q90,
+            }
+            points.append({
+                'time': anchor_ts + h * 86400,
+                'horizon_h': h * 24,
+                'p10': round(anchor_price * (1.0 + q10 / 100.0), 6),
+                'p25': round(anchor_price * (1.0 + q25 / 100.0), 6),
+                'p50': round(anchor_price * (1.0 + q50 / 100.0), 6),
+                'p75': round(anchor_price * (1.0 + q75 / 100.0), 6),
+                'p90': round(anchor_price * (1.0 + q90 / 100.0), 6),
+            })
+
+        q7 = quantiles.get(7) or (next(iter(quantiles.values())) if quantiles else None)
+        summary_line = ''
+        if q7:
+            summary_line = (
+                f"Макро+Нарратив конус ({bucket['macro_regime']}, n={len(selected)}): "
+                f"через {q7['horizon_days']}д P25={q7['p25_pct']:+.1f}% · P50={q7['p50_pct']:+.1f}% · P75={q7['p75_pct']:+.1f}%"
+            )
+
+        return {
+            'available': len(points) >= 2,
+            'symbol': pair.symbol,
+            'as_of': as_of_utc.isoformat(),
+            'match_level': match_level,
+            'sample_size': len(selected),
+            'factors': {
+                **bucket,
+                'narrative_topic': dominant_topic or 'any',
+                'funding_bucket': funding_bucket,
+            },
+            'quantiles': quantiles,
+            'points': points,
+            'summary_line': summary_line,
+        }

@@ -1,0 +1,308 @@
+"""Фоновый менеджер задач базы знаний и единый постобработчик после синхронизации."""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+from django.db import close_old_connections
+from django.utils import timezone
+
+from apps.decision.clustering import NarrativeClusteringService
+from apps.decision.event_extractor import EventExtractionService, LLMExtractorClient
+from apps.decision.event_impact import EventImpactService
+from apps.decision.models import KnowledgeSyncJob
+from apps.decision.sources import KnowledgeSourcesService
+from apps.decision.vector_store import index_rag_documents
+
+logger = logging.getLogger(__name__)
+
+
+def run_knowledge_post_sync_pipeline(
+    *,
+    source_kinds: tuple[str, ...] | None = None,
+    use_llm: bool | None = None,
+    upgrade_to_llm: bool = False,
+    batch_size: int = 30,
+    include_wave2: bool = True,
+    skip_rag_index: bool = False,
+    progress_cb=None,
+) -> dict:
+    """Единый идемпотентный хвостовой конвейер: RAG -> Extract -> Cluster -> Impact -> Wave 2."""
+    rag_res: dict = {}
+    if not skip_rag_index:
+        if progress_cb:
+            progress_cb('indexing_rag', 55, 0, 0)
+        rag_res = index_rag_documents() or {}
+
+    if progress_cb:
+        progress_cb('extracting_events', 68, 0, 0)
+    extract_res = EventExtractionService.extract_pending(
+        source_kinds=source_kinds,
+        use_llm=use_llm,
+        upgrade_to_llm=upgrade_to_llm,
+        batch_size=batch_size,
+    )
+
+    if progress_cb:
+        progress_cb('clustering', 80, 0, 0)
+    cluster_res = NarrativeClusteringService.cluster_recent()
+
+    if progress_cb:
+        progress_cb('scoring_impacts', 88, 0, 0)
+    impact_res = EventImpactService.backfill_pending()
+
+    wave2_res: dict = {}
+    if include_wave2:
+        try:
+            from apps.decision.credibility import SourceCredibilityService
+            wave2_res['credibility'] = SourceCredibilityService.recompute()
+        except Exception as exc:
+            logger.warning("Wave2 credibility recompute skipped/failed: %s", exc)
+        try:
+            from apps.decision.divergence import DivergenceService
+            wave2_res['divergence'] = DivergenceService.recompute()
+        except Exception as exc:
+            logger.warning("Wave2 divergence recompute skipped/failed: %s", exc)
+        try:
+            from apps.decision.cascade import CascadeService
+            wave2_res['cascade'] = CascadeService.recompute_if_stale()
+        except Exception as exc:
+            logger.warning("Wave2 cascade recompute skipped/failed: %s", exc)
+
+    if progress_cb:
+        progress_cb('done', 100, 0, 0)
+
+    return {
+        'rag': rag_res,
+        'extraction': extract_res,
+        'clustering': cluster_res,
+        'impacts': impact_res,
+        'wave2': wave2_res,
+    }
+
+
+def _jobs_conflict(active: KnowledgeSyncJob, kind: str, source_id: str) -> bool:
+    if active.kind == kind and (active.source_id or '') == (source_id or ''):
+        return True
+    if 'all' in (active.kind, kind):
+        return True
+    yt_kinds = ('youtube', 'youtube_backfill')
+    if active.kind in yt_kinds and kind in yt_kinds:
+        if not active.source_id or not source_id or active.source_id == source_id:
+            return True
+    if active.kind in yt_kinds and not active.source_id and source_id.startswith('yt_'):
+        return True
+    if kind in yt_kinds and not source_id and (active.source_id or '').startswith('yt_'):
+        return True
+    if active.kind == 'rss' and not active.source_id and source_id.startswith('rss_'):
+        return True
+    if kind == 'rss' and not source_id and (active.source_id or '').startswith('rss_'):
+        return True
+    return False
+
+
+class KnowledgeJobManager:
+    """Single-flight постановка фоновых задач синхронизации и переразбора знаний."""
+
+    @classmethod
+    def serialize_job(cls, job: KnowledgeSyncJob) -> dict:
+        return {
+            'id': str(job.id),
+            'kind': job.kind,
+            'source_id': job.source_id or '',
+            'status': job.status,
+            'stage': job.stage,
+            'progress_pct': int(job.progress_pct or 0),
+            'processed_items': int(job.processed_items or 0),
+            'total_items': int(job.total_items or 0),
+            'summary': job.summary_json or {},
+            'error_text': job.error_text or '',
+            'started_at': job.started_at.isoformat() if job.started_at else None,
+            'updated_at': job.updated_at.isoformat() if job.updated_at else None,
+            'finished_at': job.finished_at.isoformat() if job.finished_at else None,
+            'extractor': LLMExtractorClient.status_summary(),
+        }
+
+    @classmethod
+    def list_recent(cls, limit: int = 5) -> list[dict]:
+        return [
+            cls.serialize_job(j)
+            for j in KnowledgeSyncJob.objects.order_by('-started_at')[:limit]
+        ]
+
+    @classmethod
+    def enqueue_or_reuse(
+        cls,
+        *,
+        kind: str,
+        source_id: str = '',
+        user_id: int | None = None,
+        sync: bool = False,
+        days: int | None = None,
+        limit: int | None = None,
+        batch_size: int = 30,
+    ) -> tuple[KnowledgeSyncJob, bool]:
+        active_jobs = list(
+            KnowledgeSyncJob.objects.filter(status__in=('QUEUED', 'RUNNING')).order_by('-started_at')
+        )
+        for active in active_jobs:
+            if _jobs_conflict(active, kind, source_id):
+                return active, True
+
+        job = KnowledgeSyncJob.objects.create(
+            kind=kind,
+            source_id=source_id[:64],
+            status='QUEUED',
+            stage='queued',
+            progress_pct=0,
+            created_by_id=user_id,
+        )
+
+        if sync:
+            cls._execute_job(job.id, days=days, limit=limit, batch_size=batch_size)
+            job.refresh_from_db()
+            return job, False
+
+        t = threading.Thread(
+            target=cls._execute_job_safe,
+            args=(job.id,),
+            kwargs={'days': days, 'limit': limit, 'batch_size': batch_size},
+            name=f"nautilus-kn-{kind}-{str(job.id)[:8]}",
+            daemon=True,
+        )
+        t.start()
+        return job, False
+
+    @classmethod
+    def _execute_job_safe(cls, job_id, **kwargs) -> None:
+        try:
+            cls._execute_job(job_id, **kwargs)
+        finally:
+            close_old_connections()
+
+    @classmethod
+    def _execute_job(
+        cls,
+        job_id,
+        *,
+        days: int | None = None,
+        limit: int | None = None,
+        batch_size: int = 30,
+    ) -> None:
+        job = KnowledgeSyncJob.objects.filter(id=job_id).first()
+        if job is None:
+            return
+
+        def _update(stage: str, pct: int, processed: int = 0, total: int = 0) -> None:
+            KnowledgeSyncJob.objects.filter(id=job_id).update(
+                stage=stage,
+                progress_pct=max(0, min(100, int(pct))),
+                processed_items=max(0, int(processed)),
+                total_items=max(0, int(total)),
+                updated_at=timezone.now(),
+            )
+
+        KnowledgeSyncJob.objects.filter(id=job_id).update(
+            status='RUNNING',
+            stage='starting',
+            progress_pct=5,
+            updated_at=timezone.now(),
+        )
+
+        try:
+            sync_res: dict = {'synced': [], 'errors': []}
+            if job.kind == 'extract_llm':
+                _update('extracting_events', 25, 0, batch_size)
+                # Ensure config is valid
+                LLMExtractorClient.resolve_runtime_config(force_llm=True)
+                pipe_res = run_knowledge_post_sync_pipeline(
+                    source_kinds=('youtube', 'rss'),
+                    use_llm=True,
+                    upgrade_to_llm=True,
+                    batch_size=batch_size,
+                    progress_cb=_update,
+                )
+            else:
+                if job.source_id:
+                    is_yt = job.kind in ('youtube', 'youtube_backfill') or job.source_id.startswith('yt_')
+                    _update('fetching_youtube' if is_yt else 'fetching_rss', 15, 0, 1)
+                    mode = 'backfill' if job.kind == 'youtube_backfill' else 'incremental'
+                    res_one = KnowledgeSourcesService.sync_one(
+                        job.source_id,
+                        limit=limit or (150 if mode == 'backfill' else 25),
+                        mode=mode,
+                        days=days or (730 if mode == 'backfill' else 90),
+                        progress_cb=lambda _ln, cnt: _update(
+                            'fetching_youtube' if is_yt else 'fetching_rss',
+                            min(50, 15 + cnt * 2),
+                            cnt,
+                            limit or (150 if mode == 'backfill' else 25),
+                        ),
+                    )
+                    sync_res = {'synced': [res_one], 'errors': []}
+                else:
+                    if job.kind == 'rss':
+                        _update('fetching_rss', 15, 0, 8)
+                        sync_res = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=limit or 15)
+                    elif job.kind == 'youtube':
+                        _update('fetching_youtube', 15, 0, 2)
+                        sync_res = KnowledgeSourcesService.sync_all(
+                            kinds=('youtube',),
+                            limit=limit or 25,
+                            days=days or 90,
+                            mode='incremental',
+                        )
+                    elif job.kind == 'youtube_backfill':
+                        _update('fetching_youtube', 15, 0, 2)
+                        sync_res = KnowledgeSourcesService.sync_all(
+                            kinds=('youtube',),
+                            limit=limit or 150,
+                            days=days or 730,
+                            mode='backfill',
+                        )
+                    else:  # all
+                        _update('fetching_rss', 15, 0, 10)
+                        rss_res = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=limit or 15)
+                        _update('fetching_youtube', 35, len(rss_res.get('synced') or []), 10)
+                        yt_res = KnowledgeSourcesService.sync_all(
+                            kinds=('youtube',),
+                            limit=limit or 25,
+                            days=days or 90,
+                            mode='incremental',
+                        )
+                        sync_res = {
+                            'synced': [*(rss_res.get('synced') or []), *(yt_res.get('synced') or [])],
+                            'errors': [*(rss_res.get('errors') or []), *(yt_res.get('errors') or [])],
+                        }
+
+                pipe_res = run_knowledge_post_sync_pipeline(
+                    source_kinds=('youtube', 'rss', 'geo', 'macro'),
+                    progress_cb=_update,
+                )
+
+            summary = {
+                'synced': sync_res.get('synced') or [],
+                'errors': sync_res.get('errors') or [],
+                **pipe_res,
+            }
+            KnowledgeSyncJob.objects.filter(id=job_id).update(
+                status='DONE',
+                stage='done',
+                progress_pct=100,
+                processed_items=len(summary['synced']),
+                total_items=len(summary['synced']),
+                summary_json=summary,
+                error_text='',
+                finished_at=timezone.now(),
+                updated_at=timezone.now(),
+            )
+        except Exception as exc:
+            logger.exception("KnowledgeSyncJob %s failed", job_id)
+            KnowledgeSyncJob.objects.filter(id=job_id).update(
+                status='FAILED',
+                stage='failed',
+                error_text=str(exc)[:1000],
+                finished_at=timezone.now(),
+                updated_at=timezone.now(),
+            )

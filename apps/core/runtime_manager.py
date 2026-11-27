@@ -86,6 +86,11 @@ class RuntimeServiceManager:
         )
 
         rss = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=15)
+        try:
+            from apps.decision.pipeline import run_knowledge_post_sync_pipeline
+            run_knowledge_post_sync_pipeline(source_kinds=('rss', 'geo', 'macro'))
+        except Exception as exc:
+            logger.warning("Arbitrage RSS post-sync pipeline failed: %s", exc)
         arb = CrossExchangeArbitrageScanner.scan(
             exchanges=DEFAULT_ARB_EXCHANGES,
             symbols=DEFAULT_ARB_SYMBOLS,
@@ -133,6 +138,11 @@ class RuntimeServiceManager:
                 cls._last_fundamentals_daily_sync = now
 
         idx_res = index_rag_documents() or {}
+        try:
+            from apps.decision.pipeline import run_knowledge_post_sync_pipeline
+            run_knowledge_post_sync_pipeline(source_kinds=('geo', 'macro'), skip_rag_index=True)
+        except Exception as exc:
+            logger.warning("Fundamentals post-sync pipeline failed: %s", exc)
         total = sync_res.get('total_count', 0)
         chunks = idx_res.get('chunks_indexed', 0)
         err_count = len(sync_errors) + (1 if idx_res.get('error') else 0)
