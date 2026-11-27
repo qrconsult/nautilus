@@ -1,4 +1,5 @@
 {% extends 'base_app.html' %}
+{% load static %}
 
 {% block title %}База знаний и Макро-контекст | Nautilus{% endblock %}
 
@@ -237,7 +238,7 @@
             <div class="kn-meter-track">
                 <div id="kpiStressBar" class="kn-meter-fill" style="width:{{ f.stress_score|default:0 }}%;background:{% if f.stress_score >= 60 %}var(--accent-short){% elif f.stress_score >= 40 %}var(--accent-warn){% else %}var(--accent-long){% endif %};"></div>
             </div>
-            <div class="ds-kpi-meta">До 35 — спокойно · 35–60 — осторожно · 60+ — страх</div>
+            <div class="ds-kpi-meta">Макро-стресс (VIX, доллар, нефть, геополитика), не индекс страха и жадности · до 35 — спокойно · 35–60 — осторожно · 60+ — страх</div>
         </div>
 
         <div class="ds-kpi">
@@ -285,6 +286,7 @@
             <div class="ds-kpi-meta tabular" id="kpiLiqMeta">
                 Стейблкоины за 7д: {% if f.crypto_liquidity.stablecoin_7d_pct != None %}{{ f.crypto_liquidity.stablecoin_7d_pct }}%{% else %}—{% endif %}
                 · за 30д: {% if f.crypto_liquidity.stablecoin_30d_pct != None %}{{ f.crypto_liquidity.stablecoin_30d_pct }}%{% else %}—{% endif %}
+                · Индекс CMC: {% if f.crypto_liquidity.cmc_fear_greed != None %}{{ f.crypto_liquidity.cmc_fear_greed }}/100{% else %}—{% endif %}
             </div>
         </div>
     </section>
@@ -541,30 +543,37 @@
             <div class="kn-pane" data-kn-pane="timeline">
                 <div class="ds-card mb-3">
                     <div class="ds-card-header">
-                        <span>Битемпоральная хронология событий</span>
+                        <span>Хронология событий и цены (без заглядывания в будущее)</span>
                         <div class="d-flex flex-wrap align-items-center gap-2">
                             <span id="tlBreadcrumb" class="small kn-mono text-muted-ds">Все годы</span>
-                            <button type="button" id="tlResetZoomBtn" class="ds-btn ds-btn-sm">Сбросить</button>
+                            <button type="button" id="tlFitBtn" class="ds-btn ds-btn-sm" title="Показать весь диапазон графика">Вся шкала</button>
+                            <button type="button" id="tlResetZoomBtn" class="ds-btn ds-btn-sm">Сбросить фильтры</button>
                         </div>
                     </div>
                     <div class="ds-card-body">
+                        <div class="small text-muted-ds mb-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);line-height:1.45;">
+                            <strong>Как это работает:</strong> на графике цены отмечены новости СМИ, ролики YouTube, макро-сдвиги и геополитика строго на дату их публикации
+                            (<span style="color:#0ecb81;">▲ бычье</span>, <span style="color:#f6465d;">▼ медвежье</span>, <span style="color:#94a3b8;">● нейтральное</span>).
+                            Двигайте курсор по графику, чтобы увидеть цену и события дня, крутите колесо для зума, кликайте по точке на графике или по периодам ниже (<strong>Год → Месяц → День</strong>).
+                            Поле <strong>«На дату (срез)»</strong> включает «Машину времени»: скрывает все будущие события и будущие реакции цены.
+                        </div>
                         <div class="row g-2 align-items-end mb-2">
                             <div class="col-sm-2">
-                                <label class="small text-muted-ds mb-1" for="tlGranularity">Масштаб</label>
+                                <label class="small text-muted-ds mb-1" for="tlGranularity">Периоды</label>
                                 <select id="tlGranularity" class="ds-select">
-                                    <option value="year">Год</option>
-                                    <option value="month" selected>Месяц</option>
-                                    <option value="day">День</option>
+                                    <option value="year">По годам</option>
+                                    <option value="month" selected>По месяцам</option>
+                                    <option value="day">По дням</option>
                                 </select>
                             </div>
                             <div class="col-sm-2">
                                 <label class="small text-muted-ds mb-1" for="tlAssetFilter">Актив</label>
                                 <select id="tlAssetFilter" class="ds-select">
-                                    <option value="">Все активы</option>
+                                    <option value="">BTC (и все)</option>
                                     <option value="BTC">BTC</option>
                                     <option value="ETH">ETH</option>
                                     <option value="SOL">SOL</option>
-                                    <option value="GLOBAL">GLOBAL</option>
+                                    <option value="GLOBAL">GLOBAL (макро)</option>
                                 </select>
                             </div>
                             <div class="col-sm-2">
@@ -590,15 +599,19 @@
                                 </select>
                             </div>
                             <div class="col-sm-2">
-                                <label class="small text-muted-ds mb-1" for="tlAsOf">As-Of (Машина времени)</label>
-                                <input type="date" id="tlAsOf" class="ds-input" title="Показать рынок и события строго до выбранной даты">
+                                <label class="small text-muted-ds mb-1" for="tlAsOf">На дату (срез)</label>
+                                <input type="date" id="tlAsOf" class="ds-input" title="Машина времени: показать рынок и события строго до выбранной даты">
                             </div>
                             <div class="col-sm-2">
                                 <button type="button" id="tlApplyBtn" class="ds-btn ds-btn-primary w-100">Обновить</button>
                             </div>
                         </div>
-                        <div id="tlChartBox" style="width:100%;min-height:170px;background:var(--bg-canvas);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px;">
-                            <div class="small text-muted-ds">Нажмите «Обновить» или выберите вкладку для загрузки графика событий.</div>
+                        <div id="tlChartLegend" class="d-flex flex-wrap align-items-center justify-content-between gap-2 small px-2 py-1 mb-1 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);min-height:30px;">
+                            <span id="tlLegendPrice" class="kn-mono fw-semibold text-muted-ds">Наведите курсор на график…</span>
+                            <span id="tlLegendEvent" class="text-muted-ds" style="max-width:65%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+                        </div>
+                        <div id="tlChartBox" style="width:100%;height:290px;background:#0b0e14;border:1px solid var(--border);border-radius:var(--radius-sm);position:relative;overflow:hidden;">
+                            <div class="small text-muted-ds p-3">Загрузка интерактивного графика…</div>
                         </div>
                     </div>
                 </div>
@@ -882,9 +895,7 @@
                                     </div>
                                     <div class="d-flex gap-1" style="flex-shrink:0;">
                                         <button type="button" class="ds-btn ds-btn-sm" data-sync-src="{{ src.id }}" title="Обновить">↻</button>
-                                        {% if not src.builtin %}
                                         <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="{{ src.id }}" title="Удалить">×</button>
-                                        {% endif %}
                                     </div>
                                 </div>
                                 {% endfor %}
@@ -913,6 +924,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script>
 (function () {
     function esc(v) {
@@ -948,9 +960,16 @@
         document.querySelectorAll('[data-kn-pane]').forEach(function (pane) {
             pane.classList.toggle('active', pane.getAttribute('data-kn-pane') === tabName);
         });
-        if (tabName === 'timeline' && !tlState.loaded) {
-            tlState.loaded = true;
-            loadTimeline();
+        if (tabName === 'timeline') {
+            if (!tlState.loaded) {
+                tlState.loaded = true;
+                loadTimeline();
+            } else if (tlChartObj) {
+                setTimeout(function () {
+                    var box = document.getElementById('tlChartBox');
+                    if (box && tlChartObj) tlChartObj.resize(box.clientWidth || 720, 290);
+                }, 20);
+            }
         }
         if (tabName === 'intelligence' && !intelLoaded) {
             intelLoaded = true;
@@ -1096,7 +1115,8 @@
         document.getElementById('kpiStableVal').textContent = formatBillions(liq.stablecoin_mcap_usd);
         document.getElementById('kpiFngBar').style.width = (liq.fear_greed != null ? liq.fear_greed : 0) + '%';
         document.getElementById('kpiLiqMeta').textContent = 'Стейблкоины за 7д: ' + (liq.stablecoin_7d_pct != null ? liq.stablecoin_7d_pct + '%' : '—') +
-            ' · за 30д: ' + (liq.stablecoin_30d_pct != null ? liq.stablecoin_30d_pct + '%' : '—');
+            ' · за 30д: ' + (liq.stablecoin_30d_pct != null ? liq.stablecoin_30d_pct + '%' : '—') +
+            ' · Индекс CMC: ' + (liq.cmc_fear_greed != null ? liq.cmc_fear_greed + '/100' : '—');
 
         var drv = hum.drivers || f.drivers || [];
         document.getElementById('overviewDrivers').innerHTML = drv.length
@@ -1223,7 +1243,7 @@
         if (!document.getElementById('sourcesList')) return;
         document.getElementById('sourcesList').innerHTML = (list || []).map(function (src) {
             var cls = src.kind === 'youtube' ? 'ds-badge-short' : 'ds-badge-info';
-            var del = !src.builtin ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="' + esc(src.id) + '" title="Удалить">×</button>' : '';
+            var del = '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="' + esc(src.id) + '" title="Удалить">×</button>';
             return '<div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">' +
                 '<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
                 '<span class="ds-badge ' + cls + '">' + esc((src.kind || '').toUpperCase()) + '</span> ' +
@@ -1464,45 +1484,187 @@
         return '<span class="ds-badge ' + cls + ' kn-mono">' + esc(label) + ': ' + (val > 0 ? '+' : '') + Number(val).toFixed(2) + '%</span>';
     }
 
-    function renderTimelineChart(series, markers) {
+    var tlChartObj = null;
+    var tlChartSeries = null;
+    var tlChartResizeObs = null;
+    var tlEventsByTime = {};
+
+    function highlightClusterCard(clusterKey) {
+        if (!clusterKey) return;
+        var card = document.querySelector('[data-cluster-card="' + clusterKey + '"]');
+        if (card) {
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            card.style.borderColor = '#3b82f6';
+            card.style.boxShadow = '0 0 0 2px rgba(59,130,246,0.35)';
+            setTimeout(function () {
+                card.style.borderColor = '';
+                card.style.boxShadow = '';
+            }, 2400);
+        }
+    }
+
+    function fmtTsDate(unixSec) {
+        var d = new Date(Number(unixSec) * 1000);
+        return d.toISOString().slice(0, 10);
+    }
+
+    function renderTimelineChart(series, markers, chartAsset) {
         var box = document.getElementById('tlChartBox');
+        var priceEl = document.getElementById('tlLegendPrice');
+        var eventEl = document.getElementById('tlLegendEvent');
         if (!box) return;
+
+        if (tlChartResizeObs) { try { tlChartResizeObs.disconnect(); } catch (e) {} tlChartResizeObs = null; }
+        if (tlChartObj) { try { tlChartObj.remove(); } catch (e) {} tlChartObj = null; tlChartSeries = null; }
+        tlEventsByTime = {};
+
         if (!series || series.length < 2) {
-            box.innerHTML = '<div class="small text-muted-ds">Недостаточно закрытых свечей для построения графика за выбранный период (события доступны ниже).</div>';
+            box.innerHTML = '<div class="small text-muted-ds p-3">Недостаточно закрытых свечей для построения графика за выбранный период (карточки событий доступны ниже).</div>';
+            if (priceEl) priceEl.textContent = (chartAsset || 'BTC') + ': нет свечей за период';
+            if (eventEl) eventEl.textContent = '';
             return;
         }
-        var w = 780, h = 165, pad = 24;
-        var minT = series[0].time, maxT = series[series.length - 1].time;
-        var spanT = Math.max(1, maxT - minT);
-        var closes = series.map(function (p) { return p.close; });
-        var minP = Math.min.apply(null, closes), maxP = Math.max.apply(null, closes);
-        var spanP = Math.max(1e-6, maxP - minP);
-        function xOf(t) { return pad + ((t - minT) / spanT) * (w - pad * 2); }
-        function yOf(p) { return (h - pad) - ((p - minP) / spanP) * (h - pad * 2); }
 
-        var pts = series.map(function (p) { return xOf(p.time).toFixed(1) + ',' + yOf(p.close).toFixed(1); }).join(' ');
-        var dots = (markers || []).slice(0, 60).map(function (m) {
-            var clampedT = Math.max(minT, Math.min(maxT, m.time));
-            // Find nearest candle close
-            var nearest = series[0];
-            var bestD = Math.abs(series[0].time - clampedT);
-            for (var i = 1; i < series.length; i++) {
-                var d = Math.abs(series[i].time - clampedT);
-                if (d < bestD) { bestD = d; nearest = series[i]; }
+        // Deduplicate & sort candles strictly ascending by time (required by Lightweight Charts)
+        var cleanMap = {};
+        series.forEach(function (pt) {
+            if (pt && pt.time != null && pt.close != null) {
+                cleanMap[Number(pt.time)] = Number(pt.close);
             }
-            var cx = xOf(nearest.time).toFixed(1);
-            var cy = yOf(nearest.close).toFixed(1);
-            var fill = m.sentiment === 'BULLISH' ? '#0ecb81' : (m.sentiment === 'BEARISH' ? '#f6465d' : '#94a3b8');
-            var r = Math.min(7, 3 + Number(m.importance || 1));
-            return '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + fill + '" stroke="#0b0e14" stroke-width="1.2" ' +
-                'style="cursor:pointer;" data-tl-marker="' + esc(m.cluster_key) + '"><title>' + esc(m.title) + ' (' + esc(m.source_label) + ')</title></circle>';
-        }).join('');
+        });
+        var times = Object.keys(cleanMap).map(Number).sort(function (a, b) { return a - b; });
+        var areaData = times.map(function (t) { return { time: t, value: cleanMap[t] }; });
+        var latestT = times[times.length - 1];
+        var latestP = cleanMap[latestT];
 
-        box.innerHTML = '<svg viewBox="0 0 ' + w + ' ' + h + '" style="width:100%;height:170px;display:block;">' +
-            '<polyline fill="none" stroke="#3b82f6" stroke-width="1.8" points="' + pts + '"/>' +
-            dots +
-            '<text x="' + pad + '" y="14" fill="#94a3b8" font-size="11">Max: $' + maxP.toFixed(0) + ' · Min: $' + minP.toFixed(0) + '</text>' +
-        '</svg>';
+        if (priceEl) {
+            priceEl.textContent = (chartAsset || 'BTC') + ' · ' + fmtTsDate(latestT) + ' · $' + latestP.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        }
+        if (eventEl) {
+            eventEl.textContent = 'Наведите курсор на график или маркер · событий: ' + (markers ? markers.length : 0);
+        }
+
+        if (typeof window.LightweightCharts === 'undefined') {
+            box.innerHTML = '<div class="small text-muted-ds p-3">График недоступен (не загружен LightweightCharts).</div>';
+            return;
+        }
+
+        box.innerHTML = '';
+        var chart = window.LightweightCharts.createChart(box, {
+            width: box.clientWidth || 720,
+            height: 290,
+            layout: {
+                background: { type: 'solid', color: '#0b0e14' },
+                textColor: '#94a3b8',
+                fontSize: 11
+            },
+            grid: {
+                vertLines: { color: 'rgba(148, 163, 184, 0.08)' },
+                horzLines: { color: 'rgba(148, 163, 184, 0.08)' }
+            },
+            crosshair: {
+                mode: window.LightweightCharts.CrosshairMode.Normal,
+                vertLine: { color: 'rgba(59, 130, 246, 0.55)', width: 1, labelBackgroundColor: '#1e293b' },
+                horzLine: { color: 'rgba(59, 130, 246, 0.55)', width: 1, labelBackgroundColor: '#1e293b' }
+            },
+            rightPriceScale: { borderColor: 'rgba(148, 163, 184, 0.18)' },
+            timeScale: {
+                borderColor: 'rgba(148, 163, 184, 0.18)',
+                timeVisible: true,
+                secondsVisible: false
+            }
+        });
+
+        var areaSeries = chart.addAreaSeries({
+            lineColor: '#3b82f6',
+            topColor: 'rgba(59, 130, 246, 0.28)',
+            bottomColor: 'rgba(59, 130, 246, 0.02)',
+            lineWidth: 2
+        });
+        areaSeries.setData(areaData);
+
+        // Snap each event marker to nearest candle timestamp & group events sharing the same bar
+        function snapToNearestTime(rawTime) {
+            var lo = 0, hi = times.length - 1;
+            if (rawTime <= times[0]) return times[0];
+            if (rawTime >= times[hi]) return times[hi];
+            while (lo <= hi) {
+                var mid = (lo + hi) >> 1;
+                if (times[mid] === rawTime) return times[mid];
+                if (times[mid] < rawTime) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            return (Math.abs(times[lo] - rawTime) < Math.abs(times[hi] - rawTime)) ? times[lo] : times[hi];
+        }
+
+        (markers || []).forEach(function (m) {
+            if (!m || m.time == null) return;
+            var snapped = snapToNearestTime(Number(m.time));
+            if (!tlEventsByTime[snapped]) tlEventsByTime[snapped] = [];
+            tlEventsByTime[snapped].push(m);
+        });
+
+        var lcMarkers = Object.keys(tlEventsByTime).map(Number).sort(function (a, b) { return a - b; }).map(function (t) {
+            var list = tlEventsByTime[t];
+            var top = list[0];
+            var bullCnt = list.filter(function (x) { return x.sentiment === 'BULLISH'; }).length;
+            var bearCnt = list.filter(function (x) { return x.sentiment === 'BEARISH'; }).length;
+            var dom = bullCnt > bearCnt ? 'BULLISH' : (bearCnt > bullCnt ? 'BEARISH' : top.sentiment);
+            var color = dom === 'BULLISH' ? '#0ecb81' : (dom === 'BEARISH' ? '#f6465d' : '#94a3b8');
+            var shape = dom === 'BULLISH' ? 'arrowUp' : (dom === 'BEARISH' ? 'arrowDown' : 'circle');
+            var pos = dom === 'BEARISH' ? 'aboveBar' : 'belowBar';
+            var label = list.length > 1 ? (list.length + ' соб.') : '';
+            return { time: t, position: pos, color: color, shape: shape, text: label };
+        });
+        if (lcMarkers.length) areaSeries.setMarkers(lcMarkers);
+
+        chart.subscribeCrosshairMove(function (param) {
+            if (!param || !param.time) {
+                if (priceEl) priceEl.textContent = (chartAsset || 'BTC') + ' · ' + fmtTsDate(latestT) + ' · $' + latestP.toLocaleString('en-US', { maximumFractionDigits: 2 });
+                if (eventEl) eventEl.textContent = 'Наведите курсор на график · маркеров дней: ' + lcMarkers.length;
+                return;
+            }
+            var tNum = Number(param.time);
+            var pObj = param.seriesData ? param.seriesData.get(areaSeries) : null;
+            var pVal = pObj && pObj.value != null ? Number(pObj.value) : cleanMap[tNum];
+            if (priceEl) {
+                priceEl.textContent = (chartAsset || 'BTC') + ' · ' + fmtTsDate(tNum) +
+                    (pVal != null ? (' · $' + pVal.toLocaleString('en-US', { maximumFractionDigits: 2 })) : '');
+            }
+            var evs = tlEventsByTime[tNum] || [];
+            if (eventEl) {
+                if (evs.length) {
+                    var first = evs[0];
+                    var prefix = evs.length > 1 ? ('[' + evs.length + ' соб.] ') : '';
+                    eventEl.textContent = prefix + first.title + ' (' + first.source_label + ') — клик выделит карточку';
+                    eventEl.style.color = first.sentiment === 'BULLISH' ? '#0ecb81' : (first.sentiment === 'BEARISH' ? '#f6465d' : '#e2e8f0');
+                } else {
+                    eventEl.textContent = 'В этот день событий не отмечено';
+                    eventEl.style.color = '';
+                }
+            }
+        });
+
+        chart.subscribeClick(function (param) {
+            if (!param || !param.time) return;
+            var evs = tlEventsByTime[Number(param.time)] || [];
+            if (evs.length && evs[0].cluster_key) {
+                highlightClusterCard(evs[0].cluster_key);
+            }
+        });
+
+        chart.timeScale().fitContent();
+        tlChartObj = chart;
+        tlChartSeries = areaSeries;
+
+        if (typeof ResizeObserver !== 'undefined') {
+            tlChartResizeObs = new ResizeObserver(function () {
+                if (tlChartObj && box.clientWidth > 50) {
+                    tlChartObj.resize(box.clientWidth, 290);
+                }
+            });
+            tlChartResizeObs.observe(box);
+        }
     }
 
     function loadTimeline() {
@@ -1530,7 +1692,7 @@
 
         window.NautilusHTTP.fetchJson(url).then(function (d) {
             document.getElementById('tlTotalEvents').textContent = (d.total_events || 0) + ' событий';
-            renderTimelineChart(d.chart_series || [], d.markers || []);
+            renderTimelineChart(d.chart_series || [], d.markers || [], d.chart_asset || 'BTC');
 
             var buckets = d.buckets || [];
             document.getElementById('tlBuckets').innerHTML = buckets.length ? buckets.map(function (b) {
@@ -1589,9 +1751,21 @@
     }
 
     document.getElementById('tlApplyBtn').addEventListener('click', loadTimeline);
+    ['tlGranularity', 'tlAssetFilter', 'tlTopicFilter', 'tlSentimentFilter', 'tlAsOf'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.addEventListener('change', loadTimeline);
+    });
+    var tlFitBtn = document.getElementById('tlFitBtn');
+    if (tlFitBtn) tlFitBtn.addEventListener('click', function () {
+        if (tlChartObj) tlChartObj.timeScale().fitContent();
+    });
     document.getElementById('tlResetZoomBtn').addEventListener('click', function () {
         tlState.year = null; tlState.month = null; tlState.day = null; tlState.similarClusterId = null;
         document.getElementById('tlGranularity').value = 'month';
+        document.getElementById('tlAssetFilter').value = '';
+        document.getElementById('tlTopicFilter').value = '';
+        document.getElementById('tlSentimentFilter').value = '';
+        document.getElementById('tlAsOf').value = '';
         loadTimeline();
     });
     document.getElementById('tlClearSimilarBtn').addEventListener('click', function () {
@@ -1622,13 +1796,7 @@
     document.getElementById('tlChartBox').addEventListener('click', function (e) {
         var marker = e.target.closest('[data-tl-marker]');
         if (!marker) return;
-        var key = marker.getAttribute('data-tl-marker');
-        var card = document.querySelector('[data-cluster-card="' + key + '"]');
-        if (card) {
-            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            card.style.borderColor = '#3b82f6';
-            setTimeout(function () { card.style.borderColor = ''; }, 2000);
-        }
+        highlightClusterCard(marker.getAttribute('data-tl-marker'));
     });
 
     // ---- ДИВЕРГЕНЦИИ, ТОЧНОСТЬ И КАСКАДЫ ----
