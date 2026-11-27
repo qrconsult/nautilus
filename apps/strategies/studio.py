@@ -395,6 +395,8 @@ class StrategyStudioService:
 
     @classmethod
     def save_strategy(cls, raw: dict) -> dict:
+        from apps.strategies.snapshots import RadarSnapshotService
+
         cfg = _sanitize_strategy(raw)
         items = cls.list_strategies()
         replaced = False
@@ -409,19 +411,25 @@ class StrategyStudioService:
             cfg['builtin'] = False
             items.append(cfg)
         cls._save_all(items)
+        RadarSnapshotService.invalidate(strategy_mode='STUDIO_ACTIVE')
         return cfg
 
     @classmethod
     def delete_strategy(cls, strategy_id: str) -> bool:
+        from apps.strategies.snapshots import RadarSnapshotService
+
         items = cls.list_strategies()
         kept = [s for s in items if not (s.get('id') == strategy_id and not s.get('builtin'))]
         if len(kept) == len(items):
             return False
         cls._save_all(kept)
+        RadarSnapshotService.invalidate(strategy_mode='STUDIO_ACTIVE')
         return True
 
     @classmethod
     def set_active(cls, strategy_id: str) -> dict:
+        from apps.strategies.snapshots import RadarSnapshotService
+
         items = cls.list_strategies()
         found = None
         for it in items:
@@ -431,11 +439,13 @@ class StrategyStudioService:
         if not found:
             raise ValueError(f"Стратегия '{strategy_id}' не найдена.")
         cls._save_all(items)
+        RadarSnapshotService.invalidate(strategy_mode='STUDIO_ACTIVE')
         return found
 
     @classmethod
     def activate_and_sync(cls, strategy_id: str, global_settings=None) -> tuple[dict, str]:
         from apps.accounts.models import SystemGlobalSettings
+        from apps.strategies.snapshots import RadarSnapshotService
 
         active = cls.set_active(strategy_id)
         gs = global_settings or SystemGlobalSettings.get_settings()
@@ -443,6 +453,9 @@ class StrategyStudioService:
         if gs.strategy_mode != target_mode:
             gs.strategy_mode = target_mode
             gs.save(update_fields=['strategy_mode'])
+            RadarSnapshotService.invalidate(strategy_mode='STUDIO_ACTIVE')
+            if target_mode != 'STUDIO_ACTIVE':
+                RadarSnapshotService.invalidate(strategy_mode=target_mode)
         return active, target_mode
 
     @classmethod
