@@ -992,7 +992,7 @@ class EventExtractionService:
                 )
                 if len(pts) < 2:
                     continue
-                for i in range(max(1, len(pts) - 60), len(pts)):
+                for i in range(1, len(pts)):
                     obs_d, pub_at, val_dec, src_str = pts[i]
                     prev_val = float(pts[i - 1][2])
                     cur_val = float(val_dec)

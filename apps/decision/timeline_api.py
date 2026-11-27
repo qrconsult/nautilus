@@ -12,6 +12,7 @@ from apps.decision.credibility import SourceCredibilityService
 from apps.decision.divergence import DivergenceService
 from apps.decision.macro_analogs import MacroAnalogService
 from apps.decision.models import (
+    AssetClaim,
     CascadeEdge,
     DivergenceSnapshot,
     EventImpact,
@@ -206,7 +207,6 @@ def build_timeline_payload(
     )
 
     clusters_map: dict[str, dict] = {}
-    markers: list[dict] = []
     for ev in events_page:
         pub_utc = _to_utc(ev.published_at)
         cid_key = f"c:{ev.cluster_id}" if ev.cluster_id else f"e:{ev.id}"
@@ -272,23 +272,44 @@ def build_timeline_payload(
             'impacts': impacts_out,
         }
         clusters_map[cid_key]['events'].append(ev_dict)
-        markers.append({
-            'event_id': ev.id,
-            'cluster_key': cid_key,
-            'time': int(pub_utc.timestamp()),
-            'published_at': pub_utc.isoformat(),
-            'title': ev.title[:90],
-            'sentiment': ev.sentiment,
-            'importance': int(ev.importance),
-            'source_label': ev.source_label,
-            'topic': ev.topic,
-        })
 
-    # 3. Chart series strictly <= as_of
+    # 2b. Full-history chart markers distributed across ALL dates (not starved by newest day)
+    marker_rows = list(
+        ev_qs.order_by('-importance', '-published_at').values_list(
+            'id', 'cluster_id', 'published_at', 'title', 'sentiment', 'importance', 'source_label', 'topic'
+        )[:2500]
+    )
+    is_hourly_zoom = (day is not None or gran == 'day')
+    bucket_counts: dict[str, int] = {}
+    markers_by_bucket: dict[str, dict] = {}
+    for ev_id, cl_id, pub_at, title, sent, imp_v, src_lbl, top_v in marker_rows:
+        pub_utc = _to_utc(pub_at)
+        b_key = pub_utc.strftime('%Y-%m-%d %H') if is_hourly_zoom else pub_utc.strftime('%Y-%m-%d')
+        bucket_counts[b_key] = bucket_counts.get(b_key, 0) + 1
+        if b_key not in markers_by_bucket:
+            markers_by_bucket[b_key] = {
+                'event_id': ev_id,
+                'cluster_key': f"c:{cl_id}" if cl_id else f"e:{ev_id}",
+                'time': int(pub_utc.timestamp()),
+                'published_at': pub_utc.isoformat(),
+                'title': (title or '')[:90],
+                'sentiment': sent,
+                'importance': int(imp_v or 1),
+                'source_label': src_lbl or '',
+                'topic': top_v or 'other',
+                '_b_key': b_key,
+            }
+    markers: list[dict] = []
+    for b_key, m_obj in markers_by_bucket.items():
+        m_obj['day_count'] = bucket_counts.get(b_key, 1)
+        m_obj.pop('_b_key', None)
+        markers.append(m_obj)
+
+    # 3. Chart series strictly <= as_of (full multi-year 1d history up to 2500 bars, or 500 1h bars when zoomed to day)
     chart_series: list[dict] = []
     chart_pair = _resolve_chart_pair(asset_up)
     if chart_pair is not None:
-        tf = '1h' if (day is not None or gran == 'day') else '1d'
+        tf = '1h' if is_hourly_zoom else '1d'
         c_qs = Candle.objects.filter(pair=chart_pair, timeframe=tf)
         if as_of_utc is not None:
             c_qs = c_qs.filter(timestamp__lte=as_of_utc)
@@ -301,7 +322,8 @@ def build_timeline_payload(
         elif year is not None:
             start_y = datetime(year, month or 1, 1, tzinfo=dt_timezone.utc) - timedelta(days=7)
             c_qs = c_qs.filter(timestamp__gte=start_y)
-        rows = list(c_qs.order_by('-timestamp').values_list('timestamp', 'close')[:365])
+        candle_cap = 500 if tf == '1h' else 2500
+        rows = list(c_qs.order_by('-timestamp').values_list('timestamp', 'close')[:candle_cap])
         rows.reverse()
         chart_series = [
             {'time': int(_to_utc(ts).timestamp()), 'close': float(cl)}
@@ -317,6 +339,11 @@ def build_timeline_payload(
         {dt.year for dt in TimelineEvent.objects.dates('published_at', 'year')},
         reverse=True,
     )
+    pair_assets = list(TradingPair.objects.filter(is_active=True).values_list('base_asset', flat=True).distinct())
+    claim_assets = list(AssetClaim.objects.values_list('asset', flat=True).distinct())
+    priority = ['BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'DOGE', 'ADA', 'TON', 'AVAX', 'LINK']
+    merged_assets = {str(a).upper() for a in (*pair_assets, *claim_assets) if a and str(a).upper() != 'GLOBAL'}
+    available_assets = [a for a in priority if a in merged_assets] + sorted(merged_assets - set(priority)) + ['GLOBAL']
 
     return {
         'granularity': gran,
@@ -328,6 +355,7 @@ def build_timeline_payload(
         'markers': sorted(markers, key=lambda m: m['time']),
         'available_years': available_years,
         'available_sources': all_sources,
+        'available_assets': available_assets,
         'total_events': ev_qs.count(),
     }
 

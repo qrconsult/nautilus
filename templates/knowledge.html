@@ -546,7 +546,9 @@
                         <span>Хронология событий и цены (без заглядывания в будущее)</span>
                         <div class="d-flex flex-wrap align-items-center gap-2">
                             <span id="tlBreadcrumb" class="small kn-mono text-muted-ds">Все годы</span>
-                            <button type="button" id="tlFitBtn" class="ds-btn ds-btn-sm" title="Показать весь диапазон графика">Вся шкала</button>
+                            <button type="button" class="ds-btn ds-btn-sm" data-tl-range="all">Весь период (5Y)</button>
+                            <button type="button" class="ds-btn ds-btn-sm" data-tl-range="365">1 год</button>
+                            <button type="button" class="ds-btn ds-btn-sm" data-tl-range="90">90 дн.</button>
                             <button type="button" id="tlResetZoomBtn" class="ds-btn ds-btn-sm">Сбросить фильтры</button>
                         </div>
                     </div>
@@ -569,10 +571,10 @@
                             <div class="col-sm-2">
                                 <label class="small text-muted-ds mb-1" for="tlAssetFilter">Актив</label>
                                 <select id="tlAssetFilter" class="ds-select">
-                                    <option value="">BTC (и все)</option>
-                                    <option value="BTC">BTC</option>
-                                    <option value="ETH">ETH</option>
-                                    <option value="SOL">SOL</option>
+                                    <option value="">Все активы (BTC)</option>
+                                    {% for sym in intel_assets %}
+                                    <option value="{{ sym }}">{{ sym }}</option>
+                                    {% endfor %}
                                     <option value="GLOBAL">GLOBAL (макро)</option>
                                 </select>
                             </div>
@@ -644,9 +646,9 @@
                         <span>3-слойная матрица: Нарратив ↔ Деривативы ↔ Макро</span>
                         <div class="d-flex flex-wrap align-items-center gap-2">
                             <select id="intelAssetSelect" class="ds-select" style="width:120px;">
-                                <option value="BTC">BTC</option>
-                                <option value="ETH">ETH</option>
-                                <option value="SOL">SOL</option>
+                                {% for sym in intel_assets %}
+                                <option value="{{ sym }}" {% if sym == 'BTC' %}selected{% endif %}>{{ sym }}</option>
+                                {% endfor %}
                             </select>
                             <input type="date" id="intelAsOf" class="ds-input" style="width:155px;" title="Срез As-Of">
                             <button type="button" id="intelRefreshBtn" class="ds-btn ds-btn-primary ds-btn-sm">Обновить</button>
@@ -1613,7 +1615,8 @@
             var color = dom === 'BULLISH' ? '#0ecb81' : (dom === 'BEARISH' ? '#f6465d' : '#94a3b8');
             var shape = dom === 'BULLISH' ? 'arrowUp' : (dom === 'BEARISH' ? 'arrowDown' : 'circle');
             var pos = dom === 'BEARISH' ? 'aboveBar' : 'belowBar';
-            var label = list.length > 1 ? (list.length + ' соб.') : '';
+            var totalDay = list.reduce(function (acc, item) { return acc + Number(item.day_count || 1); }, 0);
+            var label = totalDay > 1 ? (totalDay + ' соб.') : '';
             return { time: t, position: pos, color: color, shape: shape, text: label };
         });
         if (lcMarkers.length) areaSeries.setMarkers(lcMarkers);
@@ -1621,7 +1624,7 @@
         chart.subscribeCrosshairMove(function (param) {
             if (!param || !param.time) {
                 if (priceEl) priceEl.textContent = (chartAsset || 'BTC') + ' · ' + fmtTsDate(latestT) + ' · $' + latestP.toLocaleString('en-US', { maximumFractionDigits: 2 });
-                if (eventEl) eventEl.textContent = 'Наведите курсор на график · маркеров дней: ' + lcMarkers.length;
+                if (eventEl) eventEl.textContent = 'Наведите курсор на график · дней с событиями: ' + lcMarkers.length;
                 return;
             }
             var tNum = Number(param.time);
@@ -1635,7 +1638,8 @@
             if (eventEl) {
                 if (evs.length) {
                     var first = evs[0];
-                    var prefix = evs.length > 1 ? ('[' + evs.length + ' соб.] ') : '';
+                    var totalDay = evs.reduce(function (acc, item) { return acc + Number(item.day_count || 1); }, 0);
+                    var prefix = totalDay > 1 ? ('[' + totalDay + ' соб.] ') : '';
                     eventEl.textContent = prefix + first.title + ' (' + first.source_label + ') — клик выделит карточку';
                     eventEl.style.color = first.sentiment === 'BULLISH' ? '#0ecb81' : (first.sentiment === 'BEARISH' ? '#f6465d' : '#e2e8f0');
                 } else {
@@ -1755,9 +1759,24 @@
         var el = document.getElementById(id);
         if (el) el.addEventListener('change', loadTimeline);
     });
-    var tlFitBtn = document.getElementById('tlFitBtn');
-    if (tlFitBtn) tlFitBtn.addEventListener('click', function () {
-        if (tlChartObj) tlChartObj.timeScale().fitContent();
+    document.querySelectorAll('[data-tl-range]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            if (!tlChartObj) return;
+            var r = btn.getAttribute('data-tl-range');
+            if (r === 'all') {
+                tlChartObj.timeScale().fitContent();
+                return;
+            }
+            var daysBack = Number(r);
+            var keys = Object.keys(tlEventsByTime);
+            // Use series time range via getVisibleRange fallback
+            var nowSec = Math.floor(Date.now() / 1000);
+            try {
+                tlChartObj.timeScale().setVisibleRange({ from: nowSec - daysBack * 86400, to: nowSec });
+            } catch (e) {
+                tlChartObj.timeScale().fitContent();
+            }
+        });
     });
     document.getElementById('tlResetZoomBtn').addEventListener('click', function () {
         tlState.year = null; tlState.month = null; tlState.day = null; tlState.similarClusterId = null;

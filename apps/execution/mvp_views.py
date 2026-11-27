@@ -182,7 +182,8 @@ _TRACKED_FUNDAMENTAL_SERIES = (
     ('CPIAUCSL', 'Инфляция CPI (US)'),
     ('GPR_INDEX', 'Индекс геополитики GPR'),
     ('STABLECOIN_MCAP_USD', 'Кап. стейблкоинов ($)'),
-    ('CRYPTO_FNG', 'Crypto Fear & Greed'),
+    ('CRYPTO_FNG', 'Crypto Fear & Greed (alternative.me)'),
+    ('CMC_FNG', 'Индекс страха и жадности CMC'),
 )
 
 
@@ -394,9 +395,17 @@ def knowledge_view(request):
     analog_symbols = list(dict.fromkeys([*pair_symbols, 'BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT']))[:12]
     default_symbol = next((s for s in analog_symbols if s.startswith('BTC/')), analog_symbols[0] if analog_symbols else 'BTC/USDT:USDT')
     from apps.decision.event_extractor import LLMExtractorClient
+    from apps.decision.models import AssetClaim
 
     fund_ctx = _build_knowledge_fundamental_context(symbol=default_symbol)
     extractor_status = LLMExtractorClient.status_summary()
+
+    claim_bases = list(AssetClaim.objects.values_list('asset', flat=True).distinct())
+    priority = ['BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'DOGE', 'ADA', 'TON', 'AVAX', 'LINK']
+    merged_assets = {str(b).upper() for b in (*bases, *claim_bases) if b and str(b).upper() != 'GLOBAL'}
+    intel_assets = [a for a in priority if a in merged_assets] + sorted(merged_assets - set(priority))
+    if not intel_assets:
+        intel_assets = ['BTC', 'ETH', 'SOL']
 
     return render(request, 'knowledge.html', {
         'nav_active': 'knowledge',
@@ -410,6 +419,7 @@ def knowledge_view(request):
         'default_analog_symbol': default_symbol,
         'fund_json': json.dumps(fund_ctx, ensure_ascii=False),
         'extractor_status': extractor_status,
+        'intel_assets': intel_assets,
     })
 
 
