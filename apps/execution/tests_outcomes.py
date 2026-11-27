@@ -1,0 +1,503 @@
+from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
+
+from django.contrib.auth.models import User
+from django.test import TestCase
+from django.utils import timezone
+
+from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.execution.models import Position, TradeProposal
+from apps.execution.outcome_evaluator import (
+    FINAL_OUTCOME_STATUSES,
+    HORIZON_HOURS,
+    SignalOutcomeEvaluator,
+)
+from apps.market_data.models import Candle
+
+
+class SignalOutcomeEvaluatorTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="outcome_tester", password="secret")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Outcomes",
+            exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        self.base_time = datetime(2026, 11, 1, 0, 0, tzinfo=dt_timezone.utc)
+
+    def _create_proposal(
+        self,
+        *,
+        side: str = "LONG",
+        status: str = "EXPIRED",
+        entry: str = "100.0",
+        stop: str = "95.0",
+        tp: str | None = "110.0",
+        size_usd: str = "1000.0",
+        created_at=None,
+        expires_hours: int = 4,
+        strategy: str = "triple_supertrend",
+        timeframe: str = "1h",
+        step_r: float | None = 1.0,
+        execution_error: str = "",
+        position=None,
+        decided_at=None,
+    ) -> TradeProposal:
+        created = created_at or self.base_time
+        sig = {"strategy": strategy, "timeframe": timeframe}
+        if step_r is not None:
+            sig["step_r"] = step_r
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side=side,
+            size_usd=Decimal(size_usd),
+            entry_price=Decimal(entry),
+            stop_loss_price=Decimal(stop),
+            take_profit_price=Decimal(tp) if tp is not None else None,
+            status=status,
+            signal=sig,
+            execution_error=execution_error,
+            expires_at=created + timedelta(hours=expires_hours),
+            decided_at=decided_at or (created + timedelta(hours=expires_hours)),
+            position=position,
+        )
+        TradeProposal.objects.filter(pk=prop.pk).update(created_at=created)
+        prop.refresh_from_db()
+        return prop
+
+    def _seed_candles(self, bars: list[tuple[datetime, float, float, float, float]], timeframe: str = "1h"):
+        objs = [
+            Candle(
+                pair=self.pair,
+                timeframe=timeframe,
+                timestamp=ts,
+                open=Decimal(str(o)),
+                high=Decimal(str(h)),
+                low=Decimal(str(l)),
+                close=Decimal(str(c)),
+                volume=Decimal("1000.0"),
+            )
+            for ts, o, h, l, c in bars
+        ]
+        Candle.objects.bulk_create(objs)
+
+    def test_long_and_short_tp_hit_deducts_fees_and_slippage(self):
+        long_prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0", size_usd="1000.0",
+        )
+        t0 = self.base_time
+        self._seed_candles([
+            (t0, 100.0, 102.0, 99.0, 101.0),
+            (t0 + timedelta(hours=1), 101.0, 111.0, 100.5, 110.5),
+        ])
+        now = t0 + timedelta(hours=10)
+        res_long = SignalOutcomeEvaluator.evaluate_proposal(long_prop, now=now)
+        res_long.refresh_from_db()
+
+        self.assertEqual(res_long.outcome_status, "TP_HIT")
+        self.assertEqual(res_long.outcome_mode, "SIMULATED")
+        self.assertTrue(res_long.outcome_is_final)
+        self.assertGreater(float(res_long.outcome_pnl_usd), 0.0)
+        # Gross TP without fees/slippage = $1000 * (110 - 100) / 100 = $100
+        self.assertLess(float(res_long.outcome_pnl_usd), 100.0)
+        self.assertGreater(res_long.outcome_r, 1.8)
+        self.assertGreaterEqual(res_long.outcome_mfe_r, 2.0)
+
+        # SHORT case on a separate pair/time window
+        short_pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="ETH/USDT:USDT",
+            base_asset="ETH",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        short_prop = self._create_proposal(
+            side="SHORT", entry="100.0", stop="105.0", tp="90.0", size_usd="1000.0",
+        )
+        short_prop.pair = short_pair
+        short_prop.save(update_fields=["pair"])
+        Candle.objects.bulk_create([
+            Candle(
+                pair=short_pair, timeframe="1h", timestamp=t0,
+                open=Decimal("100.0"), high=Decimal("101.0"), low=Decimal("98.5"), close=Decimal("99.0"),
+                volume=Decimal("500.0"),
+            ),
+            Candle(
+                pair=short_pair, timeframe="1h", timestamp=t0 + timedelta(hours=1),
+                open=Decimal("99.0"), high=Decimal("99.5"), low=Decimal("89.0"), close=Decimal("90.0"),
+                volume=Decimal("500.0"),
+            ),
+        ])
+        res_short = SignalOutcomeEvaluator.evaluate_proposal(short_prop, now=now)
+        self.assertEqual(res_short.outcome_status, "TP_HIT")
+        self.assertEqual(res_short.outcome_mode, "SIMULATED")
+        self.assertTrue(res_short.outcome_is_final)
+        self.assertGreater(float(res_short.outcome_pnl_usd), 0.0)
+        self.assertLess(float(res_short.outcome_pnl_usd), 100.0)
+        self.assertGreater(res_short.outcome_r, 1.8)
+
+    def test_worst_case_sl_beats_tp_on_same_candle(self):
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0", size_usd="1000.0",
+        )
+        t0 = self.base_time
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.0, 100.5),
+            # Touches both SL (<=95) and TP (>=110) in the same bar
+            (t0 + timedelta(hours=1), 100.5, 115.0, 93.0, 112.0),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        self.assertEqual(res.outcome_status, "SL_HIT")
+        self.assertTrue(res.outcome_is_final)
+        self.assertLess(float(res.outcome_pnl_usd), 0.0)
+        self.assertLessEqual(res.outcome_r, -1.0)
+
+    def test_dynamic_trailing_beyond_four_r_without_lookahead_and_breakeven_classification(self):
+        t0 = self.base_time
+        # 1) Price reaches +5.5R on bar 2 (while dipping below +4R on bar 2 itself -> must NOT lookahead-stop on bar 2!),
+        #    then reverses on bar 3 -> locks +4.0R (not capped at +3R!).
+        prop_trail = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="140.0", size_usd="1000.0",
+            strategy="triple_supertrend", step_r=1.0,
+        )
+        self._seed_candles([
+            (t0, 100.0, 102.0, 99.0, 101.0),
+            # +5.5R high = 100 + 5.5*5 = 127.5; low = 118 (< 120, > 95)
+            (t0 + timedelta(hours=1), 101.0, 127.5, 118.0, 125.0),
+            # Reverses to 119 -> hits +4.0R trailing stop at 120
+            (t0 + timedelta(hours=2), 125.0, 125.5, 119.0, 119.5),
+        ])
+        res_trail = SignalOutcomeEvaluator.evaluate_proposal(prop_trail, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_trail.outcome_status, "TRAILING_PROFIT")
+        self.assertTrue(res_trail.outcome_is_final)
+        self.assertGreater(res_trail.outcome_r, 3.5)
+        self.assertGreaterEqual(res_trail.outcome_mfe_r, 5.5)
+
+        # 2) Reaches +1.2R on bar 2 -> moves stop to BE (entry=100), reverses on bar 3 -> BREAKEVEN
+        Candle.objects.all().delete()
+        prop_be = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="130.0", size_usd="1000.0",
+            strategy="trend_breakout", step_r=1.0,
+        )
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.5, 100.5),
+            (t0 + timedelta(hours=1), 100.5, 106.0, 100.0, 104.0),  # +1.2R
+            (t0 + timedelta(hours=2), 104.0, 104.5, 98.0, 98.5),    # hits BE at 100.0
+        ])
+        res_be = SignalOutcomeEvaluator.evaluate_proposal(prop_be, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_be.outcome_status, "BREAKEVEN")
+        self.assertTrue(res_be.outcome_is_final)
+        self.assertLess(abs(res_be.outcome_r), 0.25)
+
+        # 3) mean_reversion disables trailing even after +1.5R
+        Candle.objects.all().delete()
+        prop_mr = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="120.0", size_usd="1000.0",
+            strategy="mean_reversion", step_r=None,
+        )
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.5, 100.5),
+            (t0 + timedelta(hours=1), 100.5, 107.5, 100.0, 106.0),  # +1.5R
+            (t0 + timedelta(hours=2), 106.0, 106.0, 99.0, 99.5),    # passes entry (no BE!)
+            (t0 + timedelta(hours=3), 99.5, 100.0, 94.0, 94.5),     # hits initial SL
+        ])
+        res_mr = SignalOutcomeEvaluator.evaluate_proposal(prop_mr, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_mr.outcome_status, "SL_HIT")
+        self.assertTrue(res_mr.outcome_is_final)
+
+    def test_missing_tp_trailing_and_time_exit_plus_zero_size_guard(self):
+        t0 = self.base_time
+        # 1) take_profit_price=None exits via trailing
+        prop_no_tp = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp=None, size_usd="1000.0",
+            strategy="volatility_squeeze", step_r=1.0,
+        )
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.5, 100.5),
+            (t0 + timedelta(hours=1), 100.5, 111.0, 100.0, 110.0),  # +2.2R -> locks +1.0R (105)
+            (t0 + timedelta(hours=2), 110.0, 110.5, 104.0, 104.5),  # hits +1.0R stop
+        ])
+        res_trail = SignalOutcomeEvaluator.evaluate_proposal(prop_no_tp, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_trail.outcome_status, "TRAILING_PROFIT")
+        self.assertTrue(res_trail.outcome_is_final)
+        self.assertGreater(res_trail.outcome_r, 0.8)
+
+        # 2) take_profit_price=None with mean_reversion -> TIME_EXIT_WIN / TIME_EXIT_LOSS after horizon
+        Candle.objects.all().delete()
+        horizon_h = HORIZON_HOURS["1h"]
+        prop_win = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp=None, size_usd="1000.0",
+            strategy="mean_reversion", timeframe="1h", step_r=None,
+        )
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.5, 100.5),
+            (t0 + timedelta(hours=horizon_h - 1), 100.5, 103.5, 100.0, 103.0),
+        ])
+        res_win = SignalOutcomeEvaluator.evaluate_proposal(
+            prop_win, now=t0 + timedelta(hours=horizon_h + 1),
+        )
+        self.assertEqual(res_win.outcome_status, "TIME_EXIT_WIN")
+        self.assertTrue(res_win.outcome_is_final)
+        self.assertGreater(float(res_win.outcome_pnl_usd), 0.0)
+
+        Candle.objects.all().delete()
+        prop_loss = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp=None, size_usd="1000.0",
+            strategy="mean_reversion", timeframe="1h", step_r=None,
+        )
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.5, 100.5),
+            (t0 + timedelta(hours=horizon_h - 1), 100.5, 101.0, 97.5, 98.0),
+        ])
+        res_loss = SignalOutcomeEvaluator.evaluate_proposal(
+            prop_loss, now=t0 + timedelta(hours=horizon_h + 1),
+        )
+        self.assertEqual(res_loss.outcome_status, "TIME_EXIT_LOSS")
+        self.assertTrue(res_loss.outcome_is_final)
+        self.assertLess(float(res_loss.outcome_pnl_usd), 0.0)
+
+        # 3) Zero size & zero risk guards (no ZeroDivisionError)
+        prop_zero_size = self._create_proposal(size_usd="0.0")
+        res_zs = SignalOutcomeEvaluator.evaluate_proposal(prop_zero_size, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_zs.outcome_status, "NOT_FILLED")
+        self.assertTrue(res_zs.outcome_is_final)
+        self.assertEqual(res_zs.outcome_pnl_usd, Decimal("0.0000"))
+
+        prop_zero_risk = self._create_proposal(entry="100.0", stop="100.0", size_usd="1000.0")
+        res_zr = SignalOutcomeEvaluator.evaluate_proposal(prop_zero_risk, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_zr.outcome_status, "NOT_FILLED")
+        self.assertTrue(res_zr.outcome_is_final)
+        self.assertEqual(res_zr.outcome_pnl_usd, Decimal("0.0000"))
+
+    def test_not_filled_vs_no_data_coverage(self):
+        t0 = self.base_time
+        # 1) Candles present in [created_at .. expires_at] but never reach entry (100) and > 0.5% away
+        prop_miss = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0", expires_hours=2,
+        )
+        self._seed_candles([
+            (t0, 103.0, 105.0, 102.0, 104.0),
+            (t0 + timedelta(hours=1), 104.0, 106.0, 103.0, 105.0),
+        ])
+        res_miss = SignalOutcomeEvaluator.evaluate_proposal(prop_miss, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_miss.outcome_status, "NOT_FILLED")
+        self.assertTrue(res_miss.outcome_is_final)
+        self.assertEqual(res_miss.outcome_pnl_usd, Decimal("0.0000"))
+
+        # 2) Historical proposal (>6h old) with 0 candles covering [created_at .. expires_at] -> NO_DATA
+        Candle.objects.all().delete()
+        prop_old = self._create_proposal(
+            created_at=t0 - timedelta(days=30), expires_hours=4,
+        )
+        # Seed only recent candles (outside historical proposal's entry window)
+        self._seed_candles([(t0, 100.0, 105.0, 99.0, 104.0)])
+        res_old = SignalOutcomeEvaluator.evaluate_proposal(prop_old, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_old.outcome_status, "NO_DATA")
+        self.assertTrue(res_old.outcome_is_final)
+        self.assertIsNone(res_old.outcome_pnl_usd)
+
+        # 3) Fresh (<6h) without candles -> TRACKING (outcome_is_final=False)
+        Candle.objects.all().delete()
+        prop_fresh = self._create_proposal(created_at=t0, expires_hours=4)
+        res_fresh = SignalOutcomeEvaluator.evaluate_proposal(prop_fresh, now=t0 + timedelta(hours=2))
+        self.assertEqual(res_fresh.outcome_status, "TRACKING")
+        self.assertFalse(res_fresh.outcome_is_final)
+
+        # 4) execution_error indicating 75%+ missed before entry -> NOT_FILLED immediately
+        prop_err = self._create_proposal(
+            created_at=t0, expires_hours=4,
+            execution_error="Цена уже прошла 75%+ пути к цели — вход с опозданием невыгоден",
+        )
+        res_err = SignalOutcomeEvaluator.evaluate_proposal(prop_err, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_err.outcome_status, "NOT_FILLED")
+        self.assertTrue(res_err.outcome_is_final)
+        self.assertEqual(res_err.outcome_pnl_usd, Decimal("0.0000"))
+
+        # 5) Backfilling candles + evaluate_account(include_no_data=True) re-evaluates NO_DATA
+        Candle.objects.all().delete()
+        self._seed_candles([
+            (prop_old.created_at, 100.0, 102.0, 99.5, 101.0),
+            (prop_old.created_at + timedelta(hours=1), 101.0, 111.0, 100.5, 110.5),
+        ])
+        recheck = SignalOutcomeEvaluator.evaluate_account(
+            self.account, include_no_data=True, now=t0 + timedelta(hours=10),
+        )
+        prop_old.refresh_from_db()
+        self.assertGreaterEqual(recheck["checked"], 1)
+        self.assertEqual(prop_old.outcome_status, "TP_HIT")
+        self.assertTrue(prop_old.outcome_is_final)
+
+        # 6) 15m candles covering window are preferred over 1h when available
+        Candle.objects.all().delete()
+        prop_15m = self._create_proposal(
+            created_at=t0, expires_hours=1, timeframe="15m",
+            entry="100.0", stop="95.0", tp="110.0",
+        )
+        self._seed_candles([
+            (t0, 100.0, 101.0, 99.5, 100.5),
+            (t0 + timedelta(minutes=15), 100.5, 111.0, 100.0, 110.5),
+        ], timeframe="15m")
+        res_15m = SignalOutcomeEvaluator.evaluate_proposal(prop_15m, now=t0 + timedelta(hours=2))
+        self.assertEqual(res_15m.outcome_status, "TP_HIT")
+        self.assertEqual(res_15m.outcome_bars_checked, 2)
+
+        # 7) FAILED proposal marks final with empty outcome_status
+        prop_fail = self._create_proposal(status="FAILED")
+        res_fail = SignalOutcomeEvaluator.evaluate_proposal(prop_fail, now=t0 + timedelta(hours=2))
+        self.assertEqual(res_fail.outcome_status, "")
+        self.assertEqual(res_fail.outcome_mode, "")
+        self.assertTrue(res_fail.outcome_is_final)
+
+    def test_confirmed_open_then_closed_position_sync_and_final_skip(self):
+        pos = Position.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            status="OPEN",
+            entry_price=Decimal("100.00"),
+            current_price=Decimal("102.50"),
+            size=Decimal("10.0"),
+            leverage=1,
+            stop_loss_price=Decimal("95.00"),
+            initial_stop_price=Decimal("95.00"),
+            take_profit_price=Decimal("110.00"),
+            unrealized_pnl=Decimal("25.0000"),
+        )
+        prop = self._create_proposal(
+            status="CONFIRMED", entry="100.0", stop="95.0", tp="110.0", size_usd="1000.0",
+            position=pos,
+        )
+
+        # Step 1: OPEN position -> LIVE_POSITION (not final)
+        summary1 = SignalOutcomeEvaluator.evaluate_account(self.account, now=self.base_time + timedelta(hours=2))
+        prop.refresh_from_db()
+        self.assertEqual(summary1["checked"], 1)
+        self.assertEqual(prop.outcome_status, "LIVE_POSITION")
+        self.assertEqual(prop.outcome_mode, "ACTUAL")
+        self.assertFalse(prop.outcome_is_final)
+        self.assertEqual(prop.outcome_pnl_usd, Decimal("25.0000"))
+
+        # Step 2: Close position in profit -> re-running evaluate_account finalizes ACTUAL
+        pos.status = "CLOSED"
+        pos.exit_price = Decimal("110.00")
+        pos.realized_pnl = Decimal("98.5000")
+        pos.unrealized_pnl = Decimal("0.0000")
+        pos.closed_at = self.base_time + timedelta(hours=3)
+        pos.save()
+
+        summary2 = SignalOutcomeEvaluator.evaluate_account(self.account, now=self.base_time + timedelta(hours=4))
+        prop.refresh_from_db()
+        self.assertEqual(summary2["finalized"], 1)
+        self.assertTrue(prop.outcome_is_final)
+        self.assertEqual(prop.outcome_mode, "ACTUAL")
+        self.assertEqual(prop.outcome_status, "TP_HIT")
+        self.assertEqual(prop.outcome_pnl_usd, Decimal("98.5000"))
+        self.assertAlmostEqual(prop.outcome_r, 98.5 / 50.0, places=2)
+
+        # Step 3: Repeated call skips outcome_is_final=True even if position changes
+        Position.objects.filter(pk=pos.pk).update(realized_pnl=Decimal("999.0000"))
+        summary3 = SignalOutcomeEvaluator.evaluate_account(self.account, now=self.base_time + timedelta(hours=5))
+        prop.refresh_from_db()
+        self.assertEqual(summary3["checked"], 0)
+        self.assertEqual(prop.outcome_pnl_usd, Decimal("98.5000"))
+
+    def test_summarize_excludes_breakeven_tracking_not_filled_no_data_from_win_rate_and_kpis(self):
+        p_win1 = self._create_proposal(strategy="triple_supertrend")
+        p_win1.outcome_status = "TP_HIT"
+        p_win1.outcome_is_final = True
+        p_win1.outcome_pnl_usd = Decimal("100.0000")
+        p_win1.outcome_r = 2.0
+
+        p_win2 = self._create_proposal(strategy="trend_breakout")
+        p_win2.outcome_status = "TRAILING_PROFIT"
+        p_win2.outcome_is_final = True
+        p_win2.outcome_pnl_usd = Decimal("50.0000")
+        p_win2.outcome_r = 1.0
+
+        p_loss = self._create_proposal(strategy="triple_supertrend")
+        p_loss.outcome_status = "SL_HIT"
+        p_loss.outcome_is_final = True
+        p_loss.outcome_pnl_usd = Decimal("-50.0000")
+        p_loss.outcome_r = -1.0
+
+        p_be = self._create_proposal(strategy="trend_breakout")
+        p_be.outcome_status = "BREAKEVEN"
+        p_be.outcome_is_final = True
+        p_be.outcome_pnl_usd = Decimal("-1.0000")
+        p_be.outcome_r = -0.02
+
+        p_track = self._create_proposal(strategy="triple_supertrend")
+        p_track.outcome_status = "TRACKING"
+        p_track.outcome_is_final = False
+        p_track.outcome_pnl_usd = Decimal("30.0000")
+        p_track.outcome_r = 0.6
+
+        p_live = self._create_proposal(status="CONFIRMED", strategy="trend_breakout")
+        p_live.outcome_status = "LIVE_POSITION"
+        p_live.outcome_is_final = False
+        p_live.outcome_pnl_usd = Decimal("40.0000")
+        p_live.outcome_r = 0.8
+
+        p_nf = self._create_proposal(strategy="mean_reversion")
+        p_nf.outcome_status = "NOT_FILLED"
+        p_nf.outcome_is_final = True
+        p_nf.outcome_pnl_usd = Decimal("0.0000")
+        p_nf.outcome_r = 0.0
+
+        p_nd = self._create_proposal(strategy="mean_reversion")
+        p_nd.outcome_status = "NO_DATA"
+        p_nd.outcome_is_final = True
+        p_nd.outcome_pnl_usd = None
+        p_nd.outcome_r = None
+
+        stats = SignalOutcomeEvaluator.summarize([
+            p_win1, p_win2, p_loss, p_be, p_track, p_live, p_nf, p_nd,
+        ])
+
+        self.assertEqual(FINAL_OUTCOME_STATUSES, frozenset({
+            "TP_HIT", "SL_HIT", "TRAILING_PROFIT", "BREAKEVEN", "TIME_EXIT_WIN", "TIME_EXIT_LOSS",
+        }))
+        self.assertEqual(stats["total_archived"], 8)
+        self.assertEqual(stats["evaluated_count"], 4)
+        self.assertEqual(stats["wins_count"], 2)
+        self.assertEqual(stats["losses_count"], 1)
+        self.assertEqual(stats["breakeven_count"], 1)
+        self.assertEqual(stats["tracking_count"], 2)
+        self.assertEqual(stats["not_filled_count"], 1)
+        self.assertEqual(stats["no_data_count"], 1)
+        # Win rate = 2 / (2 + 1) * 100 = 66.7% (BREAKEVEN excluded from denominator!)
+        self.assertEqual(stats["win_rate_pct"], 66.7)
+        # Avg R = round((2.0 + 1.0 - 1.0 - 0.02) / 4, 2) = 0.49
+        self.assertAlmostEqual(stats["avg_r"], 0.49, places=2)
+        self.assertAlmostEqual(stats["total_pnl_usd"], 99.0, places=2)
+        # Profit factor = 150 / 51 = 2.94
+        self.assertAlmostEqual(stats["profit_factor"], 2.94, places=2)
+
+        by_strat = stats["by_strategy"]
+        self.assertIn("triple_supertrend", by_strat)
+        self.assertIn("trend_breakout", by_strat)
+        self.assertNotIn("mean_reversion", by_strat)
+        self.assertEqual(by_strat["triple_supertrend"]["count"], 2)
+        self.assertEqual(by_strat["triple_supertrend"]["wins"], 1)
+        self.assertEqual(by_strat["triple_supertrend"]["losses"], 1)
+        self.assertEqual(by_strat["triple_supertrend"]["win_rate_pct"], 50.0)
+        self.assertEqual(by_strat["trend_breakout"]["count"], 2)
+        self.assertEqual(by_strat["trend_breakout"]["wins"], 1)
+        self.assertEqual(by_strat["trend_breakout"]["losses"], 0)
+        self.assertEqual(by_strat["trend_breakout"]["breakeven"], 1)
+        self.assertEqual(by_strat["trend_breakout"]["win_rate_pct"], 100.0)
