@@ -20,6 +20,8 @@ from apps.execution.services import ExecutionEngine
 from apps.execution.terminal_api import terminal_view
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.risk.models import RiskSettings
+from apps.strategies.models import RadarSnapshot
+from apps.strategies.snapshots import RadarSnapshotService
 
 
 class TerminalApiTests(TestCase):
@@ -527,4 +529,60 @@ class TerminalApiTests(TestCase):
             self.assertEqual(resp.status_code, 200, f"{path} failed with {resp.status_code}")
             self.assertContains(resp, 'saas-sidebar')
             self.assertContains(resp, 'nautilus-ds.css')
+
+    def test_warm_terminal_bootstrap_reads_4h_snapshot_with_zero_evals_zero_per_pair_market_queries_and_no_rotation(self):
+        eff_mode = RadarSnapshotService.effective_strategy_mode()
+        snap = RadarSnapshot.objects.create(
+            account=self.account,
+            pair=self.pair,
+            strategy_mode=eff_mode,
+            action='HOLD',
+            timeframe='1h',
+            mark_price=Decimal('91234.50'),
+            funding_rate=0.0001,
+            change_24h_pct=-4.2,
+            volume_24h_usd=5000000.0,
+            open_interest_usd=2500000.0,
+            has_candles=True,
+            scan_payload={
+                'action': 'HOLD',
+                'timeframe': '1h',
+                'evals_by_tf': {
+                    '4h': {
+                        'action': 'SHORT',
+                        'timeframe': '4h',
+                        'metrics': {
+                            'bull_supertrends': 0,
+                            'bear_supertrends': 3,
+                        },
+                    },
+                },
+            },
+        )
+        RadarSnapshot.objects.filter(pk=snap.pk).update(
+            computed_at=timezone.now() - timedelta(minutes=20),
+        )
+
+        with patch('apps.strategies.resolver.evaluate_active_strategy') as mock_eval_1, \
+             patch('apps.strategies.resolver.evaluate_active_strategy_multitf') as mock_eval_mtf, \
+             patch('apps.strategies.snapshots.evaluate_active_strategy_multitf') as mock_eval_snap, \
+             patch('apps.market_data.bootstrap_pool.get_pair_market_snapshot') as mock_mkt_snap, \
+             patch('apps.market_data.tasks.rotate_stale_proposals') as mock_rotate:
+            resp = self.client.get(f'/api/terminal/bootstrap/?account_id={self.account.id}')
+
+        self.assertEqual(resp.status_code, 200)
+        mock_eval_1.assert_not_called()
+        mock_eval_mtf.assert_not_called()
+        mock_eval_snap.assert_not_called()
+        mock_mkt_snap.assert_not_called()
+        mock_rotate.assert_not_called()
+
+        data = resp.json()
+        self.assertTrue(data['snapshots_stale'])
+        self.assertGreaterEqual(data['snapshots_age_minutes'], 15.0)
+        btc_item = next(row for row in data['watchlist'] if row['symbol'] == 'BTC/USDT:USDT')
+        self.assertEqual(btc_item['action'], 'SHORT')
+        self.assertEqual(btc_item['bull_supertrends'], 0)
+        self.assertEqual(btc_item['bear_supertrends'], 3)
+        self.assertEqual(btc_item['change_24h_pct'], -4.2)
 

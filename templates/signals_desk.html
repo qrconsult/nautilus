@@ -124,7 +124,13 @@
             {% if scheduler_status.running or scheduler_external %}
                 <span class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин</span>
             {% else %}
-                <span class="ds-badge ds-badge-muted">Авто-сканер на паузе</span>
+                <span class="ds-badge ds-badge-warn">Авто-сканер на паузе</span>
+                <span class="small muted">Запустите воркер: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</span>
+            {% endif %}
+            {% if radar_snapshot_age_minutes is not None %}
+                <span class="ds-badge {% if radar_snapshots_stale %}ds-badge-warn{% else %}ds-badge-muted{% endif %}">
+                    {% if radar_snapshots_stale %}<i class="bi bi-exclamation-triangle"></i> Снимки устарели: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% else %}Снимки: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% endif %}
+                </span>
             {% endif %}
             {% if heartbeat %}
                 <span><i class="bi bi-heart-pulse text-success"></i> Последний цикл: {{ heartbeat.last_seen|date:"d.m H:i" }} {{ tz_label }}</span>

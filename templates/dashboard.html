@@ -249,6 +249,8 @@
                             <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler" {% if scheduler_external %}disabled title="Планировщик запущен внешним процессом"{% endif %}>Включить</button>
                         </div>
                         <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">{% if scheduler_external %}Управляется внешним процессом (heartbeat {{ scheduler_heartbeat_age }} мин назад){% else %}Проверка…{% endif %}</div>
+                        <div class="{% if radar_snapshots_stale %}text-warning{% else %}text-muted-ds{% endif %} mt-1" style="font-size:11px;" id="stSvcSnapshots">{% if radar_snapshot_age_minutes is not None %}{% if radar_snapshots_stale %}Снимки устарели: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% else %}Снимки: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% endif %}{% endif %}</div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;{% if scheduler_external %}display:none;{% endif %}" id="stSvcWorkerHint">Для фонового воркера: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</div>
                     </div>
 
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
@@ -379,6 +381,20 @@
                 }
             }
         });
+        var snapEl = document.getElementById('stSvcSnapshots');
+        if (snapEl) {
+            if (hb.snapshots_age_minutes != null) {
+                snapEl.textContent = hb.snapshots_stale
+                    ? ('Снимки устарели: ' + hb.snapshots_age_minutes + ' мин назад')
+                    : ('Снимки: ' + hb.snapshots_age_minutes + ' мин назад');
+                snapEl.className = (hb.snapshots_stale ? 'text-warning' : 'text-muted-ds') + ' mt-1';
+            }
+        }
+        var hintEl = document.getElementById('stSvcWorkerHint');
+        if (hintEl) {
+            var schedState = state.scheduler || {};
+            hintEl.style.display = (isExt || schedState.running) ? 'none' : '';
+        }
     }
 
     function showErr(msg) {
@@ -395,7 +411,7 @@
     }
 
     function refresh() {
-        window.NautilusHTTP.fetchJson('/api/system/services/')
+        window.NautilusHTTP.fetchJson('/api/system/services/?account_id={{ account.id }}')
             .then(function (d) { if (d && d.ok) paint(d.services); })
             .catch(function () {});
     }

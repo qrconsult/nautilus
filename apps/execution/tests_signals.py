@@ -14,12 +14,14 @@ from apps.execution.streaming import RealtimeMonitor
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.market_data.tasks import run_market_data_scheduler
 from apps.risk.models import RiskSettings
+from apps.strategies.models import RadarSnapshot
 from apps.strategies.services import (
     MeanReversionStrategy,
     TrendBreakoutStrategy,
     TripleSuperTrendStrategy,
     VolatilitySqueezeStrategy,
 )
+from apps.strategies.snapshots import RadarSnapshotService
 
 
 class SignalCoPilotTests(TestCase):
@@ -753,3 +755,99 @@ class SignalCoPilotTests(TestCase):
         html = page.content.decode("utf-8")
         self.assertIn("Архив и ротация сигналов", html)
         self.assertIn("Заменён более свежим сигналом", html)
+
+    def test_warm_signals_get_uses_precomputed_snapshots_with_zero_strategy_evals_and_stale_banner(self):
+        gs = SystemGlobalSettings.get_settings()
+        mode = gs.strategy_mode or "MODERATE_TREND"
+        now = timezone.now()
+        snap = RadarSnapshot.objects.create(
+            account=self.account,
+            pair=self.pair,
+            strategy_mode=mode,
+            action="LONG",
+            timeframe="4h",
+            mark_price=Decimal("91250.00"),
+            funding_rate=0.0001,
+            has_candles=True,
+            scan_payload={
+                "action": "LONG",
+                "strategy": "moderate_trend",
+                "strategy_label": "Moderate Trend",
+                "timeframe": "4h",
+                "signal_at": (now - timedelta(hours=1)).isoformat(),
+                "reason": "Precomputed snapshot signal",
+                "tf_matrix": [
+                    {
+                        "timeframe": "4h",
+                        "tf_display": "4h",
+                        "action": "LONG",
+                        "strategy_label": "Moderate Trend",
+                        "reason": "Precomputed",
+                    }
+                ],
+                "evals_by_tf": {
+                    "4h": {
+                        "action": "LONG",
+                        "strategy": "moderate_trend",
+                        "strategy_label": "Moderate Trend",
+                        "timeframe": "4h",
+                        "reason": "Precomputed 4h",
+                    }
+                },
+            },
+        )
+        RadarSnapshot.objects.filter(pk=snap.pk).update(computed_at=now - timedelta(minutes=25))
+
+        self.client.force_login(self.user)
+        with patch("apps.execution.views.evaluate_active_strategy_multitf") as mock_eval_views, \
+             patch("apps.strategies.snapshots.evaluate_active_strategy_multitf") as mock_eval_snaps, \
+             patch("apps.execution.views.rotate_stale_proposals") as mock_rotate:
+            resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        mock_eval_views.assert_not_called()
+        mock_eval_snaps.assert_not_called()
+        mock_rotate.assert_not_called()
+        self.assertTrue(resp.context["radar_snapshots_stale"])
+        self.assertIsNotNone(resp.context["radar_snapshot_age_minutes"])
+        self.assertGreaterEqual(resp.context["radar_snapshot_age_minutes"], 15.0)
+        self.assertContains(resp, "Снимки устарели")
+        self.assertContains(resp, r"scripts\start_dev.ps1")
+
+    @patch("apps.decision.telegram.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.execution.views.CryptoCollector")
+    def test_scan_now_refreshes_radar_snapshot(self, mock_collector_cls, mock_tg):
+        self._seed_4h_uptrend_with_fresh_flip()
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.save(update_fields=["strategy_mode"])
+
+        metric = DerivativesMetric.objects.filter(pair=self.pair).first()
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = metric
+        mock_collector.fetch_and_save_candles.return_value = 0
+
+        old_snap = RadarSnapshot.objects.create(
+            account=self.account,
+            pair=self.pair,
+            strategy_mode="TRIPLE_SUPERTREND",
+            action="HOLD",
+            timeframe="4h",
+        )
+        stale_ts = timezone.now() - timedelta(minutes=30)
+        RadarSnapshot.objects.filter(pk=old_snap.pk).update(computed_at=stale_ts)
+
+        self.client.force_login(self.user)
+        resp = self.client.post("/signals/", {
+            "action": "scan_now",
+            "account_id": self.account.id,
+            "scan_strategy": "TRIPLE_SUPERTREND",
+            "scan_timeframe": "4h",
+            "side_filter": "BOTH",
+        })
+        self.assertEqual(resp.status_code, 302)
+
+        old_snap.refresh_from_db()
+        self.assertEqual(old_snap.action, "LONG")
+        self.assertGreater(old_snap.computed_at, stale_ts)
+        self.assertIn("4h", (old_snap.scan_payload or {}).get("evals_by_tf", {}))

@@ -19,7 +19,7 @@ from apps.accounts.services import (
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
-from apps.market_data.quality import DataQualityChecker
+from apps.market_data.quality import DataQualityChecker, fetch_latest_metrics_for_pairs
 from apps.market_data.models import DerivativesMetric
 from apps.market_data.services import CryptoCollector
 from apps.execution.models import Position, Order, TradeProposal
@@ -37,13 +37,14 @@ from apps.strategies.services import (
 from apps.strategies.gate import ResearchGate
 from apps.strategies.orchestrator import Orchestrator
 from apps.strategies.carry import CarryAnalyzer
-from apps.strategies.models import BacktestResult, CarryPosition
+from apps.strategies.models import BacktestResult, CarryPosition, RadarSnapshot
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.resolver import (
     VALID_RADAR_TIMEFRAMES,
     evaluate_active_strategy,
     evaluate_active_strategy_multitf,
 )
+from apps.strategies.snapshots import RadarSnapshotService
 from apps.strategies.studio import StrategyStudioService
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
@@ -59,6 +60,21 @@ logger = logging.getLogger(__name__)
 def _pair_or_empty(pair) -> str:
     """Безопасное получение symbol: POST-обработчики не должны падать, если пара не выбрана."""
     return pair.symbol if pair else ""
+
+
+def _snapshot_freshness_for_account(account, global_settings=None) -> tuple[float | None, bool]:
+    """Return (age_minutes, is_stale) for the account's RadarSnapshots without recomputation."""
+    if account is None:
+        return None, False
+    active_mode = RadarSnapshotService.effective_strategy_mode(global_settings)
+    snap_qs = RadarSnapshot.objects.filter(account=account, strategy_mode=active_mode)
+    if not snap_qs.exists():
+        snap_qs = RadarSnapshot.objects.filter(account=account)
+    oldest_snap_at = snap_qs.order_by('computed_at').values_list('computed_at', flat=True).first()
+    if oldest_snap_at is None:
+        return None, False
+    age_minutes = max(0.0, (timezone.now() - oldest_snap_at).total_seconds() / 60.0)
+    return round(age_minutes, 1), age_minutes > RadarSnapshotService.STALE_AFTER_MINUTES
 
 
 @login_required
@@ -561,6 +577,9 @@ def dashboard_view(request):
         account=account, resolved=False,
     ).order_by('-created_at')[:5]
     heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+    radar_snapshot_age_minutes, radar_snapshots_stale = _snapshot_freshness_for_account(
+        account, global_settings=global_settings,
+    )
 
     context = {
         'nav_active': 'overview',
@@ -593,6 +612,8 @@ def dashboard_view(request):
             round((timezone.now() - heartbeat.last_seen).total_seconds() / 60.0, 1)
             if heartbeat else None
         ),
+        'radar_snapshot_age_minutes': radar_snapshot_age_minutes,
+        'radar_snapshots_stale': radar_snapshots_stale,
         'latest_backtest': BacktestResult.objects.filter(pair=pair).order_by('-created_at').first() if pair else None,
         'exchange_health': [ExchangeHealth.summary(acc) for acc in accounts],
     }
@@ -1227,6 +1248,7 @@ def signals_desk_view(request):
                 global_settings.strategy_mode = chosen
                 global_settings.save(update_fields=['strategy_mode'])
                 StrategyStudioService.sync_from_global_mode(chosen)
+                RadarSnapshotService.invalidate(account=account)
                 messages.success(request, f"Активная стратегия переключена на {chosen}.")
                 return _signals_redirect(r_strat=chosen)
             if chosen == 'ALL':
@@ -1456,6 +1478,12 @@ def signals_desk_view(request):
                     trailing_updates = ExecutionEngine.update_positions_trailing(
                         account, current_prices, modes={'MANUAL'},
                     )
+                RadarSnapshotService.refresh_for_account(
+                    account,
+                    pairs=list(pairs),
+                    strategy_modes={scan_strategy},
+                    global_settings=global_settings,
+                )
                 summary = (
                     f"Скан [{scan_strategy}, {scan_tf}, {side_filter}] завершён: "
                     f"проверено пар {scanned}, новых сигналов {created}"
@@ -1638,16 +1666,16 @@ def signals_desk_view(request):
         set(Position.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True))
         | set(CarryPosition.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True))
     )
-    latest_metrics_by_pair: dict[int, DerivativesMetric] = {}
-    current_prices_map: dict[str, Decimal] = {}
-    for p in pairs:
-        m = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
-        if m is not None:
-            latest_metrics_by_pair[p.id] = m
-            if m.mark_price:
-                current_prices_map[p.symbol] = m.mark_price
+    pair_list = list(pairs)
+    latest_metrics_by_pair: dict[int, DerivativesMetric] = fetch_latest_metrics_for_pairs(pair_list)
+    current_prices_map: dict[str, Decimal] = {
+        p.symbol: latest_metrics_by_pair[p.id].mark_price
+        for p in pair_list
+        if p.id in latest_metrics_by_pair and latest_metrics_by_pair[p.id].mark_price
+    }
 
-    rotate_stale_proposals(account, current_prices=current_prices_map, open_pair_ids=open_pair_ids)
+    if TradeProposal.objects.filter(account=account, status='PENDING', expires_at__lte=now).exists():
+        rotate_stale_proposals(account, current_prices=current_prices_map, open_pair_ids=open_pair_ids)
 
     raw_proposals = list(
         TradeProposal.objects.filter(
@@ -1671,16 +1699,19 @@ def signals_desk_view(request):
     fund_human = describe_snapshot_human(fund_snapshot)
     arbiter_explain = explain_arbiter_impact(fund_snapshot)
 
+    missing_prop_pair_ids = {
+        prop.pair_id for prop in raw_proposals
+        if prop.pair_id and prop.pair_id not in latest_metrics_by_pair
+    }
+    if missing_prop_pair_ids:
+        latest_metrics_by_pair.update(fetch_latest_metrics_for_pairs(missing_prop_pair_ids))
+
     analog_cache: dict[int, str] = {}
     pending_proposals = []
     for prop in raw_proposals:
         if prop.pair_id not in analog_cache:
             analog_cache[prop.pair_id] = _analog_plain_cached(prop.pair)
         m = latest_metrics_by_pair.get(prop.pair_id)
-        if m is None and prop.pair_id:
-            m = DerivativesMetric.objects.filter(pair_id=prop.pair_id).order_by('-timestamp').first()
-            if m is not None:
-                latest_metrics_by_pair[prop.pair_id] = m
         pending_proposals.append(
             _annotate_proposal(
                 prop,
@@ -1766,57 +1797,70 @@ def signals_desk_view(request):
     open_pos_cnt = 0
     radar_only_cnt = 0
 
-    from apps.market_data.quality import evaluation_cache
+    snap_by_pair, snap_meta = RadarSnapshotService.get_or_compute_for_account(
+        account,
+        pair_list,
+        strategy_mode=radar_strategy,
+        global_settings=global_settings,
+        metric_by_pair=latest_metrics_by_pair,
+    )
+    for p in pair_list:
+        snap = snap_by_pair.get(p.id)
+        multi_scan = dict(snap.scan_payload or {}) if snap else {}
+        if radar_tf == 'ALL':
+            scan = multi_scan
+        else:
+            evals_by_tf = multi_scan.get('evals_by_tf') or {}
+            tf_entry = evals_by_tf.get(radar_tf)
+            scan = dict(tf_entry) if isinstance(tf_entry, dict) else dict(multi_scan)
+            scan['tf_matrix'] = multi_scan.get('tf_matrix') or []
 
-    with evaluation_cache():
-        for p in pairs:
-            multi_scan = evaluate_active_strategy_multitf(
-                p, account, global_settings, strategy_mode=radar_strategy,
-            )
-            if radar_tf == 'ALL':
-                scan = multi_scan
+        act = str(scan.get('action') or 'HOLD').upper()
+        matched_prop = pending_by_pair_id.get(p.id)
+        has_open = p.id in open_pair_ids
+        reconcile_status = ''
+        if act in ('LONG', 'SHORT'):
+            if act == 'LONG':
+                radar_long += 1
             else:
-                evals_by_tf = multi_scan.get('evals_by_tf') or {}
-                scan = dict(evals_by_tf[radar_tf]) if radar_tf in evals_by_tf else evaluate_active_strategy(
-                    p, account, global_settings, timeframe=radar_tf, strategy_mode=radar_strategy,
-                )
-                scan['tf_matrix'] = multi_scan.get('tf_matrix') or []
+                radar_short += 1
+            if matched_prop is not None:
+                reconcile_status = 'proposal'
+                in_proposals_cnt += 1
+            elif has_open:
+                reconcile_status = 'open_position'
+                open_pos_cnt += 1
+            else:
+                reconcile_status = 'radar_only'
+                radar_only_cnt += 1
 
-            act = str(scan.get('action') or 'HOLD').upper()
-            matched_prop = pending_by_pair_id.get(p.id)
-            has_open = p.id in open_pair_ids
-            reconcile_status = ''
-            if act in ('LONG', 'SHORT'):
-                if act == 'LONG':
-                    radar_long += 1
-                else:
-                    radar_short += 1
-                if matched_prop is not None:
-                    reconcile_status = 'proposal'
-                    in_proposals_cnt += 1
-                elif has_open:
-                    reconcile_status = 'open_position'
-                    open_pos_cnt += 1
-                else:
-                    reconcile_status = 'radar_only'
-                    radar_only_cnt += 1
-
-            metric = latest_metrics_by_pair.get(p.id) or DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
-            live_scans.append({
-                'pair': p,
-                'display_symbol': _display_symbol(p.symbol)[0],
-                'scan': scan,
-                'tf_matrix': scan.get('tf_matrix') or [],
-                'signal_at_display': _fmt_signal_dt(scan.get('signal_at')),
-                'reconcile_status': reconcile_status,
-                'proposal_id': matched_prop.id if matched_prop else None,
-                'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
-                'has_open_position': has_open,
-                'mark_price': metric.mark_price if metric else None,
-                'mark_price_fmt': _fmt_price(metric.mark_price) if (metric and metric.mark_price) else None,
-                'funding_pct': float(metric.funding_rate * 100) if metric and metric.funding_rate is not None else None,
-                'updated_at': metric.timestamp if metric else None,
-            })
+        metric = latest_metrics_by_pair.get(p.id)
+        mark_price = (
+            metric.mark_price
+            if (metric and metric.mark_price is not None)
+            else (snap.mark_price if snap else None)
+        )
+        if metric and metric.funding_rate is not None:
+            funding_pct = float(metric.funding_rate * 100)
+        elif snap and snap.funding_rate is not None:
+            funding_pct = float(snap.funding_rate * 100)
+        else:
+            funding_pct = None
+        live_scans.append({
+            'pair': p,
+            'display_symbol': _display_symbol(p.symbol)[0],
+            'scan': scan,
+            'tf_matrix': scan.get('tf_matrix') or [],
+            'signal_at_display': _fmt_signal_dt(scan.get('signal_at')),
+            'reconcile_status': reconcile_status,
+            'proposal_id': matched_prop.id if matched_prop else None,
+            'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
+            'has_open_position': has_open,
+            'mark_price': mark_price,
+            'mark_price_fmt': _fmt_price(mark_price) if mark_price else None,
+            'funding_pct': funding_pct,
+            'updated_at': metric.timestamp if metric else (snap.computed_at if snap else None),
+        })
     live_scans.sort(key=lambda r: (0 if r['scan'].get('action') in ('LONG', 'SHORT') else 1, r['pair'].symbol))
     radar_counts = {
         'total': len(live_scans),
@@ -1870,6 +1914,10 @@ def signals_desk_view(request):
         'heartbeat': heartbeat,
         'scheduler_status': scheduler_status,
         'scheduler_external': scheduler_external,
+        'radar_snapshot_age_minutes': (
+            snap_meta['age_minutes'] if snap_meta['oldest_computed_at'] is not None else None
+        ),
+        'radar_snapshots_stale': bool(snap_meta['is_stale']),
         'tz_label': tz_label,
     }
     return render(request, 'signals_desk.html', context)
@@ -1910,13 +1958,13 @@ def api_signals_live_view(request):
         except Exception:
             pass
 
+    missing_pairs = [p for p in pairs if p.id not in latest_metrics_by_pair]
+    if missing_pairs:
+        latest_metrics_by_pair.update(fetch_latest_metrics_for_pairs(missing_pairs))
     for p in pairs:
-        if p.id not in latest_metrics_by_pair:
-            m = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
-            if m is not None:
-                latest_metrics_by_pair[p.id] = m
-                if m.mark_price:
-                    current_prices.setdefault(p.symbol, m.mark_price)
+        m = latest_metrics_by_pair.get(p.id)
+        if m is not None and m.mark_price:
+            current_prices.setdefault(p.symbol, m.mark_price)
 
     if do_refresh and current_prices:
         try:
@@ -1924,9 +1972,12 @@ def api_signals_live_view(request):
         except Exception:
             pass
 
-    rotated = rotate_stale_proposals(account, current_prices=current_prices)
-
     now = timezone.now()
+    if do_refresh or TradeProposal.objects.filter(account=account, status='PENDING', expires_at__lte=now).exists():
+        rotated = rotate_stale_proposals(account, current_prices=current_prices)
+    else:
+        rotated = []
+
     pending = list(
         TradeProposal.objects.filter(
             account=account, account__user=request.user, status='PENDING', expires_at__gt=now,
@@ -1934,12 +1985,17 @@ def api_signals_live_view(request):
         .select_related('pair')
         .order_by('-created_at')
     )
+    missing_prop_pair_ids = {
+        prop.pair_id for prop in pending
+        if prop.pair_id and prop.pair_id not in latest_metrics_by_pair
+    }
+    if missing_prop_pair_ids:
+        latest_metrics_by_pair.update(fetch_latest_metrics_for_pairs(missing_prop_pair_ids))
+
     risk_policy = RiskManager.get_active_policy()
     proposals_payload = {}
     for prop in pending:
         m = latest_metrics_by_pair.get(prop.pair_id)
-        if m is None and prop.pair_id:
-            m = DerivativesMetric.objects.filter(pair_id=prop.pair_id).order_by('-timestamp').first()
         ann = _annotate_proposal(
             prop,
             account=account,
@@ -1964,6 +2020,7 @@ def api_signals_live_view(request):
     scheduler_status = RuntimeServiceManager.status().get('scheduler', {})
     hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
     last_hb = timezone.localtime(hb.last_seen).strftime('%d.%m %H:%M') if hb and hb.last_seen else ''
+    snapshots_age_minutes, snapshots_stale = _snapshot_freshness_for_account(account)
     return JsonResponse({
         'ok': True,
         'pending_ids': [p.id for p in pending],
@@ -1972,11 +2029,15 @@ def api_signals_live_view(request):
         'rotated': rotated,
         'proposals': proposals_payload,
         'tz_label': _tz_short_label(),
+        'radar_snapshot_age_minutes': snapshots_age_minutes,
+        'radar_snapshots_stale': snapshots_stale,
         'scheduler': {
             'running': bool(scheduler_status.get('running')) or RuntimeServiceManager.external_scheduler_active(),
             'external': RuntimeServiceManager.external_scheduler_active(),
             'interval_min': scheduler_status.get('interval_min') or 5,
             'last_heartbeat_display': last_hb,
+            'snapshots_age_minutes': snapshots_age_minutes,
+            'snapshots_stale': snapshots_stale,
         },
     })
 

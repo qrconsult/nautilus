@@ -40,12 +40,14 @@ from apps.market_data.indicators import (
     compute_chart_payload,
 )
 from apps.market_data.models import DerivativesMetric
+from apps.market_data.quality import fetch_latest_metrics_for_pairs
 from apps.market_data.services import CryptoCollector
 from apps.market_data.tasks import _create_manual_signal_proposal
 from apps.risk.services import RiskManager
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import CarryPosition
 from apps.strategies.resolver import evaluate_active_strategy, required_candle_timeframes
+from apps.strategies.snapshots import RadarSnapshotService
 from apps.strategies.studio import StrategyStudioService
 from apps.strategies.services import (
     FundingOISqueezeStrategy,
@@ -515,50 +517,68 @@ def api_terminal_bootstrap(request):
     pairs = _ensure_default_pairs(account)
     pair = _select_pair(pairs, request.GET.get('symbol'))
 
-    from apps.market_data.tasks import rotate_stale_proposals
-
     now = timezone.now()
-    rotate_stale_proposals(account)
-
-    from apps.decision.trade_card import build_trade_decision_card
-    from apps.market_data.bootstrap_pool import get_pair_market_snapshot
-    from apps.market_data.quality import evaluation_cache
-    from apps.strategies.resolver import evaluate_active_strategy
-
     global_settings = SystemGlobalSettings.get_settings()
+    eff_mode = RadarSnapshotService.effective_strategy_mode(global_settings)
+    pair_list = list(pairs)
+    metric_by_pair = fetch_latest_metrics_for_pairs(pair_list)
+    snap_by_pair, snap_meta = RadarSnapshotService.get_or_compute_for_account(
+        account,
+        pair_list,
+        strategy_mode=eff_mode,
+        global_settings=global_settings,
+        metric_by_pair=metric_by_pair,
+    )
 
     open_pos_pair_ids = set(
         Position.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True)
     )
     watchlist = []
-    with evaluation_cache():
-        for p in pairs:
-            snap = get_pair_market_snapshot(p)
-            action = 'HOLD'
-            bull = bear = 0
-            try:
-                sig = evaluate_active_strategy(p, account, global_settings)
-                action = sig.get('action', 'HOLD')
-                metrics = sig.get('metrics') or {}
-                bull = int(metrics.get('bull_supertrends') or 0)
-                bear = int(metrics.get('bear_supertrends') or 0)
-            except Exception as exc:
-                logger.warning("Terminal watchlist signal failed for %s: %s", p.symbol, exc)
-            watchlist.append({
-                'symbol': p.symbol,
-                'base_asset': p.base_asset,
-                'quote_asset': p.quote_asset,
-                'min_notional': float(p.min_notional or 0),
-                'mark_price': snap['mark_price'],
-                'change_24h_pct': snap['change_24h_pct'],
-                'volume_24h_usd': snap['volume_24h_usd'],
-                'open_interest_usd': snap['open_interest_usd'],
-                'funding_pct': snap['funding_pct'] if snap['funding_pct'] is not None else 0.0,
-                'action': action,
-                'bull_supertrends': bull,
-                'bear_supertrends': bear,
-                'has_open_position': p.id in open_pos_pair_ids,
-            })
+    for p in pair_list:
+        snap = snap_by_pair.get(p.id)
+        scan_payload = (snap.scan_payload or {}) if snap else {}
+        evals_by_tf = scan_payload.get('evals_by_tf') or {}
+        tf4 = evals_by_tf.get('4h') if isinstance(evals_by_tf.get('4h'), dict) else scan_payload
+        action = str((tf4 or {}).get('action') or (snap.action if snap else 'HOLD') or 'HOLD').upper()
+        metrics = (tf4 or {}).get('metrics') or {}
+        bull = int(metrics.get('bull_supertrends') or 0)
+        bear = int(metrics.get('bear_supertrends') or 0)
+
+        m = metric_by_pair.get(p.id)
+        mark_price = (
+            float(m.mark_price)
+            if m is not None and m.mark_price is not None
+            else (float(snap.mark_price) if snap and snap.mark_price is not None else None)
+        )
+        if m is not None and m.funding_rate is not None:
+            funding_pct = float(m.funding_rate * 100)
+        elif snap is not None and snap.funding_rate is not None:
+            funding_pct = float(snap.funding_rate * 100)
+        else:
+            funding_pct = 0.0
+
+        if m is not None and m.open_interest_usd is not None:
+            open_interest_usd = float(m.open_interest_usd)
+        elif m is not None and m.open_interest is not None:
+            open_interest_usd = float(m.open_interest)
+        else:
+            open_interest_usd = snap.open_interest_usd if snap else None
+
+        watchlist.append({
+            'symbol': p.symbol,
+            'base_asset': p.base_asset,
+            'quote_asset': p.quote_asset,
+            'min_notional': float(p.min_notional or 0),
+            'mark_price': mark_price,
+            'change_24h_pct': snap.change_24h_pct if snap else None,
+            'volume_24h_usd': snap.volume_24h_usd if snap else None,
+            'open_interest_usd': open_interest_usd,
+            'funding_pct': funding_pct,
+            'action': action,
+            'bull_supertrends': bull,
+            'bear_supertrends': bear,
+            'has_open_position': p.id in open_pos_pair_ids,
+        })
 
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     policy = RiskManager.get_active_policy()
@@ -638,6 +658,8 @@ def api_terminal_bootstrap(request):
         'closed_positions': [_serialize_position(pos) for pos in closed_positions],
         'influencer_ctx': influencer_ctx,
         'research_gate': _json_safe(gate),
+        'snapshots_stale': bool(snap_meta['is_stale']),
+        'snapshots_age_minutes': snap_meta['age_minutes'],
     }
     return JsonResponse(payload)
 
@@ -920,6 +942,18 @@ def _scan_pairs(account, pairs, global_settings) -> dict:
             )
         except Exception as exc:
             errors.append(f"Трейлинг: {exc}")
+
+    pair_list = list(pairs)
+    if pair_list:
+        try:
+            RadarSnapshotService.refresh_for_account(
+                account,
+                pairs=pair_list,
+                strategy_modes={RadarSnapshotService.effective_strategy_mode(global_settings), 'AUTO'},
+                global_settings=global_settings,
+            )
+        except Exception as exc:
+            logger.warning("RadarSnapshot refresh after _scan_pairs failed: %s", exc)
 
     mode_note = (
         f" Найдено входов по стратегии: {signals_found}, но execution_mode={global_settings.execution_mode} (карточки создаются в SIGNALS)."
