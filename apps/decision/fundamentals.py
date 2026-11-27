@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import statistics
+import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+
+from django.db.models import Count, Max
 
 from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint
 
@@ -176,8 +181,52 @@ def _rolling_zscore(points: list[_SeriesPoint], window_days: int) -> float | Non
 class FundamentalRegimeService:
     """Вычисляет point-in-time срез макро-режима, нефтяного шока и геополитического стресса."""
 
+    _LIVE_SNAPSHOT_TTL_SEC = 120.0
+    _live_cache_lock = threading.Lock()
+    _live_snapshot_cache: tuple[tuple, float, dict] | None = None
+
+    @classmethod
+    def clear_live_cache(cls) -> None:
+        with cls._live_cache_lock:
+            cls._live_snapshot_cache = None
+
+    @staticmethod
+    def _live_cache_key(freshness_hours: int) -> tuple:
+        macro_agg = MacroSeriesPoint.objects.aggregate(max_id=Max('id'), cnt=Count('id'))
+        geo_agg = GeopoliticalEvent.objects.aggregate(max_id=Max('id'), cnt=Count('id'))
+        return (
+            freshness_hours,
+            macro_agg['max_id'],
+            macro_agg['cnt'],
+            geo_agg['max_id'],
+            geo_agg['cnt'],
+        )
+
     @classmethod
     def get_snapshot(
+        cls,
+        as_of: datetime | None = None,
+        freshness_hours: int = 72,
+    ) -> dict:
+        if as_of is not None:
+            return cls._compute_snapshot(as_of=as_of, freshness_hours=freshness_hours)
+
+        with cls._live_cache_lock:
+            cache_key = cls._live_cache_key(freshness_hours)
+            cached = cls._live_snapshot_cache
+            if (
+                cached is not None
+                and cached[0] == cache_key
+                and (time.monotonic() - cached[1]) < cls._LIVE_SNAPSHOT_TTL_SEC
+            ):
+                return copy.deepcopy(cached[2])
+
+            snapshot = cls._compute_snapshot(as_of=None, freshness_hours=freshness_hours)
+            cls._live_snapshot_cache = (cache_key, time.monotonic(), snapshot)
+            return copy.deepcopy(snapshot)
+
+    @classmethod
+    def _compute_snapshot(
         cls,
         as_of: datetime | None = None,
         freshness_hours: int = 72,

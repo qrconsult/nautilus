@@ -28,6 +28,26 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 
 if (-not (Test-Path -LiteralPath $Python)) {
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        $commonLines = & $gitCmd.Source -C $RepoRoot rev-parse --git-common-dir 2>$null
+        if ($LASTEXITCODE -eq 0 -and $commonLines) {
+            $commonDir = ($commonLines | Select-Object -First 1).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($commonDir)) {
+                if (-not [System.IO.Path]::IsPathRooted($commonDir)) {
+                    $commonDir = Join-Path $RepoRoot $commonDir
+                }
+                $commonParent = Split-Path -Parent ([System.IO.Path]::GetFullPath($commonDir))
+                $fallbackPython = Join-Path $commonParent '.venv\Scripts\python.exe'
+                if (Test-Path -LiteralPath $fallbackPython) {
+                    $Python = $fallbackPython
+                }
+            }
+        }
+    }
+}
+
+if (-not (Test-Path -LiteralPath $Python)) {
     [Console]::Error.WriteLine("[start_dev] ERROR: Virtual environment Python not found at '$Python'. Run 'uv sync' in '$RepoRoot' first.")
     exit 1
 }
@@ -67,6 +87,15 @@ try {
     $OutLog = Join-Path $LogsDir 'scheduler_dev.out.log'
     $ErrLog = Join-Path $LogsDir 'scheduler_dev.err.log'
 
+    function Stop-ProcessTree {
+        param([int]$RootPid)
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $RootPid" -ErrorAction SilentlyContinue
+        foreach ($child in $children) {
+            Stop-ProcessTree -RootPid ([int]$child.ProcessId)
+        }
+        Stop-Process -Id $RootPid -Force -ErrorAction SilentlyContinue
+    }
+
     Write-Host "[start_dev] Starting scheduler worker (logs: $OutLog, $ErrLog)..." -ForegroundColor Cyan
     $schedProc = $null
     try {
@@ -81,14 +110,22 @@ try {
         Write-Host "[start_dev] Scheduler worker started (PID $($schedProc.Id))." -ForegroundColor Green
         Write-Host "[start_dev] Starting web server at http://${BindHost}:${Port}/ (press Ctrl+C to stop both)..." -ForegroundColor Cyan
 
-        & $Python manage.py runserver "${BindHost}:${Port}"
+        # Django runserver writes HTTP request logs to stderr; prevent PS from treating them as errors.
+        $prevErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $Python manage.py runserver "${BindHost}:${Port}"
+        }
+        finally {
+            $ErrorActionPreference = $prevErrorAction
+        }
     }
     finally {
         if ($schedProc) {
             $schedProc.Refresh()
             if (-not $schedProc.HasExited) {
                 Write-Host "[start_dev] Stopping scheduler worker (PID $($schedProc.Id))..." -ForegroundColor Yellow
-                Stop-Process -Id $schedProc.Id -Force -ErrorAction SilentlyContinue
+                Stop-ProcessTree -RootPid $schedProc.Id
             }
         }
     }

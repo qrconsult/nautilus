@@ -23,6 +23,7 @@ data/subtitles/
 # The app recreates these directories at startup (mkdir(parents=True, exist_ok=True)).
 memory/
 reports/
+logs/
 graphify-out/
 
 # Local agent configs and draft notes are not part of the application source.

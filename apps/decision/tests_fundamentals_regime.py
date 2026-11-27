@@ -1,7 +1,9 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.test import TestCase
+from django.utils import timezone as dj_timezone
 
 from apps.decision.fundamentals import FundamentalRegimeService
 from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint
@@ -305,3 +307,57 @@ class FundamentalRegimeServiceTests(TestCase):
 
         snap_steady = FundamentalRegimeService.get_snapshot(as_of=as_of)
         self.assertEqual(snap_steady['geo_stress']['level'], 'LOW')
+
+    def test_live_snapshot_cache_hits_invalidates_and_bypasses_as_of(self):
+        FundamentalRegimeService.clear_live_cache()
+        self.addCleanup(FundamentalRegimeService.clear_live_cache)
+
+        today = dj_timezone.now().date()
+        _add_series('DCOILWTICO', [70.0] * 10, end_date=today)
+
+        with patch.object(
+            FundamentalRegimeService,
+            '_load_series',
+            wraps=FundamentalRegimeService._load_series,
+        ) as load_spy:
+            snap1 = FundamentalRegimeService.get_snapshot()
+            snap2 = FundamentalRegimeService.get_snapshot()
+            self.assertEqual(load_spy.call_count, 1)
+            self.assertEqual(snap1, snap2)
+
+            # Returned copy must be isolated from caller mutations
+            snap1['macro_regime'] = 'MUTATED'
+            snap3 = FundamentalRegimeService.get_snapshot()
+            self.assertNotEqual(snap3['macro_regime'], 'MUTATED')
+            self.assertEqual(load_spy.call_count, 1)
+
+            # Adding a MacroSeriesPoint invalidates immediately
+            MacroSeriesPoint.objects.create(
+                series_code='VIXCLS',
+                source='fred',
+                observation_date=today,
+                published_at=dj_timezone.now(),
+                value=Decimal('21.500000'),
+            )
+            FundamentalRegimeService.get_snapshot()
+            self.assertEqual(load_spy.call_count, 2)
+
+            # Adding a GeopoliticalEvent invalidates immediately
+            GeopoliticalEvent.objects.create(
+                external_id='cache-inv-ev-1',
+                source='gdelt',
+                event_date=today,
+                published_at=dj_timezone.now(),
+                region='global',
+                topic='sanctions_trade',
+                title='Cache invalidation test event',
+                severity=3,
+            )
+            FundamentalRegimeService.get_snapshot()
+            self.assertEqual(load_spy.call_count, 3)
+
+            # Explicit as_of always bypasses the live cache
+            past_as_of = datetime(2026, 3, 18, 12, 0, 0, tzinfo=timezone.utc)
+            FundamentalRegimeService.get_snapshot(as_of=past_as_of)
+            FundamentalRegimeService.get_snapshot(as_of=past_as_of)
+            self.assertEqual(load_spy.call_count, 5)
