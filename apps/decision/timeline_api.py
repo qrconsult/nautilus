@@ -305,7 +305,7 @@ def build_timeline_payload(
         m_obj.pop('_b_key', None)
         markers.append(m_obj)
 
-    # 3. Chart series strictly <= as_of (full multi-year 1d history up to 2500 bars, or 500 1h bars when zoomed to day)
+    # 3. Chart series strictly <= as_of (full multi-year 1d history up to 6000 bars / ~16y, or 500 1h bars when zoomed to day)
     chart_series: list[dict] = []
     chart_pair = _resolve_chart_pair(asset_up)
     if chart_pair is not None:
@@ -322,7 +322,7 @@ def build_timeline_payload(
         elif year is not None:
             start_y = datetime(year, month or 1, 1, tzinfo=dt_timezone.utc) - timedelta(days=7)
             c_qs = c_qs.filter(timestamp__gte=start_y)
-        candle_cap = 500 if tf == '1h' else 2500
+        candle_cap = 500 if tf == '1h' else 6000
         rows = list(c_qs.order_by('-timestamp').values_list('timestamp', 'close')[:candle_cap])
         rows.reverse()
         chart_series = [

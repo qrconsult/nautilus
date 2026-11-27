@@ -527,3 +527,26 @@ class Wave3ArbiterConeAndAsOfTests(TestCase):
         intel_data = intel_resp.json()
         self.assertEqual(intel_data['cascade_mode'], 'unavailable_historical')
         self.assertEqual(intel_data['cascade_edges'], [])
+
+    def test_timeline_returns_multi_year_candles_above_2500_cap(self):
+        self.client.force_login(self.user)
+        start = datetime(2015, 1, 1, 0, 0, tzinfo=dt_timezone.utc)
+        candles = [
+            Candle(
+                pair=self.btc,
+                timeframe='1d',
+                timestamp=start + timedelta(days=i),
+                open=Decimal('1000'),
+                high=Decimal('1010'),
+                low=Decimal('990'),
+                close=Decimal(f'{1000 + i * 0.5:.2f}'),
+                volume=Decimal('100'),
+            )
+            for i in range(3000)
+        ]
+        Candle.objects.bulk_create(candles, batch_size=1000)
+        resp = self.client.get('/api/knowledge/timeline/?asset=BTC')
+        self.assertEqual(resp.status_code, 200)
+        series = resp.json()['chart_series']
+        self.assertEqual(len(series), 3000)
+

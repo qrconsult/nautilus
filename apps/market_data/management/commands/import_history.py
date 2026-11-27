@@ -1,4 +1,4 @@
-from datetime import datetime, timezone as dt_timezone
+from datetime import date, datetime, timezone as dt_timezone
 
 from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand, CommandError
@@ -22,8 +22,8 @@ class Command(BaseCommand):
         parser.add_argument(
             '--source',
             default='binance-vision',
-            choices=['binance-vision', 'csv', 'parquet'],
-            help="Источник данных (по умолчанию binance-vision)",
+            choices=['binance-vision', 'deep-daily', 'csv', 'parquet'],
+            help="Источник данных (binance-vision, deep-daily, csv, parquet)",
         )
         parser.add_argument('--account-id', type=int, help="ID существующего ExchangeAccount")
         parser.add_argument(
@@ -38,7 +38,11 @@ class Command(BaseCommand):
             help="Монета или пара (можно повторять): --symbol BTC --symbol XRP --symbol SOLANA",
         )
         parser.add_argument('--timeframe', default='1h', choices=['15m', '1h', '4h', '1d'])
-        parser.add_argument('--start', default='2022-01', help="Начальный месяц YYYY-MM (для binance-vision)")
+        parser.add_argument(
+            '--start',
+            default=None,
+            help="Начальный месяц YYYY-MM (по умолчанию 2022-01 для binance-vision, 2012-01 для deep-daily)",
+        )
         parser.add_argument('--end', default='', help="Конечный месяц YYYY-MM (по умолчанию прошлый месяц)")
         parser.add_argument('--skip-funding', action='store_true', help="Не качать fundingRate")
         parser.add_argument('--skip-oi', action='store_true', help="Не качать metrics (Open Interest)")
@@ -63,8 +67,9 @@ class Command(BaseCommand):
                 raise CommandError(f"Аккаунт id={account_id} не найден")
             return account
 
-        name = "Research BINANCE_VISION" if source == 'binance-vision' else "Research LOCAL_DATASET"
-        exchange_id = 'binance' if source == 'binance-vision' else 'bybit'
+        is_binance_family = source in ('binance-vision', 'deep-daily')
+        name = "Research BINANCE_VISION" if is_binance_family else "Research LOCAL_DATASET"
+        exchange_id = 'binance' if is_binance_family else 'bybit'
         account = ExchangeAccount.objects.filter(name=name, is_active=True).order_by('id').first()
         if account:
             return account
@@ -133,7 +138,39 @@ class Command(BaseCommand):
                 seen.add(c)
                 unique_coins.append(c)
 
-        start_ym = options['start']
+        if source == 'deep-daily':
+            raw_start = (options.get('start') or '2012-01').strip()
+            try:
+                parts = [int(p) for p in raw_start.split('-')]
+                start_d = date(parts[0], parts[1] if len(parts) > 1 else 1, parts[2] if len(parts) > 2 else 1)
+            except (ValueError, IndexError) as exc:
+                raise CommandError(f"Некорректная дата --start '{raw_start}', ожидается YYYY-MM или YYYY-MM-DD") from exc
+
+            self.stdout.write(
+                f"Импорт Deep Daily (Yahoo Finance + CoinMetrics) → account id={account.id} ({account.name})\n"
+                f"Монеты ({len(unique_coins)}): {', '.join(unique_coins)} | с {start_d.isoformat()}"
+            )
+            total_inserted = 0
+            total_skipped = 0
+            for coin in unique_coins:
+                res = importer.import_deep_daily_history(
+                    account=account,
+                    base_asset=coin,
+                    start_date=start_d,
+                )
+                total_inserted += res['inserted']
+                total_skipped += res['skipped_existing']
+                self.stdout.write(
+                    f"  {res['symbol']}: inserted={res['inserted']}, skipped_existing={res['skipped_existing']}, "
+                    f"yahoo={res['yahoo_rows']}, coinmetrics={res['coinmetrics_rows']}, "
+                    f"range={res['min_date']}..{res['max_date']}"
+                )
+            self.stdout.write(self.style.SUCCESS(
+                f"Deep Daily готов: добавлено {total_inserted} свечей 1d, сохранено существующих={total_skipped}."
+            ))
+            return
+
+        start_ym = options.get('start') or '2022-01'
         end_ym = options['end'] or self._default_end_ym()
         oi_days = options['oi_days'] if options['oi_days'] > 0 else None
 

@@ -561,3 +561,179 @@ class HistoricalDataImporter:
             'candles': len(candle_objs),
             'timeframe': timeframe,
         }
+
+    @staticmethod
+    def _yahoo_ticker_candidates(base_asset: str) -> list[str]:
+        base = normalize_base_asset(base_asset)
+        candidates = [f"{base}-USD"]
+        if base.startswith('1000') and len(base) > 4:
+            candidates.append(f"{base[4:]}-USD")
+        if base == 'POL':
+            candidates.append('MATIC-USD')
+        return candidates
+
+    def _fetch_yahoo_daily(
+        self,
+        base_asset: str,
+        start_date: date,
+        end_date: date,
+    ) -> dict[date, tuple[Decimal, Decimal, Decimal, Decimal, Decimal]]:
+        period1 = int(datetime(start_date.year, start_date.month, start_date.day, tzinfo=dt_timezone.utc).timestamp())
+        period2 = int(datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59, tzinfo=dt_timezone.utc).timestamp())
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+
+        for ticker in self._yahoo_ticker_candidates(base_asset):
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+            try:
+                resp = self.session.get(
+                    url,
+                    params={'period1': period1, 'period2': period2, 'interval': '1d'},
+                    headers=headers,
+                    timeout=self.timeout,
+                )
+                if resp.status_code == 404:
+                    continue
+                resp.raise_for_status()
+                payload = resp.json()
+            except (requests.RequestException, ValueError) as exc:
+                logger.debug("Yahoo fetch failed for %s: %s", ticker, exc)
+                continue
+
+            results = (payload.get('chart') or {}).get('result') or []
+            if not results:
+                continue
+            r0 = results[0] or {}
+            timestamps = r0.get('timestamp') or []
+            quote = ((r0.get('indicators') or {}).get('quote') or [{}])[0] or {}
+            opens = quote.get('open') or []
+            highs = quote.get('high') or []
+            lows = quote.get('low') or []
+            closes = quote.get('close') or []
+            volumes = quote.get('volume') or []
+
+            out: dict[date, tuple[Decimal, Decimal, Decimal, Decimal, Decimal]] = {}
+            for idx, ts_val in enumerate(timestamps):
+                if ts_val is None or idx >= len(closes):
+                    continue
+                c_dec = _parse_decimal(str(closes[idx])) if closes[idx] is not None else None
+                if c_dec is None or c_dec <= 0:
+                    continue
+                d = datetime.fromtimestamp(int(ts_val), tz=dt_timezone.utc).date()
+                if d < start_date or d > end_date:
+                    continue
+                o_dec = _parse_decimal(str(opens[idx])) if idx < len(opens) and opens[idx] is not None else None
+                h_dec = _parse_decimal(str(highs[idx])) if idx < len(highs) and highs[idx] is not None else None
+                l_dec = _parse_decimal(str(lows[idx])) if idx < len(lows) and lows[idx] is not None else None
+                v_dec = _parse_decimal(str(volumes[idx])) if idx < len(volumes) and volumes[idx] is not None else None
+                out[d] = (
+                    o_dec if o_dec and o_dec > 0 else c_dec,
+                    h_dec if h_dec and h_dec > 0 else c_dec,
+                    l_dec if l_dec and l_dec > 0 else c_dec,
+                    c_dec,
+                    v_dec if v_dec and v_dec >= 0 else Decimal('0'),
+                )
+            if out:
+                return out
+        return {}
+
+    def _fetch_coinmetrics_daily(
+        self,
+        base_asset: str,
+        start_date: date,
+        end_date: date,
+    ) -> dict[date, tuple[Decimal, Decimal, Decimal, Decimal, Decimal]]:
+        base = normalize_base_asset(base_asset)
+        if base.startswith('1000') and len(base) > 4:
+            base = base[4:]
+        url = f"https://raw.githubusercontent.com/coinmetrics/data/master/csv/{base.lower()}.csv"
+        try:
+            resp = self.session.get(url, timeout=self.timeout)
+            if resp.status_code == 404:
+                return {}
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            logger.debug("CoinMetrics fetch failed for %s: %s", base, exc)
+            return {}
+
+        out: dict[date, tuple[Decimal, Decimal, Decimal, Decimal, Decimal]] = {}
+        reader = csv.DictReader(io.StringIO(resp.text))
+        for row in reader:
+            raw_day = (row.get('time') or '').strip()
+            raw_price = (row.get('PriceUSD') or '').strip()
+            if not raw_day or not raw_price:
+                continue
+            try:
+                d = date.fromisoformat(raw_day[:10])
+            except ValueError:
+                continue
+            if d < start_date or d > end_date:
+                continue
+            price = _parse_decimal(raw_price)
+            if price is None or price <= 0:
+                continue
+            out[d] = (price, price, price, price, Decimal('0'))
+        return out
+
+    def import_deep_daily_history(
+        self,
+        account: ExchangeAccount,
+        base_asset: str,
+        start_date: date = date(2012, 1, 1),
+        end_date: date | None = None,
+    ) -> dict:
+        """
+        Backfill pre-exchange deep daily (1d) candles from Yahoo Finance (OHLCV)
+        and CoinMetrics Community CSV (PriceUSD fallback for earliest years).
+
+        Never overwrites existing 1d candles already in DB (e.g. Binance Futures 2022+).
+        """
+        end_d = end_date or datetime.now(tz=dt_timezone.utc).date()
+        pair = self.ensure_pair(account, base_asset)
+
+        yahoo_rows = self._fetch_yahoo_daily(pair.base_asset, start_date, end_d)
+        cm_rows = self._fetch_coinmetrics_daily(pair.base_asset, start_date, end_d)
+
+        # Merge Yahoo OHLCV with CoinMetrics close-only fallback for earlier missing days
+        merged: dict[date, tuple[Decimal, Decimal, Decimal, Decimal, Decimal]] = dict(cm_rows)
+        merged.update(yahoo_rows)
+
+        existing_dates = {
+            (ts.astimezone(dt_timezone.utc).date() if ts.tzinfo else ts.date())
+            for ts in Candle.objects.filter(pair=pair, timeframe='1d').values_list('timestamp', flat=True)
+        }
+
+        candle_objs: list[Candle] = []
+        skipped_existing = 0
+        for d in sorted(merged.keys()):
+            if d in existing_dates:
+                skipped_existing += 1
+                continue
+            o, h, l, c, v = merged[d]
+            candle_objs.append(
+                Candle(
+                    pair=pair,
+                    timeframe='1d',
+                    timestamp=datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=dt_timezone.utc),
+                    open=o,
+                    high=h,
+                    low=l,
+                    close=c,
+                    volume=v,
+                )
+            )
+
+        if candle_objs:
+            Candle.objects.bulk_create(candle_objs, batch_size=1000, ignore_conflicts=True)
+
+        all_dates = sorted(merged.keys())
+        return {
+            'symbol': pair.symbol,
+            'pair_id': pair.id,
+            'yahoo_rows': len(yahoo_rows),
+            'coinmetrics_rows': len(cm_rows),
+            'inserted': len(candle_objs),
+            'skipped_existing': skipped_existing,
+            'min_date': all_dates[0].isoformat() if all_dates else None,
+            'max_date': all_dates[-1].isoformat() if all_dates else None,
+        }
+
