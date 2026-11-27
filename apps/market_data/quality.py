@@ -3,10 +3,11 @@ import threading
 from contextlib import contextmanager
 from datetime import timedelta
 
-from django.db.models import FloatField
+from django.db.models import FloatField, OuterRef, Subquery
 from django.db.models.functions import Cast
 from django.utils import timezone
 
+from apps.exchanges.models import TradingPair
 from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
 
 logger = logging.getLogger(__name__)
@@ -246,3 +247,33 @@ class DataQualityChecker:
         if cache is not None and pair_id is not None:
             cache['quality'][(pair_id, timeframe, int(lookback))] = res
         return res
+
+
+def fetch_latest_metrics_for_pairs(pairs) -> dict[int, DerivativesMetric]:
+    """Batch-fetch the latest DerivativesMetric per pair in <= 2 portable SQL queries."""
+    pair_ids = list({
+        pid for pid in (getattr(p, 'id', p) for p in pairs)
+        if pid is not None
+    })
+    if not pair_ids:
+        return {}
+    latest_subq = Subquery(
+        DerivativesMetric.objects.filter(pair_id=OuterRef('pk'))
+        .order_by('-timestamp', '-id')
+        .values('id')[:1]
+    )
+    metric_ids = [
+        mid
+        for mid in (
+            TradingPair.objects.filter(id__in=pair_ids)
+            .annotate(latest_metric_id=latest_subq)
+            .values_list('latest_metric_id', flat=True)
+        )
+        if mid is not None
+    ]
+    if not metric_ids:
+        return {}
+    return {
+        metric.pair_id: metric
+        for metric in DerivativesMetric.objects.filter(id__in=metric_ids)
+    }

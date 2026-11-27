@@ -314,3 +314,38 @@ class OrchestratorDecision(models.Model):
 
     def __str__(self):
         return f"{self.mode}/{self.trade_mode} {self.account_id} cash={self.cash_pct}%"
+
+
+class RadarSnapshot(models.Model):
+    """Precomputed multi-timeframe signal and market snapshot for Radar/Terminal O(1) reads."""
+
+    account = models.ForeignKey(
+        ExchangeAccount, on_delete=models.CASCADE, related_name='radar_snapshots',
+    )
+    pair = models.ForeignKey(
+        TradingPair, on_delete=models.CASCADE, related_name='radar_snapshots',
+    )
+    strategy_mode = models.CharField(max_length=32, db_index=True)
+    action = models.CharField(max_length=8, default='HOLD', db_index=True)
+    timeframe = models.CharField(max_length=8, default='4h')
+    signal_at = models.DateTimeField(null=True, blank=True)
+    last_closed_bar_ts = models.DateTimeField(null=True, blank=True)
+    mark_price = models.DecimalField(max_digits=20, decimal_places=8, null=True, blank=True)
+    funding_rate = models.FloatField(null=True, blank=True)
+    change_24h_pct = models.FloatField(null=True, blank=True)
+    volume_24h_usd = models.FloatField(null=True, blank=True)
+    open_interest_usd = models.FloatField(null=True, blank=True)
+    has_candles = models.BooleanField(default=False)
+    scan_payload = models.JSONField(default=dict, blank=True)
+    computed_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        verbose_name = "Radar snapshot"
+        verbose_name_plural = "Radar snapshots"
+        unique_together = ('account', 'pair', 'strategy_mode')
+        indexes = [
+            models.Index(fields=['account', 'strategy_mode', 'action']),
+        ]
+
+    def __str__(self):
+        return f"{self.account_id}:{self.pair_id} [{self.strategy_mode}] {self.action} ({self.timeframe})"
