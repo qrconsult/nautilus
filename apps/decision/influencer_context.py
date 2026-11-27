@@ -219,6 +219,9 @@ _CONTEXT_CACHE: dict[tuple, tuple[float, dict]] = {}
 _CONTEXT_CACHE_TTL_SEC = 60.0
 
 
+_WORD_TOKEN_RE = re.compile(r'[a-zа-яё0-9]+', re.IGNORECASE)
+
+
 @lru_cache(maxsize=512)
 def _ticker_regex(base: str, ambiguous: bool) -> re.Pattern:
     if ambiguous:
@@ -226,11 +229,21 @@ def _ticker_regex(base: str, ambiguous: bool) -> re.Pattern:
     return re.compile(rf'\b{re.escape(base.lower())}\b')
 
 
-def _doc_mentions_base(base: str, raw_text: str, lower_text: str) -> bool:
+def _doc_mentions_base(
+    base: str,
+    raw_text: str,
+    lower_text: str,
+    raw_tokens: set[str] | None = None,
+    lower_tokens: set[str] | None = None,
+) -> bool:
     b = base.upper()
     aliases = _COIN_ALIASES.get(b, ())
     if any(alias in lower_text for alias in aliases):
         return True
+    if raw_tokens is not None and lower_tokens is not None:
+        if b in _AMBIGUOUS_SHORT_TICKERS:
+            return b in raw_tokens
+        return b.lower() in lower_tokens
     if b in _AMBIGUOUS_SHORT_TICKERS:
         return bool(_ticker_regex(b, True).search(raw_text))
     return bool(_ticker_regex(b, False).search(lower_text))
@@ -364,8 +377,10 @@ class InfluencerContextService:
             source_stats[src_name]['bull_score'] += bull
             source_stats[src_name]['bear_score'] += bear
 
+            raw_tokens = set(_WORD_TOKEN_RE.findall(combined_raw))
+            lower_tokens = {w.lower() for w in raw_tokens}
             for b in bases:
-                if _doc_mentions_base(b, combined_raw, lower):
+                if _doc_mentions_base(b, combined_raw, lower, raw_tokens=raw_tokens, lower_tokens=lower_tokens):
                     ticker_stats[b]['mentions'] += 1
                     ticker_stats[b]['bull'] += bull
                     ticker_stats[b]['bear'] += bear

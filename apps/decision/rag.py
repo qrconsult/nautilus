@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import uuid
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -141,6 +143,45 @@ def _select_diverse_results(
 class KnowledgeRAGService:
     """Zero-dependency hybrid keyword/phrase search over transcripts & user macro notes."""
 
+    _DOCS_CACHE_TTL_SEC = 30.0
+    _docs_cache_lock = threading.Lock()
+    _docs_cache: dict[tuple, tuple[float, list[dict]]] = {}
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        with cls._docs_cache_lock:
+            cls._docs_cache.clear()
+
+    @classmethod
+    def _docs_signature(cls, root: Path, isolate_uid: int | None, as_of) -> tuple:
+        file_cnt = 0
+        max_mtime_ns = 0
+        if root.exists():
+            for sub_name in ('knowledge', 'news', 'recent_frontman', 'recent_pifagortrade', 'youtube'):
+                sub = root / sub_name
+                if not sub.exists():
+                    continue
+                try:
+                    for p in sub.rglob('*'):
+                        if p.is_file() and p.suffix in ('.txt', '.json'):
+                            st = p.stat()
+                            file_cnt += 1
+                            if st.st_mtime_ns > max_mtime_ns:
+                                max_mtime_ns = st.st_mtime_ns
+                except OSError:
+                    pass
+        geo_sig = (0, 0)
+        try:
+            from django.db.models import Count, Max
+            from apps.market_data.models import GeopoliticalEvent
+
+            agg = GeopoliticalEvent.objects.aggregate(max_id=Max('id'), cnt=Count('id'))
+            geo_sig = (agg.get('max_id') or 0, agg.get('cnt') or 0)
+        except Exception:
+            geo_sig = (-1, -1)
+        as_of_key = as_of.isoformat() if isinstance(as_of, (date, datetime)) else str(as_of or '')
+        return (str(root), file_cnt, max_mtime_ns, geo_sig, isolate_uid, as_of_key)
+
     @classmethod
     def _load_notes(cls) -> list[dict]:
         path = _notes_path()
@@ -174,6 +215,7 @@ class KnowledgeRAGService:
         notes = cls._load_notes()
         notes.insert(0, note)
         path.write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding='utf-8')
+        cls.clear_cache()
         return note
 
     @classmethod
@@ -190,6 +232,7 @@ class KnowledgeRAGService:
         if len(kept) == len(notes):
             return False
         _notes_path().write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding='utf-8')
+        cls.clear_cache()
         try:
             from django.core.exceptions import ImproperlyConfigured
             from django.db import DatabaseError
@@ -205,12 +248,21 @@ class KnowledgeRAGService:
 
     @classmethod
     def list_documents(cls, user=None, as_of: datetime | date | None = None) -> list[dict]:
-        docs: list[dict] = []
         isolate = False
         if user is not None and getattr(user, 'id', None):
             from apps.accounts.models import SystemGlobalSettings
 
             isolate = SystemGlobalSettings.get_settings().rag_per_user
+        isolate_uid = user.id if isolate else None
+        root = _memory_root()
+        sig = cls._docs_signature(root, isolate_uid, as_of)
+        now_mono = time.monotonic()
+        with cls._docs_cache_lock:
+            hit = cls._docs_cache.get(sig)
+            if hit is not None and (now_mono - hit[0]) < cls._DOCS_CACHE_TTL_SEC:
+                return list(hit[1])
+
+        docs: list[dict] = []
         for note in cls._load_notes():
             if isolate and note.get('user_id') not in (None, user.id):
                 continue
@@ -227,8 +279,6 @@ class KnowledgeRAGService:
                 'text': note.get('body', ''),
                 'user_id': note.get('user_id'),
             })
-
-        root = _memory_root()
         yt_folders: list[tuple[Path, str]] = [
             (root / 'recent_frontman', '@crypto_frontman'),
             (root / 'recent_pifagortrade', '@Pifagortrade'),
@@ -348,6 +398,10 @@ class KnowledgeRAGService:
         except Exception:
             pass
 
+        with cls._docs_cache_lock:
+            if len(cls._docs_cache) > 16:
+                cls._docs_cache.clear()
+            cls._docs_cache[sig] = (time.monotonic(), list(docs))
         return docs
 
     @classmethod
@@ -372,6 +426,7 @@ class KnowledgeRAGService:
         out_name = f"{datetime.now(timezone.utc).strftime('%Y%m%d')}_{uuid.uuid4().hex[:6]}_{stem[:50]}.txt"
         out_path = target_dir / out_name
         out_path.write_text(text, encoding='utf-8')
+        cls.clear_cache()
         return {'filename': out_name, 'chars': len(text)}
 
     @classmethod

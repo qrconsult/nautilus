@@ -209,6 +209,42 @@ _MATCH_HUMAN = {
 }
 
 
+_KNOWLEDGE_ANALOG_CACHE: dict[tuple, tuple[float, dict]] = {}
+_KNOWLEDGE_ANALOG_TTL_SEC = 120.0
+
+
+def _cached_knowledge_analogs(symbol: str) -> dict:
+    import time as _time
+    from apps.decision.fundamentals import FundamentalRegimeService
+    from apps.decision.macro_analogs import MacroAnalogService
+    from apps.market_data.models import Candle
+
+    sym = symbol or 'BTC/USDT:USDT'
+    try:
+        live_key = FundamentalRegimeService._live_cache_key(72)
+        candle_cnt = Candle.objects.filter(timeframe='1d').count()
+        cache_key = (sym, live_key, candle_cnt)
+    except Exception:
+        cache_key = None
+
+    now_mono = _time.monotonic()
+    if cache_key is not None:
+        hit = _KNOWLEDGE_ANALOG_CACHE.get(cache_key)
+        if hit and (now_mono - hit[0]) < _KNOWLEDGE_ANALOG_TTL_SEC:
+            return hit[1]
+
+    try:
+        res = MacroAnalogService.find_similar_regimes(sym)
+    except Exception:
+        res = {'available': False, 'symbol': sym, 'match_level': 'insufficient', 'sample_size': 0}
+
+    if cache_key is not None:
+        if len(_KNOWLEDGE_ANALOG_CACHE) > 24:
+            _KNOWLEDGE_ANALOG_CACHE.clear()
+        _KNOWLEDGE_ANALOG_CACHE[cache_key] = (now_mono, res)
+    return res
+
+
 def _build_knowledge_fundamental_context(
     symbol: str = 'BTC/USDT:USDT',
     region: str = '',
@@ -222,7 +258,6 @@ def _build_knowledge_fundamental_context(
         describe_snapshot_human,
         explain_arbiter_impact,
     )
-    from apps.decision.macro_analogs import MacroAnalogService
     from apps.decision.models import KnowledgeChunk
     from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint
 
@@ -231,18 +266,18 @@ def _build_knowledge_fundamental_context(
     except Exception:
         fundamentals = {'available': False, 'is_fresh': False, 'macro_regime': 'UNKNOWN', 'stress_score': 0}
 
-    try:
-        analogs = MacroAnalogService.find_similar_regimes(symbol or 'BTC/USDT:USDT')
-    except Exception:
-        analogs = {'available': False, 'symbol': symbol or 'BTC/USDT:USDT', 'match_level': 'insufficient', 'sample_size': 0}
+    analogs = _cached_knowledge_analogs(symbol or 'BTC/USDT:USDT')
 
-    # Latest point per tracked series (single query, ordered latest-first)
+    # Latest point per tracked series (10 indexed LIMIT 1 queries instead of full table scan)
     series_latest_map: dict[str, MacroSeriesPoint] = {}
-    for pt in MacroSeriesPoint.objects.filter(
-        series_code__in=[code for code, _ in _TRACKED_FUNDAMENTAL_SERIES]
-    ).order_by('series_code', '-observation_date'):
-        if pt.series_code not in series_latest_map:
-            series_latest_map[pt.series_code] = pt
+    for code, _ in _TRACKED_FUNDAMENTAL_SERIES:
+        latest_pt = (
+            MacroSeriesPoint.objects.filter(series_code=code)
+            .order_by('-observation_date')
+            .first()
+        )
+        if latest_pt is not None:
+            series_latest_map[code] = latest_pt
 
     series_trace = []
     for code, label in _TRACKED_FUNDAMENTAL_SERIES:
