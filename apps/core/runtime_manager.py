@@ -129,7 +129,7 @@ class RuntimeServiceManager:
         )
         sync_results = sync_res.get('results') or {}
         sync_errors = sync_res.get('errors') or {}
-        daily_connectors = ('fred', 'gpr', 'defillama', 'fng')
+        daily_connectors = ('fred', 'gpr', 'defillama', 'fng', 'cmc_fng')
         if need_daily and any(
             k in sync_results and k not in sync_errors
             for k in daily_connectors
