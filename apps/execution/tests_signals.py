@@ -925,3 +925,198 @@ class SignalCoPilotTests(TestCase):
         pos = Position.objects.get(account=self.account, pair=self.pair, mode="PAPER", status="OPEN")
         self.assertEqual(prop.position, pos)
         self.assertIn(prop, pos.source_proposals.all())
+
+    def test_signals_get_renders_sizing_formula_archive_stats_and_runs_zero_outcome_evals(self):
+        now = timezone.now()
+        pending_normal = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            signal={"strategy": "triple_supertrend", "timeframe": "4h", "step_r": 1.0},
+            expires_at=now + timedelta(hours=4),
+        )
+        pending_reduced = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="SHORT",
+            size_usd=Decimal("500.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("102.00"),
+            take_profit_price=Decimal("94.00"),
+            signal={
+                "strategy": "triple_supertrend",
+                "timeframe": "4h",
+                "arbiter": {"verdict": "REDUCE_50", "label": "Снизить объём ×0.5"},
+            },
+            expires_at=now + timedelta(hours=4),
+        )
+
+        # Finalized archived proposals: TP_HIT, SL_HIT, BREAKEVEN
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="EXPIRED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=1),
+            decided_at=now - timedelta(hours=1),
+            outcome_status="TP_HIT",
+            outcome_mode="SIMULATED",
+            outcome_is_final=True,
+            outcome_pnl_usd=Decimal("58.0000"),
+            outcome_pnl_pct=5.8,
+            outcome_r=2.9,
+            outcome_mfe_r=3.1,
+            outcome_mae_r=-0.2,
+            outcome_bars_checked=6,
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="REJECTED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=2),
+            decided_at=now - timedelta(hours=2),
+            outcome_status="SL_HIT",
+            outcome_mode="SIMULATED",
+            outcome_is_final=True,
+            outcome_pnl_usd=Decimal("-21.0000"),
+            outcome_pnl_pct=-2.1,
+            outcome_r=-1.05,
+            outcome_mfe_r=0.3,
+            outcome_mae_r=-1.0,
+            outcome_bars_checked=3,
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="SHORT",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("102.00"),
+            take_profit_price=Decimal("94.00"),
+            status="EXPIRED",
+            signal={"strategy": "trend_breakout", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=3),
+            decided_at=now - timedelta(hours=3),
+            outcome_status="BREAKEVEN",
+            outcome_mode="SIMULATED",
+            outcome_is_final=True,
+            outcome_pnl_usd=Decimal("-1.0000"),
+            outcome_pnl_pct=-0.1,
+            outcome_r=-0.05,
+            outcome_mfe_r=1.1,
+            outcome_mae_r=-0.1,
+            outcome_bars_checked=5,
+        )
+
+        self.client.force_login(self.user)
+        with patch("apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_proposal") as mock_eval:
+            resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        mock_eval.assert_not_called()
+
+        pending_ctx = {item["obj"].id: item for item in resp.context["pending_proposals"]}
+        normal_item = pending_ctx[pending_normal.id]
+        self.assertIn("допустимый убыток", normal_item["sizing_formula_hint"])
+        self.assertIn("÷ стоп", normal_item["sizing_formula_hint"])
+        self.assertNotIn("фильтр ×0.5", normal_item["sizing_formula_hint"])
+        self.assertEqual(normal_item["size_usd_val"], 1000.0)
+        self.assertEqual(normal_item["risk_usd_val"], 20.0)
+        self.assertEqual(normal_item["reward_usd_val"], 60.0)
+        self.assertEqual(normal_item["rr_ratio_val"], 3.0)
+        self.assertEqual(normal_item["stop_pct_val"], 2.0)
+        self.assertGreater(normal_item["created_ts"], 0)
+
+        reduced_item = pending_ctx[pending_reduced.id]
+        self.assertIn("фильтр ×0.5", reduced_item["sizing_formula_hint"])
+
+        stats = resp.context["archive_stats"]
+        self.assertEqual(stats["total_archived"], 3)
+        self.assertEqual(stats["evaluated_count"], 3)
+        self.assertEqual(stats["wins_count"], 1)
+        self.assertEqual(stats["losses_count"], 1)
+        self.assertEqual(stats["breakeven_count"], 1)
+        self.assertEqual(stats["win_rate_pct"], 50.0)
+
+        arch_by_status = {a["outcome_status"]: a for a in resp.context["archived_proposals"]}
+        self.assertIn("TP_HIT", arch_by_status)
+        self.assertEqual(arch_by_status["TP_HIT"]["outcome_badge_cls"], "ds-badge-long")
+        self.assertTrue(arch_by_status["TP_HIT"]["outcome_is_win"])
+        self.assertFalse(arch_by_status["TP_HIT"]["outcome_is_loss"])
+        self.assertIn("+$58.00", arch_by_status["TP_HIT"]["outcome_pnl_fmt"])
+        self.assertIn("+2.90R", arch_by_status["TP_HIT"]["outcome_r_fmt"])
+        self.assertTrue(arch_by_status["TP_HIT"]["outcome_mfe_mae_hint"])
+        self.assertTrue(arch_by_status["TP_HIT"]["outcome_mode_label"])
+
+    def test_recompute_archive_outcomes_post_evaluates_proposals(self):
+        base_ts = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=10)
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            take_profit_price=Decimal("110.00"),
+            status="EXPIRED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h", "step_r": 1.0},
+            expires_at=base_ts + timedelta(hours=4),
+            decided_at=base_ts + timedelta(hours=4),
+        )
+        TradeProposal.objects.filter(pk=prop.pk).update(created_at=base_ts)
+
+        Candle.objects.bulk_create([
+            Candle(
+                pair=self.pair,
+                timeframe="1h",
+                timestamp=base_ts,
+                open=Decimal("100.00"),
+                high=Decimal("102.00"),
+                low=Decimal("99.00"),
+                close=Decimal("101.00"),
+                volume=Decimal("1000.0"),
+            ),
+            Candle(
+                pair=self.pair,
+                timeframe="1h",
+                timestamp=base_ts + timedelta(hours=1),
+                open=Decimal("101.00"),
+                high=Decimal("111.00"),
+                low=Decimal("100.50"),
+                close=Decimal("110.50"),
+                volume=Decimal("1000.0"),
+            ),
+        ])
+
+        self.client.force_login(self.user)
+        resp = self.client.post("/signals/", {
+            "action": "recompute_archive_outcomes",
+            "account_id": self.account.id,
+        })
+        self.assertEqual(resp.status_code, 302)
+
+        prop.refresh_from_db()
+        self.assertTrue(prop.outcome_is_final)
+        self.assertEqual(prop.outcome_status, "TP_HIT")
+

@@ -29,7 +29,9 @@ from apps.decision.services import LLMSanityChecker
 from apps.decision.telegram import TelegramNotifier
 from apps.risk.services import RiskManager
 from apps.execution.models import Position, TradeProposal
+from apps.execution.outcome_evaluator import SignalOutcomeEvaluator
 from apps.execution.services import ExecutionEngine
+from apps.market_data.quality import evaluation_cache
 
 logger = logging.getLogger(__name__)
 
@@ -547,6 +549,13 @@ def run_market_data_scheduler():
         # 3c. Ротация устаревших / пробитых по стопу или тейку заявок, даже если новых сигналов не было
         rotated_now = rotate_stale_proposals(acc, current_prices=current_prices)
         proposals_rotated += len(rotated_now)
+
+        # 3d. Пост-оценка архивных и активных сигналов (Self-Check)
+        try:
+            with evaluation_cache():
+                SignalOutcomeEvaluator.evaluate_account(acc)
+        except Exception as eval_exc:
+            logger.warning("SignalOutcomeEvaluator failed for %s: %s", acc, eval_exc)
 
         # 4. ТРЕЙЛИНГ-СТОП И СОПРОВОЖДЕНИЕ СДЕЛОК
         if current_prices:

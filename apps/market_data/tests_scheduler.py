@@ -159,3 +159,29 @@ class SchedulerProcessIsolationTests(TestCase):
                 strategy_mode='ALL',
             ).exists()
         )
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    def test_scheduler_runs_signal_outcome_evaluator(
+        self, mock_eval_account, collector_cls, _eval_strategy, _trailing,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'TRIPLE_SUPERTREND'
+        gs.execution_mode = 'SIGNALS'
+        gs.save()
+
+        collector = collector_cls.return_value
+        collector.fetch_and_save_derivatives.return_value = SimpleNamespace(
+            mark_price=Decimal('50000'),
+            spot_price=None,
+            funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('1000000'),
+        )
+        collector.fetch_and_save_candles.return_value = 0
+
+        run_market_data_scheduler()
+
+        mock_eval_account.assert_called_once_with(self.account)
+

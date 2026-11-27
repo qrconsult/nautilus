@@ -23,6 +23,7 @@ from apps.market_data.quality import DataQualityChecker, fetch_latest_metrics_fo
 from apps.market_data.models import DerivativesMetric
 from apps.market_data.services import CryptoCollector
 from apps.execution.models import Position, Order, TradeProposal
+from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutcomeEvaluator
 from apps.risk.services import RiskManager
 from apps.execution.services import ExecutionEngine
 from apps.strategies.services import (
@@ -899,6 +900,87 @@ def _format_remaining_ru(expires_at) -> str:
     return f'осталось {mins} мин'
 
 
+_OUTCOME_DISPLAY_MAP = {
+    'TP_HIT': ('ds-badge-long', 'TP достигнут'),
+    'TRAILING_PROFIT': ('ds-badge-long', 'Трейлинг в плюс'),
+    'TIME_EXIT_WIN': ('ds-badge-long', 'Плюс по горизонту'),
+    'SL_HIT': ('ds-badge-short', 'Стоп-лосс'),
+    'TIME_EXIT_LOSS': ('ds-badge-short', 'Минус по горизонту'),
+    'BREAKEVEN': ('ds-badge-muted', 'Безубыток'),
+    'NOT_FILLED': ('ds-badge-muted', 'Цена не дошла'),
+    'NO_DATA': ('ds-badge-warn', 'Нет свечей'),
+    'TRACKING': ('ds-badge-info', 'В наблюдении'),
+    'LIVE_POSITION': ('ds-badge-info', 'В работе (позиция)'),
+}
+
+_OUTCOME_MODE_LABELS = {
+    'ACTUAL': 'Факт (сделка)',
+    'SIMULATED': 'Симуляция (свечи)',
+}
+
+
+def _format_outcome_fields(proposal: TradeProposal) -> dict:
+    """Format persisted TradeProposal outcome metrics into UI-ready Russian labels and numeric flags."""
+    st = str(getattr(proposal, 'outcome_status', '') or '')
+    mode = str(getattr(proposal, 'outcome_mode', '') or '')
+    default_label = 'Не оценивался' if proposal.status == 'FAILED' else 'Ожидает оценки'
+    badge_cls, label = _OUTCOME_DISPLAY_MAP.get(st, ('ds-badge-muted', default_label))
+    mode_label = _OUTCOME_MODE_LABELS.get(mode, '')
+
+    raw_pnl = getattr(proposal, 'outcome_pnl_usd', None)
+    pnl_num = round(float(raw_pnl), 2) if raw_pnl is not None else None
+    raw_r = getattr(proposal, 'outcome_r', None)
+    r_val = float(raw_r) if raw_r is not None else None
+
+    if pnl_num is not None and st not in ('NOT_FILLED', 'NO_DATA', ''):
+        sign = '+' if pnl_num > 0 else ('-' if pnl_num < 0 else '')
+        pnl_fmt = f"{sign}${abs(pnl_num):,.2f}"
+    else:
+        pnl_fmt = ''
+
+    if r_val is not None and st not in ('NOT_FILLED', 'NO_DATA', ''):
+        sign = '+' if r_val > 0 else ''
+        r_fmt = f"{sign}{r_val:.2f}R"
+    else:
+        r_fmt = ''
+
+    mfe = getattr(proposal, 'outcome_mfe_r', None)
+    mae = getattr(proposal, 'outcome_mae_r', None)
+    bars = int(getattr(proposal, 'outcome_bars_checked', 0) or 0)
+    if mfe is not None or mae is not None:
+        mfe_f = float(mfe) if mfe is not None else None
+        mfe_str = f"{'+' if mfe_f > 0 else ''}{mfe_f:.2f}R" if mfe_f is not None else '—'
+        mae_str = f"{float(mae):.2f}R" if mae is not None else '—'
+        bars_str = f" · {bars} баров" if bars > 0 else ''
+        mfe_mae_hint = f"Макс. ход {mfe_str} / просадка {mae_str}{bars_str}"
+    else:
+        mfe_mae_hint = ''
+
+    if st in FINAL_OUTCOME_STATUSES and st != 'BREAKEVEN':
+        if pnl_num is not None:
+            is_win = pnl_num > 0
+            is_loss = pnl_num <= 0
+        else:
+            is_win = st in ('TP_HIT', 'TRAILING_PROFIT', 'TIME_EXIT_WIN')
+            is_loss = st in ('SL_HIT', 'TIME_EXIT_LOSS')
+    else:
+        is_win = False
+        is_loss = False
+
+    return {
+        'outcome_status': st,
+        'outcome_badge_cls': badge_cls,
+        'outcome_label': label,
+        'outcome_mode_label': mode_label,
+        'outcome_pnl_fmt': pnl_fmt,
+        'outcome_r_fmt': r_fmt,
+        'outcome_mfe_mae_hint': mfe_mae_hint,
+        'outcome_pnl_num': pnl_num,
+        'outcome_is_win': is_win,
+        'outcome_is_loss': is_loss,
+    }
+
+
 def _annotate_proposal(
     proposal: TradeProposal,
     analog_plain: str = '',
@@ -1009,6 +1091,22 @@ def _annotate_proposal(
                     entry_diff_tone = 'warn'
 
     arbiter = sig.get('arbiter') if isinstance(sig.get('arbiter'), dict) else {}
+    stop_pct_val = round(float(stop_pct), 2) if stop_pct is not None else 0.0
+    rr_ratio_val = round(float(rr_ratio), 2) if rr_ratio is not None else 0.0
+    size_usd_val = round(size_usd_f, 2)
+    risk_usd_val = float(risk_usd)
+    reward_usd_val = float(reward_usd)
+    created_ts = int(proposal.created_at.timestamp()) if proposal.created_at else 0
+
+    sizing_formula_hint = ''
+    if risk_usd > 0 and stop_pct_val > 0 and size_usd_f > 0:
+        sizing_formula_hint = (
+            f"Расчёт лота: допустимый убыток {_fmt_usd(risk_usd)} "
+            f"÷ стоп {stop_pct_val:.2f}% = размер {_fmt_usd(size_usd_f)}"
+        )
+        if arbiter.get('verdict') == 'REDUCE_50':
+            sizing_formula_hint += " · фильтр ×0.5"
+
     return {
         'obj': proposal,
         'strategy': strategy_key,
@@ -1024,6 +1122,13 @@ def _annotate_proposal(
         'stop_pct': stop_pct,
         'tp_pct': tp_pct,
         'rr_ratio': rr_ratio,
+        'size_usd_val': size_usd_val,
+        'risk_usd_val': risk_usd_val,
+        'reward_usd_val': reward_usd_val,
+        'rr_ratio_val': rr_ratio_val,
+        'stop_pct_val': stop_pct_val,
+        'created_ts': created_ts,
+        'sizing_formula_hint': sizing_formula_hint,
         'entry_fmt': _fmt_price(entry),
         'current_price_fmt': cur_price_fmt,
         'entry_diff_label': entry_diff_label,
@@ -1052,6 +1157,7 @@ def _annotate_proposal(
         'arbiter_label': arbiter.get('label') or '',
         'arbiter_reasons': list(arbiter.get('reasons') or []),
         'analog_plain': analog_plain,
+        **_format_outcome_fields(proposal),
     }
 
 
@@ -1654,6 +1760,18 @@ def signals_desk_view(request):
                 messages.error(request, f"Не удалось добавить позицию: {exc}")
             return _signals_redirect()
 
+        if action == 'recompute_archive_outcomes':
+            summary = SignalOutcomeEvaluator.evaluate_account(
+                account,
+                limit=100,
+                include_no_data=True,
+            )
+            messages.success(
+                request,
+                f"Пересчёт архива завершён: проверено {summary['checked']}, финализировано {summary['finalized']}.",
+            )
+            return _signals_redirect()
+
     # ---------- GET: сборка данных для Пульта Сигналов (без сетевых вызовов) ----------
     now = timezone.now()
     open_pair_ids = (
@@ -1722,8 +1840,8 @@ def signals_desk_view(request):
             account=account, account__user=request.user,
             status__in=('EXPIRED', 'REJECTED', 'CONFIRMED', 'FAILED'),
         )
-        .select_related('pair')
-        .order_by('-decided_at', '-created_at')[:15]
+        .select_related('pair', 'position')
+        .order_by('-decided_at', '-created_at')[:50]
     )
     archived_proposals = []
     for arch in archived_raw:
@@ -1746,6 +1864,7 @@ def signals_desk_view(request):
             'archive_reason': arch_reason,
             'decided_display': decided_display,
         })
+    archive_stats = SignalOutcomeEvaluator.summarize([a['obj'] for a in archived_proposals])
 
     raw_open_manual = (
         Position.objects.filter(account=account, mode='MANUAL', status='OPEN')
@@ -1892,6 +2011,7 @@ def signals_desk_view(request):
         'risk_policy': risk_policy,
         'pending_proposals': pending_proposals,
         'archived_proposals': archived_proposals,
+        'archive_stats': archive_stats,
         'manual_positions': manual_positions,
         'closed_manual_positions': closed_manual_positions,
         'closed_manual_pnl': closed_manual_pnl.quantize(Decimal('0.01')),
