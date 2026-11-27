@@ -1,145 +1,181 @@
-# Crypto Combine (Nautilus)
+# Nautilus (Crypto Combine)
 
-Локальный квантовый торговый терминал на Django: сбор Funding Rate / Open Interest,
-стратегия «Funding Squeeze», LLM-фильтр, Paper- и Live-исполнение через CCXT,
-риск-менеджмент и фоновый автопилот.
+Самодостаточный локальный торговый терминал и исследовательская платформа на Python/Django: сканер деривативов и свечей по 100+ биржам (CCXT), мульти-таймфреймные сигналы без API-ключей (`MANUAL`), симуляция (`PAPER`), автоматическое исполнение (`LIVE`), межбиржевой и spot-perp carry-арбитраж, макро-геополитический фильтр, гибридная база знаний (RAG) и MCP-сервер для внешних ИИ-агентов.
 
-## Статус
+> **Статус:** Рабочий комплекс (`MANUAL` + `PAPER` + `ResearchGate` + `LIVE Testnet-first`). Реальное исполнение (`LIVE`) по умолчанию заблокировано предохранителями и требует явного подтверждения (`allow_live_trading=True`, пройденный `ResearchGate`, `LIVE_TRADING_CONFIRM=YES`).
 
-**0.3 Beta — Paper + Live (Testnet-first).** Реальное исполнение реализовано через
-CCXT, но по умолчанию заперто: реальные деньги требуют `LIVE_TRADING_CONFIRM=YES`.
-Перед реальным капиталом прочитайте раздел «Ограничения».
+---
 
-## Быстрый старт
+## 1. Архитектура и основные разделы UI
 
+Веб-интерфейс работает без сборки фронтенда (Django templates + Bootstrap 5.3 + локальный TradingView Lightweight Charts v4.2.1 и TradingView Embed):
+
+| Маршрут | Раздел | Назначение |
+| --- | --- | --- |
+| `/` и `/terminal/` | **Терминал** | Watchlist с 4h-статусами из `RadarSnapshot`, график со свечами и 9 серверными индикаторами, тикет `MANUAL / PAPER / LIVE`, стакан/позиции и макро-карточка сделки |
+| `/signals/` | **Сигналы** | Пульт ручных входов (API-ключи биржи не нужны): расчёт объёма от депозита и риска, лесенка стопов/тейков, живая ротация заявок, матрица `1h / 4h / 12h / 24h` и Telegram-алерты |
+| `/overview/` | **Сводка** | KPI портфеля, управление биржевыми аккаунтами и ключами, статусы фоновых процессов (`SystemHeartbeat`), Kill Switch |
+| `/strategies/` | **Стратегии** | Strategy Studio: конструктор собственных правил и ансамблей (`N из M`) + мгновенный бэктест |
+| `/research/` | **Research Gate** | Walk-Forward Out-of-Sample оптимизация (`BacktestEngine`) и допуск стратегий к реальному капиталу |
+| `/carry/` | **Carry Radar** | Сканер spot long + perp short возможностей по фандингу и базису с учётом комиссий |
+| `/arbitrage/` | **Арбитраж** | Межбиржевой сканер ценовых спредов (`Bid/Ask`) и ставок финансирования |
+| `/advisor/` | **ИИ-Советник** | Диалоговый аналитик с памятью и поддержкой OpenAI / Anthropic / Gemini / Ollama / CLI-агентов |
+| `/knowledge/` | **База знаний** | Гибридный поиск (RAG) по YouTube-транскриптам, RSS-СМИ, заметкам и локальным файлам |
+| `/agents/` | **MCP Агенты** | Конфигурация stdio MCP-сервера (`scripts/nautilus_mcp.py`) и проверка инструментов |
+| `/profile/settings/` | **Настройки** | Торговые режимы (`EXPERT / HYBRID / YOLO / SIGNALS`), глобальные параметры риска и LLM-ключи |
+
+**Производительность и процессная модель:**
+- **Предрасчитанные снимки `RadarSnapshot`:** фоновый воркер раскладывает расчёты стратегий по парам и таймфреймам в БД (`RadarSnapshot`), благодаря чему `GET /signals/` и `GET /api/terminal/bootstrap/` читают готовое состояние за `O(1)` (~60–140 ms локально на SQLite WAL).
+- **Изоляция процессов (`Web != Scheduler`):** веб-сервер (`runserver` / `gunicorn`) не запускает фоновые потоки сам — сбор рынка, обновление `RadarSnapshot`, ротацию заявок и трейлинг ведёт отдельный процесс `manage.py run_scheduler`.
+
+---
+
+## 2. Где сами данные (почему в Git только код)
+
+В GitHub хранятся **только исходный код, миграции, скрипты и документация**. Рабочие данные намеренно исключены в `.gitignore`:
+- `db.sqlite3` (~700 МБ — превышает лимит GitHub в 100 МБ на файл и содержит таблицы пользователей, сессии и зашифрованные настройки);
+- `memory/` и `data/subtitles/` (~25 МБ локальных транскриптов, кэшей новостей и пользовательской конфигурации Strategy Studio);
+- `.env` и `logs/`.
+
+После клонирования репозитория на новый компьютер или сервер база данных **полностью воспроизводится из публичных источников** командами из раздела 3 (без API-ключей бирж). Для переноса уже накопленной истории между своими машинами используйте резервную копию базы (`sqlite3 db.sqlite3 ".backup backup.sqlite3"` или `pg_dump`) и перенос каталога `memory/`.
+
+---
+
+## 3. Источники данных и команды наполнения
+
+Систему можно полностью наполнить историческими и оперативными данными из открытых источников:
+
+### 3.1. Крипторынок: свечи OHLCV, Funding Rate и Open Interest
+1. **Архивы Binance Vision (`https://data.binance.vision/data/futures/um`, без ключа):** глубокая история с 2022 года по настоящее время:
+   ```powershell
+   # Загрузить свечи 1h, funding и OI по полному набору монет (с fallback на Bybit через CCXT)
+   .\.venv\Scripts\python.exe manage.py import_history --preset all_core --timeframe 1h --start 2022-01 --ccxt-fallback bybit
+   # Догрузить старшие таймфреймы
+   .\.venv\Scripts\python.exe manage.py import_history --preset all_core --timeframe 4h --start 2022-01 --skip-funding --skip-oi
+   ```
+   Доступные пресеты (`COIN_PRESETS`): `user_core`, `iso20022`, `liquid_squeeze`, `all_core` (25 монет), либо произвольные тикеры через `--symbol BTC --symbol SOL` или локальные `.csv/.zip/.parquet` (`--source csv|parquet --file ...`).
+2. **Публичный API 100+ бирж через CCXT (`sync_history`, без ключа):**
+   ```powershell
+   .\.venv\Scripts\python.exe manage.py sync_history --exchange bybit --timeframe 4h --days 365 --symbol BTC/USDT:USDT --symbol ETH/USDT:USDT
+   ```
+3. **Непрерывное обновление (`manage.py run_scheduler`):** каждые 5 минут обновляет свечи (`1h/4h/12h/1d`), текущие деривативы (`mark_price`, `funding_rate`, `open_interest`), пересчитывает `RadarSnapshot`, сопровождает открытые позиции и выполняет ротацию просроченных/пробитых заявок; раз в 60 минут докачивает историю funding, раз в 15 минут — RSS.
+
+### 3.2. Макроэкономика и геополитика (`sync_fundamentals`)
+Единая команда загрузки:
 ```powershell
-uv sync
-uv run python manage.py migrate
-uv run python manage.py createsuperuser   # или используйте admin/admin из dev-базы
-uv run python manage.py runserver 127.0.0.1:8000
+.\.venv\Scripts\python.exe manage.py sync_fundamentals --backfill-days 1825 --reindex-rag
+```
+Поддерживаемые коннекторы (`--only fred,gpr,defillama,fng,gdelt,acled,rss`):
+- **FRED (`fred`):** макро-ряды `DCOILWTICO` (WTI), `DCOILBRENTEU` (Brent), `DTWEXBGS` (DXY), `DGS10` (US 10Y Yield), `FEDFUNDS` (ставка ФРС), `VIXCLS` (VIX), `CPIAUCSL` (CPI). Работает **без ключа** через публичный CSV endpoint `fred.stlouisfed.org` (при наличии `FRED_API_KEY` использует JSON API).
+- **Caldara–Iacoviello GPR (`gpr`):** дневной индекс геополитического риска (`matteoiacoviello.com`, без ключа).
+- **DeFiLlama Stablecoins (`defillama`):** совокупная капитализация стейблкоинов как прокси крипто-ликвидности (`stablecoins.llama.fi`, без ключа).
+- **Alternative.me Fear & Greed (`fng`):** индекс настроений крипторынка (`api.alternative.me`, без ключа).
+- **GDELT Project v2 (`gdelt`):** мониторинг мировых новостей по шокам нефти/энергетики, военным конфликтам и санкциям (`api.gdeltproject.org`, без ключа).
+- **ACLED (`acled`, опционально):** детальная база конфликтных событий; требует `ACLED_API_KEY` и `ACLED_EMAIL` (без них автоматически пропускается).
+
+### 3.3. Новости (RSS), YouTube-каналы и база знаний (RAG)
+- **Встроенные RSS-СМИ (`rss`):** CoinDesk, Cointelegraph, ForkLog (RU), Bits.media (RU), Incrypted (RU), EIA Today in Energy, OilPrice.com, Federal Reserve Monetary Policy + любые кастомные ленты через `/knowledge/`.
+- **YouTube-аналитика:** встроенные каналы `@crypto_frontman` и `@Pifagortrade` + загрузка субтитров/транскриптов через интерфейс `/knowledge/` или скрипты `scripts/fetch_youtube_subs.py` / `scripts/fetch_transcripts_api.py`.
+- Встроенный 120s live-кэш `FundamentalRegimeService.get_snapshot(as_of=None)` автоматически сбрасывается при добавлении новых точек `MacroSeriesPoint` / `GeopoliticalEvent`.
+
+---
+
+## 4. Инструкция по развертыванию
+
+### Вариант A: Локальный запуск на Windows (рекомендуется для разработки)
+
+Требования: Python `3.13+`, Git, `uv` (или стандартный `venv` + `pip`).
+
+1. **Клонирование и установка зависимостей:**
+   ```powershell
+   git clone https://github.com/qrconsult/nautilus.git
+   cd nautilus
+   uv sync
+   Copy-Item .env.example .env
+   ```
+   При отсутствии `uv`:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -e .
+   ```
+
+2. **Настройка `.env`:** заполните `SECRET_KEY` (и `FERNET_KEY` для хранения секретов). Для keyless-работы в режиме сигналов/симуляции остальные поля можно оставить пустыми.
+
+3. **Инициализация БД и создание администратора:**
+   ```powershell
+   .\.venv\Scripts\python.exe manage.py migrate
+   .\.venv\Scripts\python.exe manage.py createsuperuser
+   ```
+   *(Регистрации через веб-форму нет — все разделы защищены `@login_required`.)*
+
+4. **Первичное наполнение данными (по желанию, для наполнения графиков и сигналов):**
+   ```powershell
+   .\.venv\Scripts\python.exe manage.py import_history --preset all_core --timeframe 1h --start 2024-01 --ccxt-fallback bybit
+   .\.venv\Scripts\python.exe manage.py import_history --preset all_core --timeframe 4h --start 2024-01 --skip-funding --skip-oi
+   .\.venv\Scripts\python.exe manage.py sync_fundamentals --backfill-days 1825 --reindex-rag
+   .\.venv\Scripts\python.exe manage.py run_scheduler --once
+   ```
+
+5. **Запуск одной командой (веб-сервер + изолированный планировщик):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\start_dev.ps1
+   ```
+   Скрипт проверит миграции, порт `8000`, запустит в фоне `manage.py run_scheduler` (логи пишутся в `logs\scheduler_dev.*.log`) и поднимет `manage.py runserver 127.0.0.1:8000`. По `Ctrl+C` дочерний процесс воркера корректно завершается.  
+   Интерфейс откроется на **`http://127.0.0.1:8000/`**.
+
+### Вариант B: Локальный запуск на Linux / macOS
+
+Запустите в двух отдельных терминалах после `uv sync`, `migrate` и `createsuperuser`:
+```bash
+# Терминал 1: фоновый сбор рынка и пересчёт RadarSnapshot
+.venv/bin/python manage.py run_scheduler
+
+# Терминал 2: веб-сервер
+.venv/bin/python manage.py runserver 127.0.0.1:8000
 ```
 
-Фоновый автопилот (отдельное окно):
+### Вариант C: Production в Docker (PostgreSQL + TimescaleDB + Redis)
 
-```powershell
-uv run python manage.py run_scheduler
-```
-
-Realtime-сопровождение PAPER/Testnet (отдельное окно):
-
-```powershell
-uv run python manage.py run_stream --account 1 --mode both
-```
-
-### Docker: PostgreSQL + TimescaleDB + Redis
-
-```powershell
-Copy-Item .env.example .env
-# задайте POSTGRES_PASSWORD, FERNET_KEY и SECRET_KEY в .env
-docker compose up --build -d
+```bash
+cp .env.example .env
+# Задайте надёжные SECRET_KEY, FERNET_KEY, POSTGRES_PASSWORD и ALLOWED_HOSTS
+docker compose --profile production up --build -d
+# Для запуска без TimescaleDB (только на встроенном SQLite/Postgres из compose):
+# docker compose up --build -d
 docker compose logs -f web scheduler
 ```
+Сервисы в `docker-compose.yml`:
+- `web`: `gunicorn` (3 воркера, автоматический `manage.py migrate` при старте);
+- `scheduler`: отдельный контейнер `manage.py run_scheduler` (`NAUTILUS_SCHEDULER_SOURCE=docker`);
+- `redis`: общий кэш;
+- `stream` (профиль `realtime`): `docker compose --profile realtime up -d stream` для потокового WebSocket-сопровождения `PAPER/LIVE`.
 
-`web` применяет миграции и отдаёт дашборд, `scheduler` крутит сбор данных и
-автопилот, `stream` запускается профилем `realtime`:
+---
 
-```powershell
-docker compose --profile realtime up -d stream
-```
+## 5. Ключевые переменные окружения (`.env`)
 
-Compose использует Postgres через `DB_ENGINE=postgres`; локальный запуск без
-Docker продолжает использовать SQLite. Redis подключён как общий cache, но
-Celery/beat в этот срез не входят.
+| Переменная | Обязательна | Назначение |
+| --- | --- | --- |
+| `SECRET_KEY` | Да | Секретный ключ Django |
+| `DEBUG` | Нет | `True` для dev, `False` для production |
+| `ALLOWED_HOSTS` | Да (prod) | Список разрешённых хостов/доменов |
+| `DB_ENGINE` | Нет | `sqlite` (по умолчанию) или `postgres` |
+| `DATABASE_PATH` | Для SQLite | Путь к файлу SQLite (по умолчанию `db.sqlite3`) |
+| `POSTGRES_*` | Для Postgres | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` |
+| `REDIS_URL` | Нет | Опциональный общий Redis-кэш |
+| `FERNET_KEY` | Для prod | Ключ шифрования API-ключей в БД (`cryptography.fernet.Fernet.generate_key()`) |
+| `LIVE_TRADING_CONFIRM` | Для LIVE | Должно быть `YES` для разрешения реальных ордеров на non-testnet биржах |
+| `FRED_API_KEY`, `ACLED_API_KEY`, `ACLED_EMAIL` | Нет | Расширенные макро/гео-коннекторы (без них FRED работает через CSV fallback) |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Нет | Ключи провайдеров ИИ-Советника и `LLMSanityChecker` |
 
-## Операции
+---
 
-```powershell
-uv run python manage.py reconcile --account 1
-uv run python manage.py kill_switch --account 1 --confirm
-uv run python manage.py performance_report --account 1 --days 30 --mode PAPER
-```
-
-`reconcile` сверяет LIVE-позиции с биржей по позициям, открытым стоп-ордерам и
-филлам; `kill_switch` нужен, когда веб-интерфейс недоступен;
-`performance_report` показывает net PnL, комиссии, funding, win rate и
-closed-trade drawdown отдельно по directional/carry, а не только рост баланса.
-Runbook: `docs/OPERATIONS_RUNBOOK.md`.
-
-## Обязательные настройки (.env)
-
-| Переменная | Назначение |
-|---|---|
-| `SECRET_KEY` | Секрет Django. Смена при пустом `FERNET_KEY` ломает расшифровку |
-| `FERNET_KEY` | Ключ шифрования API-секретов. Для продакшена обязателен; генерируется `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
-| `LIVE_TRADING_CONFIRM=YES` | Осознанное разрешение торговли реальными деньгами (не testnet) |
-| `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | LLM-фильтр. **Fail-closed**: без ключа сделки не открываются |
-
-## Что реализовано
-
-- **Paper-экономика:** комиссии входа/выхода, реализованный PnL, обновление баланса аккаунта.
-- **Funding-выплаты:** начисляются по фактическому расписанию биржи (`nextFundingTimestamp`), входят в unrealized и realized PnL (LONG платит положительный funding, SHORT получает).
-- **Take-Profit / Breakeven / Trailing-Stop**; для LIVE стоп переносится и на бирже.
-- **LIVE через CCXT:** market-вход, защитный stop-ордер на бирже, reduceOnly-закрытие,
-  аварийное закрытие если стоп не выставился, reconciliation после биржевого стопа.
-- **Kill Switch:** закрывает LIVE-позиции на бирже, Paper — локально; отменяет ордера.
-- **Risk Guard:** обязательный стоп, риск на сделку в % от баланса, лимит плеча,
-  дневная/общая просадка, cooldown после убытка, лимит открытых позиций.
-- **Изоляция пользователей:** биржевые аккаунты привязаны к владельцу; чужие `account_id` недоступны.
-- **Шифрование секретов** (Fernet): API-ключи бирж, Telegram-токен, личные LLM-ключи.
-- **Optuna:** бэктест по funding-снимкам + свечам, результат сохраняется в `StrategyParams`
-  и применяется стратегией.
-- **YOLO / Hybrid / Expert:** оркестратор распределяет капитал только между путями
-  с готовым executor, умеет уходить в 100% cash и пишет audit-решение.
-- **Carry (PAPER):** paired-leg spot + USDT-perp executor, проверка basis/funding/свежести
-  котировок, funding accrual, закрытие обеих ног, лимит 2x и буфер маржи.
-- **Realtime:** CCXT Pro public price stream для быстрого PAPER-сопровождения и private
-  user stream для фиксации биржевых stop/TP филлов; биржевой reduce-only стоп остаётся
-  источником истины для LIVE.
-- **LLM fail-closed**, дедупликация сигналов (1 позиция на пару), SQLite WAL,
-  фильтрация по бирже.
-
-## Ограничения (честно)
-
-- REST-сбор данных остаётся синхронным; WebSocket-потоки не заменяют периодический
-  reconciliation. Для LIVE биржевой reduce-only стоп защищает позицию, даже если
-  локальная БД отстаёт.
-- PAPER применяет консервативные 5 bp проскальзывания на вход и выход и
-  комиссию taker, но это не полная модель live-parity: нет очереди ордера,
-  latency, частичных филлов и проскальзывания на гэпе сверх цены триггера.
-  PAPER-PnL не является доказательством будущей доходности; фактическая
-  комиссия входа LIVE берётся из ответа биржи.
-- LIVE reconciliation теперь требует независимого подтверждения закрытия
-  (филл или исполненный стоп). Пустой ответ `fetch_positions` сам по себе не
-  закрывает локальную позицию; появляется `RECONCILIATION_UNVERIFIED`.
-- Carry LIVE не реализован: есть только PAPER paired-leg executor. Нет live
-  spot+perp исполнения, margin mode, ADL и двухногого reconciliation.
-- Market-making не реализован: нет L2 order book, inventory engine и cancel/replace.
-- SQLite + APScheduler остаются стеком по умолчанию. Для multi-process окружения
-  добавлены Docker Compose, PostgreSQL/TimescaleDB и Redis; Celery пока не добавлен,
-  фоновые процессы запускаются отдельными контейнерами (`web`, `scheduler`, `stream`).
-- `StrategyParams`/Optuna зависят от накопленной истории; на пустой БД оптимизация откажет.
-- Funding начисляется по расписанию биржи; проверены Bybit, Binance, OKX, Bitget, KuCoin.
-  Если биржа не отдаёт расписание (например, `fetch_funding_rate` у Gate), выплаты не учитываются.
-- Open Interest собирается, но в правиле входа пока не участвует.
-- Telegram-алерты — общий чат без кнопок подтверждения; ключи LLM per-user поддерживаются.
-- График дашборда — внешний виджет TradingView; локальный `/api/candles/` — заготовка.
-- `admin/admin` из dev-БД — смените пароль.
-
-## Тесты и проверки
+## 6. Проверка и тесты
 
 ```powershell
-uv run python manage.py check
-uv run python manage.py makemigrations --check
-uv run python manage.py test
+.\.venv\Scripts\python.exe manage.py check
+.\.venv\Scripts\python.exe manage.py makemigrations --check --dry-run
+.\.venv\Scripts\python.exe manage.py test apps.core apps.market_data apps.strategies apps.execution apps.decision
 ```
 
-В репозитории более 140 автотестов: шифрование секретов, SQLite PRAGMA, Risk Guard
-(все лимиты, просадки, cooldown, carry PnL), Paper-экономика и комиссии,
-funding-начисления и парсинг расписания бирж, TP/SL/трейлинг, Kill Switch,
-независимый reconciliation (позиции + стопы + филлы), предохранители LIVE,
-изоляция пользователей и API, применение Optuna-параметров, оркестратор,
-carry PAPER executor, realtime-потоки и scheduler-интеграция.
-CI: `.github/workflows/ci.yml` (check + миграции + тесты).
-
-Не покрыто интеграционными тестами: реальные ответы биржи и сетевые ошибки CCXT (нужны моки
-`create_order`/`fetch_positions`); LIVE-слой проверялся на Testnet вручную.
+Дополнительная документация по модулям и операциям — в [`docs/README.md`](docs/README.md) и [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).

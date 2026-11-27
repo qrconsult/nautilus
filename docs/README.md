@@ -6,9 +6,9 @@
 
 ## 1. Технологический стек
 
-- **Backend:** Python 3.13 (`uv`), Django 6.1.2 (в `pyproject.toml` указано `>=5.1`, фактическая версия зафиксирована в `uv.lock`), SQLite (WAL), CCXT (100+ криптобирж).
+- **Backend:** Python 3.13 (`uv`), Django 6.1.2 (в `pyproject.toml` указано `>=5.1`, фактическая версия зафиксирована в `uv.lock`), SQLite (WAL) или PostgreSQL/TimescaleDB, CCXT (100+ криптобирж).
 - **Frontend:** Единый тёмный SaaS App Shell (`templates/base_app.html`, `static/css/nautilus-ds.css`), TradingView Lightweight Charts v4.2.1 (`static/js/lightweight-charts.js`, локальный файл), TradingView Embed (`static/js/tv.js`), Bootstrap 5.3.3. Сборка фронтенда (Node/Vite) не требуется. Bootstrap и иконки подключаются с `cdn.jsdelivr.net`: без интернета деградирует оформление, но графики остаются локальными.
-- **Фоновая автоматизация:** менеджер служб (`apps/core/runtime_manager.py`) запускает потоки **внутри процесса веб-сервера**. Кнопки в браузере подходят только для локального однопроцессного запуска; для production используйте отдельные процессы (`docker-compose.yml`, см. §6).
+- **Фоновая автоматизация и производительность:** тяжёлый расчёт мульти-ТФ стратегий вынесен в предрасчитанные БД-снимки `RadarSnapshot` (`apps/strategies/snapshots.py`), поэтому `/signals/` и `/api/terminal/bootstrap/` читают данные за `O(1)`. Для локальной разработки на Windows рекомендуется двухпроцессный скрипт [`scripts/start_dev.ps1`](../scripts/start_dev.ps1) (`runserver` + отдельный процесс `manage.py run_scheduler` с heartbeat `source='worker'`); в production — отдельные контейнеры `docker-compose.yml` (`web` + `scheduler`). Кнопки в браузере на `/overview/` (`apps/core/runtime_manager.py`) сохраняются как ручной fallback только при отсутствии внешнего воркера.
 - **Интеграции ИИ и агентов:** встроенный stdio MCP-сервер (`scripts/nautilus_mcp.py`), локальные CLI-агенты (`Hermes Agent`, `OpenCode`), OpenAI-совместимые API (`Ollama`, `OpenRouter`, `DeepSeek`, `OpenAI`), `Google Gemini`, `Anthropic Claude`, Telegram Bot API.
 
 ---
@@ -80,9 +80,10 @@ uv run python manage.py runserver
 
 | Режим | Что запускать | Ограничение |
 |---|---|---|
-| Локальная разработка (`runserver`, один процесс) | Кнопки на `/overview/`: `scheduler`, `arbitrage_rss`, `sync_history`, `telegram_advisor` | Состояние служб хранится **в памяти веб-процесса** и теряется при рестарте |
+| Локальная разработка (Windows, рекомендуется) | `powershell -ExecutionPolicy Bypass -File .\scripts\start_dev.ps1` | Запускает `manage.py run_scheduler` (`source='worker'`) и `runserver` как два независимых процесса |
+| Локальная разработка (ручной single-process) | Кнопки на `/overview/`: `scheduler`, `arbitrage_rss`, `sync_history`, `telegram_advisor` | Автозапуск из GET отключён; при наличии внешнего воркера старт заблокирован (`409`) |
 | Docker Compose | Контейнеры `web` (3 воркера), `scheduler`, `stream` | Кнопки UI использовать нельзя: их потоки живут только в одном воркере |
-| Production без Docker | Отдельные `manage.py run_scheduler` и `manage.py run_stream` | Один планировщик на аккаунт; `run_scheduler` обновляет данные, funding и RSS за один цикл |
+| Production без Docker | Отдельные `manage.py run_scheduler` и `manage.py run_stream` | Один планировщик на аккаунт; `run_scheduler` обновляет данные, `RadarSnapshot`, funding (раз в 60 мин) и RSS (раз в 15 мин) |
 
 Если включить `scheduler` кнопкой и одновременно запустить контейнер/команду `run_scheduler`, планировщик задублируется. Подробнее — в модуле 3 и Runbook.
 
