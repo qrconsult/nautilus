@@ -163,17 +163,23 @@ def _rolling_zscore(points: list[_SeriesPoint], window_days: int) -> float | Non
         return None
     latest_date = points[-1].observation_date
     cutoff = latest_date - timedelta(days=window_days)
-    window_vals = [pt.value for pt in points if pt.observation_date >= cutoff]
-    if len(window_vals) < MIN_ZSCORE_POINTS:
+    window_vals: list[float] = []
+    for pt in reversed(points):
+        if pt.observation_date < cutoff:
+            break
+        window_vals.append(pt.value)
+    n = len(window_vals)
+    if n < MIN_ZSCORE_POINTS:
         return None
-    try:
-        mean_val = statistics.fmean(window_vals)
-        std_val = statistics.stdev(window_vals)
-    except statistics.StatisticsError:
+    latest_val = window_vals[0]
+    mean_val = sum(window_vals) / n
+    var = sum((x - mean_val) ** 2 for x in window_vals) / (n - 1)
+    if not math.isfinite(var) or var <= 0.0:
         return None
+    std_val = math.sqrt(var)
     if not math.isfinite(std_val) or std_val == 0.0:
         return None
-    z = (window_vals[-1] - mean_val) / std_val
+    z = (latest_val - mean_val) / std_val
     if not math.isfinite(z):
         return None
     return round(z, 2)

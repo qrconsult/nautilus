@@ -1233,7 +1233,7 @@ def _analog_plain_cached(pair) -> str:
     if hit and (now_mono - hit[0]) < _ANALOG_PLAIN_TTL_SEC:
         return hit[1]
     try:
-        res = MacroAnalogService.find_similar_regimes(pair)
+        res = MacroAnalogService.find_similar_regimes(pair, include_rag_context=False)
     except Exception:
         return ''
     if not res.get('available'):

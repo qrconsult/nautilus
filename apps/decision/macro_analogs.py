@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 import statistics
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -335,6 +337,98 @@ def _fetch_episode_rag_context(
 class MacroAnalogService:
     """Поиск исторических аналогов фундаментального режима на локальных свечах."""
 
+    _REGIME_MAP_TTL_SEC = 300.0
+    _regime_map_lock = threading.Lock()
+    _regime_map_cache: tuple[tuple, float, dict[date, tuple[str, str, str]]] | None = None
+
+    @classmethod
+    def _build_daily_regime_map(
+        cls,
+        dates_needed: list[date],
+        as_of_utc: datetime,
+    ) -> dict[date, tuple[str, str, str]]:
+        preloaded_macro = _preload_core_macro_points(as_of_utc)
+        preloaded_events = _preload_geo_events(as_of_utc)
+        active_macro: dict[str, list[_SeriesPoint]] = {code: [] for code in CORE_SERIES}
+        macro_ptrs: dict[str, int] = {code: 0 for code in CORE_SERIES}
+        ev_ptr = 0
+        events_90d: deque[tuple[datetime, float]] = deque()
+        out: dict[date, tuple[str, str, str]] = {}
+
+        for bar_date in sorted(set(dates_needed)):
+            d_end = min(
+                datetime(bar_date.year, bar_date.month, bar_date.day, 23, 59, 59, tzinfo=timezone.utc),
+                as_of_utc,
+            )
+            for code in CORE_SERIES:
+                pts = preloaded_macro.get(code) or []
+                ptr = macro_ptrs[code]
+                active_list = active_macro[code]
+                while ptr < len(pts) and pts[ptr].published_at <= d_end:
+                    _insert_by_obs_date(active_list, pts[ptr])
+                    ptr += 1
+                macro_ptrs[code] = ptr
+
+            while ev_ptr < len(preloaded_events) and preloaded_events[ev_ptr][0] <= d_end:
+                events_90d.append(preloaded_events[ev_ptr])
+                ev_ptr += 1
+            cutoff_90d = d_end - timedelta(days=90)
+            while events_90d and events_90d[0][0] <= cutoff_90d:
+                events_90d.popleft()
+
+            if not any(bool(active_macro[code]) for code in CORE_SERIES):
+                continue
+
+            oil_shock = FundamentalRegimeService._evaluate_oil_shock(active_macro)
+            geo_stress = _evaluate_geo_stress_from_preloaded(active_macro, events_90d, d_end)
+            _, macro_regime, _ = FundamentalRegimeService._evaluate_macro_regime(
+                series_map=active_macro,
+                oil_shock=oil_shock,
+                geo_stress=geo_stress,
+                crypto_liquidity={},
+                available=True,
+            )
+            out[bar_date] = (macro_regime, oil_shock['status'], geo_stress['level'])
+        return out
+
+    @classmethod
+    def _get_daily_regime_map(
+        cls,
+        dates_needed: list[date],
+        as_of_utc: datetime,
+        *,
+        is_live: bool,
+    ) -> dict[date, tuple[str, str, str]]:
+        if not is_live:
+            return cls._build_daily_regime_map(dates_needed, as_of_utc)
+
+        cache_key = (as_of_utc.date(), FundamentalRegimeService._live_cache_key(72))
+        now_mono = time.monotonic()
+        with cls._regime_map_lock:
+            cached = cls._regime_map_cache
+            if cached is not None and cached[0] == cache_key and (now_mono - cached[1]) < cls._REGIME_MAP_TTL_SEC:
+                return cached[2]
+
+        # Build across the full calendar range from earliest macro point to today so every coin shares one map
+        first_macro_date = (
+            MacroSeriesPoint.objects.order_by('observation_date')
+            .values_list('observation_date', flat=True)
+            .first()
+        )
+        min_d = first_macro_date or (min(dates_needed) if dates_needed else as_of_utc.date())
+        if dates_needed and min(dates_needed) < min_d:
+            min_d = min(dates_needed)
+        all_days: list[date] = []
+        cur = min_d
+        end_d = as_of_utc.date()
+        while cur <= end_d:
+            all_days.append(cur)
+            cur += timedelta(days=1)
+        regime_map = cls._build_daily_regime_map(all_days, as_of_utc)
+        with cls._regime_map_lock:
+            cls._regime_map_cache = (cache_key, time.monotonic(), regime_map)
+        return regime_map
+
     @classmethod
     def find_similar_regimes(
         cls,
@@ -343,6 +437,7 @@ class MacroAnalogService:
         horizons: tuple[int, ...] = (3, 7, 14),
         min_spacing_days: int = 7,
         min_sample_size: int = 5,
+        include_rag_context: bool = True,
     ) -> dict:
         as_of_utc = _to_utc(as_of)
         as_of_date = as_of_utc.date()
@@ -350,7 +445,11 @@ class MacroAnalogService:
         min_horizon = min(clean_horizons)
         min_n = max(1, int(min_sample_size))
 
-        snapshot = FundamentalRegimeService.get_snapshot(as_of=as_of_utc)
+        snapshot = (
+            FundamentalRegimeService.get_snapshot()
+            if as_of is None
+            else FundamentalRegimeService.get_snapshot(as_of=as_of_utc)
+        )
         current_bucket = {
             'oil_shock': snapshot['oil_shock']['status'],
             'macro_regime': snapshot['macro_regime'],
@@ -383,64 +482,26 @@ class MacroAnalogService:
         if len(bars) <= min_horizon:
             return _unavailable(0)
         date_to_idx = {b.bar_date: i for i, b in enumerate(bars)}
-
-        preloaded_macro = _preload_core_macro_points(as_of_utc)
-        preloaded_events = _preload_geo_events(as_of_utc)
-
-        active_macro: dict[str, list[_SeriesPoint]] = {code: [] for code in CORE_SERIES}
-        macro_ptrs: dict[str, int] = {code: 0 for code in CORE_SERIES}
-        ev_ptr = 0
-        events_90d: deque[tuple[datetime, float]] = deque()
-
+        regime_map = cls._get_daily_regime_map(
+            [b.bar_date for b in bars],
+            as_of_utc,
+            is_live=(as_of is None),
+        )
         candidates: list[_HistoricalCandidate] = []
-
         for idx, bar in enumerate(bars):
-            d_end = min(
-                datetime(bar.bar_date.year, bar.bar_date.month, bar.bar_date.day, 23, 59, 59, tzinfo=timezone.utc),
-                as_of_utc,
-            )
-
-            for code in CORE_SERIES:
-                pts = preloaded_macro.get(code) or []
-                ptr = macro_ptrs[code]
-                active_list = active_macro[code]
-                while ptr < len(pts) and pts[ptr].published_at <= d_end:
-                    _insert_by_obs_date(active_list, pts[ptr])
-                    ptr += 1
-                macro_ptrs[code] = ptr
-
-            while ev_ptr < len(preloaded_events) and preloaded_events[ev_ptr][0] <= d_end:
-                events_90d.append(preloaded_events[ev_ptr])
-                ev_ptr += 1
-            cutoff_90d = d_end - timedelta(days=90)
-            while events_90d and events_90d[0][0] <= cutoff_90d:
-                events_90d.popleft()
-
-            # Anti-lookahead gate: candidate must have at least one valid closed horizon bar <= as_of
             if not _has_valid_horizon(bar.bar_date, clean_horizons, date_to_idx, as_of_date):
                 continue
-
-            has_core = any(bool(active_macro[code]) for code in CORE_SERIES)
-            if not has_core:
+            hit = regime_map.get(bar.bar_date)
+            if hit is None:
                 continue
-
-            oil_shock = FundamentalRegimeService._evaluate_oil_shock(active_macro)
-            geo_stress = _evaluate_geo_stress_from_preloaded(active_macro, events_90d, d_end)
-            _, macro_regime, _ = FundamentalRegimeService._evaluate_macro_regime(
-                series_map=active_macro,
-                oil_shock=oil_shock,
-                geo_stress=geo_stress,
-                crypto_liquidity={},
-                available=True,
-            )
-
+            macro_regime, oil_status, geo_level = hit
             candidates.append(
                 _HistoricalCandidate(
                     idx=idx,
                     bar_date=bar.bar_date,
                     macro_regime=macro_regime,
-                    oil_shock=oil_shock['status'],
-                    geo_stress=geo_stress['level'],
+                    oil_shock=oil_status,
+                    geo_stress=geo_level,
                 )
             )
 
@@ -511,7 +572,7 @@ class MacroAnalogService:
             episodes_out.append({
                 'date': ep.bar_date.isoformat(),
                 'return_7d_pct': ret_7d,
-                'rag_context': _fetch_episode_rag_context(base_asset, ep.bar_date, as_of_utc),
+                'rag_context': _fetch_episode_rag_context(base_asset, ep.bar_date, as_of_utc) if include_rag_context else [],
             })
 
         primary_h = (
@@ -563,10 +624,11 @@ class MacroAnalogService:
 
         base_res = cls.find_similar_regimes(
             symbol_or_pair,
-            as_of=as_of_utc,
+            as_of=as_of_utc if as_of is not None else None,
             horizons=clean_horizons,
             min_spacing_days=min_spacing_days,
             min_sample_size=min_sample_size,
+            include_rag_context=False,
         )
         pair = _resolve_deepest_pair(symbol_or_pair)
         if not base_res.get('available') or pair is None:
@@ -631,56 +693,28 @@ class MacroAnalogService:
             except Exception:
                 pass
 
-        # Пересчитываем квантили по matched датам из find_similar_regimes (если нужно уточнить — используем полные daily bars)
-        # Восстанавливаем исторических кандидатов того же режима для честных p10/p25/p50/p75/p90
-        preloaded_macro = _preload_core_macro_points(as_of_utc)
-        preloaded_events = _preload_geo_events(as_of_utc)
-        active_macro: dict[str, list[_SeriesPoint]] = {code: [] for code in CORE_SERIES}
-        macro_ptrs: dict[str, int] = {code: 0 for code in CORE_SERIES}
-        ev_ptr = 0
-        events_90d: deque[tuple[datetime, float]] = deque()
-        candidates: list[_HistoricalCandidate] = []
+        # Восстанавливаем исторических кандидатов из общего daily regime map
         bucket = base_res['current_bucket']
-
+        regime_map = cls._get_daily_regime_map(
+            [b.bar_date for b in bars],
+            as_of_utc,
+            is_live=(as_of is None),
+        )
+        candidates: list[_HistoricalCandidate] = []
         for idx, bar in enumerate(bars):
-            d_end = min(
-                datetime(bar.bar_date.year, bar.bar_date.month, bar.bar_date.day, 23, 59, 59, tzinfo=timezone.utc),
-                as_of_utc,
-            )
-            for code in CORE_SERIES:
-                pts = preloaded_macro.get(code) or []
-                ptr = macro_ptrs[code]
-                active_list = active_macro[code]
-                while ptr < len(pts) and pts[ptr].published_at <= d_end:
-                    _insert_by_obs_date(active_list, pts[ptr])
-                    ptr += 1
-                macro_ptrs[code] = ptr
-            while ev_ptr < len(preloaded_events) and preloaded_events[ev_ptr][0] <= d_end:
-                events_90d.append(preloaded_events[ev_ptr])
-                ev_ptr += 1
-            cutoff_90d = d_end - timedelta(days=90)
-            while events_90d and events_90d[0][0] <= cutoff_90d:
-                events_90d.popleft()
             if not _has_valid_horizon(bar.bar_date, clean_horizons, date_to_idx, as_of_date):
                 continue
-            if not any(bool(active_macro[code]) for code in CORE_SERIES):
+            hit = regime_map.get(bar.bar_date)
+            if hit is None:
                 continue
-            oil_shock = FundamentalRegimeService._evaluate_oil_shock(active_macro)
-            geo_stress = _evaluate_geo_stress_from_preloaded(active_macro, events_90d, d_end)
-            _, macro_regime, _ = FundamentalRegimeService._evaluate_macro_regime(
-                series_map=active_macro,
-                oil_shock=oil_shock,
-                geo_stress=geo_stress,
-                crypto_liquidity={},
-                available=True,
-            )
+            macro_regime, oil_status, geo_level = hit
             candidates.append(
                 _HistoricalCandidate(
                     idx=idx,
                     bar_date=bar.bar_date,
                     macro_regime=macro_regime,
-                    oil_shock=oil_shock['status'],
-                    geo_stress=geo_stress['level'],
+                    oil_shock=oil_status,
+                    geo_stress=geo_level,
                 )
             )
 
