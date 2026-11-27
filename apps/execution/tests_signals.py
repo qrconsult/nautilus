@@ -1227,4 +1227,105 @@ class SignalCoPilotTests(TestCase):
         self.assertIn("+2.90R", html)
         self.assertIn("Цена не дошла", html)
 
+    def test_signals_created_ts_ms_risk_asc_sort_and_recompute_preserves_radar_params(self):
+        now = timezone.now()
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            signal={"strategy": "triple_supertrend", "timeframe": "4h", "step_r": 1.0},
+            expires_at=now + timedelta(hours=4),
+        )
+        self.client.force_login(self.user)
+        resp = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_tf=1h&radar_strategy=AUTO&side_filter=LONG"
+        )
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+
+        items = {item["obj"].id: item for item in resp.context["pending_proposals"]}
+        self.assertGreaterEqual(items[prop.id]["created_ts"], 1_000_000_000_000)
+        self.assertIn('value="risk_asc"', html)
+        self.assertIn('Риск $ ↑', html)
+        self.assertIn("data-prop-id", html)
+        self.assertIn('<input type="hidden" name="radar_tf" value="1h">', html)
+        self.assertIn('<input type="hidden" name="radar_strategy" value="AUTO">', html)
+        self.assertIn('<input type="hidden" name="side_filter" value="LONG">', html)
+
+        post_resp = self.client.post("/signals/", {
+            "action": "recompute_archive_outcomes",
+            "account_id": self.account.id,
+            "radar_tf": "1h",
+            "radar_strategy": "AUTO",
+            "side_filter": "LONG",
+        })
+        self.assertEqual(post_resp.status_code, 302)
+        self.assertIn("radar_tf=1h", post_resp["Location"])
+        self.assertIn("radar_strategy=AUTO", post_resp["Location"])
+        self.assertIn("side_filter=LONG", post_resp["Location"])
+
+    @patch("apps.decision.telegram.TelegramNotifier.send_position_alert")
+    @patch("apps.market_data.tasks.evaluate_active_strategy_multitf", return_value={"action": "HOLD"})
+    @patch("apps.market_data.tasks.evaluate_active_strategy", return_value={"action": "HOLD"})
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_scheduler_evaluates_outcomes_after_trailing_closes_manual_position(
+        self, mock_collector_cls, _eval_single, _eval_multi, _mock_tg,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "SIGNALS"
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.save()
+
+        pos = ExecutionEngine.open_position(
+            account=self.account,
+            pair=self.pair,
+            side="LONG",
+            size_usd=Decimal("300.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            mode="MANUAL",
+            trailing_step_r=Decimal("1.0"),
+            strategy_name="triple_supertrend",
+        )
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("300.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            status="CONFIRMED",
+            position=pos,
+            signal={"strategy": "triple_supertrend", "timeframe": "4h"},
+            expires_at=timezone.now() + timedelta(hours=4),
+            decided_at=timezone.now(),
+        )
+
+        # Mark price hits stop-loss (94.00 <= 95.00) -> Step 4 trailing closes pos -> Step 6 evaluator finalizes prop
+        metric = DerivativesMetric.objects.create(
+            pair=self.pair,
+            timestamp=timezone.now(),
+            funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("1000"),
+            mark_price=Decimal("94.00"),
+        )
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = metric
+        mock_collector.fetch_and_save_candles.return_value = 0
+
+        run_market_data_scheduler()
+
+        pos.refresh_from_db()
+        prop.refresh_from_db()
+        self.assertEqual(pos.status, "CLOSED")
+        self.assertTrue(prop.outcome_is_final)
+        self.assertEqual(prop.outcome_mode, "ACTUAL")
+        self.assertEqual(prop.outcome_status, "SL_HIT")
+
 

@@ -1096,7 +1096,7 @@ def _annotate_proposal(
     size_usd_val = round(size_usd_f, 2)
     risk_usd_val = float(risk_usd)
     reward_usd_val = float(reward_usd)
-    created_ts = int(proposal.created_at.timestamp()) if proposal.created_at else 0
+    created_ts = int(proposal.created_at.timestamp() * 1000) if proposal.created_at else 0
 
     sizing_formula_hint = ''
     if risk_usd > 0 and stop_pct_val > 0 and size_usd_f > 0:

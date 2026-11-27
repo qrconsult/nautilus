@@ -550,13 +550,6 @@ def run_market_data_scheduler():
         rotated_now = rotate_stale_proposals(acc, current_prices=current_prices)
         proposals_rotated += len(rotated_now)
 
-        # 3d. Пост-оценка архивных и активных сигналов (Self-Check)
-        try:
-            with evaluation_cache():
-                SignalOutcomeEvaluator.evaluate_account(acc)
-        except Exception as eval_exc:
-            logger.warning("SignalOutcomeEvaluator failed for %s: %s", acc, eval_exc)
-
         # 4. ТРЕЙЛИНГ-СТОП И СОПРОВОЖДЕНИЕ СДЕЛОК
         if current_prices:
             trailing_updates = ExecutionEngine.update_positions_trailing(acc, current_prices)
@@ -574,6 +567,13 @@ def run_market_data_scheduler():
                     logger.critical(f"🚨 [Carry Reconciliation]: {msg}")
                 for err in carry_recon.get('errors', []):
                     logger.error(f"🧾 [Carry Reconciliation]: {err}")
+
+        # 6. Пост-оценка архивных и активных сигналов (Self-Check) после трейлинга и сверки
+        try:
+            with evaluation_cache():
+                SignalOutcomeEvaluator.evaluate_account(acc)
+        except Exception as eval_exc:
+            logger.warning("SignalOutcomeEvaluator failed for %s: %s", acc, eval_exc)
 
         if strategy_mode != 'CARRY_ONLY':
             from apps.strategies.snapshots import RadarSnapshotService

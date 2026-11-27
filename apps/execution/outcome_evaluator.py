@@ -276,7 +276,8 @@ class SignalOutcomeEvaluator:
                     Position.objects.filter(
                         account=proposal.account,
                         pair=proposal.pair,
-                        mode='MANUAL',
+                        side=proposal.side,
+                        mode__in=('MANUAL', proposal.mode),
                         opened_at__gte=ref_dt - window,
                         opened_at__lte=ref_dt + window,
                     )
@@ -367,7 +368,18 @@ class SignalOutcomeEvaluator:
             if sl_hit:
                 return 'SL_HIT'
 
-        if r_val is not None and abs(r_val) < BREAKEVEN_R_THRESHOLD:
+        stop_moved_to_be = False
+        if entry > 0 and init_stop > 0 and cur_stop > 0 and abs(entry - init_stop) > 1e-12:
+            moved_toward_entry = (
+                (cur_stop > init_stop + 1e-12) if is_long else (cur_stop < init_stop - 1e-12)
+            )
+            near_or_past_entry = (
+                abs(cur_stop - entry) <= BREAKEVEN_R_THRESHOLD * abs(entry - init_stop)
+                or ((cur_stop >= entry) if is_long else (cur_stop <= entry))
+            )
+            stop_moved_to_be = moved_toward_entry and near_or_past_entry
+
+        if stop_moved_to_be and r_val is not None and abs(r_val) < BREAKEVEN_R_THRESHOLD:
             return 'BREAKEVEN'
 
         if realized > 0:
@@ -430,20 +442,21 @@ class SignalOutcomeEvaluator:
         ]
 
         if not entry_bars:
-            if eval_now - created_at > NO_DATA_AGE_THRESHOLD:
-                cls._apply_result(
-                    proposal,
-                    status='NO_DATA',
-                    mode='SIMULATED',
-                    is_final=True,
-                    evaluated_at=eval_now,
-                )
-            else:
+            has_post_expiry_bars = any(_aware(b[0]) + tf_delta >= expires_at for b in bars)
+            if eval_now - created_at <= NO_DATA_AGE_THRESHOLD or not has_post_expiry_bars:
                 cls._apply_result(
                     proposal,
                     status='TRACKING',
                     mode='SIMULATED',
                     is_final=False,
+                    evaluated_at=eval_now,
+                )
+            else:
+                cls._apply_result(
+                    proposal,
+                    status='NO_DATA',
+                    mode='SIMULATED',
+                    is_final=True,
                     evaluated_at=eval_now,
                 )
             return
@@ -505,6 +518,7 @@ class SignalOutcomeEvaluator:
             sig=sig,
             horizon_end=horizon_end,
             eval_now=eval_now,
+            tf_delta=tf_delta,
         )
 
     @classmethod
@@ -524,6 +538,8 @@ class SignalOutcomeEvaluator:
         eval_now: datetime,
     ) -> tuple[list[tuple], timedelta]:
         win_end = min(expires_at, horizon_end)
+        target_end = min(eval_now, horizon_end) - timedelta(hours=2)
+
         tf15_delta = timedelta(minutes=TIMEFRAME_MINUTES['15m'])
         raw_15m = fetch_closed_candles_tuples(pair, '15m', lookback=1000, cutoff=eval_now)
         bars_15m = [b for b in raw_15m if _aware(b[0]) + tf15_delta <= eval_now]
@@ -531,12 +547,25 @@ class SignalOutcomeEvaluator:
             _aware(b[0]) + tf15_delta > created_at and _aware(b[0]) <= win_end
             for b in bars_15m
         )
-        if has_15m:
+        sim_15m = [b for b in bars_15m if _aware(b[0]) < horizon_end]
+        last_15m_close = (_aware(sim_15m[-1][0]) + tf15_delta) if (has_15m and sim_15m) else None
+        if has_15m and last_15m_close is not None and last_15m_close >= target_end:
             return bars_15m, tf15_delta
 
         tf1h_delta = timedelta(minutes=TIMEFRAME_MINUTES['1h'])
         raw_1h = fetch_closed_candles_tuples(pair, '1h', lookback=1000, cutoff=eval_now)
         bars_1h = [b for b in raw_1h if _aware(b[0]) + tf1h_delta <= eval_now]
+        if has_15m and last_15m_close is not None:
+            has_1h = any(
+                _aware(b[0]) + tf1h_delta > created_at and _aware(b[0]) <= win_end
+                for b in bars_1h
+            )
+            sim_1h = [b for b in bars_1h if _aware(b[0]) < horizon_end]
+            last_1h_close = (_aware(sim_1h[-1][0]) + tf1h_delta) if (has_1h and sim_1h) else None
+            if last_1h_close is not None and last_1h_close > last_15m_close:
+                return bars_1h, tf1h_delta
+            return bars_15m, tf15_delta
+
         return bars_1h, tf1h_delta
 
     @classmethod
@@ -571,6 +600,7 @@ class SignalOutcomeEvaluator:
         sig: dict,
         horizon_end: datetime,
         eval_now: datetime,
+        tf_delta: timedelta,
     ) -> None:
         fill_price = raw_fill * (1.0 + cls.SLIPPAGE if is_long else 1.0 - cls.SLIPPAGE)
         qty = size_usd / fill_price
@@ -640,7 +670,10 @@ class SignalOutcomeEvaluator:
                 exit_px, net_pnl, pnl_pct, r_val = compute_exit_metrics(raw_exit)
                 if not stop_moved:
                     exit_status = 'SL_HIT'
-                elif abs(active_stop - entry) <= 1e-12 or abs(r_val) < BREAKEVEN_R_THRESHOLD:
+                elif (
+                    (abs(active_stop - entry) <= 1e-12 and abs(raw_exit - active_stop) <= 1e-12)
+                    or (abs(r_val) < BREAKEVEN_R_THRESHOLD and net_pnl <= 0)
+                ):
                     exit_status = 'BREAKEVEN'
                 elif net_pnl > 0:
                     exit_status = 'TRAILING_PROFIT'
@@ -696,7 +729,12 @@ class SignalOutcomeEvaluator:
         last_close = float(sim_bars[-1][4])
         exit_px, net_pnl, pnl_pct, r_val = compute_exit_metrics(last_close)
 
-        if eval_now >= horizon_end:
+        last_bar_close = _aware(sim_bars[-1][0]) + tf_delta
+        horizon_complete = (
+            eval_now >= horizon_end
+            and last_bar_close >= horizon_end - timedelta(hours=2)
+        )
+        if horizon_complete:
             time_status = 'TIME_EXIT_WIN' if net_pnl > 0 else 'TIME_EXIT_LOSS'
             cls._apply_result(
                 proposal,
