@@ -143,7 +143,7 @@ class RuntimeServiceManager:
 
     @classmethod
     def external_scheduler_active(cls) -> bool:
-        """Внешний (Docker) планировщик жив по свежей heartbeat-метке."""
+        """Внешний (Docker или локальный worker) планировщик жив по свежей heartbeat-метке."""
         from django.utils import timezone
 
         from apps.core.models import SystemHeartbeat
@@ -152,7 +152,7 @@ class RuntimeServiceManager:
         if not hb:
             return False
         age_minutes = (timezone.now() - hb.last_seen).total_seconds() / 60.0
-        return (hb.details or {}).get('source') == 'docker' and age_minutes <= 15
+        return (hb.details or {}).get('source') in ('docker', 'worker') and age_minutes <= 15
 
     @classmethod
     def ensure_scheduler_running(cls, interval_min: int = 5) -> bool:

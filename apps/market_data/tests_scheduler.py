@@ -1,10 +1,20 @@
 import os
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from django.contrib.auth.models import User
 from django.core.management import call_command
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
-from apps.market_data.tasks import scheduler_source
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.core.models import SystemHeartbeat
+from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.market_data.management.commands import run_scheduler as run_scheduler_cmd
+from apps.market_data.models import DerivativesMetric
+from apps.market_data.tasks import run_market_data_scheduler, scheduler_source
+from apps.strategies.models import RadarSnapshot
 
 
 class SchedulerTasksTests(SimpleTestCase):
@@ -15,9 +25,137 @@ class SchedulerTasksTests(SimpleTestCase):
             self.assertEqual(scheduler_source(), 'in_app')
 
     def test_scheduler_calls_funding_and_rss(self):
-        with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+        with patch.dict(os.environ, {}, clear=False), \
+             patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
              patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss:
+            os.environ.pop('NAUTILUS_SCHEDULER_SOURCE', None)
             call_command('run_scheduler', once=True, verbosity=0)
+            self.assertEqual(os.environ.get('NAUTILUS_SCHEDULER_SOURCE'), 'worker')
         funding.assert_called_once()
         rss.assert_called_once()
+
+    def test_run_full_cycle_throttles_funding_backfill_and_rss_sync(self):
+        now_box = {'t': 1000.0}
+
+        def fake_monotonic():
+            return now_box['t']
+
+        with patch.object(run_scheduler_cmd, '_LAST_FUNDING_BACKFILL_TS', None, create=True), \
+             patch.object(run_scheduler_cmd, '_LAST_RSS_SYNC_TS', None, create=True), \
+             patch('apps.market_data.management.commands.run_scheduler.time.monotonic', side_effect=fake_monotonic), \
+             patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=1) as sched, \
+             patch('apps.market_data.management.commands.run_scheduler.backfill_funding', return_value=0) as funding, \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss', return_value={}) as rss:
+            run_scheduler_cmd.run_full_cycle()
+            now_box['t'] += 300.0
+            run_scheduler_cmd.run_full_cycle()
+            self.assertEqual(sched.call_count, 2)
+            self.assertEqual(funding.call_count, 1)
+            self.assertEqual(rss.call_count, 1)
+
+            now_box['t'] += 960.0
+            run_scheduler_cmd.run_full_cycle()
+            self.assertEqual(sched.call_count, 3)
+            self.assertEqual(rss.call_count, 2)
+            self.assertEqual(funding.call_count, 1)
+
+            now_box['t'] += 2400.0
+            run_scheduler_cmd.run_full_cycle()
+            self.assertEqual(sched.call_count, 4)
+            self.assertEqual(funding.call_count, 2)
+
+
+class SchedulerProcessIsolationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='sched-iso', password='pw')
+        profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
+        profile.has_completed_onboarding = True
+        profile.save(update_fields=['has_completed_onboarding'])
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Iso',
+            exchange_id='bybit',
+            balance_usdt=Decimal('1000'),
+            is_testnet=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol='BTC/USDT:USDT',
+            base_asset='BTC',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        DerivativesMetric.objects.create(
+            pair=self.pair,
+            timestamp=timezone.now(),
+            mark_price=Decimal('50000'),
+            funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('1000000'),
+        )
+        self.client.force_login(self.user)
+
+    def test_get_views_do_not_call_ensure_scheduler_running(self):
+        with patch('apps.core.runtime_manager.RuntimeServiceManager.ensure_scheduler_running') as mock_ensure, \
+             patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
+            for path in (
+                '/signals/',
+                '/overview/',
+                '/',
+                f'/api/signals/live/?account_id={self.account.id}&refresh=0',
+            ):
+                resp = self.client.get(path)
+                self.assertEqual(resp.status_code, 200, msg=f"{path} returned {resp.status_code}")
+        mock_ensure.assert_not_called()
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_scheduler_records_pid_interval_and_refreshes_radar_snapshots(
+        self, collector_cls, _eval_strategy, _trailing,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'TRIPLE_SUPERTREND'
+        gs.execution_mode = 'EXPERT'
+        gs.save()
+
+        collector = collector_cls.return_value
+        collector.fetch_and_save_derivatives.return_value = SimpleNamespace(
+            mark_price=Decimal('50000'),
+            spot_price=None,
+            funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('1000000'),
+        )
+        collector.fetch_and_save_candles.return_value = 0
+
+        run_market_data_scheduler()
+
+        fetched_tfs = [c.args[1] for c in collector.fetch_and_save_candles.call_args_list]
+        for tf in ('1h', '4h', '12h', '1d'):
+            self.assertIn(tf, fetched_tfs)
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('pid'), os.getpid())
+        self.assertEqual(hb.details.get('interval_min'), 5)
+
+        self.assertTrue(
+            RadarSnapshot.objects.filter(
+                account=self.account,
+                pair=self.pair,
+                strategy_mode='TRIPLE_SUPERTREND',
+            ).exists()
+        )
+        self.assertTrue(
+            RadarSnapshot.objects.filter(
+                account=self.account,
+                pair=self.pair,
+                strategy_mode='AUTO',
+            ).exists()
+        )
+        self.assertTrue(
+            RadarSnapshot.objects.filter(
+                account=self.account,
+                pair=self.pair,
+                strategy_mode='ALL',
+            ).exists()
+        )

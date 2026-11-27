@@ -69,7 +69,6 @@ def dashboard_view(request):
     - Переключение режимов: Тестовый (Paper) / Живые деньги (Live)
     - Персональные и глобальные настройки ИИ
     """
-    RuntimeServiceManager.ensure_scheduler_running()
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     if not profile.has_completed_onboarding:
         return redirect('onboarding')
@@ -1149,7 +1148,6 @@ def signals_desk_view(request):
     - показывает свежий контекст роликов @crypto_frontman.
     """
     global_settings = SystemGlobalSettings.get_settings()
-    RuntimeServiceManager.ensure_scheduler_running()
     risk_policy = RiskManager.get_active_policy()
 
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
@@ -1892,7 +1890,6 @@ def api_signals_live_view(request):
     if account is None:
         account = accounts.first()
 
-    RuntimeServiceManager.ensure_scheduler_running()
     pairs = list(TradingPair.objects.filter(exchange=account, is_active=True).order_by('symbol'))
     do_refresh = request.GET.get('refresh') in ('1', 'true', 'yes')
 

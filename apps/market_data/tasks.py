@@ -213,6 +213,8 @@ def run_market_data_scheduler():
         defaults={'last_seen': started, 'details': {
             'state': 'running', 'mode': strategy_mode, 'execution_mode': execution_mode,
             'source': scheduler_source(),
+            'pid': os.getpid(),
+            'interval_min': 5,
         }},
     )
 
@@ -229,24 +231,24 @@ def run_market_data_scheduler():
 
         current_prices = {}
         carry_prices = {}
+        metric_by_pair = {}
 
         # 1. Сбор данных (публичный API — ключи не требуются)
         for pair in pairs:
             try:
                 metric = collector.fetch_and_save_derivatives(pair.symbol, acc)
+                if metric is not None:
+                    metric_by_pair[pair.id] = metric
                 # 300, а не 220: одна свеча формирующаяся и отбрасывается
                 # quality-фильтром, EMA200 должна остаться прогретой.
                 from apps.market_data.models import Candle
                 from apps.market_data.quality import closed_candle_cutoff, evaluation_cache
 
                 needed_tfs = list(required_candle_timeframes(strategy_mode))
-                if execution_mode == 'SIGNALS':
-                    if strategy_mode in ('AUTO', 'ALL'):
-                        for tf_extra in ('1h', '4h', '12h', '1d'):
-                            if tf_extra not in needed_tfs:
-                                needed_tfs.append(tf_extra)
-                    elif '4h' not in needed_tfs:
-                        needed_tfs.append('4h')
+                if strategy_mode != 'CARRY_ONLY':
+                    for tf_extra in ('1h', '4h', '12h', '1d'):
+                        if tf_extra not in needed_tfs:
+                            needed_tfs.append(tf_extra)
                 for tf_need in needed_tfs:
                     limit_need = 300 if tf_need == '1h' else 260
                     cutoff_need = closed_candle_cutoff(tf_need)
@@ -564,6 +566,26 @@ def run_market_data_scheduler():
                 for err in carry_recon.get('errors', []):
                     logger.error(f"🧾 [Carry Reconciliation]: {err}")
 
+        if strategy_mode != 'CARRY_ONLY':
+            from apps.strategies.snapshots import RadarSnapshotService
+
+            snapshot_modes = {
+                RadarSnapshotService.effective_strategy_mode(global_settings),
+                strategy_mode,
+                'AUTO',
+                'ALL',
+            }
+            try:
+                RadarSnapshotService.refresh_for_account(
+                    acc,
+                    pairs=list(pairs),
+                    strategy_modes=snapshot_modes,
+                    global_settings=global_settings,
+                    metric_by_pair=metric_by_pair,
+                )
+            except Exception as snap_exc:
+                logger.warning("RadarSnapshot refresh failed for %s: %s", acc, snap_exc)
+
     finished = timezone.now()
     SystemHeartbeat.objects.update_or_create(
         name='market_data_scheduler',
@@ -572,6 +594,8 @@ def run_market_data_scheduler():
             'details': {
                 'state': 'ok', 'mode': strategy_mode, 'execution_mode': execution_mode,
                 'source': scheduler_source(),
+                'pid': os.getpid(),
+                'interval_min': 5,
                 'pairs_updated': total_updated,
                 'signals_found': signals_found, 'trades_opened': trades_opened,
                 'proposals_created': proposals_created,

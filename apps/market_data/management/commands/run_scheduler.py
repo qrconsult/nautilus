@@ -1,11 +1,17 @@
 import logging
+import os
+import time
 
 from django.core.management.base import BaseCommand
-import time
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apps.market_data.tasks import run_market_data_scheduler
 
 logger = logging.getLogger(__name__)
+
+FUNDING_BACKFILL_INTERVAL_SEC = 3600.0
+RSS_SYNC_INTERVAL_SEC = 900.0
+_LAST_FUNDING_BACKFILL_TS: float | None = None
+_LAST_RSS_SYNC_TS: float | None = None
 
 
 def backfill_funding():
@@ -30,11 +36,28 @@ def sync_rss():
     return KnowledgeSourcesService.sync_all(kinds=('rss',), limit=15)
 
 
-def run_full_cycle():
-    """Один полный цикл: данные, funding и RSS."""
+def run_full_cycle(force_secondary: bool = False):
+    """Один цикл: данные (всегда), RSS (раз в 15 мин) и funding backfill (раз в 60 мин)."""
+    global _LAST_FUNDING_BACKFILL_TS, _LAST_RSS_SYNC_TS
+
+    if force_secondary:
+        _LAST_FUNDING_BACKFILL_TS = None
+        _LAST_RSS_SYNC_TS = None
+
     count = run_market_data_scheduler()
-    backfill_funding()
-    sync_rss()
+    now_mono = time.monotonic()
+
+    if _LAST_RSS_SYNC_TS is None or (now_mono - _LAST_RSS_SYNC_TS) >= RSS_SYNC_INTERVAL_SEC:
+        sync_rss()
+        _LAST_RSS_SYNC_TS = now_mono
+
+    if (
+        _LAST_FUNDING_BACKFILL_TS is None
+        or (now_mono - _LAST_FUNDING_BACKFILL_TS) >= FUNDING_BACKFILL_INTERVAL_SEC
+    ):
+        backfill_funding()
+        _LAST_FUNDING_BACKFILL_TS = now_mono
+
     return count
 
 
@@ -45,12 +68,13 @@ class Command(BaseCommand):
         parser.add_argument('--once', action='store_true', help='выполнить один цикл и выйти')
 
     def handle(self, *args, **options):
+        os.environ.setdefault('NAUTILUS_SCHEDULER_SOURCE', 'worker')
         self.stdout.write(self.style.SUCCESS("Запуск квантового автопилота (APScheduler)..."))
 
         # Выполняем один прогон сразу при старте
         self.stdout.write("Выполняю первичный опрос рынка...")
         try:
-            count = run_full_cycle()
+            count = run_full_cycle(force_secondary=bool(options.get('once')))
             self.stdout.write(self.style.SUCCESS(f"Первичный опрос завершен. Обновлено пар: {count}"))
         except Exception as e:
             self.stdout.write(self.style.ERROR(f"Ошибка первичного опроса: {e}"))

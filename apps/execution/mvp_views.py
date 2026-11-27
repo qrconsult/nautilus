@@ -604,15 +604,52 @@ def api_system_services(request):
     if request.method == 'GET':
         services = RuntimeServiceManager.status()
         hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+        hb_source = ((hb.details or {}).get('source') or 'none') if hb else 'none'
+
+        user_accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
+        raw_account_id = safe_int(request.GET.get('account_id'))
+        if raw_account_id is not None:
+            acc = user_accounts.filter(id=raw_account_id).first()
+            if acc is None:
+                acc = user_accounts.filter(is_active=True).first() or user_accounts.first()
+        else:
+            acc = user_accounts.filter(is_active=True).first() or user_accounts.first()
+
+        snapshots_age_minutes = None
+        snapshots_stale = False
+        if acc is not None:
+            from apps.strategies.models import RadarSnapshot
+            from apps.strategies.snapshots import RadarSnapshotService
+
+            active_mode = RadarSnapshotService.effective_strategy_mode()
+            snap_qs = RadarSnapshot.objects.filter(account=acc, strategy_mode=active_mode)
+            if not snap_qs.exists():
+                snap_qs = RadarSnapshot.objects.filter(account=acc)
+            latest_snap_at = snap_qs.order_by('-computed_at').values_list('computed_at', flat=True).first()
+            if latest_snap_at is not None:
+                snap_age = max(0.0, (timezone.now() - latest_snap_at).total_seconds() / 60.0)
+                snapshots_age_minutes = round(snap_age, 1)
+                snapshots_stale = snap_age > RadarSnapshotService.STALE_AFTER_MINUTES
+
         if hb:
             age_minutes = max(0.0, (timezone.now() - hb.last_seen).total_seconds() / 60.0)
             heartbeat = {
                 'last_seen': hb.last_seen.isoformat(),
                 'age_minutes': round(age_minutes, 1),
                 'authoritative': RuntimeServiceManager.external_scheduler_active(),
+                'source': hb_source,
+                'snapshots_age_minutes': snapshots_age_minutes,
+                'snapshots_stale': snapshots_stale,
             }
         else:
-            heartbeat = {'last_seen': None, 'age_minutes': None, 'authoritative': False}
+            heartbeat = {
+                'last_seen': None,
+                'age_minutes': None,
+                'authoritative': False,
+                'source': 'none',
+                'snapshots_age_minutes': snapshots_age_minutes,
+                'snapshots_stale': snapshots_stale,
+            }
         services['scheduler_heartbeat'] = heartbeat
         return JsonResponse({'ok': True, 'services': services})
     if request.method != 'POST':
