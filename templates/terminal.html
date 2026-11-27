@@ -2,8 +2,7 @@
 {% load static %}
 
 {% block title %}Терминал | Nautilus{% endblock %}
-{% block extra_meta %}<meta name="csrf-token" content="{{ csrf_token }}">{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261127a">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261127b">{% endblock %}
 {% block body_class %}term-body-root{% endblock %}
 
 {% block content %}
@@ -39,6 +38,7 @@
                 <button type="button" class="seg-btn" data-action="set-tf" data-tf="15m">15m</button>
                 <button type="button" class="seg-btn" data-action="set-tf" data-tf="1h">1h</button>
                 <button type="button" class="seg-btn" data-action="set-tf" data-tf="4h">4h</button>
+                <button type="button" class="seg-btn" data-action="set-tf" data-tf="12h">12h</button>
                 <button type="button" class="seg-btn" data-action="set-tf" data-tf="1d">1d</button>
             </div>
             <button type="button" class="tb-btn" id="indicatorBtn" title="Индикаторы">
@@ -185,6 +185,12 @@
                         </div>
                         <div class="section-label">Режим стратегии</div>
                         <div class="kv-value" id="strategyName">—</div>
+                        <select id="quickStrategyMode" class="staff-only-field" disabled
+                                style="width:100%;margin-top:6px;background:var(--bg-canvas);border:1px solid var(--border);color:var(--text-primary);border-radius:6px;padding:5px 8px;font-size:12px;">
+                            {% for code, label in strategy_modes %}
+                            <option value="{{ code }}">{{ code }} — {{ label }}</option>
+                            {% endfor %}
+                        </select>
                         <div class="divider"></div>
                         <div class="section-label">Телеметрия пары</div>
                         <div id="strategyTelemetry"></div>
@@ -203,7 +209,7 @@
                     <div class="card">
                         <div class="card-head">
                             <span class="card-title">Поиск по Базе знаний (RAG)</span>
-                            <a href="/knowledge/" class="field-link">Открыть всё</a>
+                            <a href="/knowledge/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link class="field-link">Открыть всё</a>
                         </div>
                         <form id="termRagForm" class="btn-row" style="gap:6px;">
                             <input id="termRagInput" type="text" placeholder="ФРС, 69000, альтсезон…"
@@ -234,10 +240,10 @@
                 </button>
             </div>
             <div class="dock-links">
-                <a class="dock-link" href="/carry/" target="_blank" rel="noopener noreferrer">
+                <a class="dock-link" href="/carry/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link target="_blank" rel="noopener noreferrer">
                     <i class="bi bi-radar"></i> <span>Carry Radar</span>
                 </a>
-                <a class="dock-link" href="/research/" target="_blank" rel="noopener noreferrer">
+                <a class="dock-link" href="/research/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link target="_blank" rel="noopener noreferrer">
                     <i class="bi bi-graph-up-arrow"></i> <span>Research Gate</span>
                 </a>
                 <button type="button" class="dock-toggle" data-action="toggle-dock" title="Свернуть / развернуть">
@@ -279,19 +285,17 @@
             <div class="settings-row">
                 <label for="setExecutionMode">Execution mode</label>
                 <select id="setExecutionMode" class="staff-only-field" disabled>
-                    <option value="SIGNALS">SIGNALS</option>
-                    <option value="EXPERT">EXPERT</option>
-                    <option value="HYBRID">HYBRID</option>
-                    <option value="YOLO">YOLO</option>
+                    {% for code, label in execution_modes %}
+                    <option value="{{ code }}">{{ code }}</option>
+                    {% endfor %}
                 </select>
             </div>
             <div class="settings-row">
                 <label for="setStrategyMode">Strategy mode</label>
                 <select id="setStrategyMode" class="staff-only-field" disabled>
-                    <option value="TRIPLE_SUPERTREND">TRIPLE_SUPERTREND</option>
-                    <option value="MODERATE_TREND">MODERATE_TREND</option>
-                    <option value="FUNDING_SQUEEZE">FUNDING_SQUEEZE</option>
-                    <option value="CARRY_ONLY">CARRY_ONLY</option>
+                    {% for code, label in strategy_modes %}
+                    <option value="{{ code }}">{{ code }} — {{ label }}</option>
+                    {% endfor %}
                 </select>
             </div>
         </div>
@@ -321,11 +325,11 @@
         <div class="settings-section">
             <h6>Разделы</h6>
             <nav class="drawer-links">
-                <a class="drawer-link" href="/overview/"><i class="bi bi-grid-1x2"></i> Сводка портфеля</a>
-                <a class="drawer-link" href="/signals/"><i class="bi bi-broadcast"></i> Сигналы</a>
-                <a class="drawer-link" href="/carry/"><i class="bi bi-radar"></i> Carry Radar</a>
-                <a class="drawer-link" href="/research/"><i class="bi bi-shield-check"></i> Research Gate</a>
-                <a class="drawer-link" href="/profile/settings/"><i class="bi bi-sliders"></i> Настройки и API-ключи</a>
+                <a class="drawer-link" href="/overview/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link><i class="bi bi-grid-1x2"></i> Сводка портфеля</a>
+                <a class="drawer-link" href="/signals/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link><i class="bi bi-broadcast"></i> Сигналы</a>
+                <a class="drawer-link" href="/carry/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link><i class="bi bi-radar"></i> Carry Radar</a>
+                <a class="drawer-link" href="/research/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link><i class="bi bi-shield-check"></i> Research Gate</a>
+                <a class="drawer-link" href="/profile/settings/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link><i class="bi bi-sliders"></i> Настройки и API-ключи</a>
                 <a class="drawer-link" href="/logout/"><i class="bi bi-box-arrow-right"></i> Выход</a>
             </nav>
         </div>
@@ -340,6 +344,6 @@
 {% block extra_js %}
 <script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script src="{% static 'js/tv.js' %}"></script>
-<script src="{% static 'js/terminal/chart.js' %}?v=20261127b"></script>
-<script src="{% static 'js/terminal/app.js' %}?v=20261127b"></script>
+<script src="{% static 'js/terminal/chart.js' %}?v=20261127c"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261127g"></script>
 {% endblock %}

@@ -192,7 +192,8 @@ class FundamentalIngestionTests(TestCase):
                 return _mock_response(json_data=sanctions_articles)
             return _mock_response(json_data=conflict_articles)
 
-        with patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_get):
+        with patch('apps.market_data.fundamentals_ingestion.time.sleep'), \
+             patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_get):
             res1 = FundamentalIngestionService.sync_gdelt_events(timespan='72h')
             res2 = FundamentalIngestionService.sync_gdelt_events(timespan='72h')
 
@@ -339,3 +340,71 @@ class FundamentalIngestionTests(TestCase):
         self.assertEqual(res['count'], 1)
         pt = MacroSeriesPoint.objects.get(series_code='GPR_INDEX', observation_date=date(2026, 4, 1))
         self.assertEqual(pt.value, Decimal('142.350000'))
+
+    def test_gpr_index_parses_stata_118_dta(self):
+        import struct
+
+        # Minimal Stata 118 .dta with DAY (str8) and GPRD (float32), including a Stata missing sentinel row
+        vnames = b'DAY'.ljust(129, b'\x00') + b'GPRD'.ljust(129, b'\x00')
+        row1 = struct.pack('<8sf', b'20260401', 148.25)
+        row2 = struct.pack('<8sf', b'20260402', 1.8e38)  # Stata missing float
+        row3 = struct.pack('<8sf', b'20260403', 162.5)
+        dta_bytes = (
+            b'<stata_dta><header><release>118</release><byteorder>LSF</byteorder>'
+            + b'<K>' + struct.pack('<H', 2) + b'</K>'
+            + b'<N>' + struct.pack('<Q', 3) + b'</N>'
+            + b'</header>'
+            + b'<variable_types>' + struct.pack('<2H', 8, 65527) + b'</variable_types>'
+            + b'<varnames>' + vnames + b'</varnames>'
+            + b'<data>' + row1 + row2 + row3 + b'</data></stata_dta>'
+        )
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.content = dta_bytes
+        resp.raise_for_status = MagicMock()
+
+        with patch('apps.market_data.fundamentals_ingestion.requests.get', return_value=resp):
+            res = FundamentalIngestionService.sync_gpr_index(backfill_days=3650)
+
+        self.assertEqual(res['count'], 2)
+        self.assertEqual(
+            MacroSeriesPoint.objects.get(series_code='GPR_INDEX', observation_date=date(2026, 4, 1)).value,
+            Decimal('148.250000'),
+        )
+        self.assertEqual(
+            MacroSeriesPoint.objects.get(series_code='GPR_INDEX', observation_date=date(2026, 4, 3)).value,
+            Decimal('162.500000'),
+        )
+
+    def test_gdelt_retries_on_429_and_paces_topic_requests(self):
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.headers = {'Retry-After': '5'}
+
+        ok_payload = {
+            'articles': [
+                {
+                    'url': 'https://news.example/retry-ok',
+                    'title': 'OPEC crude supply disruption warning',
+                    'seendate': '20260402T103000Z',
+                    'domain': 'news.example',
+                    'sourcecountry': 'Qatar',
+                    'tone': -4.0,
+                },
+            ],
+        }
+        calls = {'n': 0}
+
+        def fake_get(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return resp_429
+            return _mock_response(json_data=ok_payload)
+
+        with patch('apps.market_data.fundamentals_ingestion.time.sleep') as mock_sleep, \
+             patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_get):
+            res = FundamentalIngestionService.sync_gdelt_events(timespan='72h')
+
+        self.assertEqual(res['count'], 1)
+        self.assertEqual(calls['n'], 4)  # 1 failed 429 + 3 successful topic calls
+        self.assertGreaterEqual(mock_sleep.call_count, 3)

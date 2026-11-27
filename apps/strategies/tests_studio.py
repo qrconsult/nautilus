@@ -72,3 +72,16 @@ class StrategyStudioTests(TestCase):
 
                 self.assertTrue(StrategyStudioService.delete_strategy(saved['id']))
                 self.assertFalse(StrategyStudioService.delete_strategy(DEFAULT_STRATEGIES[0]['id']))
+
+                # Built-in presets cover all 6 strategies including new TrendBreakout / VolatilitySqueeze / ModerateTrend
+                listed_ids = {s['id'] for s in StrategyStudioService.list_strategies()}
+                self.assertGreaterEqual(len(listed_ids), 6)
+                for expected_id in (
+                    'preset_triple_st',
+                    'preset_trend_breakout',
+                    'preset_volatility_squeeze',
+                    'preset_mean_reversion',
+                    'preset_moderate_trend',
+                    'preset_neuro_ensemble',
+                ):
+                    self.assertIn(expected_id, listed_ids)

@@ -12,7 +12,8 @@ from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
 from django.utils import timezone
 
-from apps.accounts.models import UserTradingProfile
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.accounts.services import safe_int
 from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.decision.advisor import NautilusAdvisorService
@@ -66,7 +67,7 @@ def api_terminal_exchanges(request):
 def api_terminal_exchange_switch(request):
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     exchange_id = str(data.get('exchange_id') or '').strip().lower()
@@ -103,13 +104,26 @@ def api_terminal_exchange_switch(request):
 
 @login_required
 def arbitrage_view(request):
+    from apps.exchanges.models import TradingPair
+
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
+    account_syms = list(
+        TradingPair.objects.filter(exchange=account, is_active=True)
+        .order_by('id')
+        .values_list('symbol', flat=True)
+    )
+    merged_syms = list(dict.fromkeys([
+        *DEFAULT_ARB_SYMBOLS,
+        *(s for s in account_syms if '/' in s and '-' not in s),
+    ]))[:10]
+    cached_scan = CrossExchangeArbitrageScanner.get_cached_scan(max_age_sec=300)
     return render(request, 'arbitrage.html', {
         'nav_active': 'arbitrage',
         'accounts': accounts,
         'account': account,
         'default_exchanges': list(DEFAULT_ARB_EXCHANGES),
-        'default_symbols': ', '.join(DEFAULT_ARB_SYMBOLS),
+        'default_symbols': ', '.join(merged_syms),
+        'cached_scan_json': json.dumps(cached_scan, ensure_ascii=False) if cached_scan else 'null',
     })
 
 
@@ -118,15 +132,28 @@ def arbitrage_view(request):
 def api_arbitrage_scan(request):
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
-    exchanges = data.get('exchanges') or list(DEFAULT_ARB_EXCHANGES)
-    if isinstance(exchanges, str):
+    exchanges = data.get('exchanges')
+    if exchanges is None:
+        exchanges = list(DEFAULT_ARB_EXCHANGES)
+    elif isinstance(exchanges, str):
         exchanges = [x.strip() for x in exchanges.split(',') if x.strip()]
-    raw_symbols = data.get('symbols') or list(DEFAULT_ARB_SYMBOLS)
-    if isinstance(raw_symbols, str):
+    elif isinstance(exchanges, (list, tuple)):
+        exchanges = [str(x).strip() for x in exchanges if str(x).strip()]
+    else:
+        return _error("Поле exchanges должно быть списком или строкой.", 400)
+
+    raw_symbols = data.get('symbols')
+    if raw_symbols is None:
+        raw_symbols = list(DEFAULT_ARB_SYMBOLS)
+    elif isinstance(raw_symbols, str):
         raw_symbols = [x.strip() for x in raw_symbols.split(',') if x.strip()]
+    elif isinstance(raw_symbols, (list, tuple)):
+        raw_symbols = [str(x).strip() for x in raw_symbols if str(x).strip()]
+    else:
+        return _error("Поле symbols должно быть списком или строкой.", 400)
 
     try:
         notional = float(data.get('notional_usd') or 1000.0)
@@ -145,14 +172,194 @@ def api_arbitrage_scan(request):
 # 3. Knowledge RAG (/knowledge/)
 # ---------------------------------------------------------------------------
 
+_TRACKED_FUNDAMENTAL_SERIES = (
+    ('DCOILWTICO', 'Нефть WTI ($/барр.)'),
+    ('DCOILBRENTEU', 'Нефть Brent ($/барр.)'),
+    ('VIXCLS', 'Индекс страха VIX'),
+    ('DTWEXBGS', 'Индекс доллара DXY'),
+    ('DGS10', 'Доходность US 10Y (%)'),
+    ('FEDFUNDS', 'Ставка ФРС (%)'),
+    ('CPIAUCSL', 'Инфляция CPI (US)'),
+    ('GPR_INDEX', 'Индекс геополитики GPR'),
+    ('STABLECOIN_MCAP_USD', 'Кап. стейблкоинов ($)'),
+    ('CRYPTO_FNG', 'Crypto Fear & Greed'),
+)
+
+
+_TOPIC_HUMAN = {
+    'oil_energy': 'Нефть и энергетика',
+    'armed_conflict': 'Военные конфликты',
+    'sanctions_trade': 'Санкции и торговля',
+}
+_REGION_HUMAN = {
+    'middle_east': 'Ближний Восток',
+    'eastern_europe': 'Восточная Европа',
+    'north_america': 'Северная Америка',
+    'europe': 'Европа',
+    'asia_pacific': 'Азия и Тихий океан',
+    'latin_america': 'Латинская Америка',
+    'africa': 'Африка',
+    'global': 'Весь мир',
+}
+_MATCH_HUMAN = {
+    'strict': 'Точное совпадение (макро, нефть и геополитика как сейчас)',
+    'relaxed_macro_oil': 'Похожие макро-режим и ситуация с нефтью',
+    'relaxed_macro_only': 'Похожий общий макро-режим',
+    'insufficient': 'Похожих ситуаций в истории пока найдено мало',
+}
+
+
+def _build_knowledge_fundamental_context(
+    symbol: str = 'BTC/USDT:USDT',
+    region: str = '',
+    topic: str = '',
+    min_severity: int = 1,
+    days: int = 14,
+) -> dict:
+    from datetime import datetime, timedelta, timezone
+    from apps.decision.fundamentals import (
+        FundamentalRegimeService,
+        describe_snapshot_human,
+        explain_arbiter_impact,
+    )
+    from apps.decision.macro_analogs import MacroAnalogService
+    from apps.decision.models import KnowledgeChunk
+    from apps.market_data.models import GeopoliticalEvent, MacroSeriesPoint
+
+    try:
+        fundamentals = FundamentalRegimeService.get_snapshot()
+    except Exception:
+        fundamentals = {'available': False, 'is_fresh': False, 'macro_regime': 'UNKNOWN', 'stress_score': 0}
+
+    try:
+        analogs = MacroAnalogService.find_similar_regimes(symbol or 'BTC/USDT:USDT')
+    except Exception:
+        analogs = {'available': False, 'symbol': symbol or 'BTC/USDT:USDT', 'match_level': 'insufficient', 'sample_size': 0}
+
+    # Latest point per tracked series (single query, ordered latest-first)
+    series_latest_map: dict[str, MacroSeriesPoint] = {}
+    for pt in MacroSeriesPoint.objects.filter(
+        series_code__in=[code for code, _ in _TRACKED_FUNDAMENTAL_SERIES]
+    ).order_by('series_code', '-observation_date'):
+        if pt.series_code not in series_latest_map:
+            series_latest_map[pt.series_code] = pt
+
+    series_trace = []
+    for code, label in _TRACKED_FUNDAMENTAL_SERIES:
+        pt = series_latest_map.get(code)
+        if pt is None:
+            series_trace.append({
+                'code': code,
+                'label': label,
+                'value': None,
+                'source': '—',
+                'observation_date': None,
+                'published_at': None,
+            })
+        else:
+            val_num = float(pt.value)
+            if code == 'STABLECOIN_MCAP_USD':
+                val_display = f"${val_num / 1e9:,.2f}B"
+            elif code == 'CRYPTO_FNG':
+                val_display = f"{int(round(val_num))}/100"
+            elif code in ('DCOILWTICO', 'DCOILBRENTEU'):
+                val_display = f"${val_num:,.2f}"
+            elif code in ('DGS10', 'FEDFUNDS'):
+                val_display = f"{val_num:.2f}%"
+            else:
+                val_display = f"{val_num:,.2f}"
+            series_trace.append({
+                'code': code,
+                'label': label,
+                'value': val_num,
+                'value_display': val_display,
+                'source': pt.source,
+                'observation_date': pt.observation_date.isoformat(),
+                'published_at': pt.published_at.isoformat(),
+            })
+
+    since = datetime.now(timezone.utc) - timedelta(days=max(1, min(int(days or 14), 365)))
+    ev_qs = GeopoliticalEvent.objects.filter(
+        published_at__gte=since,
+        severity__gte=max(1, min(int(min_severity or 1), 5)),
+    )
+    if region:
+        ev_qs = ev_qs.filter(region=region)
+    if topic:
+        ev_qs = ev_qs.filter(topic=topic)
+
+    geo_events = [
+        {
+            'id': ev.id,
+            'source': ev.source,
+            'event_date': ev.event_date.isoformat(),
+            'published_at': ev.published_at.isoformat(),
+            'region': ev.region,
+            'region_label': _REGION_HUMAN.get(ev.region, ev.region),
+            'topic': ev.topic,
+            'topic_label': _TOPIC_HUMAN.get(ev.topic, ev.topic),
+            'title': ev.title,
+            'summary': ev.summary,
+            'severity': int(ev.severity),
+            'tone': ev.tone,
+            'url': ev.url,
+        }
+        for ev in ev_qs.order_by('-severity', '-published_at')[:40]
+    ]
+
+    all_regions = sorted({r for r in GeopoliticalEvent.objects.values_list('region', flat=True).distinct() if r})
+    all_topics = sorted({t for t in GeopoliticalEvent.objects.values_list('topic', flat=True).distinct() if t})
+
+    match_code = str(analogs.get('match_level') or 'insufficient')
+
+    h7 = ((analogs.get('horizons') or {}).get(7)) or ((analogs.get('horizons') or {}).get('7')) or {}
+    if analogs.get('available') and h7:
+        wr = h7.get('win_rate_pct', 0)
+        med = h7.get('median_return_pct', 0)
+        mae = h7.get('median_mae_pct', 0)
+        sign_med = f"+{med}%" if med > 0 else f"{med}%"
+        analog_plain = (
+            f"За последние годы нашлось {analogs.get('sample_size', 0)} похожих недель для {analogs.get('symbol', 'BTC')}. "
+            f"Через 7 дней монета закрывалась в плюсе в {wr}% случаев, типичный итог {sign_med}, а средняя просадка внутри недели достигала {mae}%."
+        )
+    else:
+        analog_plain = 'Для выбранной монеты пока не хватает истории свечей или макро-рядов, чтобы сравнить с прошлым.'
+
+    human = {
+        **describe_snapshot_human(fundamentals),
+        'analog_match_title': _MATCH_HUMAN.get(match_code, match_code),
+        'analog_plain': analog_plain,
+    }
+
+    return {
+        'fundamentals': fundamentals,
+        'analogs': analogs,
+        'arbiter_explain': explain_arbiter_impact(fundamentals),
+        'human': human,
+        'series_trace': series_trace,
+        'geo_events': geo_events,
+        'geo_total_count': GeopoliticalEvent.objects.count(),
+        'rag_chunks_count': KnowledgeChunk.objects.count(),
+        'geo_regions': [{'code': r, 'label': _REGION_HUMAN.get(r, r)} for r in all_regions],
+        'geo_topics': [{'code': t, 'label': _TOPIC_HUMAN.get(t, t)} for t in all_topics],
+    }
+
+
 @login_required
 def knowledge_view(request):
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
     pairs = _ensure_default_pairs(account)
     bases = list(pairs.values_list('base_asset', flat=True))
-    initial = KnowledgeRAGService.search('', limit=15)
+    initial = KnowledgeRAGService.search('', limit=15, user=request.user)
     sources = KnowledgeSourcesService.list_sources()
-    intel = InfluencerContextService.get_multi_source_context(limit=25, watchlist_bases=bases or None)
+    intel = InfluencerContextService.get_multi_source_context(
+        limit=80, watchlist_bases=bases or None, user=request.user,
+    )
+    pair_symbols = list(pairs.values_list('symbol', flat=True))
+    analog_symbols = list(dict.fromkeys([*pair_symbols, 'BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT']))[:12]
+    default_symbol = next((s for s in analog_symbols if s.startswith('BTC/')), analog_symbols[0] if analog_symbols else 'BTC/USDT:USDT')
+    fund_ctx = _build_knowledge_fundamental_context(symbol=default_symbol)
+
     return render(request, 'knowledge.html', {
         'nav_active': 'knowledge',
         'accounts': accounts,
@@ -160,6 +367,64 @@ def knowledge_view(request):
         'initial': initial,
         'sources': sources,
         'intel': intel,
+        'fund': fund_ctx,
+        'analog_symbols': analog_symbols,
+        'default_analog_symbol': default_symbol,
+        'fund_json': json.dumps(fund_ctx, ensure_ascii=False),
+    })
+
+
+@login_required
+def api_knowledge_fundamentals(request):
+    if request.method == 'GET':
+        symbol = str(request.GET.get('symbol') or 'BTC/USDT:USDT').strip()
+        region = str(request.GET.get('region') or '').strip()
+        topic = str(request.GET.get('topic') or '').strip()
+        try:
+            min_sev = int(request.GET.get('min_severity') or 1)
+        except (TypeError, ValueError):
+            min_sev = 1
+        try:
+            days = int(request.GET.get('days') or 14)
+        except (TypeError, ValueError):
+            days = 14
+        ctx = _build_knowledge_fundamental_context(
+            symbol=symbol, region=region, topic=topic, min_severity=min_sev, days=days,
+        )
+        return JsonResponse({'ok': True, **ctx})
+
+    if request.method != 'POST':
+        return _error("Метод не поддерживается.", 405)
+    if not request.user.is_staff:
+        return _error(
+            "Синхронизация глобальных фундаментальных источников доступна только администратору (staff).",
+            403,
+        )
+
+    try:
+        data = _parse_json_body(request)
+    except (ValueError, RuntimeError) as exc:
+        return _error(exc, 400)
+
+    action = str(data.get('action') or 'sync').strip().lower()
+    if action != 'sync':
+        return _error(f"Неизвестное действие: {action}", 400)
+
+    from apps.decision.vector_store import index_rag_documents
+    from apps.market_data.fundamentals_ingestion import FundamentalIngestionService
+
+    sync_res = FundamentalIngestionService.sync_all(backfill_days=30, include_daily=True)
+    rag_res = index_rag_documents()
+    symbol = str(data.get('symbol') or 'BTC/USDT:USDT').strip()
+    ctx = _build_knowledge_fundamental_context(symbol=symbol)
+    return JsonResponse({
+        'ok': True,
+        'sync': {
+            'total_count': sync_res.get('total_count', 0),
+            'errors': sync_res.get('errors') or {},
+        },
+        'rag_index': rag_res,
+        **ctx,
     })
 
 
@@ -190,7 +455,7 @@ def api_knowledge_upload(request):
         return _error("Прикрепите файл (.txt, .md или .vtt).", 400)
     try:
         saved = KnowledgeRAGService.upload_text_document(uploaded.name, uploaded.read())
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
     return JsonResponse({'ok': True, 'file': saved})
 
@@ -200,14 +465,14 @@ def api_knowledge_upload(request):
 def api_knowledge_note(request):
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     action = str(data.get('action') or 'add').strip().lower()
     if action == 'delete':
-        ok = KnowledgeRAGService.delete_note(str(data.get('note_id') or ''))
+        ok = KnowledgeRAGService.delete_note(str(data.get('note_id') or ''), user=request.user)
         if not ok:
-            return _error("Заметка не найдена.", 404)
+            return _error("Заметка не найдена или принадлежит другому пользователю.", 404)
         return JsonResponse({'ok': True})
 
     try:
@@ -218,7 +483,7 @@ def api_knowledge_note(request):
             tags=data.get('tags', ''),
             user_id=request.user.id,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
     return JsonResponse({'ok': True, 'note': note})
 
@@ -237,7 +502,7 @@ def api_knowledge_sources(request):
 
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     action = str(data.get('action') or 'list').strip().lower()
@@ -309,7 +574,7 @@ def api_agents_mcp_test(request):
 
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     tool_name = str(data.get('tool') or '').strip()
@@ -360,7 +625,7 @@ def api_system_services(request):
 
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     service = str(data.get('service') or '').strip().lower()
@@ -383,8 +648,11 @@ def api_system_services(request):
             symbols = data.get('symbols') or []
             if not isinstance(symbols, list):
                 symbols = [symbols]
+            days_val = safe_int(data.get('days') if data.get('days') not in (None, '') else 365)
+            if days_val is None:
+                return _error("Поле days должно быть целым числом.", 400)
             RuntimeServiceManager.start_history_sync(
-                days=int(data.get('days') or 365),
+                days=days_val,
                 timeframe=str(data.get('timeframe') or '4h'),
                 symbols=[str(s) for s in symbols if s],
             )
@@ -397,7 +665,7 @@ def api_system_services(request):
                 return _error("Для telegram_advisor используйте action='start' или 'stop'.", 400)
         else:
             return _error(f"Неизвестная служба: {service}", 400)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     return JsonResponse({'ok': True, 'services': RuntimeServiceManager.status()})
@@ -417,11 +685,13 @@ def strategies_studio_view(request):
         clean_ids = [p.id for p in all_p if '-' not in p.symbol and p.symbol.count('/') == 1]
         pairs = all_p.filter(id__in=clean_ids) if clean_ids else all_p
     strategies = StrategyStudioService.list_strategies()
+    global_settings = SystemGlobalSettings.get_settings()
     return render(request, 'strategies_studio.html', {
         'nav_active': 'strategies',
         'accounts': accounts,
         'account': account,
         'pairs': pairs,
+        'global_settings': global_settings,
         'strategies_json': json.dumps(strategies, ensure_ascii=False),
     })
 
@@ -429,19 +699,30 @@ def strategies_studio_view(request):
 @login_required
 def api_studio_strategies(request):
     if request.method == 'GET':
-        return JsonResponse({'ok': True, 'strategies': StrategyStudioService.list_strategies()})
+        gs = SystemGlobalSettings.get_settings()
+        return JsonResponse({
+            'ok': True,
+            'strategy_mode': gs.strategy_mode,
+            'strategies': StrategyStudioService.list_strategies(),
+        })
     if request.method != 'POST':
         return _error("Метод не поддерживается.", 405)
+    if not request.user.is_staff:
+        return _error(
+            "Изменение глобальных стратегий Studio доступно только администратору (staff).",
+            403,
+        )
 
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     action = str(data.get('action') or 'save').strip().lower()
     try:
         if action == 'save':
-            saved = StrategyStudioService.save_strategy(data.get('strategy') or data)
+            payload = data.get('strategy') if 'strategy' in data else data
+            saved = StrategyStudioService.save_strategy(payload)
             return JsonResponse({'ok': True, 'strategy': saved, 'strategies': StrategyStudioService.list_strategies()})
         if action == 'delete':
             ok = StrategyStudioService.delete_strategy(str(data.get('id') or ''))
@@ -449,9 +730,14 @@ def api_studio_strategies(request):
                 return _error("Нельзя удалить встроенный пресет или стратегия не найдена.", 400)
             return JsonResponse({'ok': True, 'strategies': StrategyStudioService.list_strategies()})
         if action == 'activate':
-            active = StrategyStudioService.set_active(str(data.get('id') or ''))
-            return JsonResponse({'ok': True, 'strategy': active, 'strategies': StrategyStudioService.list_strategies()})
-    except ValueError as exc:
+            active, target_mode = StrategyStudioService.activate_and_sync(str(data.get('id') or ''))
+            return JsonResponse({
+                'ok': True,
+                'strategy': active,
+                'strategy_mode': target_mode,
+                'strategies': StrategyStudioService.list_strategies(),
+            })
+    except (ValueError, TypeError) as exc:
         return _error(exc, 400)
     return _error(f"Неизвестное действие: {action}", 400)
 
@@ -462,7 +748,7 @@ def api_studio_run(request):
     from apps.exchanges.models import TradingPair
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
     _, account = _resolve_user_account(request.user, data.get('account_id'))
@@ -477,10 +763,12 @@ def api_studio_run(request):
         return _error("Добавьте хотя бы одну пару в Терминале для проверки стратегии.", 400)
 
     cfg = data.get('strategy') or {}
+    if not isinstance(cfg, dict):
+        return _error("Параметр strategy должен быть JSON-объектом.", 400)
     try:
         live = StrategyStudioService.evaluate_live(cfg, pair)
         bt = StrategyStudioService.backtest(cfg, pair, limit=500)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         return _error(exc, 400)
 
     return JsonResponse({'ok': True, 'live': live, 'backtest': bt})
@@ -499,12 +787,19 @@ def advisor_view(request):
         all_p = TradingPair.objects.filter(exchange=account).order_by('symbol')
         clean_ids = [p.id for p in all_p if '-' not in p.symbol and p.symbol.count('/') == 1]
         pairs = all_p.filter(id__in=clean_ids) if clean_ids else all_p
+    requested_chat = str(request.GET.get('chat') or '').strip() or None
+    chats = NautilusAdvisorService.list_chats(user=request.user)
+    active_chat = NautilusAdvisorService.get_chat(chat_id=requested_chat, limit=50, user=request.user)
     return render(request, 'advisor.html', {
         'nav_active': 'advisor',
         'accounts': accounts,
         'account': account,
         'pairs': pairs,
-        'history': NautilusAdvisorService.get_history(limit=30),
+        'chats': chats,
+        'active_chat': active_chat,
+        'chats_json': json.dumps(chats, ensure_ascii=False),
+        'active_chat_id': active_chat['id'],
+        'history': active_chat['messages'],
         'advisor_config': NautilusAdvisorService.get_config(mask_secret=True),
         'advisor_config_json': json.dumps(NautilusAdvisorService.get_config(mask_secret=True), ensure_ascii=False),
         'tg_status': RuntimeServiceManager.status().get('telegram_advisor', {}),
@@ -528,7 +823,7 @@ def api_advisor_config(request):
         )
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
     if str(data.get('action') or '').strip().lower() == 'test':
         result = NautilusAdvisorService.check_connection(str(data.get('backend') or ''))
@@ -542,15 +837,55 @@ def api_advisor_config(request):
 def api_advisor_ask(request):
     try:
         data = _parse_json_body(request)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
 
-    if str(data.get('action') or '').strip().lower() == 'clear':
-        NautilusAdvisorService.clear_history()
-        return JsonResponse({'ok': True})
+    action = str(data.get('action') or '').strip().lower()
+    chat_id = str(data.get('chat_id') or '').strip() or None
+
+    if action == 'list_chats':
+        return JsonResponse({'ok': True, 'chats': NautilusAdvisorService.list_chats(user=request.user)})
+    if action == 'select_chat':
+        chat = NautilusAdvisorService.get_chat(chat_id=chat_id, limit=50, user=request.user)
+        chats = NautilusAdvisorService.list_chats(user=request.user)
+        return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
+    if action == 'new_chat':
+        chat = NautilusAdvisorService.create_chat(title=str(data.get('title') or ''), user=request.user)
+        chats = NautilusAdvisorService.list_chats(user=request.user)
+        return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
+    if action == 'rename_chat':
+        try:
+            chat = NautilusAdvisorService.rename_chat(
+                chat_id=str(data.get('chat_id') or ''),
+                title=str(data.get('title') or ''),
+                user=request.user,
+            )
+        except ValueError as exc:
+            return _error(exc, 400)
+        chats = NautilusAdvisorService.list_chats(user=request.user)
+        return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
+    if action == 'delete_chat':
+        active_chat = NautilusAdvisorService.delete_chat(
+            chat_id=str(data.get('chat_id') or ''),
+            user=request.user,
+        )
+        chats = NautilusAdvisorService.list_chats(user=request.user)
+        return JsonResponse({'ok': True, 'chat': active_chat, 'chats': chats})
+    if action == 'clear':
+        NautilusAdvisorService.clear_history(chat_id=chat_id, user=request.user)
+        chat = NautilusAdvisorService.get_chat(chat_id=chat_id, limit=50, user=request.user)
+        chats = NautilusAdvisorService.list_chats(user=request.user)
+        return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
+    if action == 'delete_message':
+        msg_id = str(data.get('msg_id') or '').strip()
+        chat = NautilusAdvisorService.delete_message(chat_id=chat_id, msg_id=msg_id, user=request.user)
+        chats = NautilusAdvisorService.list_chats(user=request.user)
+        return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
 
     _, account = _resolve_user_account(request.user, data.get('account_id'))
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
+    raw_show_reasoning = data.get('show_reasoning')
+    show_reasoning = None if raw_show_reasoning is None else bool(raw_show_reasoning)
     try:
         entry = NautilusAdvisorService.ask(
             question=str(data.get('question') or ''),
@@ -558,7 +893,12 @@ def api_advisor_ask(request):
             symbol=str(data.get('symbol') or '').strip() or None,
             timeframe=str(data.get('timeframe') or '4h'),
             user_profile=profile,
+            chat_id=chat_id,
+            user=request.user,
+            reasoning_effort=str(data.get('effort') or data.get('reasoning_effort') or '').strip().lower() or None,
+            show_reasoning=show_reasoning,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
-    return JsonResponse({'ok': True, 'entry': entry})
+    chats = NautilusAdvisorService.list_chats(user=request.user)
+    return JsonResponse({'ok': True, 'entry': entry, 'chats': chats})

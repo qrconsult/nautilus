@@ -62,6 +62,12 @@ class MVPIntegrationTests(TestCase):
         self.assertTrue(data['ok'])
         self.assertEqual(len(data['price_opportunities']), 1)
 
+        # Cached scan is immediately available on /arbitrage/
+        page_cached = self.client.get('/arbitrage/')
+        self.assertEqual(page_cached.status_code, 200)
+        self.assertContains(page_cached, 'BTC/USDT:USDT')
+        self.assertContains(page_cached, 'renderScanData(cachedScan, true)')
+
     def test_knowledge_page_and_rag_api(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch('apps.decision.rag._memory_root', return_value=Path(tmp)):
@@ -78,6 +84,37 @@ class MVPIntegrationTests(TestCase):
                 search = self.client.get('/api/knowledge/search/?q=FOMC')
                 self.assertEqual(search.status_code, 200)
                 self.assertEqual(len(search.json()['results']), 1)
+
+                fund = self.client.get('/api/knowledge/fundamentals/?symbol=BTC/USDT:USDT')
+                self.assertEqual(fund.status_code, 200)
+                payload = fund.json()
+                self.assertTrue(payload['ok'])
+                self.assertIn('fundamentals', payload)
+                self.assertIn('analogs', payload)
+                self.assertIn('arbiter_explain', payload)
+                self.assertIn('series_trace', payload)
+                self.assertIn('geo_events', payload)
+                self.assertIn('human', payload)
+                self.assertContains(page, 'Влияние на SignalArbiter')
+                self.assertContains(page, 'Исторические аналоги')
+
+                self.user.is_staff = True
+                self.user.save(update_fields=['is_staff'])
+                with patch(
+                    'apps.market_data.fundamentals_ingestion.FundamentalIngestionService.sync_all',
+                    return_value={'total_count': 42, 'errors': {}},
+                ), patch(
+                    'apps.decision.vector_store.index_rag_documents',
+                    return_value={'chunks_indexed': 7},
+                ):
+                    sync_resp = self.client.post(
+                        '/api/knowledge/fundamentals/',
+                        data=json.dumps({'action': 'sync', 'symbol': 'BTC/USDT:USDT'}),
+                        content_type='application/json',
+                    )
+                self.assertEqual(sync_resp.status_code, 200)
+                self.assertEqual(sync_resp.json()['sync']['total_count'], 42)
+                self.assertEqual(sync_resp.json()['rag_index']['chunks_indexed'], 7)
 
     def test_agents_page_and_mcp_stdio_rpc(self):
         page = self.client.get('/agents/')
@@ -217,6 +254,8 @@ class GlobalAdminEndpointPermissionTests(TestCase):
             {'action': 'add', 'kind': 'rss', 'name': 'test', 'url': 'https://example.com/rss'},
         )
         self.assertEqual(response.status_code, 403)
+        fund_post = self._post_json('/api/knowledge/fundamentals/', {'action': 'sync'})
+        self.assertEqual(fund_post.status_code, 403)
 
     def test_non_staff_cannot_change_global_advisor_config(self):
         response = self._post_json('/api/advisor/config/', {'provider': 'google'})
@@ -226,6 +265,7 @@ class GlobalAdminEndpointPermissionTests(TestCase):
         for url in (
             '/api/system/services/',
             '/api/knowledge/sources/',
+            '/api/knowledge/fundamentals/',
             '/api/advisor/config/',
         ):
             with self.subTest(url=url):

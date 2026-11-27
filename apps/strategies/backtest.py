@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from django.utils import timezone
 
-from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
+from apps.market_data.models import Candle, DerivativesMetric, FundingHistory, OpenInterestHistory
 from apps.market_data.quality import closed_candle_cutoff
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import BacktestResult
@@ -16,7 +16,7 @@ from apps.strategies.models import BacktestResult
 logger = logging.getLogger(__name__)
 
 
-TIMEFRAME_MINUTES = {'15m': 15, '1h': 60, '4h': 240, '1d': 1440}
+TIMEFRAME_MINUTES = {'15m': 15, '1h': 60, '4h': 240, '12h': 720, '1d': 1440}
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,12 @@ class FundingPoint:
     ts: object
     rate: float
     interval_hours: int
+
+
+@dataclass(frozen=True)
+class OIPoint:
+    ts: object
+    value_usd: float
 
 
 def _trade_json(trade: dict) -> dict:
@@ -127,6 +133,81 @@ def _sma(values: list[float | None], period: int) -> list[float | None]:
                 valid_count -= 1
         if i >= period - 1 and valid_count == period:
             result[i] = window_sum / period
+    return result
+
+
+def _bollinger_stats(closes: list[float], period: int = 20, std_mult: float = 2.0) -> tuple[
+    list[float | None], list[float | None], list[float | None], list[float | None]
+]:
+    """Return (mid, upper, lower, z_score) strictly without lookahead."""
+    n = len(closes)
+    mid: list[float | None] = [None] * n
+    upper: list[float | None] = [None] * n
+    lower: list[float | None] = [None] * n
+    zscore: list[float | None] = [None] * n
+    if period <= 1 or n < period:
+        return mid, upper, lower, zscore
+    for i in range(period - 1, n):
+        window = closes[i - period + 1:i + 1]
+        m = sum(window) / period
+        var = sum((x - m) ** 2 for x in window) / period
+        sd = math.sqrt(var)
+        mid[i] = m
+        upper[i] = m + std_mult * sd
+        lower[i] = m - std_mult * sd
+        zscore[i] = ((closes[i] - m) / sd) if sd > 1e-12 else 0.0
+    return mid, upper, lower, zscore
+
+
+def _adx(bars: list[Bar], period: int = 14) -> list[float | None]:
+    """Wilder ADX(period) strictly without lookahead."""
+    n = len(bars)
+    result: list[float | None] = [None] * n
+    if period <= 0 or n <= period * 2:
+        return result
+
+    tr_list = [0.0] * n
+    plus_dm = [0.0] * n
+    minus_dm = [0.0] * n
+    for i in range(1, n):
+        up = bars[i].high - bars[i - 1].high
+        down = bars[i - 1].low - bars[i].low
+        plus_dm[i] = up if (up > down and up > 0) else 0.0
+        minus_dm[i] = down if (down > up and down > 0) else 0.0
+        tr_list[i] = max(
+            bars[i].high - bars[i].low,
+            abs(bars[i].high - bars[i - 1].close),
+            abs(bars[i].low - bars[i - 1].close),
+        )
+
+    sm_tr = sum(tr_list[1:period + 1])
+    sm_plus = sum(plus_dm[1:period + 1])
+    sm_minus = sum(minus_dm[1:period + 1])
+
+    dx_vals: list[float | None] = [None] * n
+    for i in range(period, n):
+        if i > period:
+            sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
+            sm_plus = sm_plus - (sm_plus / period) + plus_dm[i]
+            sm_minus = sm_minus - (sm_minus / period) + minus_dm[i]
+        if sm_tr > 1e-12:
+            pdi = 100.0 * sm_plus / sm_tr
+            mdi = 100.0 * sm_minus / sm_tr
+            denom = pdi + mdi
+            dx_vals[i] = (100.0 * abs(pdi - mdi) / denom) if denom > 1e-12 else 0.0
+        else:
+            dx_vals[i] = 0.0
+
+    seed_slice = [v for v in dx_vals[period:period * 2] if v is not None]
+    if len(seed_slice) < period:
+        return result
+    adx_val = sum(seed_slice) / period
+    result[period * 2 - 1] = adx_val
+    for i in range(period * 2, n):
+        dx = dx_vals[i]
+        if dx is not None:
+            adx_val = (adx_val * (period - 1) + dx) / period
+            result[i] = adx_val
     return result
 
 
@@ -379,24 +460,99 @@ class BacktestEngine:
         return bars, funding
 
     @classmethod
+    def load_oi(cls, pair, start=None, end=None) -> list[OIPoint]:
+        """Загружает историю Open Interest (OpenInterestHistory с fallback на DerivativesMetric)."""
+        oi_qs = OpenInterestHistory.objects.filter(pair=pair).order_by('timestamp')
+        if start:
+            oi_qs = oi_qs.filter(timestamp__gte=start - timedelta(days=2))
+        if end:
+            oi_qs = oi_qs.filter(timestamp__lte=end)
+        points = [
+            OIPoint(r.timestamp, float(r.open_interest_usd or r.open_interest or 0))
+            for r in oi_qs
+            if (r.open_interest_usd or r.open_interest or 0) > 0
+        ]
+        if not points:
+            raw = DerivativesMetric.objects.filter(pair=pair).order_by('timestamp')
+            if start:
+                raw = raw.filter(timestamp__gte=start - timedelta(days=2))
+            if end:
+                raw = raw.filter(timestamp__lte=end)
+            points = [
+                OIPoint(m.timestamp, float(m.open_interest_usd or m.open_interest or 0))
+                for m in raw
+                if (m.open_interest_usd or m.open_interest or 0) > 0
+            ]
+        return points
+
+    @classmethod
+    def _oi_change_24h_pct(
+        cls,
+        oi: list[OIPoint],
+        oi_ts: list,
+        bar_ts,
+        timeframe: str = '1h',
+    ) -> float | None:
+        """Изменение OI (%) за последние 24ч строго до закрытия бара (без lookahead)."""
+        if not oi:
+            return None
+        close_ts = bar_ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
+        cur_idx = bisect.bisect_right(oi_ts, close_ts) - 1
+        if cur_idx < 0:
+            return None
+        cur_pt = oi[cur_idx]
+        # Не используем устаревший OI (старше 6 часов от закрытия свечи)
+        if (close_ts - cur_pt.ts).total_seconds() > 6 * 3600:
+            return None
+        prev_target = cur_pt.ts - timedelta(hours=24)
+        prev_idx = bisect.bisect_right(oi_ts, prev_target) - 1
+        if prev_idx < 0:
+            return None
+        prev_pt = oi[prev_idx]
+        # Допускаем зазор до 6ч от ровно -24ч (если были пропуски)
+        if abs((prev_target - prev_pt.ts).total_seconds()) > 6 * 3600 or prev_pt.value_usd <= 0:
+            return None
+        return (cur_pt.value_usd - prev_pt.value_usd) / prev_pt.value_usd * 100.0
+
+    @classmethod
     def _funding_index(cls, funding: list[FundingPoint], ts) -> int:
         return bisect.bisect_right([f.ts for f in funding], ts) - 1
 
     @classmethod
-    def _signal_funding(cls, bars, funding, i, params, timeframe='1h'):
+    def _signal_funding(
+        cls,
+        bars,
+        funding,
+        i,
+        params,
+        timeframe='1h',
+        oi: list[OIPoint] | None = None,
+        oi_ts: list | None = None,
+        funding_ts: list | None = None,
+    ):
         close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
-        idx = bisect.bisect_right([f.ts for f in funding], close_ts) - 1
+        f_ts = funding_ts if funding_ts is not None else [f.ts for f in funding]
+        idx = bisect.bisect_right(f_ts, close_ts) - 1
         if idx < 0:
             return None
         rate = funding[idx].rate
+        side = None
         if rate >= params['high_threshold']:
-            return {'side': -1, 'stop_pct': params['sl_pct'], 'tp_pct': params['tp_pct']}
-        if rate <= params['low_threshold']:
-            return {'side': 1, 'stop_pct': params['sl_pct'], 'tp_pct': params['tp_pct']}
-        return None
+            side = -1
+        elif rate <= params['low_threshold']:
+            side = 1
+        if side is None:
+            return None
+
+        min_oi_delta = float(params.get('min_oi_change_24h_pct', 0.0) or 0.0)
+        if min_oi_delta > 0 and oi:
+            delta = cls._oi_change_24h_pct(oi, oi_ts if oi_ts is not None else [p.ts for p in oi], bars[i].ts, timeframe=timeframe)
+            if delta is None or delta < min_oi_delta:
+                return None
+        return {'side': side, 'stop_pct': params['sl_pct'], 'tp_pct': params['tp_pct']}
 
     @classmethod
-    def _signal_breakout(cls, bars, funding, i, params, indicators, timeframe='1h'):
+    def _signal_breakout(cls, bars, funding, i, params, indicators, timeframe='1h', funding_ts: list | None = None):
         lookback = int(params.get('lookback', 20))
         if i < lookback:
             return None
@@ -416,7 +572,8 @@ class BacktestEngine:
         rate = 0.0
         if funding:
             close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
-            idx = bisect.bisect_right([f.ts for f in funding], close_ts) - 1
+            f_ts = funding_ts if funding_ts is not None else [f.ts for f in funding]
+            idx = bisect.bisect_right(f_ts, close_ts) - 1
             if idx >= 0:
                 rate = funding[idx].rate
 
@@ -429,7 +586,7 @@ class BacktestEngine:
         return None
 
     @classmethod
-    def _signal_trend(cls, bars, funding, i, params, indicators, timeframe='1h'):
+    def _signal_trend(cls, bars, funding, i, params, indicators, timeframe='1h', funding_ts: list | None = None):
         close = bars[i].close
         ema_fast = indicators['ema_fast'][i]
         ema_slow = indicators['ema_slow'][i]
@@ -445,7 +602,8 @@ class BacktestEngine:
         rate = 0.0
         if funding:
             close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
-            idx = bisect.bisect_right([f.ts for f in funding], close_ts) - 1
+            f_ts = funding_ts if funding_ts is not None else [f.ts for f in funding]
+            idx = bisect.bisect_right(f_ts, close_ts) - 1
             if idx >= 0:
                 rate = funding[idx].rate
 
@@ -606,6 +764,97 @@ class BacktestEngine:
         return None
 
     @classmethod
+    def _signal_mean_reversion(cls, bars, funding, funding_ts, i, params, indicators, timeframe='4h'):
+        """Mean Reversion во флэте: ADX < max_adx + экстремум Z-Score / Bollinger + RSI."""
+        close = bars[i].close
+        adx = indicators['adx'][i]
+        zscore = indicators['bb_z'][i]
+        bb_mid = indicators['bb_mid'][i]
+        rsi = indicators['rsi'][i]
+        atr = indicators['atr'][i]
+        if None in (adx, zscore, bb_mid, rsi, atr) or close <= 0:
+            return None
+
+        # Строгий фильтр бокового режима: не торгуем против сильного тренда
+        if adx > float(params.get('max_adx', 24.0)):
+            return None
+
+        atr_pct = atr / close
+        if atr_pct < params.get('min_atr_pct', 0.004) or atr_pct > params.get('max_atr_pct', 0.10):
+            return None
+
+        z_entry = float(params.get('z_entry', 2.0))
+        rsi_low = float(params.get('rsi_low', 35.0))
+        rsi_high = float(params.get('rsi_high', 65.0))
+        rate = cls._funding_rate_at(funding, funding_ts, bars[i].ts, timeframe)
+
+        stop_pct = min(0.08, max(0.008, atr_pct * float(params.get('atr_stop_mult', 1.8))))
+        # Цель — возврат к средней (bb_mid), ограниченный разумным диапазоном
+        dist_to_mid = abs(bb_mid - close) / close
+        tp_pct = min(0.15, max(0.01, max(dist_to_mid, atr_pct * float(params.get('atr_tp_mult', 2.0)))))
+
+        if zscore <= -z_entry and rsi <= rsi_low and rate <= params.get('max_funding_long', 0.0008):
+            return {'side': 1, 'stop_pct': stop_pct, 'tp_pct': tp_pct}
+        if zscore >= z_entry and rsi >= rsi_high and rate >= params.get('min_funding_short', -0.0008):
+            return {'side': -1, 'stop_pct': stop_pct, 'tp_pct': tp_pct}
+        return None
+
+    @classmethod
+    def _signal_volatility_squeeze(
+        cls, bars, funding, funding_ts, i, params, indicators, timeframe='4h',
+        oi: list[OIPoint] | None = None, oi_ts: list | None = None,
+    ):
+        """Пробой сжатия волатильности: Bollinger внутри Keltner >= min_squeeze баров + импульсный выход."""
+        min_sq = int(params.get('min_squeeze_bars', 4))
+        if i < min_sq + 1:
+            return None
+        close = bars[i].close
+        bb_up = indicators['bb_upper']
+        bb_lo = indicators['bb_lower']
+        kc_up = indicators['kc_upper']
+        kc_lo = indicators['kc_lower']
+        atr = indicators['atr'][i]
+        vol_sma = indicators['vol_sma'][i]
+        if None in (bb_up[i], bb_lo[i], kc_up[i], kc_lo[i], atr) or close <= 0:
+            return None
+
+        # Проверяем, что предыдущие min_sq свечей (i-min_sq .. i-1) были в сжатии (BB внутри KC)
+        for k in range(i - min_sq, i):
+            if None in (bb_up[k], bb_lo[k], kc_up[k], kc_lo[k]):
+                return None
+            if not (bb_up[k] <= kc_up[k] and bb_lo[k] >= kc_lo[k]):
+                return None
+
+        vol_mult = float(params.get('vol_mult', 1.2))
+        if vol_mult > 0 and vol_sma and bars[i].volume < vol_sma * vol_mult:
+            return None
+
+        atr_pct = atr / close
+        if atr_pct < params.get('min_atr_pct', 0.004) or atr_pct > params.get('max_atr_pct', 0.10):
+            return None
+
+        rate = cls._funding_rate_at(funding, funding_ts, bars[i].ts, timeframe)
+        stop_pct = min(0.08, max(0.008, atr_pct * float(params.get('atr_stop_mult', 1.8))))
+        tp_pct = min(0.30, max(0.02, atr_pct * float(params.get('atr_tp_mult', 4.5))))
+        step_r = float(params.get('step_r', 1.0))
+
+        side = None
+        if close > bb_up[i] and rate <= params.get('max_funding_long', 0.0008):
+            side = 1
+        elif close < bb_lo[i] and rate >= params.get('min_funding_short', -0.0008):
+            side = -1
+        if side is None:
+            return None
+
+        min_oi = float(params.get('min_oi_change_24h_pct', 0.0) or 0.0)
+        if min_oi > 0 and oi:
+            delta = cls._oi_change_24h_pct(oi, oi_ts if oi_ts is not None else [p.ts for p in oi], bars[i].ts, timeframe=timeframe)
+            if delta is None or delta < min_oi:
+                return None
+
+        return {'side': side, 'stop_pct': stop_pct, 'tp_pct': tp_pct, 'step_r': step_r}
+
+    @classmethod
     def simulate(
         cls,
         bars: list[Bar],
@@ -619,53 +868,23 @@ class BacktestEngine:
         max_position_pct: float = 100.0,
         max_hold_bars: int | None = None,
         trade_start_index: int = 0,
+        oi: list[OIPoint] | None = None,
+        precomputed_indicators: dict | None = None,
     ) -> dict:
+        if not isinstance(strategy, str) or strategy not in (
+            'funding_squeeze', 'moderate_trend', 'trend_breakout', 'wave_reversal',
+            'ema_supertrend', 'triple_supertrend', 'mean_reversion', 'volatility_squeeze',
+        ):
+            raise ValueError(f"Неизвестная стратегия бэктеста: {strategy!r}")
+
         if len(bars) < 3:
             return {'curve': [], 'trades': [], 'metrics': {}, 'params': params}
 
-        indicators = {}
-        closes = [b.close for b in bars]
-        if strategy in ('moderate_trend', 'trend_breakout'):
-            indicators = {
-                'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
-                'ema_slow': _ema(closes, int(params.get('ema_slow', 50))),
-                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
-                'rsi': _rsi(closes, 14),
-                'atr': _atr(bars, 14),
-            }
-        elif strategy == 'wave_reversal':
-            wt1, wt2 = _wavetrend(bars, int(params.get('wt_n1', 10)), int(params.get('wt_n2', 21)))
-            indicators = {
-                'wt1': wt1,
-                'wt2': wt2,
-                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
-                'atr': _atr(bars, 14),
-                'vol_sma': _sma([b.volume for b in bars], 20),
-            }
-        elif strategy == 'ema_supertrend':
-            st_band, st_dir = _supertrend(
-                bars,
-                int(params.get('st_period', 10)),
-                float(params.get('st_mult', 3.0)),
-            )
-            indicators = {
-                'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
-                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
-                'st_band': st_band,
-                'st_dir': st_dir,
-            }
-        elif strategy == 'triple_supertrend':
-            b1, d1 = _supertrend(bars, 10, 1.0)
-            b2, d2 = _supertrend(bars, 11, 2.0)
-            b3, d3 = _supertrend(bars, 12, 3.0)
-            indicators = {
-                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
-                'st1_band': b1, 'st1_dir': d1,
-                'st2_band': b2, 'st2_dir': d2,
-                'st3_band': b3, 'st3_dir': d3,
-            }
+        indicators = precomputed_indicators if precomputed_indicators is not None else cls._build_indicators(bars, strategy, params)
 
         funding_ts = [f.ts for f in funding]
+        oi_points = oi or []
+        oi_ts = [p.ts for p in oi_points]
         tf_minutes = TIMEFRAME_MINUTES.get(timeframe, 60)
         max_hold = max_hold_bars or int(params.get('max_hold_bars', cls.MAX_HOLD_BARS))
         cash = float(initial_equity)
@@ -686,9 +905,13 @@ class BacktestEngine:
             # прогрева индикаторов, торговать на них нельзя (OOS-чистота).
             if position is None and i > 0 and i >= cooldown_until and i >= max(1, trade_start_index):
                 if strategy == 'moderate_trend':
-                    signal = cls._signal_trend(bars, funding, i - 1, params, indicators, timeframe=timeframe)
+                    signal = cls._signal_trend(
+                        bars, funding, i - 1, params, indicators, timeframe=timeframe, funding_ts=funding_ts,
+                    )
                 elif strategy == 'trend_breakout':
-                    signal = cls._signal_breakout(bars, funding, i - 1, params, indicators, timeframe=timeframe)
+                    signal = cls._signal_breakout(
+                        bars, funding, i - 1, params, indicators, timeframe=timeframe, funding_ts=funding_ts,
+                    )
                 elif strategy == 'wave_reversal':
                     signal = cls._signal_wave_reversal(
                         bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe
@@ -701,8 +924,20 @@ class BacktestEngine:
                     signal = cls._signal_triple_supertrend(
                         bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe
                     )
+                elif strategy == 'mean_reversion':
+                    signal = cls._signal_mean_reversion(
+                        bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe
+                    )
+                elif strategy == 'volatility_squeeze':
+                    signal = cls._signal_volatility_squeeze(
+                        bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe,
+                        oi=oi_points, oi_ts=oi_ts,
+                    )
                 else:
-                    signal = cls._signal_funding(bars, funding, i - 1, params, timeframe=timeframe)
+                    signal = cls._signal_funding(
+                        bars, funding, i - 1, params, timeframe=timeframe,
+                        oi=oi_points, oi_ts=oi_ts, funding_ts=funding_ts,
+                    )
                 if signal:
                     raw_entry = bar.open
                     entry = raw_entry * (1.0 + cls.SLIPPAGE * signal['side'])
@@ -753,6 +988,14 @@ class BacktestEngine:
                     if st_dir is not None and st_dir == -side:
                         exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
                         reason = 'st_flip'
+
+                # Ранний выход при возврате цены к средней линии Bollinger (правило Mean Reversion).
+                if exit_price is None and strategy == 'mean_reversion':
+                    bb_mid = indicators['bb_mid'][i]
+                    if bb_mid is not None:
+                        if (side == 1 and bar.close >= bb_mid) or (side == -1 and bar.close <= bb_mid):
+                            exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
+                            reason = 'mean_revert'
 
                 if exit_price is None and (i - position['entry_index']) >= position['max_hold']:
                     exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
@@ -839,7 +1082,12 @@ class BacktestEngine:
         return {'curve': curve, 'trades': trades, 'metrics': metrics, 'params': params}
 
     @classmethod
-    def _default_grid(cls, strategy: str) -> list[dict]:
+    def _default_grid(cls, strategy: str, has_oi: bool = False) -> list[dict]:
+        if strategy not in (
+            'funding_squeeze', 'moderate_trend', 'trend_breakout', 'wave_reversal',
+            'ema_supertrend', 'triple_supertrend', 'mean_reversion', 'volatility_squeeze',
+        ):
+            raise ValueError(f"Неизвестная стратегия для сетки параметров: {strategy!r}")
         if strategy == 'wave_reversal':
             return [
                 {'wt_n1': 10, 'wt_n2': 21, 'ema_trend': 200,
@@ -885,6 +1133,29 @@ class BacktestEngine:
                 for stop in (2.0, 3.0)
                 for tp in (4.0, 6.0)
             ]
+        if strategy == 'mean_reversion':
+            return [
+                {'bb_period': 20, 'bb_std': 2.0, 'max_adx': max_adx,
+                 'z_entry': z_entry, 'rsi_low': 35.0, 'rsi_high': 65.0,
+                 'atr_stop_mult': stop, 'atr_tp_mult': 2.0,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 30}
+                for max_adx in (20.0, 25.0)
+                for z_entry in (1.8, 2.2)
+                for stop in (1.5, 2.2)
+            ]
+        if strategy == 'volatility_squeeze':
+            return [
+                {'bb_period': 20, 'bb_std': 2.0, 'kc_mult': kc_m,
+                 'min_squeeze_bars': sq_bars, 'vol_mult': vol_m,
+                 'atr_stop_mult': stop, 'atr_tp_mult': 4.5, 'step_r': 1.0,
+                 'max_funding_long': 0.0008, 'min_funding_short': -0.0008,
+                 'max_hold_bars': 72}
+                for kc_m in (1.5, 1.8)
+                for sq_bars in (3, 6)
+                for vol_m in (1.0, 1.4)
+                for stop in (1.5, 2.2)
+            ]
         if strategy == 'moderate_trend':
             return [
                 {'ema_fast': 20, 'ema_slow': 50, 'ema_trend': 200,
@@ -898,6 +1169,19 @@ class BacktestEngine:
                 for stop in (1.5, 2.0, 2.5)
                 for tp in (2.0, 3.0, 4.0)
             ]
+        if has_oi:
+            return [
+                {'high_threshold': high, 'low_threshold': low,
+                 'sl_pct': sl, 'tp_pct': tp,
+                 'min_oi_change_24h_pct': min_oi,
+                 'max_hold_bars': 48}
+                for high in (0.0002, 0.0004, 0.0007)
+                for low in (-0.0007, -0.0004, -0.0002)
+                for sl in (0.015, 0.025)
+                for tp in (0.03, 0.05)
+                for min_oi in (0.0, 2.5, 5.0)
+                if low < high
+            ]
         return [
             {'high_threshold': high, 'low_threshold': low,
              'sl_pct': sl, 'tp_pct': tp, 'max_hold_bars': 48}
@@ -909,13 +1193,135 @@ class BacktestEngine:
         ]
 
     @classmethod
+    def _indicator_cache_key(cls, strategy: str, params: dict) -> tuple:
+        if strategy in ('moderate_trend', 'trend_breakout'):
+            return (
+                strategy,
+                int(params.get('ema_fast', 20)),
+                int(params.get('ema_slow', 50)),
+                int(params.get('ema_trend', 200)),
+            )
+        if strategy == 'wave_reversal':
+            return (
+                strategy,
+                int(params.get('wt_n1', 10)),
+                int(params.get('wt_n2', 21)),
+                int(params.get('ema_trend', 200)),
+            )
+        if strategy == 'ema_supertrend':
+            return (
+                strategy,
+                int(params.get('ema_fast', 20)),
+                int(params.get('ema_trend', 200)),
+                int(params.get('st_period', 10)),
+                float(params.get('st_mult', 3.0)),
+            )
+        if strategy == 'triple_supertrend':
+            return (strategy, int(params.get('ema_trend', 200)))
+        if strategy == 'mean_reversion':
+            return (strategy, int(params.get('bb_period', 20)), float(params.get('bb_std', 2.0)))
+        if strategy == 'volatility_squeeze':
+            return (
+                strategy,
+                int(params.get('bb_period', 20)),
+                float(params.get('bb_std', 2.0)),
+                float(params.get('kc_mult', 1.5)),
+            )
+        return (strategy,)
+
+    @classmethod
+    def _build_indicators(cls, bars: list[Bar], strategy: str, params: dict) -> dict:
+        closes = [b.close for b in bars]
+        if strategy in ('moderate_trend', 'trend_breakout'):
+            return {
+                'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
+                'ema_slow': _ema(closes, int(params.get('ema_slow', 50))),
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'rsi': _rsi(closes, 14),
+                'atr': _atr(bars, 14),
+            }
+        if strategy == 'wave_reversal':
+            wt1, wt2 = _wavetrend(bars, int(params.get('wt_n1', 10)), int(params.get('wt_n2', 21)))
+            return {
+                'wt1': wt1,
+                'wt2': wt2,
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'atr': _atr(bars, 14),
+                'vol_sma': _sma([b.volume for b in bars], 20),
+            }
+        if strategy == 'ema_supertrend':
+            st_band, st_dir = _supertrend(
+                bars,
+                int(params.get('st_period', 10)),
+                float(params.get('st_mult', 3.0)),
+            )
+            return {
+                'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'st_band': st_band,
+                'st_dir': st_dir,
+            }
+        if strategy == 'triple_supertrend':
+            b1, d1 = _supertrend(bars, 10, 1.0)
+            b2, d2 = _supertrend(bars, 11, 2.0)
+            b3, d3 = _supertrend(bars, 12, 3.0)
+            return {
+                'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
+                'st1_band': b1, 'st1_dir': d1,
+                'st2_band': b2, 'st2_dir': d2,
+                'st3_band': b3, 'st3_dir': d3,
+            }
+        if strategy == 'mean_reversion':
+            mid, upper, lower, zscore = _bollinger_stats(
+                closes, int(params.get('bb_period', 20)), float(params.get('bb_std', 2.0)),
+            )
+            return {
+                'bb_mid': mid, 'bb_upper': upper, 'bb_lower': lower, 'bb_z': zscore,
+                'adx': _adx(bars, 14),
+                'rsi': _rsi(closes, 14),
+                'atr': _atr(bars, 14),
+            }
+        if strategy == 'volatility_squeeze':
+            period = int(params.get('bb_period', 20))
+            mid, upper, lower, zscore = _bollinger_stats(
+                closes, period, float(params.get('bb_std', 2.0)),
+            )
+            atr = _atr(bars, period)
+            ema_mid = _ema(closes, period)
+            kc_mult = float(params.get('kc_mult', 1.5))
+            kc_up = [
+                (ema_mid[k] + kc_mult * atr[k]) if (ema_mid[k] is not None and atr[k] is not None) else None
+                for k in range(len(bars))
+            ]
+            kc_lo = [
+                (ema_mid[k] - kc_mult * atr[k]) if (ema_mid[k] is not None and atr[k] is not None) else None
+                for k in range(len(bars))
+            ]
+            return {
+                'bb_mid': mid, 'bb_upper': upper, 'bb_lower': lower, 'bb_z': zscore,
+                'kc_upper': kc_up, 'kc_lower': kc_lo,
+                'atr': atr,
+                'vol_sma': _sma([b.volume for b in bars], 20),
+            }
+        return {}
+
+    @classmethod
     def _optimize(cls, bars, funding, strategy, timeframe, grid, **kwargs) -> tuple[dict, int]:
         best = None
         best_score = -math.inf
         evaluated = 0
+        ind_cache: dict[tuple, dict] = {}
         for params in grid:
             evaluated += 1
-            sim = cls.simulate(bars, funding, dict(params), strategy=strategy, timeframe=timeframe, **kwargs)
+            key = cls._indicator_cache_key(strategy, params)
+            ind = ind_cache.get(key)
+            if ind is None:
+                ind = cls._build_indicators(bars, strategy, params)
+                ind_cache[key] = ind
+            sim = cls.simulate(
+                bars, funding, dict(params), strategy=strategy, timeframe=timeframe,
+                precomputed_indicators=ind, **kwargs,
+            )
             metrics = sim['metrics']
             if not metrics or metrics['trades'] < 3:
                 continue
@@ -947,6 +1353,7 @@ class BacktestEngine:
         min_test_bars: int = 10,
     ) -> BacktestResult:
         bars, funding = cls.load_data(pair, timeframe)
+        oi = cls.load_oi(pair)
         min_train_bars = min_train_bars or (220 if strategy in cls.EMA200_STRATEGIES else 50)
         min_bars = min_train_bars + min_test_bars
         if len(bars) < min_bars:
@@ -965,7 +1372,7 @@ class BacktestEngine:
                 is_oos_positive=False, approved_for_live=False,
             )
 
-        grid = grid or cls._default_grid(strategy)
+        grid = grid or cls._default_grid(strategy, has_oi=bool(oi))
         data_start, data_end = bars[0].ts, bars[-1].ts
         tf_delta = timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
         cursor = data_start
@@ -992,12 +1399,14 @@ class BacktestEngine:
                     train_bars, funding, strategy, timeframe, grid,
                     initial_equity=initial_equity, risk_pct=risk_pct,
                     max_leverage=max_leverage, max_position_pct=max_position_pct,
+                    oi=oi,
                 )
                 sim = cls.simulate(
                     context_bars, funding, best_params, strategy=strategy, timeframe=timeframe,
                     initial_equity=initial_equity, risk_pct=risk_pct,
                     max_leverage=max_leverage, max_position_pct=max_position_pct,
                     trade_start_index=trade_start_index,
+                    oi=oi,
                 )
                 m = sim['metrics']
                 folds.append({
@@ -1048,7 +1457,7 @@ class BacktestEngine:
 
         metrics = _metrics(
             combined_curve, combined_trades, initial_equity, timeframe,
-            trials=max(1, sum(f['trials'] for f in folds)),
+            trials=max(1, len(grid)),
         )
         oos_net = metrics.get('net_return_pct', 0)
         oos_trades = metrics.get('trades', 0)

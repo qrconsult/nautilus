@@ -1,199 +1,719 @@
 {% extends 'base_app.html' %}
 
-{% block title %}База знаний (RAG) | Nautilus{% endblock %}
+{% block title %}База знаний и Макро-контекст | Nautilus{% endblock %}
+
+{% block extra_css %}
+<style>
+.kn-hero {
+    background: linear-gradient(135deg, rgba(24, 30, 42, 0.96), rgba(17, 21, 30, 0.98));
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+}
+.kn-hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+}
+.kn-hero-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.4;
+}
+.kn-hero-desc {
+    margin-top: 6px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+}
+.kn-arbiter-box {
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+}
+.kn-meter-track {
+    height: 6px;
+    width: 100%;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    margin-top: 8px;
+}
+.kn-meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 220ms ease;
+}
+.kn-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 14px;
+}
+.kn-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.kn-tab:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+.kn-tab.active {
+    background: rgba(59, 130, 246, 0.16);
+    border-color: rgba(59, 130, 246, 0.5);
+    color: #93c5fd;
+}
+.kn-pane { display: none; }
+.kn-pane.active { display: block; }
+.kn-horizon-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+}
+.kn-horizon-card {
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 14px;
+}
+.kn-horizon-ret {
+    font-size: 22px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    margin: 4px 0 6px;
+}
+.kn-item {
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+}
+.kn-driver-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.kn-driver-item {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+}
+.kn-side-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 6px;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border);
+}
+.kn-side-tabs.two-cols {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.kn-side-tab {
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+}
+.kn-side-tab:hover { color: var(--text-primary); background: var(--bg-elevated); }
+.kn-side-tab.active {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+.kn-side-pane { display: none; }
+.kn-side-pane.active { display: block; }
+.kn-details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    padding: 8px 0;
+    user-select: none;
+}
+.kn-details summary:hover { color: var(--text-primary); }
+.kn-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+@media (max-width: 960px) {
+    .kn-hero-grid, .kn-horizon-grid { grid-template-columns: 1fr; }
+}
+</style>
+{% endblock %}
 
 {% block content %}
+{% with f=fund.fundamentals a=fund.analogs arb=fund.arbiter_explain h=fund.human %}
 <div class="saas-page">
     <div class="saas-page-header">
         <div>
-            <h1 class="saas-page-title">База знаний и Рыночный контекст (RAG)</h1>
-            <p class="saas-page-sub">Агрегация YouTube-каналов, новостных лент RSS, загруженных файлов и ваших макро-заметок</p>
+            <h1 class="saas-page-title">База знаний и Макро-контекст</h1>
+            <p class="saas-page-sub">Понятное саммари обстановки в мире, влияние на сделки, история похожих недель и поиск по заметкам/СМИ</p>
         </div>
-        <div class="d-flex flex-wrap gap-2">
-            <span class="ds-badge ds-badge-info">Транскриптов: {{ initial.transcripts_count }}</span>
-            <span class="ds-badge ds-badge-warn">Новостей: {{ initial.news_count }}</span>
-            <span class="ds-badge ds-badge-long">Заметок: {{ initial.notes_count }}</span>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-muted tabular">Материалов в базе: {{ fund.rag_chunks_count }}</span>
+            <span class="ds-badge ds-badge-muted tabular">Событий мира: <span id="hdrGeoCount">{{ fund.geo_total_count }}</span></span>
+            {% if request.user.is_staff %}
+            <button type="button" id="syncFundBtn" class="ds-btn ds-btn-primary ds-btn-sm">
+                <i class="bi bi-arrow-repeat"></i> Обновить данные
+            </button>
+            {% endif %}
         </div>
     </div>
 
-    <!-- Консенсус по всем источникам (без хардкода одного канала) -->
-    {% if intel.available %}
-    <div class="ds-card mb-3">
-        <div class="ds-card-header">
-            <span>Консенсус по всем источникам</span>
-            <span class="ds-badge {% if intel.bias == 'BULLISH' %}ds-badge-long{% elif intel.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-warn{% endif %}">
-                {{ intel.bias_label }}
-            </span>
-        </div>
-        <div class="ds-card-body d-flex flex-column gap-3">
-            <div class="small text-muted-ds">{{ intel.summary_line }}</div>
-            {% if intel.sources_breakdown %}
-            <div class="d-flex flex-wrap gap-2">
-                {% for s in intel.sources_breakdown %}
-                <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">
-                    <span class="fw-semibold">{{ s.name }}</span>
-                    <span class="text-muted-ds ms-1">({{ s.doc_count }})</span>
-                    <span class="ds-badge ms-1 {% if s.bias == 'BULLISH' %}ds-badge-long{% elif s.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
-                        {{ s.bias_label }}
+    <div id="fundSyncStatus" class="ds-alert ds-alert-info" style="display:none;"></div>
+
+    <!-- 1. ПРОСТОЕ САММАРИ -->
+    <section class="kn-hero" aria-label="Главное саммари">
+        <div class="kn-hero-grid">
+            <div>
+                <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                    <span class="text-muted-ds text-uppercase" style="font-size:10.5px;letter-spacing:0.06em;">Что происходит сейчас</span>
+                    <span id="sumFreshBadge" class="ds-badge {% if f.is_fresh %}ds-badge-long{% elif f.available %}ds-badge-warn{% else %}ds-badge-muted{% endif %}">
+                        {% if f.is_fresh %}Данные актуальны{% elif f.available %}Данные устарели{% else %}Нет данных{% endif %}
                     </span>
                 </div>
-                {% endfor %}
+                <div class="kn-hero-title" id="sumHeadline">
+                    {{ h.regime_title }} — {{ h.regime_desc }}
+                </div>
+                <div class="kn-hero-desc">
+                    <div><strong>Что было в прошлом:</strong> <span id="sumAnalogs">{{ h.analog_plain }}</span></div>
+                    <div class="mt-1"><strong>Общий настрой новостей и блогеров:</strong> {{ intel.summary_line|default:"пока без данных" }}</div>
+                </div>
             </div>
-            {% endif %}
-            {% if intel.ticker_mentions %}
-            <div class="d-flex flex-wrap align-items-center gap-2">
-                <span class="small text-muted-ds">Упоминания монет:</span>
-                {% for tm in intel.ticker_mentions %}
-                <span class="ds-badge {% if tm.bias == 'BULLISH' %}ds-badge-long{% elif tm.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
-                    {{ tm.symbol }} · {{ tm.mentions }} упом. ({{ tm.bias }})
-                </span>
-                {% endfor %}
+
+            <div class="kn-arbiter-box">
+                <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                    <span class="fw-semibold" style="font-size:12.5px;">Влияние на SignalArbiter (торговлю)</span>
+                    <span id="arbModeBadge" class="ds-badge {% if arb.mode == 'quantitative' %}ds-badge-info{% else %}ds-badge-warn{% endif %}">
+                        {{ arb.mode_label }}
+                    </span>
+                </div>
+                <div class="d-flex flex-wrap gap-2 mb-2">
+                    <span id="arbLongBadge" class="ds-badge {% if arb.long_penalty %}ds-badge-short{% else %}ds-badge-long{% endif %}">
+                        Покупки (LONG): {{ arb.long_label }}
+                    </span>
+                    <span id="arbShortBadge" class="ds-badge {% if arb.short_penalty %}ds-badge-short{% else %}ds-badge-long{% endif %}">
+                        Продажи (SHORT): {{ arb.short_label }}
+                    </span>
+                </div>
+                <div class="small text-muted-ds" id="arbExplain">{{ arb.explanation }}</div>
             </div>
-            {% endif %}
         </div>
-    </div>
-    {% endif %}
+    </section>
+
+    <!-- 2. НАГЛЯДНЫЕ 4 КАРТОЧКИ БЕЗ СЛОЖНОГО ЖАРГОНА -->
+    <section class="ds-kpi-grid" aria-label="Показатели простым языком">
+        <div class="ds-kpi">
+            <div class="d-flex align-items-center justify-content-between">
+                <span class="ds-kpi-label mb-0">Уровень тревоги рынка</span>
+                <span id="kpiRegimeBadge" class="ds-badge {% if f.macro_regime == 'RISK_OFF' %}ds-badge-short{% elif f.macro_regime == 'RISK_ON' %}ds-badge-long{% elif f.macro_regime == 'NEUTRAL' %}ds-badge-info{% else %}ds-badge-muted{% endif %}">
+                    {{ h.regime_title }}
+                </span>
+            </div>
+            <div class="ds-kpi-value mt-1"><span id="kpiStressVal">{{ f.stress_score|default:"0" }}</span><span class="text-muted-ds" style="font-size:13px;"> из 100</span></div>
+            <div class="kn-meter-track">
+                <div id="kpiStressBar" class="kn-meter-fill" style="width:{{ f.stress_score|default:0 }}%;background:{% if f.stress_score >= 60 %}var(--accent-short){% elif f.stress_score >= 40 %}var(--accent-warn){% else %}var(--accent-long){% endif %};"></div>
+            </div>
+            <div class="ds-kpi-meta">До 35 — спокойно · 35–60 — осторожно · 60+ — страх</div>
+        </div>
+
+        <div class="ds-kpi">
+            <div class="d-flex align-items-center justify-content-between">
+                <span class="ds-kpi-label mb-0">Нефть WTI</span>
+                <span id="kpiOilBadge" class="ds-badge {% if f.oil_shock.status == 'SPIKE_UP' %}ds-badge-short{% elif f.oil_shock.status == 'DROP' %}ds-badge-warn{% elif f.oil_shock.status == 'NORMAL' %}ds-badge-long{% else %}ds-badge-muted{% endif %}">
+                    {{ h.oil_title }}
+                </span>
+            </div>
+            <div class="ds-kpi-value mt-1" id="kpiOilPrice">
+                {% if f.oil_shock.wti != None %}${{ f.oil_shock.wti|floatformat:2 }}{% else %}—{% endif %}
+            </div>
+            <div class="ds-kpi-meta tabular" id="kpiOilMeta">
+                Brent: {% if f.oil_shock.brent != None %}${{ f.oil_shock.brent|floatformat:2 }}{% else %}—{% endif %}
+                · За 5 дней: {% if f.oil_shock.chg_5d_pct != None %}{{ f.oil_shock.chg_5d_pct }}%{% else %}—{% endif %}
+            </div>
+        </div>
+
+        <div class="ds-kpi">
+            <div class="d-flex align-items-center justify-content-between">
+                <span class="ds-kpi-label mb-0">Геополитика и новости</span>
+                <span id="kpiGeoBadge" class="ds-badge {% if f.geo_stress.level == 'HIGH' %}ds-badge-short{% elif f.geo_stress.level == 'ELEVATED' %}ds-badge-warn{% elif f.geo_stress.level == 'LOW' %}ds-badge-long{% else %}ds-badge-muted{% endif %}">
+                    {{ h.geo_title }}
+                </span>
+            </div>
+            <div class="ds-kpi-value mt-1" id="kpiGprVal">
+                {% if f.geo_stress.gpr_value != None %}{{ f.geo_stress.gpr_value|floatformat:0 }}{% else %}—{% endif %}
+            </div>
+            <div class="ds-kpi-meta" id="kpiGeoMeta">
+                Индекс напряжённости СМИ (средняя норма ~120–160)
+            </div>
+        </div>
+
+        <div class="ds-kpi">
+            <div class="d-flex align-items-center justify-content-between">
+                <span class="ds-kpi-label mb-0">Настроение и деньги в крипте</span>
+                <span class="ds-badge ds-badge-info" id="kpiFngBadge">{{ h.fng_label }}</span>
+            </div>
+            <div class="ds-kpi-value mt-1" id="kpiStableVal">
+                {% if f.crypto_liquidity.stablecoin_mcap_usd != None %}${{ f.crypto_liquidity.stablecoin_mcap_usd|floatformat:0 }}{% else %}—{% endif %}
+            </div>
+            <div class="kn-meter-track">
+                <div id="kpiFngBar" class="kn-meter-fill" style="width:{{ f.crypto_liquidity.fear_greed|default:0 }}%;background:var(--accent-focus);"></div>
+            </div>
+            <div class="ds-kpi-meta tabular" id="kpiLiqMeta">
+                Стейблкоины за 7д: {% if f.crypto_liquidity.stablecoin_7d_pct != None %}{{ f.crypto_liquidity.stablecoin_7d_pct }}%{% else %}—{% endif %}
+                · за 30д: {% if f.crypto_liquidity.stablecoin_30d_pct != None %}{{ f.crypto_liquidity.stablecoin_30d_pct }}%{% else %}—{% endif %}
+            </div>
+        </div>
+    </section>
 
     <div class="row g-3">
         <div class="col-lg-8">
-            <div class="ds-card mb-3">
-                <div class="ds-card-body">
-                    <form id="ragSearchForm" class="d-flex flex-column gap-2">
-                        <div class="d-flex gap-2">
-                            <input type="text" id="ragQuery" class="ds-input" placeholder="Поиск по всем источникам: ставка ФРС, SOL, 69000, альтсезон, ETF…">
-                            <button type="submit" class="ds-btn ds-btn-primary">Найти</button>
-                        </div>
-                        <div class="d-flex flex-wrap gap-2">
-                            <select id="ragSourceFilter" class="ds-select" style="max-width:220px;">
-                                <option value="">Все источники</option>
-                                {% for src in initial.available_sources %}
-                                <option value="{{ src }}">{{ src }}</option>
-                                {% endfor %}
-                            </select>
-                            <select id="ragCategoryFilter" class="ds-select" style="max-width:200px;">
-                                <option value="">Все категории</option>
-                                <option value="influencer">YouTube / Инфлюенсеры</option>
-                                <option value="news">Новости RSS</option>
-                                <option value="macro">Макроэкономика</option>
-                                <option value="thesis">Тезисы / Файлы</option>
-                            </select>
-                        </div>
-                    </form>
-                </div>
+            <div class="kn-tabs" role="tablist" aria-label="Разделы">
+                <button type="button" class="kn-tab active" data-kn-tab="overview" role="tab" aria-selected="true">
+                    <i class="bi bi-lightbulb"></i> Главное и почему так
+                </button>
+                <button type="button" class="kn-tab" data-kn-tab="analogs" role="tab" aria-selected="false">
+                    <i class="bi bi-clock-history"></i> Исторические аналоги
+                </button>
+                <button type="button" class="kn-tab" data-kn-tab="geo" role="tab" aria-selected="false">
+                    <i class="bi bi-globe2"></i> События мира (<span id="tabGeoBadge">{{ fund.geo_events|length }}</span>)
+                </button>
+                <button type="button" class="kn-tab" data-kn-tab="rag" role="tab" aria-selected="false">
+                    <i class="bi bi-search"></i> Поиск по базе знаний
+                </button>
             </div>
 
-            <div class="ds-card">
-                <div class="ds-card-header">
-                    <span>Документы и результаты поиска</span>
-                    <span class="ds-badge ds-badge-muted" id="ragCount">{{ initial.results|length }}</span>
-                </div>
-                <div class="ds-card-body d-flex flex-column gap-3" id="ragResults">
-                    {% for item in initial.results %}
-                    <div class="p-3 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
-                        <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
-                            <span class="fw-semibold">{{ item.title }}</span>
-                            <span class="ds-badge ds-badge-muted">{{ item.source }} · {{ item.date|default:"—" }}</span>
-                        </div>
-                        <div class="small text-muted-ds">{{ item.snippet }}</div>
-                        {% if item.url %}
-                        <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer" class="small text-decoration-none d-inline-block mt-1">Открыть источник</a>
-                        {% endif %}
+            <!-- ВКЛАДКА 1: ГЛАВНОЕ И ПОЧЕМУ ТАК -->
+            <div class="kn-pane active" data-kn-pane="overview">
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Почему оценка именно такая (простое объяснение)</span>
                     </div>
-                    {% empty %}
-                    <div class="text-muted-ds">Документов пока нет. Синхронизируйте RSS/YouTube справа или загрузите файл.</div>
-                    {% endfor %}
-                </div>
-            </div>
-        </div>
-
-        <div class="col-lg-4 d-flex flex-column gap-3">
-            <!-- Источники: YouTube и RSS -->
-            {% if request.user.is_staff %}
-            <div class="ds-card">
-                <div class="ds-card-header">
-                    <span>Источники (YouTube и RSS)</span>
-                </div>
-                <div class="ds-card-body d-flex flex-column gap-2">
-                    <div class="d-flex gap-2 mb-1">
-                        <button type="button" id="syncRssBtn" class="ds-btn ds-btn-primary ds-btn-sm flex-fill">
-                            <i class="bi bi-rss"></i> Все новости
-                        </button>
-                        <button type="button" id="syncYtBtn" class="ds-btn ds-btn-sm flex-fill">
-                            <i class="bi bi-youtube"></i> Все YouTube
-                        </button>
+                    <div class="ds-card-body">
+                        <ul class="kn-driver-list" id="overviewDrivers">
+                            {% for d in h.drivers %}
+                            <li class="kn-driver-item">{{ d }}</li>
+                            {% empty %}
+                            <li class="kn-driver-item text-muted-ds">Факторы пока не рассчитаны — нажмите «Обновить данные» сверху.</li>
+                            {% endfor %}
+                        </ul>
                     </div>
-                    <div id="sourceSyncStatus" class="small text-muted-ds"></div>
+                </div>
 
-                    <div id="sourcesList" class="d-flex flex-column gap-1" style="max-height:220px;overflow-y:auto;padding-right:4px;margin-bottom:4px;">
-                        {% for src in sources %}
-                        <div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;flex-shrink:0;">
-                            <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                                <span class="ds-badge {% if src.kind == 'youtube' %}ds-badge-short{% else %}ds-badge-info{% endif %}">{{ src.kind|upper }}</span>
-                                <span class="ms-1">{{ src.name }}</span>
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Главные события в мире за неделю</span>
+                        <button type="button" class="ds-btn ds-btn-sm" data-jump-tab="geo">Открыть все →</button>
+                    </div>
+                    <div class="ds-card-body d-flex flex-column gap-2" id="overviewTopGeo">
+                        {% for ev in f.geo_stress.top_events %}
+                        <div class="kn-item">
+                            <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+                                <span class="fw-semibold">{{ ev.title }}</span>
+                                <span class="ds-badge {% if ev.severity >= 4 %}ds-badge-short{% elif ev.severity == 3 %}ds-badge-warn{% else %}ds-badge-muted{% endif %}" style="flex-shrink:0;">
+                                    Важность {{ ev.severity }}/5
+                                </span>
                             </div>
-                            <div class="d-flex gap-1" style="flex-shrink:0;">
-                                <button type="button" class="ds-btn ds-btn-sm" data-sync-src="{{ src.id }}" title="Обновить этот источник">↻</button>
-                                {% if not src.builtin %}
-                                <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="{{ src.id }}" title="Удалить">×</button>
+                            <div class="small text-muted-ds">
+                                {{ ev.event_date }} · {{ ev.source|upper }}
+                                {% if ev.url %}
+                                · <a href="{{ ev.url }}" target="_blank" rel="noopener noreferrer" class="text-decoration-none">Читать источник ↗</a>
                                 {% endif %}
                             </div>
                         </div>
+                        {% empty %}
+                        <div class="text-muted-ds small">За последнюю неделю громких событий не зафиксировано.</div>
                         {% endfor %}
                     </div>
+                </div>
 
-                    <form id="addSourceForm" class="d-flex flex-column gap-2 pt-2 border-top" style="border-color:var(--border) !important;">
-                        <div class="small fw-semibold">Добавить новый источник</div>
-                        <div class="d-flex gap-2">
-                            <select id="srcKind" class="ds-select" style="width:105px;flex-shrink:0;">
-                                <option value="youtube">YouTube</option>
-                                <option value="rss">RSS СМИ</option>
-                            </select>
-                            <input type="text" id="srcName" class="ds-input" placeholder="@channel / СМИ" required>
+                <details class="kn-details">
+                    <summary>Показать сырые цифры и даты обновления из базы (для проверки источников)</summary>
+                    <div class="ds-card mt-2">
+                        <div style="overflow-x:auto;">
+                            <table class="ds-table">
+                                <thead>
+                                    <tr>
+                                        <th>Показатель</th>
+                                        <th>Значение</th>
+                                        <th>Источник</th>
+                                        <th>Дата данных</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="seriesTraceBody">
+                                    {% for s in fund.series_trace %}
+                                    <tr>
+                                        <td>{{ s.label }} <span class="text-muted-ds kn-mono" style="font-size:11px;">({{ s.code }})</span></td>
+                                        <td class="kn-mono fw-semibold">{{ s.value_display|default:"—" }}</td>
+                                        <td><span class="ds-badge ds-badge-muted">{{ s.source }}</span></td>
+                                        <td class="kn-mono">{{ s.observation_date|default:"—" }}</td>
+                                    </tr>
+                                    {% endfor %}
+                                </tbody>
+                            </table>
                         </div>
-                        <input type="text" id="srcUrl" class="ds-input" placeholder="https://www.youtube.com/@... или RSS URL" required>
-                        <button type="submit" class="ds-btn ds-btn-sm">Добавить источник</button>
-                    </form>
+                    </div>
+                </details>
+            </div>
+
+            <!-- ВКЛАДКА 2: ИСТОРИЧЕСКИЕ АНАЛОГИ (3 КАРТОЧКИ ВМЕСТО ТАБЛИЦЫ) -->
+            <div class="kn-pane" data-kn-pane="analogs">
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Как цена вела себя в прошлом в такой же обстановке</span>
+                        <div class="d-flex align-items-center gap-2">
+                            <select id="analogSymbolSelect" class="ds-select" style="width:165px;">
+                                {% for sym in analog_symbols %}
+                                <option value="{{ sym }}" {% if sym == default_analog_symbol %}selected{% endif %}>{{ sym }}</option>
+                                {% endfor %}
+                            </select>
+                            <button type="button" id="analogRefreshBtn" class="ds-btn ds-btn-sm">Обновить</button>
+                        </div>
+                    </div>
+                    <div class="ds-card-body">
+                        <div class="mb-3">
+                            <div class="fw-semibold" id="analogPlainText" style="font-size:13.5px;line-height:1.5;">{{ h.analog_plain }}</div>
+                            <div class="small text-muted-ds mt-1" id="analogMatchExplain">
+                                Критерий поиска: {{ h.analog_match_title }} (сравнили {{ a.sample_size|default:0 }} отдельных недель).
+                            </div>
+                        </div>
+
+                        <div class="kn-horizon-grid" id="analogHorizonCards">
+                            {% for hd, st in a.horizons.items %}
+                            <div class="kn-horizon-card">
+                                <div class="d-flex align-items-center justify-content-between">
+                                    <span class="text-muted-ds fw-semibold">Через {{ hd }} дн.</span>
+                                    <span class="ds-badge ds-badge-muted">{{ st.sample_size }} случ.</span>
+                                </div>
+                                <div class="kn-horizon-ret {% if st.median_return_pct > 0 %}text-long{% elif st.median_return_pct < 0 %}text-short{% endif %}">
+                                    {% if st.median_return_pct > 0 %}+{% endif %}{{ st.median_return_pct }}%
+                                </div>
+                                <div class="small text-muted-ds" style="line-height:1.55;">
+                                    <div>Росло в <strong>{{ st.win_rate_pct }}%</strong> случаев</div>
+                                    <div>Макс. просадка (в среднем): <span class="text-short kn-mono">{{ st.median_mae_pct }}%</span></div>
+                                    <div>Макс. отскок вверх (в среднем): <span class="text-long kn-mono">+{{ st.median_mfe_pct }}%</span></div>
+                                </div>
+                            </div>
+                            {% empty %}
+                            <div class="text-muted-ds small">Недостаточно истории свечей или макро-данных для этой монеты.</div>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ds-card">
+                    <div class="ds-card-header">
+                        <span>Примеры похожих недель из прошлого</span>
+                    </div>
+                    <div class="ds-card-body d-flex flex-column gap-2">
+                        <div class="small text-muted-ds mb-1">
+                            В эти даты обстановка на рынках (страх VIX, доллар, нефть) совпадала с текущей. Справа — как изменилась цена монеты за следующую неделю после даты.
+                        </div>
+                        <div class="d-flex flex-column gap-2" id="analogEpisodesList">
+                            {% for ep in a.episodes %}
+                            <div class="kn-item">
+                                <div class="d-flex align-items-center justify-content-between gap-2">
+                                    <span class="kn-mono fw-semibold">Дата старта: {{ ep.date }}</span>
+                                    <span class="ds-badge {% if ep.return_7d_pct != None and ep.return_7d_pct >= 0 %}ds-badge-long{% elif ep.return_7d_pct != None %}ds-badge-short{% else %}ds-badge-muted{% endif %} kn-mono">
+                                        {% if ep.return_7d_pct != None %}Через 7 дней цена: {% if ep.return_7d_pct > 0 %}+{% endif %}{{ ep.return_7d_pct }}%{% else %}Нет закрытой свечи ровно на +7 день{% endif %}
+                                    </span>
+                                </div>
+                                {% if ep.rag_context %}
+                                <div class="small text-muted-ds mt-1">Фон из базы знаний в те дни: {{ ep.rag_context|join:" · " }}</div>
+                                {% else %}
+                                <div class="small text-muted-ds mt-1">Совпадение по цифрам рынка (новостей в архиве на эту дату нет).</div>
+                                {% endif %}
+                            </div>
+                            {% empty %}
+                            <div class="text-muted-ds small">Подходящих прошлых эпизодов пока нет.</div>
+                            {% endfor %}
+                        </div>
+                    </div>
                 </div>
             </div>
-            {% endif %}
 
-            <!-- Загрузка своего файла -->
-            <div class="ds-card">
-                <div class="ds-card-header"><span>Загрузить файл в RAG</span></div>
-                <div class="ds-card-body">
-                    <form id="uploadDocForm" class="d-flex flex-column gap-2">
-                        <input type="file" id="uploadDocFile" accept=".txt,.md,.vtt" class="ds-input" required>
-                        <div class="small text-muted-ds">Форматы: .txt, .md, .vtt (субтитры очищаются автоматически, до 2 МБ).</div>
-                        <button type="submit" class="ds-btn ds-btn-sm">Загрузить и проиндексировать</button>
-                    </form>
-                    <div id="uploadStatus" class="small text-muted-ds mt-2"></div>
+            <!-- ВКЛАДКА 3: СОБЫТИЯ МИРА -->
+            <div class="kn-pane" data-kn-pane="geo">
+                <div class="ds-card mb-3">
+                    <div class="ds-card-body">
+                        <div class="row g-2 align-items-end">
+                            <div class="col-sm-3">
+                                <label class="small text-muted-ds mb-1" for="geoRegionFilter">Регион</label>
+                                <select id="geoRegionFilter" class="ds-select">
+                                    <option value="">Все регионы</option>
+                                    {% for reg in fund.geo_regions %}
+                                    <option value="{{ reg.code }}">{{ reg.label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <div class="col-sm-3">
+                                <label class="small text-muted-ds mb-1" for="geoTopicFilter">Тема</label>
+                                <select id="geoTopicFilter" class="ds-select">
+                                    <option value="">Все темы</option>
+                                    {% for tp in fund.geo_topics %}
+                                    <option value="{{ tp.code }}">{{ tp.label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="geoSevFilter">Важность</label>
+                                <select id="geoSevFilter" class="ds-select">
+                                    <option value="1">Любая</option>
+                                    <option value="3">От 3/5</option>
+                                    <option value="4">От 4/5</option>
+                                    <option value="5">Только 5/5</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <label class="small text-muted-ds mb-1" for="geoDaysFilter">Период</label>
+                                <select id="geoDaysFilter" class="ds-select">
+                                    <option value="7">7 дней</option>
+                                    <option value="14" selected>14 дней</option>
+                                    <option value="30">30 дней</option>
+                                    <option value="90">90 дней</option>
+                                </select>
+                            </div>
+                            <div class="col-sm-2">
+                                <button type="button" id="geoApplyBtn" class="ds-btn ds-btn-primary w-100">Показать</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ds-card">
+                    <div class="ds-card-header">
+                        <span>Лента событий (GDELT / ACLED)</span>
+                        <span class="ds-badge ds-badge-muted tabular" id="geoListCount">{{ fund.geo_events|length }}</span>
+                    </div>
+                    <div class="ds-card-body d-flex flex-column gap-2" id="geoEventsList">
+                        {% for ev in fund.geo_events %}
+                        <div class="kn-item">
+                            <div class="d-flex align-items-start justify-content-between gap-2 mb-1">
+                                <span class="fw-semibold">{{ ev.title }}</span>
+                                <span class="ds-badge {% if ev.severity >= 4 %}ds-badge-short{% elif ev.severity == 3 %}ds-badge-warn{% else %}ds-badge-muted{% endif %}" style="flex-shrink:0;">
+                                    Важность {{ ev.severity }}/5
+                                </span>
+                            </div>
+                            <div class="small text-muted-ds">
+                                {{ ev.published_at|slice:":10" }} · {{ ev.region_label }} · {{ ev.topic_label }} · {{ ev.source|upper }}
+                                {% if ev.url %}
+                                · <a href="{{ ev.url }}" target="_blank" rel="noopener noreferrer" class="text-decoration-none">Читать источник ↗</a>
+                                {% endif %}
+                            </div>
+                        </div>
+                        {% empty %}
+                        <div class="text-muted-ds">По выбранному фильтру событий нет.</div>
+                        {% endfor %}
+                    </div>
                 </div>
             </div>
 
-            <!-- Заметки -->
-            <div class="ds-card">
-                <div class="ds-card-header"><span>Добавить заметку / макро-событие</span></div>
-                <div class="ds-card-body">
-                    <form id="ragNoteForm" class="d-flex flex-column gap-2">
-                        <input type="text" id="noteTitle" class="ds-input" placeholder="Заголовок (ФРС / IPO / Тезис)" required>
-                        <div class="d-flex gap-2">
-                            <select id="noteCategory" class="ds-select">
-                                <option value="macro">Макро / Ставки</option>
-                                <option value="news">Новости / IPO</option>
-                                <option value="influencer">Инсайт</option>
-                                <option value="thesis">Тезис</option>
-                            </select>
-                            <input type="text" id="noteTags" class="ds-input" placeholder="Теги (BTC, ФРС)">
+            <!-- ВКЛАДКА 4: ПОИСК ПО БАЗЕ ЗНАНИЙ -->
+            <div class="kn-pane" data-kn-pane="rag">
+                <div class="ds-card mb-3">
+                    <div class="ds-card-body">
+                        <form id="ragSearchForm" class="d-flex flex-column gap-2">
+                            <div class="d-flex gap-2">
+                                <input type="text" id="ragQuery" class="ds-input" placeholder="Поиск по заметкам, новостям, YouTube и событиям мира…">
+                                <button type="submit" class="ds-btn ds-btn-primary">Найти</button>
+                            </div>
+                            <div class="d-flex flex-wrap gap-2">
+                                <select id="ragSourceFilter" class="ds-select" style="max-width:220px;">
+                                    <option value="">Все источники</option>
+                                    {% for src in initial.available_sources %}
+                                    <option value="{{ src }}">{{ src }}</option>
+                                    {% endfor %}
+                                </select>
+                                <select id="ragCategoryFilter" class="ds-select" style="max-width:220px;">
+                                    <option value="">Все разделы</option>
+                                    <option value="geopolitics">Геополитика</option>
+                                    <option value="news">Новости СМИ</option>
+                                    <option value="macro">Макроэкономика</option>
+                                    <option value="influencer">YouTube / Инфлюенсеры</option>
+                                    <option value="thesis">Заметки и файлы</option>
+                                </select>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <div class="ds-card mb-3">
+                    <div class="ds-card-header">
+                        <span>Найденные материалы</span>
+                        <span class="ds-badge ds-badge-muted" id="ragCount">{{ initial.results|length }}</span>
+                    </div>
+                    <div class="ds-card-body d-flex flex-column gap-2" id="ragResults">
+                        {% for item in initial.results %}
+                        <div class="kn-item">
+                            <div class="d-flex align-items-center justify-content-between gap-2 mb-1">
+                                <span class="fw-semibold">{{ item.title }}</span>
+                                <div>
+                                    <span class="ds-badge ds-badge-muted">{{ item.source }} · {{ item.date|default:"—" }}</span>
+                                    {% if item.source == 'note' %}
+                                    <button type="button" class="ds-btn ds-btn-danger ds-btn-sm ms-2" data-del-note="{{ item.id|cut:'note:' }}">Удалить</button>
+                                    {% endif %}
+                                </div>
+                            </div>
+                            <div class="small text-muted-ds">{{ item.snippet }}</div>
+                            {% if item.url %}
+                            <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer" class="small text-decoration-none d-inline-block mt-1">Открыть источник ↗</a>
+                            {% endif %}
                         </div>
-                        <textarea id="noteBody" rows="3" class="ds-textarea" placeholder="Ключевые уровни, ожидания и влияние на рынок…" required></textarea>
-                        <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить заметку</button>
-                    </form>
-                    <div id="noteStatus" class="small text-muted-ds mt-2"></div>
+                        {% empty %}
+                        <div class="text-muted-ds">Документов пока нет.</div>
+                        {% endfor %}
+                    </div>
+                </div>
+
+                {% if intel.available %}
+                <details class="kn-details">
+                    <summary>Сводка по каналам YouTube, СМИ и упоминаниям монет</summary>
+                    <div class="ds-card mt-2">
+                        <div class="ds-card-body d-flex flex-column gap-3">
+                            {% if intel.sources_breakdown %}
+                            <div class="d-flex flex-wrap gap-2">
+                                {% for s in intel.sources_breakdown %}
+                                <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">
+                                    <span class="fw-semibold">{{ s.name }}</span>
+                                    <span class="text-muted-ds ms-1">({{ s.doc_count }})</span>
+                                    <span class="ds-badge ms-1 {% if s.bias == 'BULLISH' %}ds-badge-long{% elif s.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
+                                        {{ s.bias_label }}
+                                    </span>
+                                </div>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                            {% if intel.ticker_mentions %}
+                            <div class="d-flex flex-wrap align-items-center gap-2">
+                                <span class="small text-muted-ds">Чаще всего упоминают:</span>
+                                {% for tm in intel.ticker_mentions %}
+                                <span class="ds-badge {% if tm.bias == 'BULLISH' %}ds-badge-long{% elif tm.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
+                                    {{ tm.symbol }} · {{ tm.mentions }}
+                                </span>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                        </div>
+                    </div>
+                </details>
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- ПРАВАЯ ПАНЕЛЬ (4 кол.) -->
+        <div class="col-lg-4">
+            <div class="ds-card">
+                <div class="kn-side-tabs {% if not request.user.is_staff %}two-cols{% endif %}" role="tablist">
+                    <button type="button" class="kn-side-tab active" data-side-tab="note">Заметка</button>
+                    <button type="button" class="kn-side-tab" data-side-tab="upload">Файл в RAG</button>
+                    {% if request.user.is_staff %}
+                    <button type="button" class="kn-side-tab" data-side-tab="sources">Источники</button>
+                    {% endif %}
+                </div>
+
+                <div class="ds-card-body">
+                    <div class="kn-side-pane active" data-side-pane="note">
+                        <div class="fw-semibold mb-2" style="font-size:13px;">Добавить свою заметку</div>
+                        <form id="ragNoteForm" class="d-flex flex-column gap-2">
+                            <input type="text" id="noteTitle" class="ds-input" placeholder="Заголовок (ФРС / Нефть / Тезис)" required>
+                            <div class="d-flex gap-2">
+                                <select id="noteCategory" class="ds-select">
+                                    <option value="macro">Макро / Ставки</option>
+                                    <option value="news">Новости / Событие</option>
+                                    <option value="influencer">Инсайт</option>
+                                    <option value="thesis">Тезис</option>
+                                </select>
+                                <input type="text" id="noteTags" class="ds-input" placeholder="Теги (BTC, ФРС)">
+                            </div>
+                            <textarea id="noteBody" rows="4" class="ds-textarea" placeholder="Короткая суть и влияние на рынок…" required></textarea>
+                            <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить заметку</button>
+                        </form>
+                        <div id="noteStatus" class="small text-muted-ds mt-2"></div>
+                    </div>
+
+                    <div class="kn-side-pane" data-side-pane="upload">
+                        <div class="fw-semibold mb-2" style="font-size:13px;">Загрузить файл в базу</div>
+                        <form id="uploadDocForm" class="d-flex flex-column gap-2">
+                            <input type="file" id="uploadDocFile" accept=".txt,.md,.vtt" class="ds-input" required>
+                            <div class="small text-muted-ds">Форматы: .txt, .md, .vtt (до 2 МБ).</div>
+                            <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Загрузить и добавить</button>
+                        </form>
+                        <div id="uploadStatus" class="small text-muted-ds mt-2"></div>
+                    </div>
+
+                    {% if request.user.is_staff %}
+                    <div class="kn-side-pane" data-side-pane="sources">
+                        <div class="fw-semibold mb-2" style="font-size:13px;">Источники (YouTube и СМИ)</div>
+                        <div class="d-flex flex-column gap-2">
+                            <div class="d-flex gap-2">
+                                <button type="button" id="syncRssBtn" class="ds-btn ds-btn-primary ds-btn-sm flex-fill">
+                                    <i class="bi bi-rss"></i> Все новости
+                                </button>
+                                <button type="button" id="syncYtBtn" class="ds-btn ds-btn-sm flex-fill">
+                                    <i class="bi bi-youtube"></i> Все YouTube
+                                </button>
+                            </div>
+                            <div id="sourceSyncStatus" class="small text-muted-ds"></div>
+                            <div id="sourcesList" class="d-flex flex-column gap-1" style="max-height:240px;overflow-y:auto;padding-right:4px;">
+                                {% for src in sources %}
+                                <div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;flex-shrink:0;">
+                                    <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                        <span class="ds-badge {% if src.kind == 'youtube' %}ds-badge-short{% else %}ds-badge-info{% endif %}">{{ src.kind|upper }}</span>
+                                        <span class="ms-1">{{ src.name }}</span>
+                                    </div>
+                                    <div class="d-flex gap-1" style="flex-shrink:0;">
+                                        <button type="button" class="ds-btn ds-btn-sm" data-sync-src="{{ src.id }}" title="Обновить">↻</button>
+                                        {% if not src.builtin %}
+                                        <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="{{ src.id }}" title="Удалить">×</button>
+                                        {% endif %}
+                                    </div>
+                                </div>
+                                {% endfor %}
+                            </div>
+                            <form id="addSourceForm" class="d-flex flex-column gap-2 pt-2 border-top" style="border-color:var(--border) !important;">
+                                <div class="small fw-semibold">Добавить источник</div>
+                                <div class="d-flex gap-2">
+                                    <select id="srcKind" class="ds-select" style="width:105px;flex-shrink:0;">
+                                        <option value="youtube">YouTube</option>
+                                        <option value="rss">RSS СМИ</option>
+                                    </select>
+                                    <input type="text" id="srcName" class="ds-input" placeholder="@channel / СМИ" required>
+                                </div>
+                                <input type="text" id="srcUrl" class="ds-input" placeholder="https://www.youtube.com/@... или RSS URL" required>
+                                <button type="submit" class="ds-btn ds-btn-sm">Добавить</button>
+                            </form>
+                        </div>
+                    </div>
+                    {% endif %}
                 </div>
             </div>
         </div>
     </div>
 </div>
+{% endwith %}
 {% endblock %}
 
 {% block extra_js %}
@@ -208,6 +728,256 @@
         var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
         return m ? decodeURIComponent(m[1]) : '';
     }
+    function formatBillions(v) {
+        if (v == null || isNaN(Number(v))) return '—';
+        return '$' + (Number(v) / 1e9).toFixed(2) + 'B';
+    }
+    (function formatInitialStable() {
+        var initFund = {{ fund_json|safe }};
+        var el = document.getElementById('kpiStableVal');
+        if (el && initFund && initFund.fundamentals && initFund.fundamentals.crypto_liquidity) {
+            el.textContent = formatBillions(initFund.fundamentals.crypto_liquidity.stablecoin_mcap_usd);
+        }
+    })();
+
+    function activateMainTab(tabName) {
+        document.querySelectorAll('[data-kn-tab]').forEach(function (btn) {
+            var active = btn.getAttribute('data-kn-tab') === tabName;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.querySelectorAll('[data-kn-pane]').forEach(function (pane) {
+            pane.classList.toggle('active', pane.getAttribute('data-kn-pane') === tabName);
+        });
+    }
+    document.querySelectorAll('[data-kn-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () { activateMainTab(btn.getAttribute('data-kn-tab')); });
+    });
+    document.querySelectorAll('[data-jump-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () { activateMainTab(btn.getAttribute('data-jump-tab')); });
+    });
+    document.querySelectorAll('[data-side-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            var target = btn.getAttribute('data-side-tab');
+            document.querySelectorAll('[data-side-tab]').forEach(function (b) {
+                b.classList.toggle('active', b.getAttribute('data-side-tab') === target);
+            });
+            document.querySelectorAll('[data-side-pane]').forEach(function (p) {
+                p.classList.toggle('active', p.getAttribute('data-side-pane') === target);
+            });
+        });
+    });
+
+    function sevBadgeClass(sev) {
+        if (sev >= 4) return 'ds-badge-short';
+        if (sev === 3) return 'ds-badge-warn';
+        return 'ds-badge-muted';
+    }
+
+    function renderGeoEvents(events) {
+        var list = events || [];
+        document.getElementById('geoListCount').textContent = list.length;
+        document.getElementById('tabGeoBadge').textContent = list.length;
+        document.getElementById('geoEventsList').innerHTML = list.length ? list.map(function (ev) {
+            var link = ev.url && /^https?:\/\//i.test(ev.url)
+                ? ' · <a href="' + esc(ev.url) + '" target="_blank" rel="noopener noreferrer" class="text-decoration-none">Читать источник ↗</a>'
+                : '';
+            return '<div class="kn-item">' +
+                '<div class="d-flex align-items-start justify-content-between gap-2 mb-1">' +
+                    '<span class="fw-semibold">' + esc(ev.title) + '</span>' +
+                    '<span class="ds-badge ' + sevBadgeClass(Number(ev.severity || 1)) + '" style="flex-shrink:0;">Важность ' + esc(ev.severity) + '/5</span>' +
+                '</div>' +
+                '<div class="small text-muted-ds">' + esc(String(ev.published_at || '').slice(0, 10)) + ' · ' + esc(ev.region_label || ev.region) + ' · ' + esc(ev.topic_label || ev.topic) + ' · ' + esc((ev.source || '').toUpperCase()) + link + '</div>' +
+            '</div>';
+        }).join('') : '<div class="text-muted-ds">По выбранному фильтру событий нет.</div>';
+    }
+
+    function renderAnalogs(a, h) {
+        var box = a || {};
+        var hum = h || {};
+        document.getElementById('analogPlainText').textContent = hum.analog_plain || box.summary_line || 'Недостаточно данных.';
+        document.getElementById('sumAnalogs').textContent = hum.analog_plain || box.summary_line || 'Недостаточно данных.';
+        document.getElementById('analogMatchExplain').textContent =
+            'Критерий поиска: ' + (hum.analog_match_title || box.match_level || '—') +
+            ' (сравнили ' + (box.sample_size || 0) + ' отдельных недель).';
+
+        var horizons = box.horizons || {};
+        var hKeys = Object.keys(horizons).sort(function (x, y) { return Number(x) - Number(y); });
+        document.getElementById('analogHorizonCards').innerHTML = hKeys.length ? hKeys.map(function (hd) {
+            var st = horizons[hd] || {};
+            var ret = Number(st.median_return_pct || 0);
+            var retCls = ret > 0 ? 'text-long' : (ret < 0 ? 'text-short' : '');
+            var retTxt = (ret > 0 ? '+' : '') + ret + '%';
+            return '<div class="kn-horizon-card">' +
+                '<div class="d-flex align-items-center justify-content-between">' +
+                    '<span class="text-muted-ds fw-semibold">Через ' + esc(hd) + ' дн.</span>' +
+                    '<span class="ds-badge ds-badge-muted">' + esc(st.sample_size) + ' случ.</span>' +
+                '</div>' +
+                '<div class="kn-horizon-ret ' + retCls + '">' + esc(retTxt) + '</div>' +
+                '<div class="small text-muted-ds" style="line-height:1.55;">' +
+                    '<div>Росло в <strong>' + esc(st.win_rate_pct) + '%</strong> случаев</div>' +
+                    '<div>Макс. просадка (в среднем): <span class="text-short kn-mono">' + esc(st.median_mae_pct) + '%</span></div>' +
+                    '<div>Макс. отскок вверх (в среднем): <span class="text-long kn-mono">+' + esc(st.median_mfe_pct) + '%</span></div>' +
+                '</div>' +
+            '</div>';
+        }).join('') : '<div class="text-muted-ds small">Недостаточно истории свечей или макро-данных для этой монеты.</div>';
+
+        var eps = box.episodes || [];
+        document.getElementById('analogEpisodesList').innerHTML = eps.length ? eps.map(function (ep) {
+            var r = ep.return_7d_pct;
+            var rCls = r == null ? 'ds-badge-muted' : (r >= 0 ? 'ds-badge-long' : 'ds-badge-short');
+            var rTxt = r == null ? 'Нет закрытой свечи ровно на +7 день' : ('Через 7 дней цена: ' + (r > 0 ? '+' : '') + r + '%');
+            var ctxTxt = (ep.rag_context && ep.rag_context.length)
+                ? 'Фон из базы знаний в те дни: ' + esc(ep.rag_context.join(' · '))
+                : 'Совпадение по цифрам рынка (новостей в архиве на эту дату нет).';
+            return '<div class="kn-item">' +
+                '<div class="d-flex align-items-center justify-content-between gap-2">' +
+                    '<span class="kn-mono fw-semibold">Дата старта: ' + esc(ep.date) + '</span>' +
+                    '<span class="ds-badge ' + rCls + ' kn-mono">' + esc(rTxt) + '</span>' +
+                '</div>' +
+                '<div class="small text-muted-ds mt-1">' + ctxTxt + '</div>' +
+            '</div>';
+        }).join('') : '<div class="text-muted-ds small">Подходящих прошлых эпизодов пока нет.</div>';
+    }
+
+    function renderFundamentalAll(data) {
+        if (!data) return;
+        var f = data.fundamentals || {};
+        var arb = data.arbiter_explain || {};
+        var hum = data.human || {};
+        if (data.geo_total_count != null) document.getElementById('hdrGeoCount').textContent = data.geo_total_count;
+
+        var freshEl = document.getElementById('sumFreshBadge');
+        freshEl.className = 'ds-badge ' + (f.is_fresh ? 'ds-badge-long' : (f.available ? 'ds-badge-warn' : 'ds-badge-muted'));
+        freshEl.textContent = f.is_fresh ? 'Данные актуальны' : (f.available ? 'Данные устарели' : 'Нет данных');
+        document.getElementById('sumHeadline').textContent = (hum.regime_title || f.macro_regime || '—') + ' — ' + (hum.regime_desc || '');
+
+        document.getElementById('arbModeBadge').className = 'ds-badge ' + (arb.mode === 'quantitative' ? 'ds-badge-info' : 'ds-badge-warn');
+        document.getElementById('arbModeBadge').textContent = arb.mode_label || '—';
+        document.getElementById('arbLongBadge').className = 'ds-badge ' + (arb.long_penalty ? 'ds-badge-short' : 'ds-badge-long');
+        document.getElementById('arbLongBadge').textContent = 'Покупки (LONG): ' + (arb.long_label || '—');
+        document.getElementById('arbShortBadge').className = 'ds-badge ' + (arb.short_penalty ? 'ds-badge-short' : 'ds-badge-long');
+        document.getElementById('arbShortBadge').textContent = 'Продажи (SHORT): ' + (arb.short_label || '—');
+        document.getElementById('arbExplain').textContent = arb.explanation || '';
+
+        var regBadge = document.getElementById('kpiRegimeBadge');
+        var mr = f.macro_regime || 'UNKNOWN';
+        regBadge.className = 'ds-badge ' + (mr === 'RISK_OFF' ? 'ds-badge-short' : (mr === 'RISK_ON' ? 'ds-badge-long' : (mr === 'NEUTRAL' ? 'ds-badge-info' : 'ds-badge-muted')));
+        regBadge.textContent = hum.regime_title || mr;
+        var sc = Number(f.stress_score || 0);
+        document.getElementById('kpiStressVal').textContent = sc;
+        var sBar = document.getElementById('kpiStressBar');
+        sBar.style.width = sc + '%';
+        sBar.style.background = sc >= 60 ? 'var(--accent-short)' : (sc >= 40 ? 'var(--accent-warn)' : 'var(--accent-long)');
+
+        var oil = f.oil_shock || {};
+        var oilB = document.getElementById('kpiOilBadge');
+        oilB.className = 'ds-badge ' + (oil.status === 'SPIKE_UP' ? 'ds-badge-short' : (oil.status === 'DROP' ? 'ds-badge-warn' : (oil.status === 'NORMAL' ? 'ds-badge-long' : 'ds-badge-muted')));
+        oilB.textContent = hum.oil_title || oil.status || '—';
+        document.getElementById('kpiOilPrice').textContent = oil.wti != null ? ('$' + Number(oil.wti).toFixed(2)) : '—';
+        document.getElementById('kpiOilMeta').textContent = 'Brent: ' + (oil.brent != null ? '$' + Number(oil.brent).toFixed(2) : '—') +
+            ' · За 5 дней: ' + (oil.chg_5d_pct != null ? oil.chg_5d_pct + '%' : '—');
+
+        var geo = f.geo_stress || {};
+        var geoB = document.getElementById('kpiGeoBadge');
+        geoB.className = 'ds-badge ' + (geo.level === 'HIGH' ? 'ds-badge-short' : (geo.level === 'ELEVATED' ? 'ds-badge-warn' : (geo.level === 'LOW' ? 'ds-badge-long' : 'ds-badge-muted')));
+        geoB.textContent = hum.geo_title || geo.level || '—';
+        document.getElementById('kpiGprVal').textContent = geo.gpr_value != null ? Math.round(Number(geo.gpr_value)) : '—';
+
+        var liq = f.crypto_liquidity || {};
+        document.getElementById('kpiFngBadge').textContent = hum.fng_label || '—';
+        document.getElementById('kpiStableVal').textContent = formatBillions(liq.stablecoin_mcap_usd);
+        document.getElementById('kpiFngBar').style.width = (liq.fear_greed != null ? liq.fear_greed : 0) + '%';
+        document.getElementById('kpiLiqMeta').textContent = 'Стейблкоины за 7д: ' + (liq.stablecoin_7d_pct != null ? liq.stablecoin_7d_pct + '%' : '—') +
+            ' · за 30д: ' + (liq.stablecoin_30d_pct != null ? liq.stablecoin_30d_pct + '%' : '—');
+
+        var drv = hum.drivers || f.drivers || [];
+        document.getElementById('overviewDrivers').innerHTML = drv.length
+            ? drv.map(function (d) { return '<li class="kn-driver-item">' + esc(d) + '</li>'; }).join('')
+            : '<li class="kn-driver-item text-muted-ds">Факторы пока не рассчитаны.</li>';
+
+        if (data.series_trace) {
+            document.getElementById('seriesTraceBody').innerHTML = data.series_trace.map(function (s) {
+                return '<tr>' +
+                    '<td>' + esc(s.label) + ' <span class="text-muted-ds kn-mono" style="font-size:11px;">(' + esc(s.code) + ')</span></td>' +
+                    '<td class="kn-mono fw-semibold">' + esc(s.value_display || '—') + '</td>' +
+                    '<td><span class="ds-badge ds-badge-muted">' + esc(s.source || '—') + '</span></td>' +
+                    '<td class="kn-mono">' + esc(s.observation_date || '—') + '</td>' +
+                '</tr>';
+            }).join('');
+        }
+
+        function syncFilterOptions(selectEl, items, allLabel) {
+            if (!selectEl || !Array.isArray(items)) return;
+            var prev = selectEl.value;
+            selectEl.innerHTML = '<option value="">' + esc(allLabel) + '</option>' + items.map(function (it) {
+                return '<option value="' + esc(it.code) + '">' + esc(it.label || it.code) + '</option>';
+            }).join('');
+            if (prev && items.some(function (it) { return it.code === prev; })) {
+                selectEl.value = prev;
+            }
+        }
+        syncFilterOptions(document.getElementById('geoRegionFilter'), data.geo_regions, 'Все регионы');
+        syncFilterOptions(document.getElementById('geoTopicFilter'), data.geo_topics, 'Все темы');
+
+        renderGeoEvents(data.geo_events || []);
+        renderAnalogs(data.analogs || {}, hum);
+    }
+
+    function fetchFundamentals() {
+        var sym = document.getElementById('analogSymbolSelect').value || 'BTC/USDT:USDT';
+        var reg = document.getElementById('geoRegionFilter').value || '';
+        var tp = document.getElementById('geoTopicFilter').value || '';
+        var sev = document.getElementById('geoSevFilter').value || '1';
+        var days = document.getElementById('geoDaysFilter').value || '14';
+        var url = '/api/knowledge/fundamentals/?symbol=' + encodeURIComponent(sym) +
+            '&region=' + encodeURIComponent(reg) +
+            '&topic=' + encodeURIComponent(tp) +
+            '&min_severity=' + encodeURIComponent(sev) +
+            '&days=' + encodeURIComponent(days);
+        return window.NautilusHTTP.fetchJson(url)
+            .then(function (d) { renderFundamentalAll(d); })
+            .catch(function (err) {
+                var st = document.getElementById('fundSyncStatus');
+                if (st) {
+                    st.style.display = 'block';
+                    st.className = 'ds-alert ds-alert-danger';
+                    st.textContent = 'Ошибка загрузки: ' + err.message;
+                }
+            });
+    }
+
+    document.getElementById('geoApplyBtn').addEventListener('click', fetchFundamentals);
+    document.getElementById('analogRefreshBtn').addEventListener('click', fetchFundamentals);
+    document.getElementById('analogSymbolSelect').addEventListener('change', fetchFundamentals);
+
+    var syncFundBtn = document.getElementById('syncFundBtn');
+    if (syncFundBtn) {
+        syncFundBtn.addEventListener('click', function () {
+            var st = document.getElementById('fundSyncStatus');
+            st.style.display = 'block';
+            st.className = 'ds-alert ds-alert-info';
+            st.textContent = 'Обновление макро-данных, геополитики и базы знаний…';
+            syncFundBtn.disabled = true;
+            window.NautilusHTTP.fetchJson('/api/knowledge/fundamentals/', {
+                method: 'POST',
+                body: { action: 'sync', symbol: document.getElementById('analogSymbolSelect').value }
+            })
+            .then(function (d) {
+                renderFundamentalAll(d);
+                var errs = Object.keys((d.sync && d.sync.errors) || {}).length;
+                st.className = 'ds-alert ' + (errs ? 'ds-alert-warning' : 'ds-alert-success');
+                st.textContent = 'Данные обновлены (записей: ' + ((d.sync && d.sync.total_count) || 0) + ')' +
+                    (errs ? ' · Предупреждений: ' + errs : '');
+                runSearch();
+            })
+            .catch(function (err) {
+                st.className = 'ds-alert ds-alert-danger';
+                st.textContent = 'Ошибка обновления: ' + err.message;
+            })
+            .finally(function () { syncFundBtn.disabled = false; });
+        });
+    }
 
     function runSearch() {
         var q = document.getElementById('ragQuery').value || '';
@@ -216,8 +986,7 @@
         var url = '/api/knowledge/search/?q=' + encodeURIComponent(q) +
             '&source=' + encodeURIComponent(src) +
             '&category=' + encodeURIComponent(cat) + '&limit=15';
-        fetch(url, { credentials: 'same-origin' })
-            .then(function (r) { return r.json(); })
+        window.NautilusHTTP.fetchJson(url)
             .then(function (data) {
                 var list = data.results || [];
                 document.getElementById('ragCount').textContent = list.length;
@@ -226,9 +995,9 @@
                         ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm ms-2" data-del-note="' + esc(it.id.replace('note:', '')) + '">Удалить</button>'
                         : '';
                     var link = it.url && /^https?:\/\//i.test(it.url)
-                        ? '<a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer" class="small text-decoration-none d-inline-block mt-1">Открыть источник</a>'
+                        ? '<a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer" class="small text-decoration-none d-inline-block mt-1">Открыть источник ↗</a>'
                         : '';
-                    return '<div class="p-3 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">' +
+                    return '<div class="kn-item">' +
                         '<div class="d-flex align-items-center justify-content-between gap-2 mb-1">' +
                             '<span class="fw-semibold">' + esc(it.title) + '</span>' +
                             '<div><span class="ds-badge ds-badge-muted">' + esc(it.source) + ' · ' + esc(it.date || '—') + '</span>' + delBtn + '</div>' +
@@ -237,6 +1006,9 @@
                         link +
                     '</div>';
                 }).join('') : '<div class="text-muted-ds">Совпадений не найдено.</div>';
+            })
+            .catch(function (err) {
+                document.getElementById('ragResults').innerHTML = '<div class="text-short">' + esc(err.message) + '</div>';
             });
     }
 
@@ -260,21 +1032,17 @@
     document.getElementById('ragNoteForm').addEventListener('submit', function (e) {
         e.preventDefault();
         var st = document.getElementById('noteStatus');
-        fetch('/api/knowledge/note/', {
+        window.NautilusHTTP.fetchJson('/api/knowledge/note/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({
+            body: {
                 action: 'add',
                 title: document.getElementById('noteTitle').value,
                 category: document.getElementById('noteCategory').value,
                 tags: document.getElementById('noteTags').value,
                 body: document.getElementById('noteBody').value
-            })
+            }
         })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-            if (!d.ok) throw new Error(d.error || 'Ошибка');
+        .then(function () {
             document.getElementById('noteTitle').value = '';
             document.getElementById('noteTags').value = '';
             document.getElementById('noteBody').value = '';
@@ -292,17 +1060,13 @@
         var fd = new FormData();
         fd.append('file', inp.files[0]);
         st.textContent = 'Загрузка…';
-        fetch('/api/knowledge/upload/', {
+        window.NautilusHTTP.fetchJson('/api/knowledge/upload/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'X-CSRFToken': csrf() },
             body: fd
         })
-        .then(function (r) { return r.json(); })
         .then(function (d) {
-            if (!d.ok) throw new Error(d.error || 'Ошибка');
             inp.value = '';
-            st.textContent = 'Файл проиндексирован (' + d.file.chars + ' симв.).';
+            st.textContent = 'Файл загружен (' + d.file.chars + ' симв.).';
             runSearch();
         })
         .catch(function (err) { st.textContent = err.message; });
@@ -311,32 +1075,29 @@
     document.getElementById('ragResults').addEventListener('click', function (e) {
         var btn = e.target.closest('[data-del-note]');
         if (!btn) return;
-        fetch('/api/knowledge/note/', {
+        var st = document.getElementById('noteStatus');
+        window.NautilusHTTP.fetchJson('/api/knowledge/note/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({ action: 'delete', note_id: btn.getAttribute('data-del-note') })
-        }).then(runSearch);
+            body: { action: 'delete', note_id: btn.getAttribute('data-del-note') }
+        })
+        .then(function () { runSearch(); })
+        .catch(function (err) { if (st) st.textContent = err.message; });
     });
 
     var addSourceForm = document.getElementById('addSourceForm');
     if (addSourceForm) addSourceForm.addEventListener('submit', function (e) {
         e.preventDefault();
         var st = document.getElementById('sourceSyncStatus');
-        fetch('/api/knowledge/sources/', {
+        window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({
+            body: {
                 action: 'add',
                 kind: document.getElementById('srcKind').value,
                 name: document.getElementById('srcName').value,
                 url: document.getElementById('srcUrl').value
-            })
+            }
         })
-        .then(function (r) { return r.json(); })
         .then(function (d) {
-            if (!d.ok) throw new Error(d.error || 'Ошибка');
             document.getElementById('srcName').value = '';
             document.getElementById('srcUrl').value = '';
             renderSources(d.sources);
@@ -345,49 +1106,41 @@
         .catch(function (err) { st.textContent = err.message; });
     });
 
-    document.getElementById('sourcesList').addEventListener('click', function (e) {
+    var sourcesList = document.getElementById('sourcesList');
+    if (sourcesList) sourcesList.addEventListener('click', function (e) {
         var delBtn = e.target.closest('[data-del-src]');
+        var st = document.getElementById('sourceSyncStatus');
         if (delBtn) {
-            fetch('/api/knowledge/sources/', {
+            window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
                 method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-                body: JSON.stringify({ action: 'remove', source_id: delBtn.getAttribute('data-del-src') })
-            }).then(function (r) { return r.json(); }).then(function (d) {
-                if (d.ok) renderSources(d.sources);
-            });
+                body: { action: 'remove', source_id: delBtn.getAttribute('data-del-src') }
+            }).then(function (d) {
+                renderSources(d.sources);
+            }).catch(function (err) { if (st) st.textContent = err.message; });
             return;
         }
         var syncBtn = e.target.closest('[data-sync-src]');
         if (syncBtn) {
-            var st = document.getElementById('sourceSyncStatus');
-            st.textContent = 'Обновление источника…';
-            fetch('/api/knowledge/sources/', {
+            if (st) st.textContent = 'Обновление источника…';
+            window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
                 method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-                body: JSON.stringify({ action: 'sync_one', source_id: syncBtn.getAttribute('data-sync-src') })
+                body: { action: 'sync_one', source_id: syncBtn.getAttribute('data-sync-src') }
             })
-            .then(function (r) { return r.json(); })
-            .then(function (d) {
-                if (!d.ok) throw new Error(d.error || 'Ошибка');
-                st.textContent = 'Источник обновлён.';
+            .then(function () {
+                if (st) st.textContent = 'Источник обновлён.';
                 runSearch();
             })
-            .catch(function (err) { st.textContent = err.message; });
+            .catch(function (err) { if (st) st.textContent = err.message; });
         }
     });
 
     function syncKind(action, label) {
         var st = document.getElementById('sourceSyncStatus');
         st.textContent = label + '…';
-        fetch('/api/knowledge/sources/', {
+        window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({ action: action })
+            body: { action: action }
         })
-        .then(function (r) { return r.json(); })
         .then(function (d) {
             var okCnt = (d.synced || []).length;
             var errTxt = (d.errors || []).length ? ' Ошибки: ' + d.errors.join('; ') : '';

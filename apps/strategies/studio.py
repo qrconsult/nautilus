@@ -40,6 +40,50 @@ DEFAULT_STRATEGIES = [
         },
     },
     {
+        'id': 'preset_trend_breakout',
+        'name': 'Пробой канала Donchian + EMA200 (4h)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '4h',
+        'min_votes': 2,
+        'stop_mode': 'atr',
+        'stop_atr_mult': 2.5,
+        'stop_pct': 2.5,
+        'take_profit_r': 2.0,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': True, 'period': 200},
+            'supertrend': {'enabled': False, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': False, 'period': 14, 'oversold': 35, 'overbought': 65},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': True, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
+        'id': 'preset_volatility_squeeze',
+        'name': 'Пробой сжатия Bollinger + Donchian (4h)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '4h',
+        'min_votes': 2,
+        'stop_mode': 'atr',
+        'stop_atr_mult': 1.8,
+        'stop_pct': 2.0,
+        'take_profit_r': 2.5,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': False, 'period': 200},
+            'supertrend': {'enabled': False, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': False, 'period': 14, 'oversold': 35, 'overbought': 65},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': True, 'period': 20},
+            'bollinger': {'enabled': True, 'period': 20, 'std_mult': 2.0},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
         'id': 'preset_mean_reversion',
         'name': 'Отскок Bollinger + RSI (1h)',
         'builtin': True,
@@ -58,6 +102,28 @@ DEFAULT_STRATEGIES = [
             'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
             'donchian': {'enabled': False, 'period': 20},
             'bollinger': {'enabled': True, 'period': 20, 'std_mult': 2.0},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
+        'id': 'preset_moderate_trend',
+        'name': 'Умеренный тренд (EMA200 + SuperTrend + RSI)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '4h',
+        'min_votes': 2,
+        'stop_mode': 'atr',
+        'stop_atr_mult': 2.0,
+        'stop_pct': 2.2,
+        'take_profit_r': 1.5,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': True, 'period': 200},
+            'supertrend': {'enabled': True, 'period': 10, 'mult': 2.0},
+            'rsi': {'enabled': True, 'period': 14, 'oversold': 42, 'overbought': 58},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': False, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
             'rag_arbiter': {'enabled': True},
         },
     },
@@ -86,19 +152,48 @@ DEFAULT_STRATEGIES = [
 ]
 
 
+BUILTIN_TO_STRATEGY_MODE = {
+    'preset_triple_st': 'TRIPLE_SUPERTREND',
+    'preset_trend_breakout': 'TREND_BREAKOUT',
+    'preset_volatility_squeeze': 'VOLATILITY_SQUEEZE',
+    'preset_mean_reversion': 'MEAN_REVERSION',
+    'preset_moderate_trend': 'MODERATE_TREND',
+    'preset_neuro_ensemble': 'STUDIO_ACTIVE',
+}
+STRATEGY_MODE_TO_BUILTIN = {
+    mode: pid for pid, mode in BUILTIN_TO_STRATEGY_MODE.items() if mode != 'STUDIO_ACTIVE'
+}
+
+
 def _studio_path() -> Path:
     return Path(settings.BASE_DIR) / 'memory' / 'strategies' / 'studio.json'
 
 
 def _sanitize_strategy(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("Конфигурация стратегии должна быть JSON-объектом.")
     name = str(raw.get('name') or '').strip()
     if not name:
         raise ValueError("Укажите название стратегии.")
     tf = str(raw.get('timeframe') or '4h')
-    if tf not in ('15m', '1h', '4h', '1d'):
+    if tf not in ('15m', '1h', '4h', '12h', '1d'):
         tf = '4h'
     stop_mode = 'pct' if raw.get('stop_mode') == 'pct' else 'atr'
     rules_in = raw.get('rules') if isinstance(raw.get('rules'), dict) else {}
+
+    def _safe_int(val, default: int, lo: int, hi: int, label: str) -> int:
+        try:
+            num = int(default if val in (None, '') else val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Некорректное числовое значение для {label}.") from exc
+        return max(lo, min(num, hi))
+
+    def _safe_float(val, default: float, lo: float, hi: float, label: str) -> float:
+        try:
+            num = float(default if val in (None, '') else val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Некорректное числовое значение для {label}.") from exc
+        return max(lo, min(num, hi))
 
     def _rule(key: str, defaults: dict) -> dict:
         src = rules_in.get(key) if isinstance(rules_in.get(key), dict) else {}
@@ -120,12 +215,12 @@ def _sanitize_strategy(raw: dict) -> dict:
         'builtin': bool(raw.get('builtin', False)),
         'active': bool(raw.get('active', False)),
         'timeframe': tf,
-        'min_votes': max(1, min(int(raw.get('min_votes') or 2), 6)),
+        'min_votes': _safe_int(raw.get('min_votes'), 2, 1, 6, 'min_votes'),
         'stop_mode': stop_mode,
-        'stop_atr_mult': max(0.5, min(float(raw.get('stop_atr_mult') or 2.0), 8.0)),
-        'stop_pct': max(0.3, min(float(raw.get('stop_pct') or 2.5), 20.0)),
-        'take_profit_r': max(0.0, min(float(raw.get('take_profit_r') or 0.0), 15.0)),
-        'trailing_step_r': max(0.2, min(float(raw.get('trailing_step_r') or 1.0), 5.0)),
+        'stop_atr_mult': _safe_float(raw.get('stop_atr_mult'), 2.0, 0.5, 8.0, 'stop_atr_mult'),
+        'stop_pct': _safe_float(raw.get('stop_pct'), 2.5, 0.3, 20.0, 'stop_pct'),
+        'take_profit_r': _safe_float(raw.get('take_profit_r'), 0.0, 0.0, 15.0, 'take_profit_r'),
+        'trailing_step_r': _safe_float(raw.get('trailing_step_r'), 1.0, 0.2, 5.0, 'trailing_step_r'),
         'rules': {
             'ema_trend': _rule('ema_trend', {'enabled': True, 'period': 200}),
             'supertrend': _rule('supertrend', {'enabled': True, 'period': 11, 'mult': 2.0}),
@@ -265,14 +360,24 @@ def _compute_stop_tp(side: str, entry: float, atr_val: float | None, cfg: dict) 
 class StrategyStudioService:
     @classmethod
     def list_strategies(cls) -> list[dict]:
+        defaults = [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
         path = _studio_path()
         if not path.exists():
-            return [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+            return defaults
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
-            return data if isinstance(data, list) and data else [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+            if not isinstance(data, list) or not data:
+                return defaults
+            existing_ids = {str(item.get('id') or '') for item in data if isinstance(item, dict)}
+            merged = list(data)
+            for d in defaults:
+                if d['id'] not in existing_ids:
+                    d_copy = json.loads(json.dumps(d))
+                    d_copy['active'] = False
+                    merged.append(d_copy)
+            return merged
         except Exception:
-            return [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+            return defaults
 
     @classmethod
     def get_active_strategy(cls) -> dict | None:
@@ -329,6 +434,41 @@ class StrategyStudioService:
         return found
 
     @classmethod
+    def activate_and_sync(cls, strategy_id: str, global_settings=None) -> tuple[dict, str]:
+        from apps.accounts.models import SystemGlobalSettings
+
+        active = cls.set_active(strategy_id)
+        gs = global_settings or SystemGlobalSettings.get_settings()
+        target_mode = BUILTIN_TO_STRATEGY_MODE.get(active['id'], 'STUDIO_ACTIVE')
+        if gs.strategy_mode != target_mode:
+            gs.strategy_mode = target_mode
+            gs.save(update_fields=['strategy_mode'])
+        return active, target_mode
+
+    @classmethod
+    def sync_from_global_mode(cls, strategy_mode: str) -> None:
+        mode = str(strategy_mode or '').strip().upper()
+        items = cls.list_strategies()
+        target_builtin = STRATEGY_MODE_TO_BUILTIN.get(mode)
+        if target_builtin:
+            changed = False
+            for it in items:
+                want = (it.get('id') == target_builtin)
+                if bool(it.get('active')) != want:
+                    it['active'] = want
+                    changed = True
+            if changed:
+                cls._save_all(items)
+        elif mode in ('AUTO', 'FUNDING_SQUEEZE', 'CARRY_ONLY'):
+            changed = False
+            for it in items:
+                if it.get('active'):
+                    it['active'] = False
+                    changed = True
+            if changed:
+                cls._save_all(items)
+
+    @classmethod
     def _load_bars(cls, pair: TradingPair, timeframe: str, limit: int = 500) -> list[Bar]:
         rows = list(
             Candle.objects.filter(
@@ -375,6 +515,7 @@ class StrategyStudioService:
             'action': action,
             'symbol': pair.symbol,
             'timeframe': cfg['timeframe'],
+            'signal_at': bars[i].ts.isoformat(),
             'bars_count': len(bars),
             'entry_price': entry,
             'stop_loss': stop,

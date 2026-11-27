@@ -6,8 +6,11 @@ import csv
 import hashlib
 import io
 import logging
+import math
 import os
 import re
+import struct
+import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Iterable
@@ -34,7 +37,7 @@ MONTHLY_FRED_SERIES: frozenset[str] = frozenset({'CPIAUCSL', 'FEDFUNDS'})
 
 FRED_API_URL = 'https://api.stlouisfed.org/fred/series/observations'
 FRED_CSV_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id={code}'
-DEFAULT_GPR_INDEX_URL = 'https://www.matteoiacoviello.com/gpr_files/data_gpr_daily_recent.csv'
+DEFAULT_GPR_INDEX_URL = 'https://www.matteoiacoviello.com/gpr_files/data_gpr_daily_recent.dta'
 DEFILLAMA_STABLECOINS_URL = 'https://stablecoins.llama.fi/stablecoincharts/all'
 FNG_URL = 'https://api.alternative.me/fng/'
 GDELT_DOC_URL = 'https://api.gdeltproject.org/api/v2/doc/doc'
@@ -43,6 +46,9 @@ ACLED_API_URL = 'https://api.acleddata.com/acled/read'
 HTTP_TIMEOUT = 20
 HTTP_HEADERS = {'User-Agent': 'NautilusTerminal/1.0 (+https://localhost)'}
 DECIMAL_QUANT = Decimal('0.000001')
+GDELT_MIN_INTERVAL_SEC = 5.5
+GDELT_429_RETRY_SEC = 6.0
+GDELT_MAX_RETRIES = 2
 
 GDELT_TOPIC_QUERIES: tuple[tuple[str, str], ...] = (
     ('oil_energy', '(oil OR crude OR OPEC OR Hormuz OR pipeline) (supply OR disruption OR blockade OR shock)'),
@@ -192,6 +198,97 @@ def _estimate_severity(title: str, topic: str, tone: float | None = None) -> int
     return max(1, min(5, score))
 
 
+def _extract_tag(raw_bytes: bytes, tag: str) -> bytes:
+    start_tag = f'<{tag}>'.encode('ascii')
+    end_tag = f'</{tag}>'.encode('ascii')
+    start = raw_bytes.find(start_tag)
+    if start < 0:
+        raise ValueError(f"Stata .dta missing <{tag}> section")
+    start += len(start_tag)
+    end = raw_bytes.find(end_tag, start)
+    if end < 0:
+        raise ValueError(f"Stata .dta missing </{tag}> section")
+    return raw_bytes[start:end]
+
+
+def _parse_stata_dta_rows(raw_bytes: bytes) -> list[dict[str, object]]:
+    """Parse modern XML-wrapped Stata .dta (releases 117/118/119) with stdlib struct only."""
+    byteorder_raw = _extract_tag(raw_bytes, 'byteorder').decode('ascii', 'replace').strip().upper()
+    endian = '<' if byteorder_raw == 'LSF' else '>'
+
+    k_raw = _extract_tag(raw_bytes, 'K')
+    n_raw = _extract_tag(raw_bytes, 'N')
+    k = struct.unpack(f'{endian}H', k_raw)[0]
+    n = struct.unpack(f'{endian}Q' if len(n_raw) == 8 else f'{endian}I', n_raw)[0]
+    if k <= 0 or n <= 0:
+        return []
+
+    vt_raw = _extract_tag(raw_bytes, 'variable_types')
+    vtypes = struct.unpack(f'{endian}{k}H', vt_raw)
+    vn_raw = _extract_tag(raw_bytes, 'varnames')
+    slot_len = max(1, len(vn_raw) // k)
+    vnames = [
+        vn_raw[i * slot_len:(i + 1) * slot_len].split(b'\x00', 1)[0].decode('utf-8', 'replace').strip()
+        for i in range(k)
+    ]
+
+    fmt_parts: list[str] = [endian]
+    col_specs: list[tuple[str, str]] = []
+    for name, vt in zip(vnames, vtypes):
+        if 1 <= vt <= 2045:
+            fmt_parts.append(f'{vt}s')
+            col_specs.append((name, 'str'))
+        elif vt == 32768:
+            fmt_parts.append('8s')
+            col_specs.append((name, 'strl'))
+        elif vt == 65530:
+            fmt_parts.append('b')
+            col_specs.append((name, 'byte'))
+        elif vt == 65529:
+            fmt_parts.append('h')
+            col_specs.append((name, 'int'))
+        elif vt == 65528:
+            fmt_parts.append('i')
+            col_specs.append((name, 'long'))
+        elif vt == 65527:
+            fmt_parts.append('f')
+            col_specs.append((name, 'float'))
+        elif vt == 65526:
+            fmt_parts.append('d')
+            col_specs.append((name, 'double'))
+        else:
+            raise ValueError(f"Unsupported Stata variable type code {vt} for column {name}")
+
+    row_struct = struct.Struct(''.join(fmt_parts))
+    data_raw = _extract_tag(raw_bytes, 'data')
+    expected_bytes = n * row_struct.size
+    if len(data_raw) < expected_bytes:
+        raise ValueError(f"Truncated Stata .dta <data> section: {len(data_raw)} < {expected_bytes}")
+
+    rows: list[dict[str, object]] = []
+    for idx in range(n):
+        offset = idx * row_struct.size
+        unpacked = row_struct.unpack_from(data_raw, offset)
+        row_dict: dict[str, object] = {}
+        for (name, kind), val in zip(col_specs, unpacked):
+            if kind == 'str':
+                row_dict[name] = val.split(b'\x00', 1)[0].decode('utf-8', 'replace').strip()
+            elif kind == 'strl':
+                row_dict[name] = ''
+            elif kind == 'byte':
+                row_dict[name] = None if val >= 101 else val
+            elif kind == 'int':
+                row_dict[name] = None if val >= 32741 else val
+            elif kind == 'long':
+                row_dict[name] = None if val >= 2147483621 else val
+            elif kind == 'float':
+                row_dict[name] = None if (not math.isfinite(val) or val >= 1.7e38) else val
+            elif kind == 'double':
+                row_dict[name] = None if (not math.isfinite(val) or val >= 8.988e307) else val
+        rows.append(row_dict)
+    return rows
+
+
 def _upsert_macro_points(points: list[MacroSeriesPoint]) -> int:
     if not points:
         return 0
@@ -307,22 +404,33 @@ class FundamentalIngestionService:
         resp.raise_for_status()
 
         raw_content = getattr(resp, 'content', None)
-        if isinstance(raw_content, (bytes, bytearray)):
-            csv_text = bytes(raw_content).decode('utf-8-sig', errors='replace')
+        if isinstance(raw_content, (bytes, bytearray)) and raw_content.lstrip().startswith(b'<stata_dta>'):
+            raw_rows = _parse_stata_dta_rows(bytes(raw_content))
+            fieldnames = list(raw_rows[0].keys()) if raw_rows else []
         else:
-            csv_text = (resp.text or '').lstrip('\ufeff')
-        reader = csv.DictReader(io.StringIO(csv_text))
-        fieldnames = reader.fieldnames or []
+            if isinstance(raw_content, (bytes, bytearray)):
+                csv_text = bytes(raw_content).decode('utf-8-sig', errors='replace')
+            else:
+                csv_text = (resp.text or '').lstrip('\ufeff')
+            reader = csv.DictReader(io.StringIO(csv_text))
+            fieldnames = reader.fieldnames or []
+            raw_rows = list(reader)
+
         lower_map = {name.strip().lower(): name for name in fieldnames if name}
 
-        date_col = lower_map.get('date') or lower_map.get('day')
+        date_col = lower_map.get('day') or lower_map.get('date')
         val_col = lower_map.get('gprd') or lower_map.get('gpr')
         if not date_col or not val_col:
-            raise ValueError(f"GPR CSV missing expected date/GPR columns: {fieldnames}")
+            raise ValueError(f"GPR dataset missing expected date/GPR columns: {fieldnames}")
 
         points: list[MacroSeriesPoint] = []
-        for row in reader:
-            obs_date = _parse_date_flexible(row.get(date_col, ''))
+        for row in raw_rows:
+            raw_date = row.get(date_col, '')
+            if isinstance(raw_date, (int, float)):
+                raw_date_str = str(int(raw_date))
+            else:
+                raw_date_str = str(raw_date or '')
+            obs_date = _parse_date_flexible(raw_date_str)
             val = _parse_decimal(row.get(val_col))
             if obs_date is None or val is None:
                 continue
@@ -443,20 +551,33 @@ class FundamentalIngestionService:
         upserted = 0
         per_topic: dict[str, int] = {}
 
-        for topic, query in GDELT_TOPIC_QUERIES:
-            resp = requests.get(
-                GDELT_DOC_URL,
-                params={
-                    'query': query,
-                    'mode': 'ArtList',
-                    'maxrecords': 50,
-                    'format': 'json',
-                    'timespan': timespan,
-                },
-                headers=HTTP_HEADERS,
-                timeout=HTTP_TIMEOUT,
-            )
-            resp.raise_for_status()
+        for idx, (topic, query) in enumerate(GDELT_TOPIC_QUERIES):
+            if idx > 0 and GDELT_MIN_INTERVAL_SEC > 0:
+                time.sleep(GDELT_MIN_INTERVAL_SEC)
+            resp = None
+            for attempt in range(GDELT_MAX_RETRIES + 1):
+                resp = requests.get(
+                    GDELT_DOC_URL,
+                    params={
+                        'query': query,
+                        'mode': 'ArtList',
+                        'maxrecords': 50,
+                        'format': 'json',
+                        'timespan': timespan,
+                    },
+                    headers=HTTP_HEADERS,
+                    timeout=HTTP_TIMEOUT,
+                )
+                if getattr(resp, 'status_code', None) == 429 and attempt < GDELT_MAX_RETRIES:
+                    retry_hdr = (getattr(resp, 'headers', None) or {}).get('Retry-After')
+                    try:
+                        wait_sec = max(1.0, min(float(retry_hdr), 30.0)) if retry_hdr is not None else GDELT_429_RETRY_SEC
+                    except (ValueError, TypeError):
+                        wait_sec = GDELT_429_RETRY_SEC
+                    time.sleep(wait_sec)
+                    continue
+                resp.raise_for_status()
+                break
             payload = resp.json() or {}
             articles = payload.get('articles') or []
             topic_count = 0

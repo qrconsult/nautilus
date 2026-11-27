@@ -1,6 +1,9 @@
+import copy
 import logging
 import re
+import time
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 from django.conf import settings
@@ -151,6 +154,16 @@ def _extract_levels(text: str) -> dict[str, list[int]]:
     }
 
 
+_MACRO_SOURCE_HINTS = ('eia ', 'federal reserve', 'oilprice', 'gdelt', 'fomc', 'fred')
+
+
+def _is_macro_source(src_name: str, category: str) -> bool:
+    if str(category or '').lower() == 'geopolitics':
+        return True
+    low = str(src_name or '').lower()
+    return any(h in low for h in _MACRO_SOURCE_HINTS)
+
+
 def _score_text(text_lower: str) -> tuple[int, int, list[str]]:
     bull = sum(text_lower.count(w) for w in BULL_WORDS)
     bear = sum(text_lower.count(w) for w in BEAR_WORDS)
@@ -178,6 +191,51 @@ def _bias_from_scores(bull: int, bear: int) -> tuple[str, str]:
     return 'MIXED', 'Смешанный / осторожный'
 
 
+_COIN_ALIASES: dict[str, tuple[str, ...]] = {
+    'BTC': ('btc', 'биткоин', 'биток', 'bitcoin'),
+    'ETH': ('eth', 'эфир', 'эфириум', 'ethereum'),
+    'SOL': ('sol', 'солан', 'solana'),
+    'XRP': ('xrp', 'ripple', 'рипл'),
+    'DOGE': ('doge', 'dogecoin', 'доги'),
+    'BNB': ('bnb', 'binance coin'),
+    'ADA': ('ada', 'cardano', 'кардано'),
+    'AVAX': ('avax', 'avalanche'),
+    'LINK': ('chainlink',),
+    'DOT': ('polkadot',),
+    'TON': ('toncoin', 'тонкоин'),
+    'LTC': ('ltc', 'litecoin', 'лайткоин'),
+    'XMR': ('xmr', 'monero', 'монеро'),
+    'BCH': ('bch', 'bitcoin cash'),
+    'SUI': ('sui',),
+    'TRX': ('trx', 'tron'),
+    'AAVE': ('aave',),
+    'UNI': ('uniswap',),
+    'PEPE': ('pepe',),
+    'SHIB': ('shib', 'shiba'),
+    'XLM': ('xlm', 'stellar'),
+}
+_AMBIGUOUS_SHORT_TICKERS = frozenset({'LINK', 'DOT', 'TON', 'NEAR', 'OP', 'UNI', 'VET', 'ARB', 'ATOM', 'ICE', 'GAS', 'ONE'})
+_CONTEXT_CACHE: dict[tuple, tuple[float, dict]] = {}
+_CONTEXT_CACHE_TTL_SEC = 60.0
+
+
+@lru_cache(maxsize=512)
+def _ticker_regex(base: str, ambiguous: bool) -> re.Pattern:
+    if ambiguous:
+        return re.compile(rf'(?:\$|\b){re.escape(base)}\b')
+    return re.compile(rf'\b{re.escape(base.lower())}\b')
+
+
+def _doc_mentions_base(base: str, raw_text: str, lower_text: str) -> bool:
+    b = base.upper()
+    aliases = _COIN_ALIASES.get(b, ())
+    if any(alias in lower_text for alias in aliases):
+        return True
+    if b in _AMBIGUOUS_SHORT_TICKERS:
+        return bool(_ticker_regex(b, True).search(raw_text))
+    return bool(_ticker_regex(b, False).search(lower_text))
+
+
 class InfluencerContextService:
     """
     Локальный анализатор свежих субтитров @crypto_frontman (без API-ключей).
@@ -192,15 +250,56 @@ class InfluencerContextService:
         cls,
         limit: int = 25,
         watchlist_bases: list[str] | tuple[str, ...] | None = None,
+        user=None,
     ) -> dict:
         """
         Динамическая агрегация контекста по ВСЕМ источникам RAG:
         YouTube-каналы (@crypto_frontman, @Pifagortrade, пользовательские),
         RSS-СМИ (CoinDesk, Cointelegraph, ForkLog и др.) и заметки.
         """
-        from apps.decision.rag import KnowledgeRAGService
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.decision.rag import KnowledgeRAGService, _memory_root
 
-        docs = KnowledgeRAGService.list_documents()
+        try:
+            rag_per_user = bool(SystemGlobalSettings.get_settings().rag_per_user)
+        except Exception:
+            rag_per_user = False
+
+        mem_root = _memory_root()
+        try:
+            mem_mtime = max(
+                [mem_root.stat().st_mtime]
+                + [p.stat().st_mtime for p in mem_root.iterdir() if p.is_dir()]
+            )
+        except OSError:
+            mem_mtime = 0.0
+
+        if watchlist_bases is None:
+            try:
+                from apps.exchanges.models import TradingPair
+                db_bases = list(
+                    TradingPair.objects.filter(is_active=True).values_list('base_asset', flat=True)
+                )
+            except Exception:
+                db_bases = []
+            raw_bases = db_bases or ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB']
+        else:
+            raw_bases = list(watchlist_bases)
+
+        bases = list(dict.fromkeys([str(b).upper() for b in raw_bases if b]))
+        cache_key = (
+            str(mem_root),
+            mem_mtime,
+            getattr(user, 'id', None) if rag_per_user else None,
+            int(limit or 25),
+            tuple(bases),
+        )
+        cached = _CONTEXT_CACHE.get(cache_key)
+        now_mono = time.monotonic()
+        if cached and (now_mono - cached[0]) < _CONTEXT_CACHE_TTL_SEC:
+            return copy.deepcopy(cached[1])
+
+        docs = KnowledgeRAGService.list_documents(user=user)
         if not docs:
             return {
                 'available': False,
@@ -218,10 +317,6 @@ class InfluencerContextService:
                 'videos': [],
                 'summary_line': 'База знаний пуста. Нажмите «Обновить новости» или «Подтянуть YouTube» в разделе /knowledge/.',
             }
-
-        bases = list(dict.fromkeys(
-            [str(b).upper() for b in (watchlist_bases or ('BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'BNB')) if b]
-        ))
         ticker_stats: dict[str, dict] = {
             b: {'symbol': b, 'mentions': 0, 'bull': 0, 'bear': 0} for b in bases
         }
@@ -231,24 +326,36 @@ class InfluencerContextService:
         items_out: list[dict] = []
         total_bull = 0
         total_bear = 0
+        crypto_bull = 0
+        crypto_bear = 0
 
-        for idx, doc in enumerate(docs[:limit]):
+        scan_limit = max(int(limit or 25), 120)
+        display_limit = max(int(limit or 25), 30)
+        for idx, doc in enumerate(docs[:scan_limit]):
             raw = doc.get('text') or ''
-            lower = f"{doc.get('title', '')} {raw}".lower()
+            title_raw = str(doc.get('title') or '')
+            combined_raw = f"{title_raw} {raw}"
+            lower = combined_raw.lower()
+            src_name = str(doc.get('source') or 'Источник')
+            cat_name = str(doc.get('category', 'influencer'))
+            is_macro = _is_macro_source(src_name, cat_name)
             bull, bear, flags = _score_text(lower)
             weight = 3 if idx < 5 else (2 if idx < 12 else 1)
             total_bull += bull * weight
             total_bear += bear * weight
+            if not is_macro:
+                crypto_bull += bull * weight
+                crypto_bear += bear * weight
             for f in flags:
                 all_flags[f] += 1
-            if idx < 10:
+            if idx < 15 and not is_macro:
                 combined_text_parts.append(raw)
 
-            src_name = str(doc.get('source') or 'Источник')
             if src_name not in source_stats:
                 source_stats[src_name] = {
                     'name': src_name,
-                    'category': doc.get('category', 'influencer'),
+                    'category': cat_name,
+                    'domain': 'macro' if is_macro else 'crypto',
                     'doc_count': 0,
                     'bull_score': 0,
                     'bear_score': 0,
@@ -258,32 +365,26 @@ class InfluencerContextService:
             source_stats[src_name]['bear_score'] += bear
 
             for b in bases:
-                b_low = b.lower()
-                hit = (
-                    (b == 'BTC' and ('btc' in lower or 'биткоин' in lower or 'bitcoin' in lower))
-                    or (b == 'ETH' and ('eth' in lower or 'эфир' in lower or 'ethereum' in lower))
-                    or (b == 'SOL' and ('sol' in lower or 'солан' in lower or 'solana' in lower))
-                    or (b not in ('BTC', 'ETH', 'SOL') and bool(re.search(rf'\b{re.escape(b_low)}\b', lower)))
-                )
-                if hit:
+                if _doc_mentions_base(b, combined_raw, lower):
                     ticker_stats[b]['mentions'] += 1
                     ticker_stats[b]['bull'] += bull
                     ticker_stats[b]['bear'] += bear
 
-            item_bias, item_bias_label = _bias_from_scores(bull, bear)
-            items_out.append({
-                'date': doc.get('date') or '',
-                'source': src_name,
-                'category': doc.get('category', ''),
-                'url': doc.get('url') or '',
-                'title': doc.get('title') or '',
-                'bias': item_bias,
-                'bias_label': item_bias_label,
-                'bull': bull,
-                'bear': bear,
-                'risk_flags': flags,
-                'words': len(raw.split()),
-            })
+            if len(items_out) < display_limit:
+                item_bias, item_bias_label = _bias_from_scores(bull, bear)
+                items_out.append({
+                    'date': doc.get('date') or '',
+                    'source': src_name,
+                    'category': doc.get('category', ''),
+                    'url': doc.get('url') or '',
+                    'title': title_raw,
+                    'bias': item_bias,
+                    'bias_label': item_bias_label,
+                    'bull': bull,
+                    'bear': bear,
+                    'risk_flags': flags,
+                    'words': len(raw.split()),
+                })
 
         sources_breakdown = []
         for s in source_stats.values():
@@ -303,13 +404,20 @@ class InfluencerContextService:
                 })
         ticker_mentions.sort(key=lambda x: x['mentions'], reverse=True)
 
-        bias, bias_label = _bias_from_scores(total_bull, total_bear)
+        crypto_sources = [s for s in sources_breakdown if s.get('domain') != 'macro']
+        macro_sources = [s for s in sources_breakdown if s.get('domain') == 'macro']
+        if crypto_sources and (crypto_bull or crypto_bear):
+            bias, bias_label = _bias_from_scores(crypto_bull, crypto_bear)
+        else:
+            bias, bias_label = _bias_from_scores(total_bull, total_bear)
         key_levels = _extract_levels('\n'.join(combined_text_parts))
         contextual_btc: list[dict] = []
         contextual_eth: list[dict] = []
         seen_btc: set[int] = set()
         seen_eth: set[int] = set()
-        for doc in docs[:10]:
+        for doc in docs[:15]:
+            if _is_macro_source(doc.get('source', ''), doc.get('category', '')):
+                continue
             d_text = f"{doc.get('title', '')}. {doc.get('text', '')}"
             d_src = str(doc.get('source') or 'RAG')
             d_date = str(doc.get('date') or '')
@@ -326,17 +434,28 @@ class InfluencerContextService:
         latest_date = next((x['date'] for x in items_out if x['date']), None)
         src_count = len(sources_breakdown)
 
-        parts = [f"Консенсус ({src_count} источн., {len(items_out)} док.): {bias_label}"]
-        if key_levels['BTC']:
+        total_docs_analyzed = sum(s['doc_count'] for s in sources_breakdown)
+        domain_note = (
+            f"{len(crypto_sources)} крипто + {len(macro_sources)} макро"
+            if macro_sources else f"{src_count} источн."
+        )
+        parts = [f"Крипто-консенсус ({domain_note}, {total_docs_analyzed} док.): {bias_label}"]
+        if contextual_btc:
+            btc_str = ', '.join(
+                f"${lv['price']:,} ({lv['role_label']}{' · ' + lv['date'] if lv.get('date') else ''})"
+                for lv in contextual_btc[:3]
+            )
+            parts.append(f"BTC уровни из контекста: {btc_str}")
+        elif key_levels['BTC']:
             btc_str = ', '.join(f"${v:,}" for v in key_levels['BTC'][:3])
             parts.append(f"BTC уровни: {btc_str}")
         if top_flags:
             parts.append(f"Риски: {', '.join(top_flags[:2])}")
 
-        return {
+        result = {
             'available': True,
             'channel': f'Все источники ({src_count})',
-            'video_count': len(items_out),
+            'video_count': total_docs_analyzed,
             'latest_date': latest_date,
             'bias': bias,
             'bias_label': bias_label,
@@ -350,6 +469,10 @@ class InfluencerContextService:
             'videos': items_out,
             'summary_line': ' · '.join(parts),
         }
+        if len(_CONTEXT_CACHE) > 32:
+            _CONTEXT_CACHE.clear()
+        _CONTEXT_CACHE[cache_key] = (now_mono, result)
+        return copy.deepcopy(result)
 
     @classmethod
     def get_recent_context(
@@ -357,11 +480,13 @@ class InfluencerContextService:
         limit: int = 10,
         subtitles_dir: Path | str | None = None,
         watchlist_bases: list[str] | tuple[str, ...] | None = None,
+        user=None,
     ) -> dict:
         if subtitles_dir is None:
             return cls.get_multi_source_context(
-                limit=max(limit, 20),
+                limit=max(limit, 80),
                 watchlist_bases=watchlist_bases,
+                user=user,
             )
         folder = Path(subtitles_dir)
         if not folder.exists():

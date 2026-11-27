@@ -6,15 +6,39 @@ import json
 import re
 import uuid
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from django.conf import settings
 
-def _freshness_weight(value, ref_date: date | datetime | None = None) -> float:
-    raw = str(value or '')[:10]
+
+def _parse_doc_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value or '').strip()
+    if not raw:
+        return None
     try:
-        parsed = datetime.strptime(raw, '%Y-%m-%d').date()
-    except (TypeError, ValueError):
+        return datetime.strptime(raw[:10], '%Y-%m-%d').date()
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(raw).date()
+    except (TypeError, ValueError, IndexError):
+        pass
+    for fmt in ('%a, %d %b %Y', '%d %b %Y'):
+        try:
+            return datetime.strptime(raw[:16].strip(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _freshness_weight(value, ref_date: date | datetime | None = None) -> float:
+    parsed = _parse_doc_date(value)
+    if parsed is None:
         return 0.0
     if isinstance(ref_date, datetime):
         ref = ref_date.date()
@@ -27,6 +51,30 @@ def _freshness_weight(value, ref_date: date | datetime | None = None) -> float:
 
 TOKEN_RE = re.compile(r'[a-zа-яё0-9]{2,}', re.IGNORECASE)
 FILENAME_RE = re.compile(r'^(?P<date>\d{8})_\[?(?P<vid>[A-Za-z0-9_-]{6,})\]?_(?P<title>.+?)(?:\.txt)?$')
+_NOISE_BRACKET_RE = re.compile(
+    r'\[(?:музыка|music|аплодисменты|applause|смех|laughter)\]\s*',
+    re.IGNORECASE,
+)
+_SEARCH_STOPWORDS = frozenset({
+    'что', 'как', 'по', 'сейчас', 'где', 'когда', 'или', 'для', 'про', 'это',
+    'на', 'из', 'от', 'об', 'за', 'под', 'над', 'ли', 'не', 'но', 'да', 'нет',
+    'тут', 'там', 'вот', 'уже', 'еще', 'ещё', 'при', 'чем', 'кто', 'все', 'всё',
+    'the', 'is', 'are', 'for', 'and', 'with', 'now', 'what', 'how', 'why',
+})
+_TUTORIAL_TITLE_HINTS = ('обучени', 'урок', 'курс', 'скринер', 'tutorial', 'course', 'screener', 'с нуля')
+_SEARCH_TERM_VARIANTS = {
+    'рынок': ('рынку', 'рынка', 'рынке', 'market'),
+    'рынку': ('рынок', 'рынка', 'рынке', 'market'),
+    'рынка': ('рынок', 'рынку', 'рынке', 'market'),
+    'биткоин': ('биткоина', 'биткоину', 'btc', 'bitcoin'),
+    'биткоину': ('биткоин', 'биткоина', 'btc', 'bitcoin'),
+    'биткоина': ('биткоин', 'биткоину', 'btc', 'bitcoin'),
+    'эфир': ('эфира', 'эфиру', 'eth', 'ethereum'),
+    'эфиру': ('эфир', 'эфира', 'eth', 'ethereum'),
+    'ставка': ('ставки', 'ставке', 'ставку', 'фрс', 'fed', 'rate'),
+    'ставки': ('ставка', 'ставке', 'ставку', 'фрс', 'fed', 'rate'),
+    'ставке': ('ставка', 'ставки', 'ставку', 'фрс', 'fed', 'rate'),
+}
 
 
 def _memory_root() -> Path:
@@ -42,7 +90,8 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _make_snippet(text: str, terms: list[str], max_len: int = 280) -> str:
-    clean = ' '.join((text or '').split())
+    stripped = _NOISE_BRACKET_RE.sub('', text or '')
+    clean = ' '.join(stripped.split())
     if not clean:
         return ''
     lower = clean.lower()
@@ -59,6 +108,34 @@ def _make_snippet(text: str, terms: list[str], max_len: int = 280) -> str:
     prefix = '...' if start > 0 else ''
     suffix = '...' if end < len(clean) else ''
     return f"{prefix}{clean[start:end]}{suffix}"
+
+
+def _select_diverse_results(
+    scored_items: list[tuple[float, dict]],
+    limit: int,
+    max_per_source: int = 1,
+) -> list[tuple[float, dict]]:
+    """Prefer source diversity in top hits before filling extra slots from the same source."""
+    if limit <= 0 or len(scored_items) <= 1 or max_per_source <= 0:
+        return scored_items[:limit]
+    selected: list[tuple[float, dict]] = []
+    overflow: list[tuple[float, dict]] = []
+    source_counts: dict[str, int] = {}
+    for item in scored_items:
+        src = str(item[1].get('source') or '').strip()
+        cnt = source_counts.get(src, 0)
+        if cnt < max_per_source:
+            selected.append(item)
+            source_counts[src] = cnt + 1
+            if len(selected) >= limit:
+                return selected
+        else:
+            overflow.append(item)
+    for item in overflow:
+        if len(selected) >= limit:
+            break
+        selected.append(item)
+    return selected
 
 
 class KnowledgeRAGService:
@@ -100,8 +177,15 @@ class KnowledgeRAGService:
         return note
 
     @classmethod
-    def delete_note(cls, note_id: str) -> bool:
+    def delete_note(cls, note_id: str, user=None) -> bool:
         notes = cls._load_notes()
+        target = next((n for n in notes if str(n.get('id')) == str(note_id)), None)
+        if target is None:
+            return False
+        if user is not None and not getattr(user, 'is_staff', False):
+            owner_id = target.get('user_id')
+            if owner_id is not None and owner_id != getattr(user, 'id', None):
+                return False
         kept = [n for n in notes if str(n.get('id')) != str(note_id)]
         if len(kept) == len(notes):
             return False
@@ -313,6 +397,9 @@ class KnowledgeRAGService:
 
         q = str(query or '').strip()
         if not q:
+            empty_hits = docs if source else [d for _, d in _select_diverse_results([(1.0, d) for d in docs], limit)]
+            if source:
+                empty_hits = docs[:limit]
             return {
                 'query': '',
                 'source_filter': source or '',
@@ -333,20 +420,23 @@ class KnowledgeRAGService:
                         'date': d['date'],
                         'url': d['url'],
                         'score': 1.0,
-                        'freshness_weight': _freshness_weight(d['date'], ref_date=as_of),
+                        'freshness_weight': _freshness_weight(d.get('published_at') or d.get('date'), ref_date=as_of),
                         'snippet': _make_snippet(d['text'], [], 240),
                     }
-                    for d in docs[:limit]
+                    for d in empty_hits[:limit]
                 ],
                 'deduped': 0,
                 'citations': [
                     {'title': d['title'], 'source': d['source'], 'date': d['date'], 'url': d['url']}
-                    for d in docs[:limit]
+                    for d in empty_hits[:limit]
                 ],
             }
 
-        terms = list(dict.fromkeys(_tokenize(q)))
+        raw_terms = list(dict.fromkeys(_tokenize(q)))
+        content_terms = [t for t in raw_terms if t not in _SEARCH_STOPWORDS]
+        terms = content_terms or raw_terms
         q_lower = q.lower()
+        wants_tutorial = any(hint in q_lower for hint in _TUTORIAL_TITLE_HINTS)
         scored = []
         for idx, doc in enumerate(docs):
             title_l = doc['title'].lower()
@@ -356,24 +446,29 @@ class KnowledgeRAGService:
             score = 0.0
             if q_lower in title_l:
                 score += 10.0
-            if q_lower in text_l:
-                score += 6.0
+            elif q_lower in text_l:
+                score += 4.0
 
             matched_terms = 0
             for term in terms:
-                in_title = term in title_l or term in tags_l
-                cnt = text_l.count(term)
+                variants = (term, *_SEARCH_TERM_VARIANTS.get(term, ()))
+                in_title = any(v in title_l or v in tags_l for v in variants)
+                cnt = max((text_l.count(v) for v in variants), default=0)
                 if in_title or cnt > 0:
                     matched_terms += 1
-                    score += (4.0 if in_title else 0.0) + min(cnt, 8) * 1.2
+                    score += (5.0 if in_title else 0.0) + min(cnt, 4) * 1.2
 
             if score <= 0:
                 continue
 
-            # Coverage bonus + slight recency bonus
+            # Coverage bonus + real-date freshness boost (plus small tie-breaker)
             if terms:
                 score += (matched_terms / len(terms)) * 3.0
-            score += max(0.0, 1.5 - idx * 0.03)
+            freshness = _freshness_weight(doc.get('published_at') or doc.get('date'), ref_date=as_of)
+            score += freshness * 2.5 + max(0.0, 0.5 - idx * 0.005)
+
+            if not wants_tutorial and any(hint in title_l for hint in _TUTORIAL_TITLE_HINTS):
+                score *= 0.55
 
             scored.append((score, doc))
 
@@ -470,7 +565,10 @@ class KnowledgeRAGService:
                     rrf_score += w_kw / (rrf_k + kw_ranks[did])
                 if did in vec_ranks:
                     rrf_score += w_vec / (rrf_k + vec_ranks[did])
-                rrf_score += 0.005 * _freshness_weight(doc.get('date', ''), ref_date=as_of)
+                rrf_score += 0.005 * _freshness_weight(
+                    doc.get('published_at') or doc.get('date', ''),
+                    ref_date=as_of,
+                )
                 fused.append((rrf_score, doc))
 
             fused_seen = set()
@@ -485,6 +583,8 @@ class KnowledgeRAGService:
         else:
             final_scored = kw_scored
             score_decimals = 2
+
+        selected_scored = final_scored[:limit] if source else _select_diverse_results(final_scored, limit)
 
         return {
             'query': q,
@@ -506,10 +606,10 @@ class KnowledgeRAGService:
                     'date': doc['date'],
                     'url': doc['url'],
                     'score': round(score, score_decimals),
-                    'freshness_weight': _freshness_weight(doc['date'], ref_date=as_of),
+                    'freshness_weight': _freshness_weight(doc.get('published_at') or doc.get('date'), ref_date=as_of),
                     'snippet': _make_snippet(doc['text'], terms, 280),
                 }
-                for score, doc in final_scored[:limit]
+                for score, doc in selected_scored
             ],
             'deduped': deduped_count,
             'citations': [
@@ -517,6 +617,6 @@ class KnowledgeRAGService:
                     'title': doc['title'], 'source': doc['source'],
                     'date': doc['date'], 'url': doc['url'],
                 }
-                for _, doc in final_scored[:limit]
+                for _, doc in selected_scored
             ],
         }

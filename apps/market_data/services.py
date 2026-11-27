@@ -27,6 +27,7 @@ class CryptoCollector:
 
         self.exchange = self._build_exchange(market_type)
         self._spot_exchange = None
+        self._fallback_exchanges: dict[str, object] = {}
 
     def _build_exchange(self, market_type: str):
         config = {
@@ -161,6 +162,38 @@ class CryptoCollector:
             base += timedelta(hours=interval_hours)
         return base
 
+    def _public_exchange_for(self, symbol: str):
+        """Return (ccxt_client, exchange_id) using primary exchange or public swap fallback if unlisted."""
+        try:
+            if self.get_market(symbol):
+                return self.exchange, self.exchange_id
+        except Exception:
+            return self.exchange, self.exchange_id
+
+        for fallback_id in ('binance', 'okx', 'bitget', 'bybit'):
+            if fallback_id == self.exchange_id:
+                continue
+            ex = self._fallback_exchanges.get(fallback_id)
+            if ex is None:
+                cls = getattr(ccxt, fallback_id, None)
+                if cls is None:
+                    continue
+                try:
+                    ex = cls({'enableRateLimit': True, 'options': {'defaultType': self.market_type}})
+                    ex.load_markets()
+                except Exception as exc:
+                    logger.debug(f"[{self.exchange_id}] Public fallback {fallback_id} init failed: {exc}")
+                    continue
+                self._fallback_exchanges[fallback_id] = ex
+            try:
+                markets = ex.markets or ex.load_markets()
+                mkt = markets.get(symbol)
+                if mkt and mkt.get('active', True):
+                    return ex, fallback_id
+            except Exception:
+                continue
+        return self.exchange, self.exchange_id
+
     def fetch_and_save_derivatives(self, symbol: str, account: ExchangeAccount = None):
         """
         Универсальный сбор Funding Rate, Open Interest и текущей цены для любой биржи.
@@ -177,6 +210,7 @@ class CryptoCollector:
                 }
             )
 
+            ex_client, source_id = self._public_exchange_for(symbol)
             funding_rate = Decimal('0.0')
             mark_price = Decimal('0.0')
             predicted_funding_rate = None
@@ -184,22 +218,22 @@ class CryptoCollector:
 
             # 1. Запрос Funding Rate (если биржа деривативная)
             try:
-                funding_info = self.exchange.fetch_funding_rate(symbol)
+                funding_info = ex_client.fetch_funding_rate(symbol)
                 funding_rate = Decimal(str(funding_info.get('fundingRate') or 0.0))
                 mark_price = Decimal(str(funding_info.get('markPrice') or 0.0))
                 if funding_info.get('nextFundingRate') is not None:
                     predicted_funding_rate = Decimal(str(funding_info['nextFundingRate']))
                 next_funding_time = self._parse_funding_time(funding_info)
             except Exception as fe:
-                logger.debug(f"[{self.exchange_id}] Funding rate недоступен для {symbol}: {fe}")
+                logger.debug(f"[{source_id}] Funding rate недоступен для {symbol}: {fe}")
 
             # 2. Если цена не пришла через Funding, берем из Ticker
             if mark_price == Decimal('0.0'):
                 try:
-                    ticker = self.exchange.fetch_ticker(symbol)
+                    ticker = ex_client.fetch_ticker(symbol)
                     mark_price = Decimal(str(ticker.get('last') or ticker.get('close') or 0.0))
                 except Exception as te:
-                    logger.warning(f"[{self.exchange_id}] Ошибка получения тикера {symbol}: {te}")
+                    logger.warning(f"[{source_id}] Ошибка получения тикера {symbol}: {te}")
 
             # 2b. Spot-цена нужна carry-движку для basis. Запрашиваем только
             # для BTC/ETH, чтобы не удваивать число публичных запросов по всем парам.
@@ -211,11 +245,11 @@ class CryptoCollector:
             open_interest = Decimal('0.0')
             open_interest_usd = Decimal('0.0')
             try:
-                oi_info = self.exchange.fetch_open_interest(symbol)
+                oi_info = ex_client.fetch_open_interest(symbol)
                 open_interest = Decimal(str(oi_info.get('openInterestAmount') or 0.0))
                 open_interest_usd = Decimal(str(oi_info.get('openInterestValue') or (open_interest * mark_price)))
             except Exception as oie:
-                logger.debug(f"[{self.exchange_id}] Open interest недоступен для {symbol}: {oie}")
+                logger.debug(f"[{source_id}] Open interest недоступен для {symbol}: {oie}")
 
             metric = DerivativesMetric.objects.create(
                 pair=pair,
@@ -229,11 +263,21 @@ class CryptoCollector:
                 next_funding_time=next_funding_time,
             )
 
+            # Keep settled FundingHistory fresh automatically if missing or >12h stale
+            try:
+                from apps.market_data.models import FundingHistory
+
+                last_fh = FundingHistory.objects.filter(pair=pair).order_by('-timestamp').first()
+                if last_fh is None or (timezone.now() - last_fh.timestamp).total_seconds() > 12 * 3600:
+                    self.backfill_funding_for_pair(pair, days=7)
+            except Exception as bfe:
+                logger.debug(f"[{source_id}] Auto funding backfill skipped for {symbol}: {bfe}")
+
             basis = ''
             if spot_price and spot_price > 0:
                 basis = f" | basis {(mark_price / spot_price - 1) * 100:.3f}%"
             logger.info(
-                f"[{self.exchange_id.upper()} {symbol}] Price: {mark_price} | "
+                f"[{source_id.upper()} {symbol}] Price: {mark_price} | "
                 f"FR: {funding_rate*100:.4f}% | OI: ${open_interest_usd:,.0f}{basis}"
             )
             return metric
@@ -298,14 +342,15 @@ class CryptoCollector:
         rows: dict[int, list] = {}
         cursor = since_ms
         pages = 0
+        ex_client, source_id = self._public_exchange_for(symbol)
         while pages < max_pages:
             try:
-                batch = self.exchange.fetch_ohlcv(
+                batch = ex_client.fetch_ohlcv(
                     symbol, timeframe=timeframe, since=cursor, limit=total_limit,
                     params={'paginate': True},
                 )
             except Exception as e:
-                logger.warning(f"[{self.exchange_id}] OHLCV history {symbol} стр.{pages}: {e}")
+                logger.warning(f"[{source_id}] OHLCV history {symbol} стр.{pages}: {e}")
                 break
             pages += 1
             if not batch:
@@ -344,20 +389,21 @@ class CryptoCollector:
             days = max(1.0, (timezone.now() - since).total_seconds() / 86400.0)
             total_limit = min(20000, max(limit, int(days * 3) + 10))
         pages = 0
+        ex_client, source_id = self._public_exchange_for(symbol)
         while pages < max_pages:
             try:
-                batch = self.exchange.fetch_funding_rate_history(
+                batch = ex_client.fetch_funding_rate_history(
                     symbol, since=cursor, limit=total_limit,
                     params={'paginate': True},
                 )
             except Exception as e:
-                logger.warning(f"[{self.exchange_id}] funding history {symbol}: {e}")
+                logger.warning(f"[{source_id}] funding history {symbol}: {e}")
                 if cursor is not None and pages == 0:
                     # Некоторые биржи не принимают since — пробуем без него.
                     try:
-                        batch = self.exchange.fetch_funding_rate_history(symbol, limit=limit)
+                        batch = ex_client.fetch_funding_rate_history(symbol, limit=limit)
                     except Exception as e2:
-                        logger.warning(f"[{self.exchange_id}] funding history без since: {e2}")
+                        logger.warning(f"[{source_id}] funding history без since: {e2}")
                         break
                 else:
                     break
@@ -659,7 +705,8 @@ class CryptoCollector:
                 pair, _ = TradingPair.objects.get_or_create(symbol=symbol, exchange=account, defaults=defaults)
             else:
                 pair, _ = TradingPair.objects.get_or_create(symbol=symbol, defaults=defaults)
-            ohlcv = self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+            ex_client, _ = self._public_exchange_for(symbol)
+            ohlcv = ex_client.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
             saved = 0
             for item in ohlcv:
                 ts = datetime.fromtimestamp(item[0] / 1000, tz=dt_timezone.utc)

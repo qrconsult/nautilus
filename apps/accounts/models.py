@@ -17,9 +17,14 @@ class SystemGlobalSettings(models.Model):
         ('local', 'Локальная LLM / Ollama (Llama 3, Qwen)'),
     ]
     STRATEGY_MODE_CHOICES = [
+        ('AUTO', 'Авто — выбор стратегии по режиму рынка (ADX / Funding)'),
+        ('TREND_BREAKOUT', 'Пробой канала по тренду (лидер 4h/12h/1d)'),
+        ('VOLATILITY_SQUEEZE', 'Пробой сжатия волатильности (4h, трейлинг 1.0R)'),
+        ('MEAN_REVERSION', 'Возврат к среднему во флэте (ADX < 24)'),
         ('TRIPLE_SUPERTREND', 'Triple SuperTrend (4h, ступенчатый трейлинг 1.0R)'),
         ('MODERATE_TREND', 'Умеренный тренд (1h/4h, 0–3 сделки в день)'),
         ('FUNDING_SQUEEZE', 'Funding/OI Squeeze (экспериментальный)'),
+        ('STUDIO_ACTIVE', 'Активная стратегия из Strategy Studio'),
         ('CARRY_ONLY', 'Только Carry Radar (без directional-входов)'),
     ]
 
@@ -164,7 +169,7 @@ class UserTradingProfile(models.Model):
         'bollinger', 'donchian', 'volume', 'rsi14', 'wavetrend',
         'patterns', 'figures', 'forecast_cone',
     )
-    ALLOWED_TERMINAL_TIMEFRAMES = ('15m', '1h', '4h', '1d')
+    ALLOWED_TERMINAL_TIMEFRAMES = ('15m', '1h', '4h', '12h', '1d')
     ALLOWED_TERMINAL_TRADE_MODES = ('MANUAL', 'PAPER', 'LIVE')
     ALLOWED_CHART_ENGINES = ('lightweight', 'tradingview')
     ALLOWED_BOTTOM_TABS = ('positions', 'signals', 'journal')

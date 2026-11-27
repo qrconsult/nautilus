@@ -24,9 +24,14 @@ class AdvisorStructuredAnswerTests(TestCase):
         )
 
     def test_answer_has_structured_fields(self):
-        entry = NautilusAdvisorService.ask(
-            'разбор', account=self.account, save_history=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                entry = NautilusAdvisorService.ask(
+                    'разбор', account=self.account, save_history=False,
+                )
         for key in ('verdict', 'risk_level', 'confidence', 'sources', 'gates'):
             self.assertIn(key, entry)
         self.assertIn(entry['confidence'], ('low', 'medium', 'high'))
@@ -101,6 +106,89 @@ class AdvisorTests(TestCase):
                 self.assertEqual(res2['mode'], 'hermes_cli')
                 self.assertEqual(res2['answer'], 'Hermes анализ SOL готов')
 
+    def test_advisor_all_symbol_mode_and_multi_chat_threads(self):
+        from apps.market_data.models import DerivativesMetric
+
+        TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+        DerivativesMetric.objects.create(
+            pair=self.pair, timestamp=timezone.now(), funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('1000'), open_interest_usd=Decimal('100000'), mark_price=Decimal('190.0'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                c1 = NautilusAdvisorService.create_chat(user=self.user)
+                c2 = NautilusAdvisorService.create_chat(title='SOL анализ', user=self.user)
+
+                # Explicit ALL without ticker in question -> market overview ('ВСЕ')
+                r_all = NautilusAdvisorService.ask(
+                    'Что происходит на рынке в целом?',
+                    account=self.account,
+                    symbol='ALL',
+                    chat_id=c1['id'],
+                    user=self.user,
+                )
+                self.assertEqual(r_all['symbol'], 'ВСЕ')
+                self.assertEqual(r_all['chat_id'], c1['id'])
+                self.assertIn('ВСЕ', r_all['answer'])
+
+                # Explicit ALL with ticker in question -> resolves SOL
+                r_sol = NautilusAdvisorService.ask(
+                    'Что по SOL сейчас?',
+                    account=self.account,
+                    symbol='ALL',
+                    chat_id=c2['id'],
+                    user=self.user,
+                )
+                self.assertEqual(r_sol['symbol'], 'SOL/USDT:USDT')
+                self.assertEqual(len(NautilusAdvisorService.get_history(chat_id=c1['id'], user=self.user)), 1)
+                self.assertEqual(len(NautilusAdvisorService.get_history(chat_id=c2['id'], user=self.user)), 1)
+
+                renamed = NautilusAdvisorService.rename_chat(c1['id'], 'Обзор рынка', user=self.user)
+                self.assertEqual(renamed['title'], 'Обзор рынка')
+
+                fallback_chat = NautilusAdvisorService.delete_chat(c2['id'], user=self.user)
+                self.assertEqual(fallback_chat['id'], c1['id'])
+
+    def test_advisor_view_and_chat_api_endpoints(self):
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                page = self.client.get(f'/advisor/?account_id={self.account.id}')
+                self.assertEqual(page.status_code, 200)
+                self.assertContains(page, '<option value="ALL" selected>ВСЕ (весь рынок)</option>')
+                self.assertContains(page, 'advThreadsList')
+                self.assertContains(page, 'adv-md-table')
+
+                r_new = self.client.post(
+                    '/api/advisor/ask/',
+                    data='{"action": "new_chat", "title": "Тест чат"}',
+                    content_type='application/json',
+                )
+                self.assertEqual(r_new.status_code, 200)
+                cid = r_new.json()['chat']['id']
+
+                r_ask = self.client.post(
+                    '/api/advisor/ask/',
+                    data=(
+                        f'{{"account_id": {self.account.id}, "chat_id": "{cid}", '
+                        f'"symbol": "ALL", "timeframe": "4h", "question": "Краткий срез рынка"}}'
+                    ),
+                    content_type='application/json',
+                )
+                self.assertEqual(r_ask.status_code, 200)
+                payload = r_ask.json()
+                self.assertTrue(payload['ok'])
+                self.assertEqual(payload['entry']['symbol'], 'ВСЕ')
+                self.assertGreaterEqual(len(payload['chats']), 2)
+
     def test_market_context_includes_fundamental_regime_summary(self):
         fake_snap = {
             'available': True,
@@ -120,3 +208,142 @@ class AdvisorTests(TestCase):
                 )
         self.assertEqual(ctx['fundamentals'], fake_snap)
         self.assertIn(f"Фундаментальный режим: {fake_snap['summary_line']}", ctx['facts_text'])
+
+    def test_market_context_all_prioritizes_majors_and_includes_coin_bias_and_source_diversity(self):
+        from datetime import timedelta
+        from apps.market_data.models import Candle, DerivativesMetric
+
+        aave_pair = TradingPair.objects.create(
+            symbol='AAVE/USDT:USDT', exchange=self.account, base_asset='AAVE', quote_asset='USDT', is_active=True,
+        )
+        btc_pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+        btc_spot_dup = TradingPair.objects.create(
+            symbol='BTC/USDT', exchange=self.account, base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+        vet_pair = TradingPair.objects.create(
+            symbol='VET/USDT:USDT', exchange=self.account, base_asset='VET', quote_asset='USDT', is_active=True,
+        )
+        ton_empty = TradingPair.objects.create(
+            symbol='TON/USDT:USDT', exchange=self.account, base_asset='TON', quote_asset='USDT', is_active=True,
+        )
+        now = timezone.now()
+        for pair_obj, px in (
+            (aave_pair, '180.0'), (btc_pair, '90000.0'), (btc_spot_dup, '89950.0'),
+            (self.pair, '190.0'), (vet_pair, '0.00485'),
+        ):
+            DerivativesMetric.objects.create(
+                pair=pair_obj, timestamp=now, funding_rate=Decimal('0.0001'),
+                open_interest=Decimal('1000'), open_interest_usd=Decimal('100000'), mark_price=Decimal(px),
+            )
+            p_f = float(px)
+            for idx in range(8, 0, -1):
+                ts = now - timedelta(hours=4 * idx)
+                Candle.objects.create(
+                    pair=pair_obj, timeframe='4h', timestamp=ts,
+                    open=Decimal(str(p_f * 0.99)), high=Decimal(str(p_f * 1.02)),
+                    low=Decimal(str(p_f * 0.98)), close=Decimal(str(p_f)),
+                    volume=Decimal('100'),
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'recent_frontman').mkdir(parents=True)
+            (root / 'recent_frontman' / '20261126_btc00001_BTC Short Setup.txt').write_text(
+                'По BTC сохраняется медвежий тренд, давление продавцов и коррекция вниз.',
+                encoding='utf-8',
+            )
+            (root / 'recent_pifagortrade').mkdir(parents=True)
+            (root / 'recent_pifagortrade' / '20261125_pif00001_Полное обучение скринер.txt').write_text(
+                '[музыка] Обучение скринеру на рынке прямо сейчас.',
+                encoding='utf-8',
+            )
+            (root / 'news').mkdir(parents=True)
+            (root / 'news' / 'rss_coindesk.json').write_text(
+                '{"source_name":"CoinDesk","items":[{"title":"Bitcoin bearish pressure","summary":"BTC drop risk continues","url":"https://coindesk.com/b1","published":"Thu, 26 Nov 2026 09:00:00 GMT","source":"CoinDesk"}]}',
+                encoding='utf-8',
+            )
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                ctx = NautilusAdvisorService._build_market_context(
+                    'Что по рынку сейчас?', self.account, symbol='ALL', tf='4h',
+                )
+        facts = ctx['facts_text']
+        btc_idx = facts.index('BTC last=$90,000.00')
+        aave_idx = facts.index('AAVE last=$180')
+        self.assertLess(btc_idx, aave_idx)
+        self.assertIn('VET last=$0.00485', facts)
+        self.assertIn('H24=', facts)
+        self.assertIn('Дедупликация дублей', facts)
+        self.assertIn('BTC/USDT', facts)
+        self.assertIn('Исключены без закрытых свечей 4h: TON/USDT:USDT', facts)
+        self.assertIn('Режим стратегии:', facts)
+        self.assertIn('Параметры Studio', facts)
+        self.assertIn('Готовые входы по стратегии:', facts)
+        self.assertIn('SOL last=$190', facts)
+        self.assertIn('Источники RAG (разбивка', facts)
+        self.assertIn('Упоминания и сентимент по монетам (RAG):', facts)
+        self.assertRegex(facts, r'BTC \(\d+ — [А-Яа-яA-Za-zёЁ ]+\)')
+        self.assertGreaterEqual(len({h['source'] for h in ctx['rag_hits']}), 2)
+
+    def test_advisor_reasoning_effort_think_extraction_delete_message_and_ui(self):
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'hermes_cli', 'model': 'm1'})
+                with patch(
+                    'apps.decision.advisor._call_hermes_cli',
+                    return_value='<think>Проверка EMA200 и RSI(14)</think>\nИтоговый вывод по SOL.',
+                ):
+                    r_ask = self.client.post(
+                        '/api/advisor/ask/',
+                        data=(
+                            f'{{"account_id": {self.account.id}, "symbol": "SOL/USDT:USDT", '
+                            f'"timeframe": "4h", "effort": "high", "show_reasoning": true, "question": "Оцени SOL"}}'
+                        ),
+                        content_type='application/json',
+                    )
+                self.assertEqual(r_ask.status_code, 200)
+                entry = r_ask.json()['entry']
+                self.assertEqual(entry['effort'], 'high')
+                self.assertEqual(entry['reasoning'], 'Проверка EMA200 и RSI(14)')
+                self.assertEqual(entry['answer'], 'Итоговый вывод по SOL.')
+                self.assertTrue(entry['id'])
+
+                page = self.client.get(f'/advisor/?account_id={self.account.id}')
+                self.assertEqual(page.status_code, 200)
+                self.assertContains(page, 'advQueuePanel')
+                self.assertContains(page, 'advEffortGroup')
+                self.assertContains(page, 'advShowReasoning')
+                self.assertContains(page, 'Проверка EMA200 и RSI(14)')
+
+                # Hidden reasoning mode strips reasoning field from new entry
+                with patch(
+                    'apps.decision.advisor._call_hermes_cli',
+                    return_value='<think>Скрытая мысль</think>\nКороткий ответ.',
+                ):
+                    r_low = self.client.post(
+                        '/api/advisor/ask/',
+                        data=(
+                            f'{{"account_id": {self.account.id}, "symbol": "ALL", '
+                            f'"effort": "low", "show_reasoning": false, "question": "Кратко"}}'
+                        ),
+                        content_type='application/json',
+                    )
+                self.assertEqual(r_low.status_code, 200)
+                self.assertEqual(r_low.json()['entry']['effort'], 'low')
+                self.assertEqual(r_low.json()['entry']['reasoning'], '')
+                self.assertEqual(r_low.json()['entry']['answer'], 'Короткий ответ.')
+
+                # Delete individual message from thread
+                del_resp = self.client.post(
+                    '/api/advisor/ask/',
+                    data=f'{{"action": "delete_message", "msg_id": "{entry["id"]}"}}',
+                    content_type='application/json',
+                )
+                self.assertEqual(del_resp.status_code, 200)
+                kept_ids = [m['id'] for m in del_resp.json()['chat']['messages']]
+                self.assertNotIn(entry['id'], kept_ids)
+                self.assertEqual(len(kept_ids), 1)

@@ -170,17 +170,17 @@ class SchedulerExecutionModeTests(TestCase):
     @patch('apps.market_data.tasks.LLMSanityChecker.evaluate_signal')
     @patch('apps.market_data.tasks.ExecutionEngine.calculate_position_size')
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing')
-    @patch('apps.market_data.tasks.ModerateTrendStrategy')
+    @patch('apps.market_data.tasks.evaluate_active_strategy')
     @patch('apps.market_data.tasks.CryptoCollector')
     def test_hybrid_creates_proposal_without_order(
-        self, collector_cls, strategy_cls, trailing, sizing, llm, orchestrate, alert,
+        self, collector_cls, eval_strategy, trailing, sizing, llm, orchestrate, alert,
     ):
         collector = collector_cls.return_value
         collector.fetch_and_save_derivatives.return_value = SimpleNamespace(
             mark_price=Decimal('100'),
         )
         collector.fetch_and_save_candles.return_value = None
-        strategy_cls.return_value.analyze.return_value = {
+        eval_strategy.return_value = {
             'action': 'LONG', 'entry_price': 100, 'stop_loss': 95,
             'take_profit': 110, 'reason': 'test signal', 'strategy': 'moderate_trend',
         }
@@ -202,10 +202,10 @@ class SchedulerExecutionModeTests(TestCase):
     @patch('apps.market_data.tasks.LLMSanityChecker.evaluate_signal')
     @patch('apps.market_data.tasks.ExecutionEngine.calculate_position_size')
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing')
-    @patch('apps.market_data.tasks.ModerateTrendStrategy')
+    @patch('apps.market_data.tasks.evaluate_active_strategy')
     @patch('apps.market_data.tasks.CryptoCollector')
     def test_expert_does_not_auto_execute(
-        self, collector_cls, strategy_cls, trailing, sizing, llm, orchestrate, alert,
+        self, collector_cls, eval_strategy, trailing, sizing, llm, orchestrate, alert,
     ):
         self.settings.execution_mode = 'EXPERT'
         self.settings.save()
@@ -214,7 +214,7 @@ class SchedulerExecutionModeTests(TestCase):
             mark_price=Decimal('100'),
         )
         collector.fetch_and_save_candles.return_value = None
-        strategy_cls.return_value.analyze.return_value = {
+        eval_strategy.return_value = {
             'action': 'LONG', 'entry_price': 100, 'stop_loss': 95,
             'take_profit': 110, 'reason': 'test signal', 'strategy': 'moderate_trend',
         }
@@ -314,3 +314,90 @@ class SchedulerCarryIntegrationTests(TestCase):
         self.assertEqual(manage.call_args.kwargs['capital_pct'], Decimal('35'))
         heartbeat = SystemHeartbeat.objects.get(name='market_data_scheduler')
         self.assertEqual(heartbeat.details['carry_opened'], 1)
+
+
+class CollectorPublicFallbackAndBackfillTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='col-fb', password='x')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit FB', exchange_id='bybit',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+        )
+
+    def test_unlisted_symbol_uses_public_exchange_fallback_and_auto_backfills_funding(self):
+        now_ms = int(timezone.now().timestamp() * 1000)
+        bybit_ex = MagicMock()
+        bybit_ex.load_markets.return_value = {'BTC/USDT:USDT': {'symbol': 'BTC/USDT:USDT', 'active': True}}
+
+        binance_ex = MagicMock()
+        binance_ex.markets = {'TON/USDT:USDT': {'symbol': 'TON/USDT:USDT', 'active': True}}
+        binance_ex.load_markets.return_value = binance_ex.markets
+        binance_ex.fetch_ohlcv.return_value = [
+            [now_ms - 14400 * 1000, 5.1, 5.2, 5.0, 5.15, 10000.0],
+        ]
+        binance_ex.fetch_funding_rate.return_value = {'fundingRate': 0.0001, 'markPrice': 5.16}
+        binance_ex.fetch_open_interest.return_value = {'openInterestAmount': 1000, 'openInterestValue': 5160}
+        binance_ex.fetch_funding_rate_history.return_value = [
+            {'timestamp': now_ms - 3600 * 1000, 'fundingRate': 0.0001},
+        ]
+
+        with patch('apps.market_data.services.ccxt.bybit', return_value=bybit_ex), \
+             patch('apps.market_data.services.ccxt.binance', return_value=binance_ex):
+            col = CryptoCollector('bybit', self.account)
+            saved = col.fetch_and_save_candles('TON/USDT:USDT', '4h', limit=10, account=self.account)
+            metric = col.fetch_and_save_derivatives('TON/USDT:USDT', account=self.account)
+
+        self.assertEqual(saved, 1)
+        self.assertIsNotNone(metric)
+        self.assertEqual(metric.mark_price, Decimal('5.16'))
+        pair = TradingPair.objects.get(exchange=self.account, symbol='TON/USDT:USDT')
+        self.assertEqual(Candle.objects.filter(pair=pair, timeframe='4h').count(), 1)
+        self.assertEqual(FundingHistory.objects.filter(pair=pair).count(), 1)
+
+
+class EvaluationCachePerformanceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='cache-perf', password='x')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit Perf', exchange_id='bybit',
+            balance_usdt=Decimal('2000'), is_testnet=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT', base_asset='BTC',
+            quote_asset='USDT', is_active=True,
+        )
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        start = now - timedelta(hours=4 * 245)
+        rows = [
+            Candle(
+                pair=self.pair, timeframe='4h', timestamp=start + timedelta(hours=4 * i),
+                open=Decimal('50000'), high=Decimal('50200'), low=Decimal('49800'),
+                close=Decimal('50100'), volume=Decimal('100'),
+            )
+            for i in range(245)
+        ]
+        Candle.objects.bulk_create(rows)
+        DerivativesMetric.objects.create(
+            pair=self.pair, timestamp=timezone.now(),
+            mark_price=Decimal('50100'), funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('100000'),
+        )
+
+    def test_evaluation_cache_reuses_candles_and_quality_within_request(self):
+        from apps.market_data.quality import (
+            DataQualityChecker,
+            closed_candle_cutoff,
+            evaluation_cache,
+            fetch_closed_candles_tuples,
+        )
+
+        with evaluation_cache():
+            q1 = DataQualityChecker.check_pair(self.pair, '4h', lookback=260)
+            self.assertTrue(q1['ok'])
+            with self.assertNumQueries(0):
+                q2 = DataQualityChecker.check_pair(self.pair, '4h', lookback=260)
+                bars_260 = fetch_closed_candles_tuples(self.pair, '4h', lookback=260, cutoff=closed_candle_cutoff('4h'))
+                bars_60 = fetch_closed_candles_tuples(self.pair, '4h', lookback=60, cutoff=closed_candle_cutoff('4h'))
+            self.assertEqual(q2, q1)
+            self.assertEqual(len(bars_60), 60)
+            self.assertGreaterEqual(len(bars_260), 200)

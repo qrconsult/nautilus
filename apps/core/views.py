@@ -20,4 +20,4 @@ def api_system_logs_view(request):
     Эндпоинт для опроса живых системных логов плавающей консолью
     """
     logs = get_system_logs(limit=100)
-    return JsonResponse({'status': 'ok', 'logs': logs})
+    return JsonResponse({'ok': True, 'status': 'ok', 'logs': logs})

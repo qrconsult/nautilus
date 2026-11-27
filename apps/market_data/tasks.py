@@ -9,10 +9,10 @@ from apps.core.models import SystemHeartbeat
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.accounts.models import UserTradingProfile, SystemGlobalSettings
 from apps.market_data.services import CryptoCollector
-from apps.strategies.services import (
-    FundingOISqueezeStrategy,
-    ModerateTrendStrategy,
-    TripleSuperTrendStrategy,
+from apps.strategies.resolver import (
+    evaluate_active_strategy,
+    evaluate_active_strategy_multitf,
+    required_candle_timeframes,
 )
 from apps.strategies.carry_execution import CarryEngine
 
@@ -34,17 +34,113 @@ from apps.execution.services import ExecutionEngine
 logger = logging.getLogger(__name__)
 
 
-def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: dict | None = None):
-    """Создаёт карточку ручного сигнала (без API-ключей) с риск-сайзингом и дедупликацией."""
-    now = timezone.now()
-    TradeProposal.objects.filter(
-        account=account, status='PENDING', expires_at__lte=now,
-    ).update(status='EXPIRED', decided_at=now)
+def rotate_stale_proposals(
+    account,
+    current_prices: dict | None = None,
+    open_pair_ids: set[int] | None = None,
+) -> list[dict]:
+    """Archive PENDING proposals that expired, hit SL/TP, drifted >=75% to TP, or already have an open position."""
+    from apps.market_data.models import DerivativesMetric
 
-    if TradeProposal.objects.filter(
-        account=account, pair=pair, status='PENDING', expires_at__gt=now,
-    ).exists():
-        return None, Decimal('0'), Decimal('0')
+    pending = list(
+        TradeProposal.objects.filter(account=account, status='PENDING')
+        .select_related('pair')
+    )
+    if not pending:
+        return []
+
+    now = timezone.now()
+    if open_pair_ids is None:
+        open_pair_ids = (
+            set(Position.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True))
+            | set(CarryPosition.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True))
+        )
+
+    prices_map = current_prices or {}
+    rotated: list[dict] = []
+    for prop in pending:
+        reason = ''
+        if prop.expires_at <= now:
+            reason = 'Истёк срок актуальности сигнала'
+        elif prop.pair_id in open_pair_ids:
+            reason = 'По монете уже открыта позиция'
+        else:
+            sym = prop.pair.symbol if prop.pair else ''
+            raw_px = prices_map.get(sym)
+            if raw_px is None and prop.pair_id:
+                row = (
+                    DerivativesMetric.objects.filter(pair_id=prop.pair_id)
+                    .order_by('-timestamp')
+                    .values_list('mark_price', 'timestamp')
+                    .first()
+                )
+                if row and row[0] and row[1] and prop.created_at and row[1] >= prop.created_at - timedelta(minutes=2):
+                    raw_px = row[0]
+
+            if raw_px is not None:
+                try:
+                    cur = float(raw_px)
+                    entry = float(prop.entry_price or 0)
+                    stop = float(prop.stop_loss_price or 0)
+                    tp = float(prop.take_profit_price) if prop.take_profit_price else 0.0
+                except (TypeError, ValueError):
+                    cur = entry = stop = tp = 0.0
+
+                if cur > 0 and entry > 0 and stop > 0:
+                    if prop.side == 'LONG':
+                        if cur <= stop:
+                            reason = 'Цена ушла ниже Stop-Loss — сетап отменён'
+                        elif tp > 0 and cur >= tp:
+                            reason = 'Цель Take-Profit уже достигнута без входа'
+                        elif tp > entry and (cur - entry) / (tp - entry) >= 0.75:
+                            reason = 'Цена уже прошла 75%+ пути к цели — вход с опозданием невыгоден'
+                    elif prop.side == 'SHORT':
+                        if cur >= stop:
+                            reason = 'Цена ушла выше Stop-Loss — сетап отменён'
+                        elif tp > 0 and cur <= tp:
+                            reason = 'Цель Take-Profit уже достигнута без входа'
+                        elif 0 < tp < entry and (entry - cur) / (entry - tp) >= 0.75:
+                            reason = 'Цена уже прошла 75%+ пути к цели — вход с опозданием невыгоден'
+
+        if reason:
+            prop.status = 'EXPIRED'
+            prop.decided_at = now
+            prop.execution_error = reason[:300]
+            prop.save(update_fields=['status', 'decided_at', 'execution_error'])
+            rotated.append({'id': prop.id, 'symbol': prop.pair.symbol if prop.pair else '', 'reason': reason})
+
+    return rotated
+
+
+def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: dict | None = None):
+    """Создаёт карточку ручного сигнала (без API-ключей) с риск-сайзингом, ротацией и дедупликацией."""
+    now = timezone.now()
+    rotate_stale_proposals(account, current_prices={pair.symbol: signal.get('entry_price')})
+
+    new_side = str(signal.get('action') or '').upper()
+    new_strategy = str(signal.get('strategy') or '')
+    new_tf = str(signal.get('timeframe') or '4h')
+    new_sig_at = str(signal.get('signal_at') or '')
+
+    existing_pending = list(
+        TradeProposal.objects.filter(
+            account=account, pair=pair, status='PENDING', expires_at__gt=now,
+        )
+    )
+    for existing in existing_pending:
+        ex_sig = existing.signal if isinstance(existing.signal, dict) else {}
+        same_setup = (
+            existing.side == new_side
+            and str(ex_sig.get('strategy') or '') == new_strategy
+            and str(ex_sig.get('timeframe') or '4h') == new_tf
+            and (not new_sig_at or str(ex_sig.get('signal_at') or '') == new_sig_at)
+        )
+        if same_setup:
+            return None, Decimal('0'), Decimal('0')
+        existing.status = 'EXPIRED'
+        existing.decided_at = now
+        existing.execution_error = 'Заменён более свежим сигналом'
+        existing.save(update_fields=['status', 'decided_at', 'execution_error'])
 
     entry = Decimal(str(signal['entry_price']))
     stop = Decimal(str(signal['stop_loss']))
@@ -59,20 +155,22 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
             size_usd = reduced
     qty = (size_usd / entry).quantize(Decimal('0.000001')) if entry > 0 and size_usd > 0 else Decimal('0')
 
-    ttl_hours = 4 if signal.get('timeframe') == '4h' else 1
+    ttl_hours = {'15m': 1, '1h': 1, '4h': 4, '12h': 12, '1d': 24}.get(new_tf, 1)
     proposal = TradeProposal.objects.create(
         account=account,
         pair=pair,
         mode='MANUAL',
-        side=signal['action'],
+        side=new_side,
         size_usd=size_usd if size_usd > 0 else Decimal('0'),
         entry_price=entry,
         stop_loss_price=stop,
         take_profit_price=Decimal(str(signal['take_profit'])) if signal.get('take_profit') else None,
         reason=str(signal.get('reason', '')),
         signal={
-            'strategy': str(signal.get('strategy', '')),
-            'timeframe': str(signal.get('timeframe', '4h')),
+            'strategy': new_strategy,
+            'strategy_label': str(signal.get('strategy_label', '')),
+            'timeframe': new_tf,
+            'signal_at': new_sig_at,
             'step_r': signal.get('step_r'),
             'stop_pct': signal.get('stop_pct'),
             'trailing_ladder': signal.get('trailing_ladder') or [],
@@ -106,6 +204,7 @@ def run_market_data_scheduler():
     signals_found = 0
     trades_opened = 0
     proposals_created = 0
+    proposals_rotated = 0
     carry_opened = 0
     carry_marked = 0
 
@@ -137,9 +236,26 @@ def run_market_data_scheduler():
                 metric = collector.fetch_and_save_derivatives(pair.symbol, acc)
                 # 300, а не 220: одна свеча формирующаяся и отбрасывается
                 # quality-фильтром, EMA200 должна остаться прогретой.
-                collector.fetch_and_save_candles(pair.symbol, '1h', 300, account=acc)
-                if strategy_mode == 'TRIPLE_SUPERTREND' or execution_mode == 'SIGNALS':
-                    collector.fetch_and_save_candles(pair.symbol, '4h', 260, account=acc)
+                from apps.market_data.models import Candle
+                from apps.market_data.quality import closed_candle_cutoff, evaluation_cache
+
+                needed_tfs = list(required_candle_timeframes(strategy_mode))
+                if execution_mode == 'SIGNALS':
+                    if strategy_mode in ('AUTO', 'ALL'):
+                        for tf_extra in ('1h', '4h', '12h', '1d'):
+                            if tf_extra not in needed_tfs:
+                                needed_tfs.append(tf_extra)
+                    elif '4h' not in needed_tfs:
+                        needed_tfs.append('4h')
+                for tf_need in needed_tfs:
+                    limit_need = 300 if tf_need == '1h' else 260
+                    cutoff_need = closed_candle_cutoff(tf_need)
+                    already_fresh = (
+                        Candle.objects.filter(pair=pair, timeframe=tf_need, timestamp__gte=cutoff_need).exists()
+                        and Candle.objects.filter(pair=pair, timeframe=tf_need).count() >= 220
+                    )
+                    if not already_fresh:
+                        collector.fetch_and_save_candles(pair.symbol, tf_need, limit_need, account=acc)
                 total_updated += 1
 
                 if metric and metric.mark_price:
@@ -189,14 +305,14 @@ def run_market_data_scheduler():
                 if strategy_mode == 'CARRY_ONLY':
                     continue
 
-                # 2. Анализ стратегии — строго по этой паре и этой бирже.
-                if strategy_mode == 'TRIPLE_SUPERTREND':
-                    strategy = TripleSuperTrendStrategy()
-                elif strategy_mode == 'MODERATE_TREND':
-                    strategy = ModerateTrendStrategy()
-                else:
-                    strategy = FundingOISqueezeStrategy.from_db(pair.symbol, account=acc)
-                signal = strategy.analyze(pair.symbol, account=acc)
+                # 2. Единый резолвер стратегии (учитывает STUDIO_ACTIVE, AUTO и все встроенные режимы).
+                with evaluation_cache():
+                    if execution_mode == 'SIGNALS' and strategy_mode in ('AUTO', 'ALL'):
+                        signal = evaluate_active_strategy_multitf(
+                            pair, acc, global_settings, timeframes=('4h', '1h', '12h', '1d'),
+                        )
+                    else:
+                        signal = evaluate_active_strategy(pair, acc, global_settings)
 
                 if signal.get('action') not in ['LONG', 'SHORT']:
                     continue
@@ -426,6 +542,10 @@ def run_market_data_scheduler():
             for error in carry_result.get('errors', []):
                 logger.error(f"🧲 [Carry] {acc.name}: {error}")
 
+        # 3c. Ротация устаревших / пробитых по стопу или тейку заявок, даже если новых сигналов не было
+        rotated_now = rotate_stale_proposals(acc, current_prices=current_prices)
+        proposals_rotated += len(rotated_now)
+
         # 4. ТРЕЙЛИНГ-СТОП И СОПРОВОЖДЕНИЕ СДЕЛОК
         if current_prices:
             trailing_updates = ExecutionEngine.update_positions_trailing(acc, current_prices)
@@ -455,6 +575,7 @@ def run_market_data_scheduler():
                 'pairs_updated': total_updated,
                 'signals_found': signals_found, 'trades_opened': trades_opened,
                 'proposals_created': proposals_created,
+                'proposals_rotated': proposals_rotated,
                 'carry_opened': carry_opened, 'carry_marked': carry_marked,
                 'duration_sec': round((finished - started).total_seconds(), 2),
             },

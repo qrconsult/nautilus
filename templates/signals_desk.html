@@ -5,22 +5,86 @@
 
 {% block extra_css %}
 <style>
-    .card { background-color: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; }
-    .card-header { background-color: var(--bg-panel); border-bottom: 1px solid var(--border); font-weight: 600; color: var(--text-primary); }
+    .sig-climate {
+        background: linear-gradient(135deg, rgba(24, 30, 42, 0.96), rgba(17, 21, 30, 0.98));
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-lg);
+        padding: 16px 18px;
+        margin-bottom: 18px;
+    }
+    .sig-climate-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+        gap: 16px;
+        align-items: start;
+    }
+    .sig-climate-box {
+        background: var(--bg-canvas);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 11px 13px;
+    }
+    .sig-card {
+        background: var(--bg-panel);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 16px;
+    }
+    .sig-card-long { border-left: 3px solid var(--accent-long); }
+    .sig-card-short { border-left: 3px solid var(--accent-short); }
+    .sig-metric-pill {
+        background: var(--bg-canvas);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 8px 11px;
+    }
+    .sig-explain-box {
+        background: var(--bg-canvas);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 10px 12px;
+        font-size: 12.5px;
+        color: var(--text-secondary);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+    }
+    .exchange-tab {
+        border: 1px solid var(--border);
+        padding: 6px 12px;
+        border-radius: var(--radius-sm);
+        text-decoration: none;
+        color: var(--text-muted);
+        font-size: 12px;
+        background: var(--bg-panel);
+    }
+    .exchange-tab:hover { color: var(--text-primary); border-color: var(--border-strong); }
+    .exchange-tab.active {
+        background-color: rgba(59, 130, 246, 0.16);
+        color: #93c5fd;
+        border-color: rgba(59, 130, 246, 0.45);
+    }
+    .form-control, .form-select {
+        background-color: var(--bg-canvas);
+        color: var(--text-primary);
+        border-color: var(--border);
+    }
+    .form-control:focus, .form-select:focus {
+        background-color: var(--bg-canvas);
+        color: #fff;
+        border-color: var(--accent-focus);
+        box-shadow: none;
+    }
     .table { color: var(--text-primary); }
     .table > :not(caption) > * > * { background-color: transparent; color: var(--text-primary); border-color: var(--border); }
-    .exchange-tab { border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; text-decoration: none; color: var(--text-muted); font-size: 12px; }
-    .exchange-tab.active { background-color: rgba(59,130,246,0.16); color: #93c5fd; border-color: rgba(59,130,246,0.45); }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     .good { color: var(--accent-long); }
     .bad { color: var(--accent-short); }
     .warn { color: var(--accent-warn); }
     .muted { color: var(--text-muted); }
-    .form-control, .form-select { background-color: var(--bg-canvas); color: var(--text-primary); border-color: var(--border); }
-    .form-control:focus, .form-select:focus { background-color: var(--bg-canvas); color: #fff; border-color: var(--accent-focus); box-shadow: none; }
-    .ladder-pill { background-color: var(--bg-canvas); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12px; }
-    .signal-card-long { border-left: 3px solid var(--accent-long); }
-    .signal-card-short { border-left: 3px solid var(--accent-short); }
-    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    @media (max-width: 960px) {
+        .sig-climate-grid { grid-template-columns: 1fr; }
+    }
 </style>
 {% endblock %}
 
@@ -40,10 +104,11 @@
                 <span class="ds-badge ds-badge-info">{{ global_settings.strategy_mode }}</span>
             </h1>
             <p class="saas-page-sub">
-                Публичные свечи 4h + Triple SuperTrend + расчёт лота от депозита + лесенка стопов + Telegram и мульти-источниковый контекст (RAG)
+                Готовые точки входа с расчётом лота, лесенкой стопов, фильтром рисков по макро/новостям и сопровождением ручных сделок
             </p>
         </div>
         <div class="d-flex flex-wrap gap-2">
+            <a href="/knowledge/?account_id={{ account.id }}" class="ds-btn"><i class="bi bi-book"></i> Макро и База знаний</a>
             <a href="/?account_id={{ account.id }}" class="ds-btn ds-btn-primary"><i class="bi bi-graph-up"></i> Открыть Терминал</a>
         </div>
     </div>
@@ -51,77 +116,185 @@
     <!-- Exchange Profile Tabs -->
     <div class="d-flex flex-wrap gap-2 mb-3 align-items-center">
         {% for acc in accounts %}
-            <a href="?account_id={{ acc.id }}" class="exchange-tab {% if acc.id == account.id %}active{% endif %}">
+            <a href="?account_id={{ acc.id }}&radar_tf={{ radar_tf }}&radar_strategy={{ radar_strategy }}&side_filter={{ side_filter }}" class="exchange-tab {% if acc.id == account.id %}active{% endif %}">
                 {{ acc.name }} ({{ acc.exchange_id|upper }}) — ${{ acc.balance_usdt }}
             </a>
         {% endfor %}
-        {% if heartbeat %}
-            <span class="ms-auto small muted">
-                <i class="bi bi-heart-pulse text-success"></i> Планировщик: {{ heartbeat.last_seen|date:"d.m H:i" }}
-            </span>
-        {% endif %}
+        <div class="ms-auto d-flex flex-wrap align-items-center gap-2 small muted">
+            {% if scheduler_status.running or scheduler_external %}
+                <span class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин</span>
+            {% else %}
+                <span class="ds-badge ds-badge-muted">Авто-сканер на паузе</span>
+            {% endif %}
+            {% if heartbeat %}
+                <span><i class="bi bi-heart-pulse text-success"></i> Последний цикл: {{ heartbeat.last_seen|date:"d.m H:i" }} {{ tz_label }}</span>
+            {% endif %}
+        </div>
     </div>
+
+    <!-- 1. Макро-саммари и фильтр сделок (простым языком) -->
+    <section class="sig-climate" aria-label="Макро-фон и фильтр сигналов">
+        <div class="sig-climate-grid">
+            <div>
+                <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                    <span class="text-muted-ds text-uppercase" style="font-size:10.5px;letter-spacing:0.06em;">Обстановка на рынках сейчас</span>
+                    <span class="ds-badge {% if fund_snapshot.macro_regime == 'RISK_OFF' %}ds-badge-short{% elif fund_snapshot.macro_regime == 'RISK_ON' %}ds-badge-long{% elif fund_snapshot.macro_regime == 'NEUTRAL' %}ds-badge-info{% else %}ds-badge-muted{% endif %}">
+                        {{ fund_human.regime_title }} · тревога {{ fund_snapshot.stress_score|default:0 }}/100
+                    </span>
+                    <span class="ds-badge {% if fund_snapshot.is_fresh %}ds-badge-long{% elif fund_snapshot.available %}ds-badge-warn{% else %}ds-badge-muted{% endif %}">
+                        {% if fund_snapshot.is_fresh %}Данные актуальны{% elif fund_snapshot.available %}Данные устарели{% else %}Нет макро-данных{% endif %}
+                    </span>
+                </div>
+                <div class="fw-semibold" style="font-size:14px;line-height:1.45;">
+                    {{ fund_human.regime_desc }}
+                </div>
+                <div class="small text-secondary mt-2 d-flex flex-wrap gap-3">
+                    <span>Нефть: <strong>{{ fund_human.oil_title }}</strong>{% if fund_snapshot.oil_shock.wti != None %} (${{ fund_snapshot.oil_shock.wti|floatformat:1 }}){% endif %}</span>
+                    <span>Геополитика: <strong>{{ fund_human.geo_title }}</strong></span>
+                    <span>Настроение крипты: <strong>{{ fund_human.fng_label }}</strong></span>
+                </div>
+                {% if fund_human.drivers %}
+                <div class="small text-muted-ds mt-1">{{ fund_human.drivers.0 }}</div>
+                {% endif %}
+            </div>
+
+            <div class="sig-climate-box">
+                <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                    <span class="fw-semibold" style="font-size:12.5px;">Как фильтр (SignalArbiter) влияет на размер</span>
+                    <a href="/knowledge/?account_id={{ account.id }}" class="small text-decoration-none">Подробнее →</a>
+                </div>
+                <div class="d-flex flex-wrap gap-2 mb-2">
+                    <span class="ds-badge {% if arbiter_explain.long_penalty %}ds-badge-short{% else %}ds-badge-long{% endif %}">
+                        LONG: {{ arbiter_explain.long_label }}
+                    </span>
+                    <span class="ds-badge {% if arbiter_explain.short_penalty %}ds-badge-short{% else %}ds-badge-long{% endif %}">
+                        SHORT: {{ arbiter_explain.short_label }}
+                    </span>
+                </div>
+                <div class="small text-muted-ds">{{ arbiter_explain.explanation }}</div>
+            </div>
+        </div>
+    </section>
 
     <!-- Top Control Row -->
     <div class="row g-3 mb-4">
         <!-- 1. Mode & Scan -->
         <div class="col-lg-4">
-            <div class="card h-100">
-                <div class="card-header"><i class="bi bi-sliders"></i> Управление режимом</div>
-                <div class="card-body d-flex flex-column gap-2">
+            <div class="ds-card h-100">
+                <div class="ds-card-header"><span><i class="bi bi-sliders"></i> Управление и поиск входов</span></div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    {% if request.user.is_staff %}
                     <form method="POST" class="d-grid">
                         {% csrf_token %}
                         <input type="hidden" name="action" value="enable_signals_mode">
                         <input type="hidden" name="account_id" value="{{ account.id }}">
-                        <button type="submit" class="btn {% if global_settings.execution_mode == 'SIGNALS' and global_settings.strategy_mode == 'TRIPLE_SUPERTREND' %}btn-outline-success{% else %}btn-success fw-bold{% endif %} btn-sm">
+                        <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
+                        <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
+                        <input type="hidden" name="side_filter" value="{{ side_filter }}">
+                        <button type="submit" class="btn {% if global_settings.execution_mode == 'SIGNALS' %}btn-outline-success{% else %}btn-success fw-bold{% endif %} btn-sm">
                             <i class="bi bi-check2-circle"></i>
-                            {% if global_settings.execution_mode == 'SIGNALS' and global_settings.strategy_mode == 'TRIPLE_SUPERTREND' %}
-                                SIGNALS + Triple SuperTrend 4h включён
+                            {% if global_settings.execution_mode == 'SIGNALS' %}
+                                Режим SIGNALS включён ({{ global_settings.strategy_mode }})
                             {% else %}
-                                Включить SIGNALS + Triple SuperTrend 4h
+                                Включить режим SIGNALS (без API-ключей)
                             {% endif %}
                         </button>
                     </form>
+                    {% else %}
+                    <div class="small muted">Глобальный контур: <strong>{{ global_settings.execution_mode }}</strong> ({{ global_settings.strategy_mode }}) · меняет администратор.</div>
+                    {% endif %}
+                    <form method="POST" class="d-grid gap-2">
+                        {% csrf_token %}
+                        <input type="hidden" name="account_id" value="{{ account.id }}">
+                        <select name="scan_strategy" class="form-select form-select-sm" title="Стратегия сканирования и радара">
+                            <option value="ALL" {% if radar_strategy == 'ALL' %}selected{% endif %}>ALL — Все 6 стратегий сразу</option>
+                            <option value="AUTO" {% if radar_strategy == 'AUTO' %}selected{% endif %}>AUTO — Авто (по режиму рынка)</option>
+                            <option value="TREND_BREAKOUT" {% if radar_strategy == 'TREND_BREAKOUT' %}selected{% endif %}>TREND_BREAKOUT — Пробой канала по тренду (лидер 4h/1d)</option>
+                            <option value="VOLATILITY_SQUEEZE" {% if radar_strategy == 'VOLATILITY_SQUEEZE' %}selected{% endif %}>VOLATILITY_SQUEEZE — Пробой сжатия волатильности (4h)</option>
+                            <option value="MEAN_REVERSION" {% if radar_strategy == 'MEAN_REVERSION' %}selected{% endif %}>MEAN_REVERSION — Возврат к среднему во флэте (ADX)</option>
+                            <option value="TRIPLE_SUPERTREND" {% if radar_strategy == 'TRIPLE_SUPERTREND' %}selected{% endif %}>TRIPLE_SUPERTREND — Тройной SuperTrend</option>
+                            <option value="MODERATE_TREND" {% if radar_strategy == 'MODERATE_TREND' %}selected{% endif %}>MODERATE_TREND — Умеренный тренд (EMA + RSI)</option>
+                            <option value="FUNDING_SQUEEZE" {% if radar_strategy == 'FUNDING_SQUEEZE' %}selected{% endif %}>FUNDING_SQUEEZE — Сквиз по фандингу и OI</option>
+                            <option value="STUDIO_ACTIVE" {% if radar_strategy == 'STUDIO_ACTIVE' %}selected{% endif %}>STUDIO_ACTIVE — Активная стратегия из Studio</option>
+                        </select>
+                        <div class="row g-2">
+                            <div class="col-5">
+                                <select name="scan_timeframe" class="form-select form-select-sm" title="Таймфрейм сканирования">
+                                    <option value="ALL" {% if radar_tf == 'ALL' %}selected{% endif %}>Все интервалы</option>
+                                    <option value="1h" {% if radar_tf == '1h' %}selected{% endif %}>1h</option>
+                                    <option value="4h" {% if radar_tf == '4h' %}selected{% endif %}>4h</option>
+                                    <option value="12h" {% if radar_tf == '12h' %}selected{% endif %}>12h</option>
+                                    <option value="1d" {% if radar_tf == '1d' %}selected{% endif %}>24h (1d)</option>
+                                </select>
+                            </div>
+                            <div class="col-7">
+                                <select name="side_filter" class="form-select form-select-sm" title="Фильтр направления">
+                                    <option value="BOTH" {% if side_filter == 'BOTH' %}selected{% endif %}>LONG + SHORT</option>
+                                    <option value="SHORT" {% if side_filter == 'SHORT' %}selected{% endif %}>Только SHORT</option>
+                                    <option value="LONG" {% if side_filter == 'LONG' %}selected{% endif %}>Только LONG</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <button type="submit" name="action" value="scan_now" class="btn btn-primary btn-sm fw-semibold flex-fill">
+                                <i class="bi bi-search"></i> Просканировать ({{ pairs|length }} пар)
+                            </button>
+                            {% if request.user.is_staff %}
+                            <button type="submit" name="action" value="set_strategy_mode" class="btn btn-outline-light btn-sm" title="Применить выбранную стратегию глобально для радара и режима">
+                                Применить
+                            </button>
+                            {% endif %}
+                        </div>
+                    </form>
                     <form method="POST" class="d-grid">
                         {% csrf_token %}
-                        <input type="hidden" name="action" value="scan_now">
+                        <input type="hidden" name="action" value="add_top_pairs">
                         <input type="hidden" name="account_id" value="{{ account.id }}">
-                        <button type="submit" class="btn btn-primary btn-sm fw-semibold">
-                            <i class="bi bi-search"></i> Просканировать рынок сейчас (публичные 4h)
+                        <button type="submit" class="btn btn-outline-info btn-sm">
+                            <i class="bi bi-plus-circle"></i> Добавить топ-24 монет на счёт
                         </button>
                     </form>
                     <div class="muted small mt-auto">
-                        Ордера на биржу не отправляются. Вы входите руками на своей бирже, а система ведёт стоп-лесенку.
+                        Ордера на биржу не уходят: вы открываете сделку руками, а Nautilus ведёт стоп-лесенку и шлёт алерты.
                     </div>
                 </div>
             </div>
         </div>
 
-        <!-- 2. Unified Settings Summary (no duplicate edit forms) -->
+        <!-- 2. Account Risk & Radar Summary -->
         <div class="col-lg-8">
-            <div class="card h-100">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <span><i class="bi bi-sliders"></i> Параметры счёта и уведомлений</span>
+            <div class="ds-card h-100">
+                <div class="ds-card-header">
+                    <span><i class="bi bi-shield-check"></i> Параметры счёта и сводка радара</span>
                     <a href="/profile/settings/?account_id={{ account.id }}" class="ds-btn ds-btn-sm">
                         <i class="bi bi-gear"></i> Изменить в Настройках
                     </a>
                 </div>
-                <div class="card-body d-flex flex-column justify-content-between gap-2">
+                <div class="ds-card-body d-flex flex-column justify-content-between gap-3">
                     <div class="row g-2">
-                        <div class="col-4">
-                            <div class="ladder-pill">
+                        <div class="col-6 col-md-3">
+                            <div class="sig-metric-pill">
                                 <div class="muted small">Депозит счёта</div>
                                 <div class="fs-6 fw-bold mono">${{ account.balance_usdt|floatformat:2 }}</div>
                             </div>
                         </div>
-                        <div class="col-4">
-                            <div class="ladder-pill">
+                        <div class="col-6 col-md-3">
+                            <div class="sig-metric-pill">
                                 <div class="muted small">Риск на сделку</div>
                                 <div class="fs-6 fw-bold mono">{{ risk_policy.max_risk_per_trade_pct }}%</div>
                             </div>
                         </div>
-                        <div class="col-4">
-                            <div class="ladder-pill">
+                        <div class="col-6 col-md-3">
+                            <div class="sig-metric-pill">
+                                <div class="muted small">Готовых входов</div>
+                                <div class="fs-6 fw-bold mono">
+                                    <span class="{% if radar_counts.signals %}good{% else %}muted{% endif %}">{{ radar_counts.signals }}</span>
+                                    <span class="small muted">из {{ radar_counts.total }}</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <div class="sig-metric-pill">
                                 <div class="muted small">Telegram-алерты</div>
                                 <div class="fs-6 fw-bold">
                                     {% if global_settings.telegram_alerts_enabled and global_settings.telegram_chat_id %}
@@ -133,8 +306,9 @@
                             </div>
                         </div>
                     </div>
-                    <div class="muted small">
-                        Единая настройка депозита, риска и Telegram находится в <a href="/?account_id={{ account.id }}" class="text-decoration-none">Терминале (⚙)</a> и <a href="/profile/settings/" class="text-decoration-none">Настройках</a>. Объём каждой сделки рассчитывается автоматически: <span class="mono">Риск $ / Дистанция стопа</span>.
+                    <div class="sig-explain-box">
+                        <div><strong>Как рассчитывается лот:</strong> <span class="mono">Риск $ / Дистанция до стопа</span> — если фильтр (SignalArbiter) видит риск по макро или новостям, рекомендуемый объём автоматически делится пополам (<span class="mono">×0.5</span>).</div>
+                        <div class="muted">Настройки депозита, риска и Telegram едины для <a href="/?account_id={{ account.id }}" data-account-link class="text-decoration-none">Терминала</a> и <a href="/profile/settings/?account_id={{ account.id }}" data-account-link class="text-decoration-none">Настроек</a>.</div>
                     </div>
                 </div>
             </div>
@@ -142,103 +316,174 @@
     </div>
 
     <!-- Active Signals (Pending Proposals) -->
-    <div class="card mb-4">
-        <div class="card-header d-flex justify-content-between align-items-center">
-            <span><i class="bi bi-lightning-charge-fill text-warning"></i> Активные сигналы для ручного входа ({{ pending_proposals|length }})</span>
-            <span class="small muted">TTL карточки 4h сигнала = 4 часа</span>
+    <div class="ds-card mb-4">
+        <div class="ds-card-header flex-wrap gap-2">
+            <div>
+                <span><i class="bi bi-lightning-charge-fill text-warning"></i> Активные сигналы для ручного входа ({{ pending_proposals|length }})</span>
+                <div class="small muted mt-1">
+                    Показаны оформленные карточки заявок (с расчётом лота и риск-фильтром). Живой радар внизу: входов {{ radar_counts.signals }} (в заявках {{ radar_counts.in_proposals }}, уже открыты позиции {{ radar_counts.open_positions }}, ещё не оформлено {{ radar_counts.radar_only }}).
+                </div>
+            </div>
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+                <button type="button" id="refreshLiveSignalsBtn" class="ds-btn ds-btn-sm" title="Подтянуть свежие цены с биржи и убрать устаревшие сигналы в архив">
+                    <i class="bi bi-arrow-clockwise"></i> Обновить цены и ротацию
+                </button>
+                <label class="d-inline-flex align-items-center gap-1 small muted m-0" style="cursor:pointer;">
+                    <input type="checkbox" id="autoRotateToggle" checked>
+                    Авто (60с)
+                </label>
+                <span id="liveRotateMsg" class="small muted"></span>
+                {% if radar_counts.radar_only %}
+                <form method="POST" class="m-0">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="materialize_all_radar_signals">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                    <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
+                    <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
+                    <input type="hidden" name="side_filter" value="{{ side_filter }}">
+                    <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">
+                        <i class="bi bi-plus-lg"></i> Оформить входы радара ({{ radar_counts.radar_only }})
+                    </button>
+                </form>
+                {% endif %}
+            </div>
         </div>
-        <div class="card-body">
+        <div class="ds-card-body">
             {% if pending_proposals %}
-                <div class="row g-3">
+                <div class="d-flex flex-column gap-3">
                     {% for item in pending_proposals %}
                         {% with prop=item.obj %}
-                        <div class="col-12">
-                            <div class="card {% if prop.side == 'LONG' %}signal-card-long{% else %}signal-card-short{% endif %}">
-                                <div class="card-body">
-                                    <div class="d-flex flex-wrap justify-content-between align-items-center mb-2 gap-2">
-                                        <div class="d-flex align-items-center gap-2 flex-wrap">
-                                            <span class="badge {% if prop.side == 'LONG' %}bg-success{% else %}bg-danger{% endif %} fs-6">{{ prop.side }}</span>
-                                            <strong class="fs-5 text-white mono">{{ prop.pair.symbol }}</strong>
-                                            <span class="badge bg-dark border border-secondary">{{ item.strategy }} · {{ item.timeframe }}</span>
-                                        </div>
-                                        <span class="small muted">Действует до {{ prop.expires_at|date:"d.m H:i" }}</span>
-                                    </div>
-
-                                    <div class="row g-2 mb-3">
-                                        <div class="col-6 col-md-3">
-                                            <div class="ladder-pill">
-                                                <div class="muted small">Ориентир входа</div>
-                                                <div class="fs-6 fw-bold text-white mono">${{ prop.entry_price }}</div>
-                                            </div>
-                                        </div>
-                                        <div class="col-6 col-md-3">
-                                            <div class="ladder-pill">
-                                                <div class="muted small">Начальный Stop-Loss</div>
-                                                <div class="fs-6 fw-bold bad mono">${{ prop.stop_loss_price }} {% if item.stop_pct %}<span class="small">({{ item.stop_pct }}%)</span>{% endif %}</div>
-                                            </div>
-                                        </div>
-                                        <div class="col-6 col-md-3">
-                                            <div class="ladder-pill">
-                                                <div class="muted small">Реком. объём</div>
-                                                <div class="fs-6 fw-bold text-info mono">${{ prop.size_usd }}</div>
-                                            </div>
-                                        </div>
-                                        <div class="col-6 col-md-3">
-                                            <div class="ladder-pill">
-                                                <div class="muted small">Кол-во монет</div>
-                                                <div class="fs-6 fw-bold text-white mono">{{ item.qty }}</div>
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {% if item.ladder %}
-                                        <div class="mb-2">
-                                            <div class="small muted mb-1"><i class="bi bi-ladder"></i> Лесенка переноса стопа (шаг {{ item.step_r }}R):</div>
-                                            <div class="d-flex flex-wrap gap-2">
-                                                {% for st in item.ladder %}
-                                                    <div class="ladder-pill mono">
-                                                        <span class="good">+{{ st.trigger_r }}R</span> @ ${{ st.trigger_price }} → стоп <strong class="text-white">${{ st.new_stop }}</strong> <span class="muted">({{ st.label }})</span>
-                                                    </div>
-                                                {% endfor %}
-                                            </div>
-                                        </div>
+                        <div class="sig-card {% if prop.side == 'LONG' %}sig-card-long{% else %}sig-card-short{% endif %}">
+                            <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+                                <div class="d-flex align-items-center gap-2 flex-wrap">
+                                    <span class="ds-badge {% if prop.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}" style="font-size:13px;padding:4px 9px;">{{ prop.side }}</span>
+                                    <strong class="fs-5 text-white mono" title="{{ prop.pair.symbol }}">{{ item.display_symbol }}</strong>
+                                    {% if item.is_futures %}
+                                    <span class="ds-badge ds-badge-muted">USDT-фьючерс</span>
                                     {% endif %}
-
-                                    {% if prop.reason %}
-                                        <div class="small muted mb-2"><i class="bi bi-info-circle"></i> {{ prop.reason }}</div>
+                                    <span class="ds-badge ds-badge-info" title="{{ item.strategy_hint }}">{{ item.strategy_title }} · {{ item.timeframe_label }}</span>
+                                    {% if item.arbiter_verdict %}
+                                    <span class="ds-badge {% if item.arbiter_verdict == 'APPROVE' %}ds-badge-long{% elif item.arbiter_verdict == 'REDUCE_50' %}ds-badge-warn{% else %}ds-badge-short{% endif %}">
+                                        Фильтр: {{ item.arbiter_label }}
+                                    </span>
                                     {% endif %}
-                                    {% if item.influencer_summary %}
-                                        <div class="small text-info mb-3"><i class="bi bi-youtube text-danger"></i> {{ item.influencer_summary }}</div>
-                                    {% endif %}
-
-                                    <form method="POST" class="row g-2 align-items-end">
-                                        {% csrf_token %}
-                                        <input type="hidden" name="account_id" value="{{ account.id }}">
-                                        <input type="hidden" name="proposal_id" value="{{ prop.id }}">
-                                        <div class="col-6 col-md-2">
-                                            <label class="form-label small muted mb-1">Факт. вход (опц.)</label>
-                                            <input type="number" step="any" name="actual_entry_price" placeholder="{{ prop.entry_price }}" class="form-control form-control-sm mono">
-                                        </div>
-                                        <div class="col-6 col-md-2">
-                                            <label class="form-label small muted mb-1">Факт. стоп (опц.)</label>
-                                            <input type="number" step="any" name="actual_stop_loss" placeholder="{{ prop.stop_loss_price }}" class="form-control form-control-sm mono">
-                                        </div>
-                                        <div class="col-6 col-md-2">
-                                            <label class="form-label small muted mb-1">Факт. объём $ (опц.)</label>
-                                            <input type="number" step="any" name="actual_size_usd" placeholder="{{ prop.size_usd }}" class="form-control form-control-sm mono">
-                                        </div>
-                                        <div class="col-6 col-md-4 d-grid">
-                                            <button type="submit" name="action" value="take_signal" class="btn btn-success btn-sm fw-bold">
-                                                <i class="bi bi-check-lg"></i> Я вошёл (взять на сопровождение)
-                                            </button>
-                                        </div>
-                                        <div class="col-12 col-md-2 d-grid">
-                                            <button type="submit" name="action" value="skip_signal" class="btn btn-outline-secondary btn-sm">
-                                                Пропустить
-                                            </button>
-                                        </div>
-                                    </form>
                                 </div>
+                                <span class="small muted mono">{% if item.created_display %}Создан {{ item.created_display }} {{ item.tz_label }} · {% endif %}Действует до {{ item.expires_display }} {{ item.tz_label }}{% if item.expires_in_label %} (<span data-live-ttl="{{ prop.id }}">{{ item.expires_in_label }}</span>){% endif %}</span>
+                            </div>
+
+                            <div class="row g-2 mb-3">
+                                <div class="col-6 col-md-3">
+                                    <div class="sig-metric-pill h-100">
+                                        <div class="muted small">Ориентир входа / Текущая цена</div>
+                                        <div class="d-flex align-items-baseline gap-2 flex-wrap">
+                                            <span class="fs-6 fw-bold text-white mono">{{ item.entry_fmt }}</span>
+                                            <span class="small muted">→ сейчас</span>
+                                            <span class="fs-6 fw-bold text-info mono" data-live-price="{{ prop.id }}">{{ item.current_price_fmt|default:"—" }}</span>
+                                        </div>
+                                        <div class="{% if item.entry_diff_tone == 'good' %}good{% elif item.entry_diff_tone == 'warn' %}warn{% else %}muted{% endif %}" style="font-size:11px;" data-live-diff="{{ prop.id }}">
+                                            {% if item.entry_diff_label %}{{ item.entry_diff_label }}{% if item.price_age_label %} · {{ item.price_age_label }}{% endif %}{% else %}Лимиткой или по рынку{% endif %}
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="col-6 col-md-3">
+                                    <div class="sig-metric-pill h-100">
+                                        <div class="muted small">Stop-Loss (защита)</div>
+                                        <div class="fs-6 fw-bold bad mono">{{ item.stop_fmt }} {% if item.stop_pct %}<span class="small">({{ item.stop_pct }}%)</span>{% endif %}</div>
+                                        <div class="muted" style="font-size:11px;">Макс. убыток: <strong class="bad">−{{ item.risk_usd_fmt }}</strong></div>
+                                    </div>
+                                </div>
+                                <div class="col-6 col-md-3">
+                                    <div class="sig-metric-pill h-100">
+                                        <div class="muted small">Take-Profit (цель)</div>
+                                        {% if item.tp_fmt %}
+                                            <div class="fs-6 fw-bold good mono">{{ item.tp_fmt }} {% if item.tp_pct %}<span class="small">({{ item.tp_pct }}%)</span>{% endif %}</div>
+                                            <div class="muted" style="font-size:11px;">Цель: <strong class="good">+{{ item.reward_usd_fmt }}</strong>{% if item.rr_ratio %} · R:R 1:{{ item.rr_ratio }}{% endif %}</div>
+                                        {% else %}
+                                            <div class="fs-6 fw-bold text-white">По лесенке стопа</div>
+                                            <div class="muted" style="font-size:11px;">Тейк не ограничен</div>
+                                        {% endif %}
+                                    </div>
+                                </div>
+                                <div class="col-6 col-md-3">
+                                    <div class="sig-metric-pill h-100">
+                                        <div class="muted small">Ордер на бирже (ввести)</div>
+                                        <div class="fs-6 fw-bold text-info mono">{{ item.qty_fmt }} {{ item.base_asset }}</div>
+                                        <div class="muted" style="font-size:11px;">Сумма: <strong class="text-white">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %} · {{ item.leverage_hint }}{% endif %}</div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Пошаговая инструкция для человека -->
+                            <div class="sig-explain-box mb-3" style="border-left: 3px solid rgba(59, 130, 246, 0.55);">
+                                <div class="fw-semibold text-white"><i class="bi bi-list-check text-info"></i> Что сделать на бирже вручную:</div>
+                                <div>1. Откройте <strong>{{ item.display_symbol }}</strong>{% if item.is_futures %} (фьючерс){% endif %} и выберите направление <strong>{{ prop.side }}</strong> ({{ item.side_human }}).</div>
+                                <div>2. В поле «Количество / Размер ордера» введите <strong class="mono text-white">{{ item.qty_fmt }} {{ item.base_asset }}</strong> (позиция на <strong class="mono">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %}, {{ item.leverage_hint }}{% endif %}).</div>
+                                <div>3. Выставьте <strong>Stop-Loss {{ item.stop_fmt }}</strong> (макс. убыток <strong class="bad">−{{ item.risk_usd_fmt }}</strong>){% if item.tp_fmt %} и <strong>Take-Profit {{ item.tp_fmt }}</strong> (прибыль <strong class="good">+{{ item.reward_usd_fmt }}</strong>){% else %}; прибыль фиксируем по лесенке переноса стопа{% endif %}.</div>
+                            </div>
+
+                            <!-- Объяснимость и прослеживаемость -->
+                            <div class="sig-explain-box mb-3">
+                                <div><strong>Логика стратегии:</strong> {{ item.strategy_hint }}</div>
+                                {% if prop.reason %}
+                                    <div><strong>Почему сигнал сработал:</strong> {{ prop.reason }}</div>
+                                {% endif %}
+                                {% if item.arbiter_reasons %}
+                                    <div><strong>Оценка фильтра (Arbiter):</strong> {{ item.arbiter_reasons|join:" · " }}</div>
+                                {% endif %}
+                                {% if item.analog_plain %}
+                                    <div><strong>Как вела себя монета раньше:</strong> {{ item.analog_plain }}</div>
+                                {% endif %}
+                                {% if item.influencer_summary %}
+                                    <div class="text-info"><strong>Фон новостей и обзоров:</strong> {{ item.influencer_summary }}</div>
+                                {% endif %}
+                            </div>
+
+                            {% if item.ladder %}
+                                <div class="mb-3">
+                                    <div class="small muted mb-1"><i class="bi bi-ladder"></i> Лесенка переноса стопа (шаг {{ item.step_r }}R — когда сдвигать стоп руками):</div>
+                                    <div class="d-flex flex-wrap gap-2">
+                                        {% for st in item.ladder %}
+                                            <div class="sig-metric-pill mono" style="padding:5px 9px;font-size:12px;">
+                                                <span class="good">+{{ st.trigger_r }}R</span> @ ${{ st.trigger_price }} → стоп <strong class="text-white">${{ st.new_stop }}</strong> <span class="muted">({{ st.label }})</span>
+                                            </div>
+                                        {% endfor %}
+                                    </div>
+                                </div>
+                            {% else %}
+                                <div class="small muted mb-3">
+                                    <i class="bi bi-bullseye text-info"></i> Сопровождение: фиксированный Take-Profit у средней цены — двигать стоп-лосс вручную не требуется.
+                                </div>
+                            {% endif %}
+
+                            <form method="POST" class="row g-2 align-items-end">
+                                {% csrf_token %}
+                                <input type="hidden" name="account_id" value="{{ account.id }}">
+                                <input type="hidden" name="proposal_id" value="{{ prop.id }}">
+                                <div class="col-6 col-md-2">
+                                    <label class="form-label small muted mb-1">Факт. цена входа</label>
+                                    <input type="number" step="any" name="actual_entry_price" placeholder="{{ item.entry_input }}" class="form-control form-control-sm mono">
+                                </div>
+                                <div class="col-6 col-md-2">
+                                    <label class="form-label small muted mb-1">Факт. Stop-Loss</label>
+                                    <input type="number" step="any" name="actual_stop_loss" placeholder="{{ item.stop_input }}" class="form-control form-control-sm mono">
+                                </div>
+                                <div class="col-6 col-md-2">
+                                    <label class="form-label small muted mb-1">Факт. сумма ($)</label>
+                                    <input type="number" step="any" name="actual_size_usd" placeholder="{{ item.size_input }}" class="form-control form-control-sm mono">
+                                </div>
+                                <div class="col-6 col-md-4 d-grid">
+                                    <button type="submit" name="action" value="take_signal" class="btn btn-success btn-sm fw-bold">
+                                        <i class="bi bi-check-lg"></i> Я вошёл (взять на сопровождение)
+                                    </button>
+                                </div>
+                                <div class="col-12 col-md-2 d-grid">
+                                    <button type="submit" name="action" value="skip_signal" class="btn btn-outline-secondary btn-sm">
+                                        Пропустить
+                                    </button>
+                                </div>
+                            </form>
+                            <div class="muted mt-2" style="font-size:11.5px;">
+                                Поля выше заполнять не обязательно — если вошли по другой цене, впишите её, иначе оставьте пустыми и нажмите «Я вошёл».
                             </div>
                         </div>
                         {% endwith %}
@@ -246,22 +491,22 @@
                 </div>
             {% else %}
                 <div class="text-center py-3 muted">
-                    Активных сигналов сейчас нет. Нажмите <strong>«Просканировать рынок сейчас»</strong> или дождитесь закрытия следующей 4h свечи.
+                    Активных сигналов сейчас нет. Выберите стратегию, ТФ и направление выше и нажмите <strong>«Просканировать рынок сейчас»</strong> или дождитесь закрытия следующей свечи.
                 </div>
             {% endif %}
         </div>
     </div>
 
     <!-- Open Manual Positions -->
-    <div class="card mb-4">
-        <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <div class="ds-card mb-4">
+        <div class="ds-card-header">
             <span><i class="bi bi-shield-check text-success"></i> Мои открытые ручные позиции ({{ manual_positions|length }})</span>
-            <button class="btn btn-outline-light btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#manualTradeForm">
+            <button class="ds-btn ds-btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#manualTradeForm">
                 <i class="bi bi-plus-circle"></i> Добавить ручную сделку
             </button>
         </div>
         <div class="collapse border-bottom border-secondary" id="manualTradeForm">
-            <div class="card-body">
+            <div class="ds-card-body">
                 <form method="POST" class="row g-2 align-items-end">
                     {% csrf_token %}
                     <input type="hidden" name="action" value="create_manual_position">
@@ -303,12 +548,12 @@
                 </form>
             </div>
         </div>
-        <div class="card-body p-0">
+        <div class="ds-card-body p-0">
             {% if manual_positions %}
                 <div class="table-responsive">
-                    <table class="table table-hover align-middle mb-0 small">
+                    <table class="ds-table">
                         <thead>
-                            <tr class="muted">
+                            <tr>
                                 <th>Пара / Сторона</th>
                                 <th>Вход / Текущая</th>
                                 <th>Объём</th>
@@ -323,26 +568,26 @@
                                 {% with pos=item.obj %}
                                 <tr>
                                     <td>
-                                        <span class="badge {% if pos.side == 'LONG' %}bg-success{% else %}bg-danger{% endif %}">{{ pos.side }}</span>
-                                        <strong class="mono text-white ms-1">{{ pos.pair.symbol }}</strong>
+                                        <span class="ds-badge {% if pos.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ pos.side }}</span>
+                                        <strong class="mono text-white ms-1" title="{{ pos.pair.symbol }}">{{ item.display_symbol }}</strong>
                                         <div class="muted" style="font-size: 0.75rem;">{{ pos.strategy_name|default:"manual" }} · шаг {{ item.step_r }}R</div>
                                     </td>
                                     <td class="mono">
-                                        <div>Вход: ${{ pos.entry_price }}</div>
-                                        <div class="muted">Марк: ${{ pos.current_price|default:pos.entry_price }}</div>
+                                        <div>Вход: {{ item.entry_fmt }}</div>
+                                        <div class="muted">Марк: {{ item.cur_fmt }}</div>
                                     </td>
-                                    <td class="mono">${{ item.notional_usd }}</td>
+                                    <td class="mono">{{ item.notional_usd_fmt }}</td>
                                     <td class="mono">
                                         <div class="{% if pos.unrealized_pnl >= 0 %}good{% else %}bad{% endif %} fw-bold">
-                                            ${{ pos.unrealized_pnl }}
+                                            {{ item.pnl_fmt }}
                                         </div>
-                                        <span class="badge {% if item.r_multiple >= 1 %}bg-success{% elif item.r_multiple >= 0 %}bg-secondary{% else %}bg-danger{% endif %}">
+                                        <span class="ds-badge {% if item.r_multiple >= 1 %}ds-badge-long{% elif item.r_multiple >= 0 %}ds-badge-muted{% else %}ds-badge-short{% endif %}">
                                             {% if item.r_multiple > 0 %}+{% endif %}{{ item.r_multiple }}R
                                         </span>
                                     </td>
                                     <td class="mono">
-                                        <div class="fw-bold text-warning">${{ pos.stop_loss_price }}</div>
-                                        <span class="badge {% if 'плюсе' in item.stop_status or 'Безубыток' in item.stop_status %}bg-success bg-opacity-75{% else %}bg-dark border border-secondary{% endif %}">
+                                        <div class="fw-bold warn">{{ item.stop_fmt }}</div>
+                                        <span class="ds-badge {% if 'плюсе' in item.stop_status or 'Безубыток' in item.stop_status %}ds-badge-long{% else %}ds-badge-muted{% endif %}">
                                             {{ item.stop_status }}
                                         </span>
                                     </td>
@@ -378,108 +623,223 @@
         </div>
     </div>
 
-    <!-- Bottom 2 Columns: 4h Radar + FrontMan Fresh Insights -->
+    <!-- Bottom 2 Columns: Multi-TF Radar + Knowledge Context -->
     <div class="row g-3 mb-4">
-        <!-- Left: 4h Radar -->
-        <div class="col-lg-5">
-            <div class="card h-100">
-                <div class="card-header"><i class="bi bi-activity text-primary"></i> Статус радара Triple SuperTrend (4h)</div>
-                <div class="card-body p-0">
-                    <div class="table-responsive">
-                        <table class="table table-sm align-middle mb-0 small">
-                            <thead>
-                                <tr class="muted">
-                                    <th>Пара</th>
-                                    <th>Цена / Funding</th>
-                                    <th>Состояние 4h</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {% for row in live_scans %}
-                                    <tr>
-                                        <td class="mono fw-bold text-white">{{ row.pair.symbol }}</td>
-                                        <td class="mono">
-                                            {% if row.mark_price %}
-                                                <div>${{ row.mark_price }}</div>
-                                                <div class="muted" style="font-size: 0.75rem;">
-                                                    FR: {% if row.funding_pct is not None %}{{ row.funding_pct|floatformat:4 }}%{% else %}—{% endif %}
-                                                </div>
-                                            {% else %}
-                                                <span class="muted">Нет цены</span>
-                                            {% endif %}
-                                        </td>
-                                        <td>
-                                            {% if row.scan.action == 'LONG' %}
-                                                <span class="badge bg-success">LONG</span>
-                                            {% elif row.scan.action == 'SHORT' %}
-                                                <span class="badge bg-danger">SHORT</span>
-                                            {% else %}
-                                                <span class="badge bg-secondary">HOLD</span>
-                                            {% endif %}
-                                            <div class="muted mt-1" style="font-size: 0.78rem;">{{ row.scan.reason }}</div>
-                                        </td>
-                                    </tr>
-                                {% empty %}
-                                    <tr><td colspan="3" class="text-center muted py-3">Нет активных пар</td></tr>
-                                {% endfor %}
-                            </tbody>
-                        </table>
+        <div class="col-lg-7">
+            <div class="ds-card h-100">
+                <div class="ds-card-header flex-wrap gap-2">
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <span><i class="bi bi-activity text-primary"></i> Статус радара ({{ radar_strategy }})</span>
+                        <span class="ds-badge ds-badge-muted tabular">Входы {{ radar_counts.signals }} · HOLD {{ radar_counts.hold }}</span>
+                        {% if radar_counts.signals %}
+                            <span class="ds-badge ds-badge-long">В заявках: {{ radar_counts.in_proposals }}</span>
+                            {% if radar_counts.open_positions %}
+                                <span class="ds-badge ds-badge-info">Позиции: {{ radar_counts.open_positions }}</span>
+                            {% endif %}
+                            {% if radar_counts.radar_only %}
+                                <span class="ds-badge ds-badge-warn">Не в заявках: {{ radar_counts.radar_only }}</span>
+                            {% endif %}
+                        {% endif %}
                     </div>
+                    {% if radar_counts.radar_only %}
+                    <form method="POST" class="m-0">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="materialize_all_radar_signals">
+                        <input type="hidden" name="account_id" value="{{ account.id }}">
+                        <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
+                        <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
+                        <input type="hidden" name="side_filter" value="{{ side_filter }}">
+                        <button type="submit" class="ds-btn ds-btn-sm ds-btn-primary">
+                            Оформить все ({{ radar_counts.radar_only }})
+                        </button>
+                    </form>
+                    {% endif %}
+                </div>
+                <div class="px-3 py-2 border-bottom d-flex flex-wrap gap-1 align-items-center" style="border-color:var(--border) !important;background:var(--bg-canvas);">
+                    <span class="small muted me-1">Таймфрейм фокуса:</span>
+                    {% for tf_val, tf_label in radar_tf_options %}
+                        <a href="?account_id={{ account.id }}&radar_tf={{ tf_val }}&radar_strategy={{ radar_strategy }}&side_filter={{ side_filter }}"
+                           class="ds-pill {% if radar_tf == tf_val %}active{% endif %}"
+                           style="padding:3px 9px;font-size:11.5px;">{{ tf_label }}</a>
+                    {% endfor %}
+                </div>
+                <div class="ds-card-body p-0" style="max-height: 540px; overflow-y: auto;">
+                    <table class="ds-table">
+                        <thead>
+                            <tr>
+                                <th>Пара / Статус заявки</th>
+                                <th>Цена / Funding</th>
+                                <th>Сигнал, время и оценка 1h → 24h</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in live_scans %}
+                                <tr>
+                                    <td style="vertical-align:top;">
+                                        <div class="mono fw-bold text-white">{{ row.pair.symbol }}</div>
+                                        <div class="mt-1">
+                                            {% if row.reconcile_status == 'proposal' %}
+                                                <span class="ds-badge ds-badge-long" title="Оформлена заявка #{{ row.proposal_id }}">Заявка #{{ row.proposal_id }}</span>
+                                                {% if row.proposal_created_display %}
+                                                <div class="muted" style="font-size:0.72rem;">{{ row.proposal_created_display }}</div>
+                                                {% endif %}
+                                            {% elif row.reconcile_status == 'open_position' %}
+                                                <span class="ds-badge ds-badge-info">Позиция открыта</span>
+                                            {% elif row.reconcile_status == 'radar_only' %}
+                                                <form method="POST" class="d-inline">
+                                                    {% csrf_token %}
+                                                    <input type="hidden" name="action" value="materialize_radar_signal">
+                                                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                                                    <input type="hidden" name="symbol" value="{{ row.pair.symbol }}">
+                                                    <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
+                                                    <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
+                                                    <input type="hidden" name="side_filter" value="{{ side_filter }}">
+                                                    <button type="submit" class="ds-btn ds-btn-sm" style="padding:2px 8px;font-size:11px;" title="Создать карточку заявки с расчётом лота">
+                                                        + В заявку
+                                                    </button>
+                                                </form>
+                                            {% endif %}
+                                        </div>
+                                    </td>
+                                    <td class="mono" style="vertical-align:top;">
+                                        {% if row.mark_price_fmt %}
+                                            <div>{{ row.mark_price_fmt }}</div>
+                                            <div class="muted" style="font-size: 0.75rem;">
+                                                FR: {% if row.funding_pct is not None %}{{ row.funding_pct|floatformat:4 }}%{% else %}—{% endif %}
+                                            </div>
+                                        {% else %}
+                                            <span class="muted">Нет цены</span>
+                                        {% endif %}
+                                    </td>
+                                    <td style="vertical-align:top;">
+                                        <div class="d-flex flex-wrap align-items-center gap-1">
+                                            {% if row.scan.action == 'LONG' %}
+                                                <span class="ds-badge ds-badge-long">LONG</span>
+                                            {% elif row.scan.action == 'SHORT' %}
+                                                <span class="ds-badge ds-badge-short">SHORT</span>
+                                            {% else %}
+                                                <span class="ds-badge ds-badge-muted">HOLD</span>
+                                            {% endif %}
+                                            <span class="ds-badge ds-badge-info mono">{{ row.scan.timeframe|default:radar_tf }}</span>
+                                            {% if row.signal_at_display %}
+                                                <span class="small muted mono" title="Время закрытия сигнальной свечи"><i class="bi bi-clock"></i> {{ row.signal_at_display }}</span>
+                                            {% endif %}
+                                            {% if row.scan.stop_pct %}
+                                                <span class="small mono text-secondary">SL {{ row.scan.stop_pct }}%{% if row.scan.take_profit_pct %} · TP {{ row.scan.take_profit_pct }}%{% endif %}{% if row.scan.rr_ratio %} (R:R {{ row.scan.rr_ratio }}){% endif %}</span>
+                                            {% endif %}
+                                        </div>
+                                        <div class="muted mt-1" style="font-size: 0.78rem;">
+                                            {% if row.scan.strategy_label %}<span class="text-secondary">{{ row.scan.strategy_label }}</span> · {% endif %}{{ row.scan.reason }}
+                                        </div>
+                                        {% if row.tf_matrix %}
+                                        <div class="d-flex flex-wrap gap-1 mt-2">
+                                            {% for item in row.tf_matrix %}
+                                                <span class="ds-badge mono {% if item.action == 'LONG' %}ds-badge-long{% elif item.action == 'SHORT' %}ds-badge-short{% else %}ds-badge-muted{% endif %}"
+                                                      style="font-size:10.5px;padding:2px 6px;"
+                                                      title="{{ item.tf_display }}: {{ item.action }} — {{ item.strategy_label }} · {{ item.reason }}">
+                                                    {{ item.tf_display }}: {{ item.action }}
+                                                </span>
+                                            {% endfor %}
+                                        </div>
+                                        <details class="mt-1">
+                                            <summary class="small text-secondary" style="cursor:pointer;font-size:11px;">Подробно по ТФ (1h–24h)</summary>
+                                            <div class="mt-1 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:11.5px;">
+                                                {% for item in row.tf_matrix %}
+                                                <div class="d-flex flex-wrap justify-content-between gap-2 py-1 {% if not forloop.last %}border-bottom{% endif %}" style="border-color:var(--border) !important;">
+                                                    <div>
+                                                        <span class="mono fw-semibold">{{ item.tf_display }}</span>
+                                                        <span class="ds-badge {% if item.action == 'LONG' %}ds-badge-long{% elif item.action == 'SHORT' %}ds-badge-short{% else %}ds-badge-muted{% endif %} ms-1" style="font-size:10px;">{{ item.action }}</span>
+                                                        <span class="text-secondary ms-1">{{ item.strategy_label }}</span>
+                                                    </div>
+                                                    <div class="small muted">
+                                                        {% if item.stop_pct %}SL {{ item.stop_pct }}%{% if item.take_profit_pct %} / TP {{ item.take_profit_pct }}%{% endif %}{% endif %}
+                                                    </div>
+                                                    <div class="w-100 muted" style="font-size:11px;">{{ item.reason }}</div>
+                                                </div>
+                                                {% endfor %}
+                                            </div>
+                                        </details>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                            {% empty %}
+                                <tr><td colspan="3" class="text-center muted py-3">Нет активных пар</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
                 </div>
             </div>
         </div>
 
-        <!-- Right: Fresh @crypto_frontman Insights -->
-        <div class="col-lg-7">
-            <div class="card h-100">
-                <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="col-lg-5">
+            <div class="ds-card h-100">
+                <div class="ds-card-header">
                     <span><i class="bi bi-globe2 text-info"></i> Рыночный контекст: {{ influencer_ctx.channel|default:"Все источники" }}</span>
                     <div class="d-flex gap-2 align-items-center">
                         {% if influencer_ctx.available %}
-                            <span class="badge {% if influencer_ctx.bias == 'BULLISH' %}bg-success{% elif influencer_ctx.bias == 'BEARISH' %}bg-danger{% else %}bg-warning text-dark{% endif %}">
+                            <span class="ds-badge {% if influencer_ctx.bias == 'BULLISH' %}ds-badge-long{% elif influencer_ctx.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-warn{% endif %}">
                                 {{ influencer_ctx.bias_label }}
                             </span>
-                            <span class="small muted">{{ influencer_ctx.video_count }} роликов · до {{ influencer_ctx.latest_date|default:"—" }}</span>
+                            <span class="small muted">{{ influencer_ctx.video_count }} материалов · до {{ influencer_ctx.latest_date|default:"—" }}</span>
                         {% else %}
-                            <span class="badge bg-secondary">Не загружено</span>
+                            <span class="ds-badge ds-badge-muted">Не загружено</span>
                         {% endif %}
                     </div>
                 </div>
-                <div class="card-body">
+                <div class="ds-card-body">
                     {% if influencer_ctx.available %}
+                        {% if influencer_ctx.sources_breakdown %}
+                        <div class="d-flex flex-wrap gap-1 mb-2">
+                            {% for src in influencer_ctx.sources_breakdown %}
+                                <span class="ds-badge ds-badge-muted">
+                                    {{ src.name }} · {{ src.doc_count }}
+                                </span>
+                            {% endfor %}
+                        </div>
+                        {% endif %}
+                        {% if influencer_ctx.ticker_mentions %}
+                        <div class="d-flex flex-wrap gap-1 mb-2">
+                            <span class="small muted me-1 align-self-center">Монеты в базе знаний:</span>
+                            {% for tm in influencer_ctx.ticker_mentions %}
+                                <span class="ds-badge {% if tm.bias == 'BULLISH' %}ds-badge-long{% elif tm.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %} mono">
+                                    {{ tm.symbol }} · {{ tm.mentions }}
+                                </span>
+                            {% endfor %}
+                        </div>
+                        {% endif %}
                         <div class="d-flex flex-wrap gap-2 mb-3">
                             {% if influencer_ctx.key_levels.BTC %}
-                                <div class="ladder-pill">
-                                    <span class="muted">Упомянутые уровни BTC:</span>
+                                <div class="sig-metric-pill" style="padding:5px 9px;font-size:12px;">
+                                    <span class="muted">Уровни BTC:</span>
                                     {% for lvl in influencer_ctx.key_levels.BTC %}
-                                        <span class="badge bg-primary bg-opacity-75 mono ms-1">${{ lvl }}</span>
+                                        <span class="ds-badge ds-badge-info mono ms-1">${{ lvl }}</span>
                                     {% endfor %}
                                 </div>
                             {% endif %}
                             {% if influencer_ctx.key_levels.ETH %}
-                                <div class="ladder-pill">
+                                <div class="sig-metric-pill" style="padding:5px 9px;font-size:12px;">
                                     <span class="muted">ETH:</span>
                                     {% for lvl in influencer_ctx.key_levels.ETH %}
-                                        <span class="badge bg-info text-dark mono ms-1">${{ lvl }}</span>
+                                        <span class="ds-badge ds-badge-info mono ms-1">${{ lvl }}</span>
                                     {% endfor %}
                                 </div>
                             {% endif %}
                             {% if influencer_ctx.risk_flags %}
-                                <div class="ladder-pill">
+                                <div class="sig-metric-pill" style="padding:5px 9px;font-size:12px;">
                                     <span class="muted">Темы/риски:</span>
                                     {% for flag in influencer_ctx.risk_flags %}
-                                        <span class="badge bg-warning text-dark ms-1">{{ flag }}</span>
+                                        <span class="ds-badge ds-badge-warn ms-1">{{ flag }}</span>
                                     {% endfor %}
                                 </div>
                             {% endif %}
                         </div>
 
-                        <div class="table-responsive" style="max-height: 290px; overflow-y: auto;">
-                            <table class="table table-sm align-middle mb-0 small">
+                        <div style="max-height: 280px; overflow-y: auto;">
+                            <table class="ds-table">
                                 <thead>
-                                    <tr class="muted">
+                                    <tr>
                                         <th>Дата</th>
-                                        <th>Выпуск</th>
+                                        <th>Материал</th>
                                         <th>Уклон</th>
                                     </tr>
                                 </thead>
@@ -488,6 +848,9 @@
                                         <tr>
                                             <td class="mono muted text-nowrap">{{ vid.date|default:"—" }}</td>
                                             <td>
+                                                {% if vid.source %}
+                                                    <span class="ds-badge ds-badge-muted me-1">{{ vid.source }}</span>
+                                                {% endif %}
                                                 {% if vid.url %}
                                                     <a href="{{ vid.url }}" target="_blank" rel="noopener" class="text-decoration-none text-light">
                                                         {{ vid.title }}
@@ -500,7 +863,7 @@
                                                 {% endif %}
                                             </td>
                                             <td class="text-nowrap">
-                                                <span class="badge {% if vid.bias == 'BULLISH' %}bg-success{% elif vid.bias == 'BEARISH' %}bg-danger{% else %}bg-secondary{% endif %}">
+                                                <span class="ds-badge {% if vid.bias == 'BULLISH' %}ds-badge-long{% elif vid.bias == 'BEARISH' %}ds-badge-short{% else %}ds-badge-muted{% endif %}">
                                                     {{ vid.bias_label }}
                                                 </span>
                                             </td>
@@ -513,28 +876,79 @@
                         <div class="muted small">{{ influencer_ctx.summary_line }}</div>
                     {% endif %}
                     <div class="muted mt-2" style="font-size: 0.75rem;">
-                        Контекстный слой: не отменяет жёсткий стоп-лосс стратегии. Обновить субтитры:
-                        <code class="text-info">uv run python scripts/fetch_youtube_subs.py --preset recent --limit 20</code>
+                        Подробный макро-разбор и геополитика — в <a href="/knowledge/?account_id={{ account.id }}" class="text-info text-decoration-none">Базе знаний (/knowledge/)</a> · не отменяет жёсткий стоп-лосс.
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
+    <!-- Signal Rotation Archive -->
+    <div class="ds-card mb-4">
+        <div class="ds-card-header flex-wrap gap-2">
+            <span><i class="bi bi-clock-history text-secondary"></i> Архив и ротация сигналов ({{ archived_proposals|length }})</span>
+            <span class="small muted">Сюда автоматически уходят сигналы после окончания срока, пробоя стопа, достижения цели без входа или замены более свежим сетапом</span>
+        </div>
+        <div class="ds-card-body p-0">
+            {% if archived_proposals %}
+                <div class="table-responsive">
+                    <table class="ds-table">
+                        <thead>
+                            <tr>
+                                <th>Время ({{ tz_label }})</th>
+                                <th>Пара</th>
+                                <th>Стратегия</th>
+                                <th>Вход / Стоп / Цель</th>
+                                <th>Статус и причина ротации</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for arch in archived_proposals %}
+                                <tr>
+                                    <td class="mono muted text-nowrap">
+                                        <div>{{ arch.created_display }} → {{ arch.decided_display }}</div>
+                                    </td>
+                                    <td class="text-nowrap">
+                                        <span class="ds-badge {% if arch.obj.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ arch.obj.side }}</span>
+                                        <strong class="mono text-white ms-1">{{ arch.display_symbol }}</strong>
+                                    </td>
+                                    <td>
+                                        <div>{{ arch.strategy_title }} · {{ arch.timeframe_label }}</div>
+                                    </td>
+                                    <td class="mono text-nowrap">
+                                        <span>{{ arch.entry_fmt }}</span>
+                                        <span class="muted">· SL {{ arch.stop_fmt }}</span>
+                                        {% if arch.tp_fmt %}<span class="muted">· TP {{ arch.tp_fmt }}</span>{% endif %}
+                                    </td>
+                                    <td>
+                                        <span class="ds-badge {{ arch.status_badge_cls }}">{{ arch.status_label }}</span>
+                                        <span class="small muted ms-1">{{ arch.archive_reason }}</span>
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% else %}
+                <div class="text-center py-3 muted small">Архив ротации пока пуст.</div>
+            {% endif %}
+        </div>
+    </div>
+
     <!-- Closed Manual Trade Journal -->
-    <div class="card">
-        <div class="card-header d-flex justify-content-between align-items-center">
+    <div class="ds-card">
+        <div class="ds-card-header">
             <span><i class="bi bi-journal-text"></i> Журнал закрытых ручных сделок (последние 15)</span>
             <span class="mono {% if closed_manual_pnl >= 0 %}good{% else %}bad{% endif %} fw-bold">
                 Итого PnL: ${{ closed_manual_pnl }}
             </span>
         </div>
-        <div class="card-body p-0">
+        <div class="ds-card-body p-0">
             {% if closed_manual_positions %}
                 <div class="table-responsive">
-                    <table class="table table-sm align-middle mb-0 small">
+                    <table class="ds-table">
                         <thead>
-                            <tr class="muted">
+                            <tr>
                                 <th>Закрыта</th>
                                 <th>Пара</th>
                                 <th>Сторона</th>
@@ -546,10 +960,10 @@
                             {% for p in closed_manual_positions %}
                                 <tr>
                                     <td class="mono muted">{{ p.closed_at|date:"d.m.Y H:i" }}</td>
-                                    <td class="mono text-white">{{ p.pair.symbol }}</td>
-                                    <td><span class="badge {% if p.side == 'LONG' %}bg-success{% else %}bg-danger{% endif %}">{{ p.side }}</span></td>
-                                    <td class="mono">${{ p.entry_price }} → ${{ p.current_price }}</td>
-                                    <td class="mono fw-bold {% if p.realized_pnl >= 0 %}good{% else %}bad{% endif %}">${{ p.realized_pnl }}</td>
+                                    <td class="mono text-white" title="{{ p.pair.symbol }}">{{ p.display_symbol|default:p.pair.symbol }}</td>
+                                    <td><span class="ds-badge {% if p.side == 'LONG' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ p.side }}</span></td>
+                                    <td class="mono">{{ p.entry_fmt }} → {{ p.exit_fmt }}</td>
+                                    <td class="mono fw-bold {% if p.realized_pnl >= 0 %}good{% else %}bad{% endif %}">${{ p.realized_pnl|floatformat:2 }}</td>
                                 </tr>
                             {% endfor %}
                         </tbody>
@@ -562,4 +976,73 @@
     </div>
 
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    var accountId = {{ account.id }};
+    var currentIds = [{% for item in pending_proposals %}{{ item.obj.id }}{% if not forloop.last %},{% endif %}{% endfor %}];
+    var refreshBtn = document.getElementById('refreshLiveSignalsBtn');
+    var autoToggle = document.getElementById('autoRotateToggle');
+    var msgEl = document.getElementById('liveRotateMsg');
+
+    function sameIds(a, b) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) {
+            if (Number(a[i]) !== Number(b[i])) return false;
+        }
+        return true;
+    }
+
+    function applyLivePayload(data) {
+        if (!data || !data.ok) return;
+        if (!sameIds(currentIds, data.pending_ids || [])) {
+            window.location.reload();
+            return;
+        }
+        var props = data.proposals || {};
+        Object.keys(props).forEach(function (pid) {
+            var info = props[pid];
+            var pxEl = document.querySelector('[data-live-price="' + pid + '"]');
+            if (pxEl && info.current_price_fmt) pxEl.textContent = info.current_price_fmt;
+            var diffEl = document.querySelector('[data-live-diff="' + pid + '"]');
+            if (diffEl && info.entry_diff_label) {
+                diffEl.textContent = info.entry_diff_label + (info.price_age_label ? ' · ' + info.price_age_label : '');
+                diffEl.className = info.entry_diff_tone === 'good' ? 'good' : (info.entry_diff_tone === 'warn' ? 'warn' : 'muted');
+            }
+            var ttlEl = document.querySelector('[data-live-ttl="' + pid + '"]');
+            if (ttlEl && info.expires_in_label) ttlEl.textContent = info.expires_in_label;
+        });
+        if (msgEl) {
+            var now = new Date();
+            msgEl.textContent = 'Обновлено ' + now.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+        }
+    }
+
+    function pollLive(withNetworkRefresh) {
+        if (!window.NautilusHTTP) return Promise.resolve();
+        var url = '/api/signals/live/?account_id=' + encodeURIComponent(accountId) + '&refresh=' + (withNetworkRefresh ? '1' : '0');
+        return window.NautilusHTTP.fetchJson(url).then(applyLivePayload).catch(function (err) {
+            if (msgEl) msgEl.textContent = err && err.message ? err.message : 'Ошибка обновления цен';
+        });
+    }
+
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', function () {
+            refreshBtn.disabled = true;
+            if (msgEl) msgEl.textContent = 'Запрашиваю цены и ротацию…';
+            pollLive(true).finally(function () {
+                refreshBtn.disabled = false;
+            });
+        });
+    }
+
+    window.setInterval(function () {
+        if (autoToggle && autoToggle.checked && !document.hidden) {
+            pollLive(true);
+        }
+    }, 60000);
+})();
+</script>
 {% endblock %}

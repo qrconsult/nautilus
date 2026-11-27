@@ -33,7 +33,7 @@
     };
 
     // Timeframe -> TradingView Embed interval.
-    var TF_TV = { '15m': '15', '1h': '60', '4h': '240', '1d': 'D' };
+    var TF_TV = { '15m': '15', '1h': '60', '4h': '240', '12h': '720', '1d': 'D' };
 
     var EXCHANGE_TV = {
         bybit: 'BYBIT', binance: 'BINANCE', okx: 'OKX', bitget: 'BITGET',

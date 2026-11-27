@@ -113,6 +113,41 @@
     }
     var btn = document.getElementById('arbScanBtn');
     var statusEl = document.getElementById('arbStatus');
+    var cachedScan = {{ cached_scan_json|safe }};
+
+    function renderScanData(data, fromCache) {
+        var errs = Object.keys(data.exchange_errors || {});
+        var prefix = fromCache && data.scanned_at ? ('Кэш (' + data.scanned_at + ') · ') : '';
+        statusEl.textContent = prefix + 'Котировок получено: ' + (data.quotes_count || 0) +
+            (errs.length ? ' · Ошибки бирж: ' + errs.join(', ') : ' · Все выбранные биржи ответили');
+
+        var prices = data.price_opportunities || [];
+        document.getElementById('arbPriceCount').textContent = prices.length;
+        document.getElementById('arbPriceBody').innerHTML = prices.length ? prices.map(function (p) {
+            return '<tr>' +
+                '<td class="fw-semibold">' + esc(p.symbol) + '</td>' +
+                '<td>' + esc(p.buy_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(p.buy_ask) + '</span></td>' +
+                '<td>' + esc(p.sell_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(p.sell_bid) + '</span></td>' +
+                '<td class="text-end">' + esc(p.gross_spread_pct) + '%</td>' +
+                '<td class="text-end fw-semibold ' + (p.net_spread_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(p.net_spread_pct) + '%</td>' +
+                '<td class="text-end ' + (p.est_profit_usd > 0 ? 'text-long' : 'text-short') + '">' + esc(p.est_profit_usd) + ' $</td>' +
+                '<td><span class="ds-badge ' + (p.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (p.actionable ? 'СПРЕД > 0' : 'НЕДОСТАТОЧНО') + '</span></td>' +
+            '</tr>';
+        }).join('') : '<tr><td colspan="7" class="text-center text-muted-ds py-3">Нет общих котировок минимум на 2 биржах</td></tr>';
+
+        var funds = data.funding_opportunities || [];
+        document.getElementById('arbFundingCount').textContent = funds.length;
+        document.getElementById('arbFundingBody').innerHTML = funds.length ? funds.map(function (f) {
+            return '<tr>' +
+                '<td class="fw-semibold">' + esc(f.symbol) + '</td>' +
+                '<td>' + esc(f.long_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.long_funding_pct) + '%</span></td>' +
+                '<td>' + esc(f.short_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.short_funding_pct) + '%</span></td>' +
+                '<td class="text-end">' + esc(f.funding_diff_pct) + '%</td>' +
+                '<td class="text-end fw-semibold ' + (f.net_apr_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(f.net_apr_pct) + '%</td>' +
+                '<td><span class="ds-badge ' + (f.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (f.actionable ? 'ACTIONABLE' : 'WAIT') + '</span></td>' +
+            '</tr>';
+        }).join('') : '<tr><td colspan="6" class="text-center text-muted-ds py-3">Биржи не отдали funding rate по выбранным тикерам</td></tr>';
+    }
 
     function runScan() {
         var ex = [];
@@ -122,45 +157,12 @@
         btn.disabled = true;
         statusEl.textContent = 'Опрос публичных стаканов и фандинга на ' + ex.length + ' биржах…';
 
-        fetch('/api/arbitrage/scan/', {
+        window.NautilusHTTP.fetchJson('/api/arbitrage/scan/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({ exchanges: ex, symbols: symbols, notional_usd: notional })
+            body: { exchanges: ex, symbols: symbols, notional_usd: notional }
         })
-        .then(function (r) { return r.json(); })
         .then(function (data) {
-            if (!data.ok) throw new Error(data.error || 'Ошибка сканирования');
-            var errs = Object.keys(data.exchange_errors || {});
-            statusEl.textContent = 'Котировок получено: ' + (data.quotes_count || 0) +
-                (errs.length ? ' · Ошибки бирж: ' + errs.join(', ') : ' · Все выбранные биржи ответили');
-
-            var prices = data.price_opportunities || [];
-            document.getElementById('arbPriceCount').textContent = prices.length;
-            document.getElementById('arbPriceBody').innerHTML = prices.length ? prices.map(function (p) {
-                return '<tr>' +
-                    '<td class="fw-semibold">' + esc(p.symbol) + '</td>' +
-                    '<td>' + esc(p.buy_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(p.buy_ask) + '</span></td>' +
-                    '<td>' + esc(p.sell_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(p.sell_bid) + '</span></td>' +
-                    '<td class="text-end">' + esc(p.gross_spread_pct) + '%</td>' +
-                    '<td class="text-end fw-semibold ' + (p.net_spread_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(p.net_spread_pct) + '%</td>' +
-                    '<td class="text-end ' + (p.est_profit_usd > 0 ? 'text-long' : 'text-short') + '">' + esc(p.est_profit_usd) + ' $</td>' +
-                    '<td><span class="ds-badge ' + (p.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (p.actionable ? 'СПРЕД > 0' : 'НЕДОСТАТОЧНО') + '</span></td>' +
-                '</tr>';
-            }).join('') : '<tr><td colspan="7" class="text-center text-muted-ds py-3">Нет общих котировок минимум на 2 биржах</td></tr>';
-
-            var funds = data.funding_opportunities || [];
-            document.getElementById('arbFundingCount').textContent = funds.length;
-            document.getElementById('arbFundingBody').innerHTML = funds.length ? funds.map(function (f) {
-                return '<tr>' +
-                    '<td class="fw-semibold">' + esc(f.symbol) + '</td>' +
-                    '<td>' + esc(f.long_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.long_funding_pct) + '%</span></td>' +
-                    '<td>' + esc(f.short_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.short_funding_pct) + '%</span></td>' +
-                    '<td class="text-end">' + esc(f.funding_diff_pct) + '%</td>' +
-                    '<td class="text-end fw-semibold ' + (f.net_apr_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(f.net_apr_pct) + '%</td>' +
-                    '<td><span class="ds-badge ' + (f.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (f.actionable ? 'ACTIONABLE' : 'WAIT') + '</span></td>' +
-                '</tr>';
-            }).join('') : '<tr><td colspan="6" class="text-center text-muted-ds py-3">Биржи не отдали funding rate по выбранным тикерам</td></tr>';
+            renderScanData(data, false);
         })
         .catch(function (err) {
             statusEl.textContent = 'Ошибка: ' + err.message;
@@ -169,6 +171,11 @@
     }
 
     if (btn) btn.addEventListener('click', runScan);
+    if (cachedScan && cachedScan.quotes_count) {
+        renderScanData(cachedScan, true);
+    } else {
+        runScan();
+    }
 })();
 </script>
 {% endblock %}

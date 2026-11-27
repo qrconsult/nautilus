@@ -2,7 +2,14 @@ from django.contrib import admin
 from django.urls import path
 from django.views.generic.base import RedirectView
 from apps.accounts.views import login_view, logout_view, onboarding_view, user_settings_view
-from apps.execution.views import dashboard_view, carry_radar_view, research_view, api_markets_view, signals_desk_view
+from apps.execution.views import (
+    dashboard_view,
+    carry_radar_view,
+    research_view,
+    api_markets_view,
+    signals_desk_view,
+    api_signals_live_view,
+)
 from apps.execution.terminal_api import (
     root_view,
     terminal_view,
@@ -22,6 +29,7 @@ from apps.execution.mvp_views import (
     api_knowledge_note,
     api_knowledge_sources,
     api_knowledge_upload,
+    api_knowledge_fundamentals,
     agents_view,
     api_agents_mcp_test,
     api_system_services,
@@ -62,6 +70,7 @@ urlpatterns = [
     path('api/knowledge/note/', api_knowledge_note, name='api_knowledge_note'),
     path('api/knowledge/sources/', api_knowledge_sources, name='api_knowledge_sources'),
     path('api/knowledge/upload/', api_knowledge_upload, name='api_knowledge_upload'),
+    path('api/knowledge/fundamentals/', api_knowledge_fundamentals, name='api_knowledge_fundamentals'),
     path('agents/', agents_view, name='agents'),
     path('api/agents/mcp-test/', api_agents_mcp_test, name='api_agents_mcp_test'),
     path('api/system/services/', api_system_services, name='api_system_services'),
@@ -72,6 +81,7 @@ urlpatterns = [
     path('api/advisor/ask/', api_advisor_ask, name='api_advisor_ask'),
     path('api/advisor/config/', api_advisor_config, name='api_advisor_config'),
     path('signals/', signals_desk_view, name='signals_desk'),
+    path('api/signals/live/', api_signals_live_view, name='api_signals_live'),
     path('carry/', carry_radar_view, name='carry_radar'),
     path('research/', research_view, name='research'),
     path('overview/', dashboard_view, name='dashboard'),

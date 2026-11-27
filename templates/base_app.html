@@ -29,7 +29,7 @@
     <aside class="saas-sidebar" aria-label="Навигация приложения">
         <div class="sb-top">
             <div class="sb-brand">
-                <a href="/{% if account %}?account_id={{ account.id }}{% endif %}" class="sb-brand-link" title="Nautilus">
+                <a href="/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link class="sb-brand-link" title="Nautilus">
                     <span class="sb-brand-mark">N</span>
                     <span class="sb-brand-text">NAUTILUS</span>
                 </a>
@@ -40,27 +40,27 @@
 
             <div class="sb-section-label">Торговля</div>
             <nav class="sb-nav">
-                <a href="/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'terminal' %}active{% endif %}" title="Терминал">
                     <i class="bi bi-graph-up"></i>
                     <span class="sb-label">Терминал</span>
                 </a>
-                <a href="/overview/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/overview/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'overview' %}active{% endif %}" title="Сводка портфеля">
                     <i class="bi bi-grid-1x2"></i>
                     <span class="sb-label">Сводка</span>
                 </a>
-                <a href="/signals/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/signals/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'signals' %}active{% endif %}" title="Сигналы и радар">
                     <i class="bi bi-broadcast"></i>
                     <span class="sb-label">Сигналы</span>
                 </a>
-                <a href="/advisor/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/advisor/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'advisor' %}active{% endif %}" title="ИИ-Советник">
                     <i class="bi bi-chat-square-text"></i>
                     <span class="sb-label">ИИ-Советник</span>
                 </a>
-                <a href="/knowledge/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/knowledge/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'knowledge' %}active{% endif %}" title="База знаний RAG">
                     <i class="bi bi-book"></i>
                     <span class="sb-label">База знаний</span>
@@ -69,27 +69,27 @@
 
             <div class="sb-section-label">Лаборатория</div>
             <nav class="sb-nav">
-                <a href="/strategies/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/strategies/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'strategies' %}active{% endif %}" title="Конструктор стратегий (Strategy Studio)">
                     <i class="bi bi-sliders2-vertical"></i>
                     <span class="sb-label">Стратегии</span>
                 </a>
-                <a href="/carry/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/carry/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'carry' %}active{% endif %}" title="Carry Radar">
                     <i class="bi bi-radar"></i>
                     <span class="sb-label">Carry Radar</span>
                 </a>
-                <a href="/arbitrage/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/arbitrage/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'arbitrage' %}active{% endif %}" title="Межбиржевой арбитраж">
                     <i class="bi bi-arrow-left-right"></i>
                     <span class="sb-label">Арбитраж</span>
                 </a>
-                <a href="/research/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/research/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'research' %}active{% endif %}" title="Research Gate">
                     <i class="bi bi-shield-check"></i>
                     <span class="sb-label">Research Gate</span>
                 </a>
-                <a href="/agents/{% if account %}?account_id={{ account.id }}{% endif %}"
+                <a href="/agents/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'agents' %}active{% endif %}" title="MCP Агенты (OpenCode / Hermes)">
                     <i class="bi bi-cpu"></i>
                     <span class="sb-label">MCP Агенты</span>
@@ -98,8 +98,8 @@
         </div>
 
         <div class="sb-bottom">
-            <a href="/profile/settings/"
-               class="sb-link {% if nav_active == 'settings' %}active{% endif %}" title="Настройки и API-ключи">
+            <a href="/profile/settings/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'settings' %}active{% endif %}" title="Настройки, депозит, риск и API-ключи">
                 <i class="bi bi-sliders"></i>
                 <span class="sb-label">Настройки</span>
             </a>
@@ -127,9 +127,22 @@
                 <i class="bi bi-list" style="font-size:18px;"></i>
             </button>
             <span style="font-weight:600;font-size:13px;letter-spacing:0.04em;">NAUTILUS</span>
-            <a href="/profile/settings/" class="sb-collapse-btn" title="Настройки">
+            <a href="/profile/settings/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link class="sb-collapse-btn" title="Настройки">
                 <i class="bi bi-sliders"></i>
             </a>
+        </div>
+        {% endif %}
+
+        {% if not shell_compact and accounts %}
+        <div class="d-flex justify-content-end align-items-center gap-2 px-3 pt-2" style="max-width:1400px;margin:0 auto -8px;">
+            <label for="globalAccountSwitcher" class="small text-muted-ds m-0">Активный счёт:</label>
+            <select id="globalAccountSwitcher" class="ds-select" style="width:auto;min-width:220px;padding:4px 10px;font-size:12px;">
+                {% for acc in accounts %}
+                <option value="{{ acc.id }}" {% if account and acc.id == account.id %}selected{% endif %}>
+                    {{ acc.name }} ({{ acc.exchange_id|upper }}) — ${{ acc.balance_usdt|floatformat:2 }}
+                </option>
+                {% endfor %}
+            </select>
         </div>
         {% endif %}
 
@@ -148,6 +161,7 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script src="{% static 'js/nautilus-fetch.js' %}?v=20261127a"></script>
 <script>
 (function () {
     var shell = document.getElementById('saasShell');
@@ -167,6 +181,18 @@
     if (mBtn && shell) {
         mBtn.addEventListener('click', function () {
             shell.classList.toggle('sidebar-mobile-open');
+        });
+    }
+    var gAcc = document.getElementById('globalAccountSwitcher');
+    if (gAcc) {
+        gAcc.addEventListener('change', function () {
+            try {
+                var u = new URL(window.location.href);
+                u.searchParams.set('account_id', String(this.value));
+                window.location.href = u.pathname + u.search + u.hash;
+            } catch (e) {
+                window.location.search = '?account_id=' + encodeURIComponent(this.value);
+            }
         });
     }
 })();

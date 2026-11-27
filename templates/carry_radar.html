@@ -45,6 +45,7 @@
                 <form method="POST" class="m-0">
                     {% csrf_token %}
                     <input type="hidden" name="action" value="refresh_carry">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
                     <button type="submit" class="ds-btn ds-btn-sm"><i class="bi bi-arrow-clockwise"></i> Обновить</button>
                 </form>
             </div>

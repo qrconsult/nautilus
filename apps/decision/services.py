@@ -52,12 +52,30 @@ class LLMSanityChecker:
         reason = signal.get('reason')
         metrics = signal.get('metrics', {})
 
+        oi_delta = metrics.get('oi_change_24h_pct')
+        oi_delta_str = f", OI 24ч = {oi_delta:+.2f}%" if oi_delta is not None else ""
+
+        hist_block = ""
+        try:
+            from apps.decision.historical_stats import HistoricalStatsService
+
+            hist = HistoricalStatsService.compute_setup_base_rates(
+                pair,
+                action=action,
+                funding_rate_pct=metrics.get('funding_rate_pct'),
+                oi_change_24h_pct=oi_delta,
+            )
+            if hist.get('available') and hist.get('summary_line'):
+                hist_block = f"\n- {hist['summary_line']}"
+        except Exception as exc:
+            logger.debug("Historical base rates unavailable for %s: %s", pair, exc)
+
         user_content = f"""
 Проанализируйте торговый сетап квантовой системы:
 - Инструмент: {pair}
 - Предлагаемое действие: {action}
 - Обоснование Rules Engine: {reason}
-- Метрики деривативов: Funding Rate = {metrics.get('funding_rate_pct')}%, OI = ${metrics.get('oi_usd', 0):,.0f}
+- Метрики деривативов: Funding Rate = {metrics.get('funding_rate_pct')}%, OI = ${metrics.get('oi_usd', 0):,.0f}{oi_delta_str}{hist_block}
 
 Верните строго валидный JSON следующей структуры:
 {{

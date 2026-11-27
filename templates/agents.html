@@ -71,28 +71,28 @@
         var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
         return m ? decodeURIComponent(m[1]) : '';
     }
+    var accountId = {% if account and account.id %}{{ account.id }}{% else %}null{% endif %};
     var toolEl = document.getElementById('mcpTool');
     var argsEl = document.getElementById('mcpArgs');
     var outEl = document.getElementById('mcpOutput');
+    var accObj = accountId ? { account_id: accountId } : {};
     var presets = {
-        nautilus_get_watchlist: '{}',
-        nautilus_get_chart_indicators: '{"symbol": "BTC/USDT:USDT", "timeframe": "4h"}',
-        nautilus_get_positions_signals: '{}',
+        nautilus_get_watchlist: JSON.stringify(accObj),
+        nautilus_get_chart_indicators: JSON.stringify(Object.assign({ symbol: 'BTC/USDT:USDT', timeframe: '4h' }, accObj)),
+        nautilus_get_positions_signals: JSON.stringify(accObj),
         nautilus_search_knowledge: '{"query": "ФРС"}',
         nautilus_scan_arbitrage: '{"exchanges": ["bybit", "binance", "okx"], "symbols": ["BTC/USDT:USDT", "ETH/USDT:USDT"]}'
     };
+    argsEl.value = presets[toolEl.value] || JSON.stringify(accObj);
     toolEl.addEventListener('change', function () {
         argsEl.value = presets[toolEl.value] || '{}';
     });
     document.getElementById('mcpRunBtn').addEventListener('click', function () {
         outEl.textContent = 'Выполнение…';
-        fetch('/api/agents/mcp-test/', {
+        window.NautilusHTTP.fetchJson('/api/agents/mcp-test/', {
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({ tool: toolEl.value, arguments: argsEl.value })
+            body: { tool: toolEl.value, arguments: argsEl.value }
         })
-        .then(function (r) { return r.json(); })
         .then(function (d) {
             outEl.textContent = JSON.stringify(d, null, 2);
         })

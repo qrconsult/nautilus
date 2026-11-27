@@ -133,6 +133,9 @@
     }
 
     function apiGet(url) {
+        if (window.NautilusHTTP && window.NautilusHTTP.fetchJson) {
+            return window.NautilusHTTP.fetchJson(url);
+        }
         return fetch(url, {
             credentials: 'same-origin',
             headers: { 'Accept': 'application/json' }
@@ -143,6 +146,9 @@
     }
 
     function apiPost(url, body) {
+        if (window.NautilusHTTP && window.NautilusHTTP.fetchJson) {
+            return window.NautilusHTTP.fetchJson(url, { method: 'POST', body: body || {} });
+        }
         return fetch(url, {
             method: 'POST',
             credentials: 'same-origin',
@@ -155,7 +161,6 @@
         }).then(function (response) {
             return response.json().catch(function () { return {}; }).then(function (data) {
                 if (!response.ok) throw new Error(data.error || data.detail || ('Ошибка запроса (HTTP ' + response.status + ')'));
-                // Some endpoints report failure inside a 200 body (scan/telegram test).
                 if (data && data.ok === false) {
                     throw new Error(data.error || 'Операция не выполнена.');
                 }
@@ -484,16 +489,20 @@
             return;
         }
         var takeLabel = state.tradeMode === 'MANUAL' ? 'Я вошёл (MANUAL)' : 'Исполнить (' + state.tradeMode + ')';
-        var reason = p.reason || p.strategy || '';
+        var reason = p.reason || p.strategy_title || p.strategy || '';
+        var baseCoin = String(p.symbol || '').split('/')[0] || 'монет';
+        var qtyNum = p.qty !== undefined && p.qty !== null ? Number(p.qty) : 0;
+        var qtyDisplay = qtyNum > 0 ? ((qtyNum >= 100 ? qtyNum.toFixed(2) : qtyNum.toFixed(4)).replace(/\.?0+$/, '') + ' ' + baseCoin) : '—';
         var html = '<div class="card ' + (String(p.side).toUpperCase() === 'SHORT' ? 'tinted-short' : 'tinted-long') + '">' +
-            '<div class="card-head"><span class="card-title">Активный сигнал · ' + escapeHtml(p.symbol) + '</span>' +
+            '<div class="card-head"><span class="card-title">Активный сигнал · ' + escapeHtml(String(p.symbol || '').replace(':USDT', '')) + '</span>' +
             sideBadge(p.side) + '</div>' +
             '<div class="kv-grid">' +
-            '<div class="kv"><span class="kv-label">Вход</span><span class="kv-value">' + n4(p.entry_price) + '</span></div>' +
-            '<div class="kv"><span class="kv-label">Стоп</span><span class="kv-value">' + n4(p.stop_loss_price) + '</span></div>' +
-            '<div class="kv"><span class="kv-label">Размер $</span><span class="kv-value">' + money(p.size_usd) + '</span></div>' +
-            '<div class="kv"><span class="kv-label">Qty</span><span class="kv-value">' + escapeHtml(p.qty !== undefined ? Number(p.qty).toFixed(4) : '—') + '</span></div>' +
-            '<div class="kv"><span class="kv-label">Шаг R</span><span class="kv-value">' + n2(p.step_r || 1) + '</span></div>' +
+            '<div class="kv"><span class="kv-label">Цена входа</span><span class="kv-value">' + n4(p.entry_price) + '</span></div>' +
+            '<div class="kv"><span class="kv-label">Stop-Loss</span><span class="kv-value text-short">' + n4(p.stop_loss_price) + '</span></div>' +
+            (p.take_profit_price ? '<div class="kv"><span class="kv-label">Take-Profit</span><span class="kv-value text-long">' + n4(p.take_profit_price) + '</span></div>' : '') +
+            '<div class="kv"><span class="kv-label">Сумма сделки</span><span class="kv-value">' + money(p.size_usd) + '</span></div>' +
+            '<div class="kv"><span class="kv-label">Ордер на бирже</span><span class="kv-value">' + escapeHtml(qtyDisplay) + '</span></div>' +
+            (p.step_r ? '<div class="kv"><span class="kv-label">Шаг лесенки</span><span class="kv-value">' + n2(p.step_r) + 'R</span></div>' : '') +
             '<div class="kv"><span class="kv-label">Режим</span><span class="kv-value">' + modeBadge(p.mode) + '</span></div>' +
             '</div>' +
             ladderHtml(p.ladder) +
@@ -541,11 +550,47 @@
 
     /* ----------------------------------------------------- strategy tab    */
 
+    function syncStrategyModeOptions(selectEl, modes) {
+        if (!selectEl || !Array.isArray(modes) || !modes.length) return;
+        var current = selectEl.value;
+        var sig = modes.map(function (m) { return m.value; }).join('|');
+        if (selectEl.dataset.modesSig === sig) return;
+        selectEl.dataset.modesSig = sig;
+        selectEl.innerHTML = modes.map(function (m) {
+            return '<option value="' + escapeHtml(m.value) + '">' + escapeHtml(m.label || m.value) + '</option>';
+        }).join('');
+        if (current) selectEl.value = current;
+    }
+
     function renderStrategy() {
         var b = state.bootstrap || {};
         var gs = b.global_settings || {};
         var name = $('#strategyName');
         if (name) name.textContent = String(gs.strategy_mode || '—');
+        var quickSel = $('#quickStrategyMode');
+        if (quickSel) {
+            syncStrategyModeOptions(quickSel, gs.strategy_modes);
+            if (gs.strategy_mode) quickSel.value = String(gs.strategy_mode);
+            quickSel.disabled = !state.isStaff;
+            if (!quickSel._boundQuickChange) {
+                quickSel._boundQuickChange = true;
+                quickSel.addEventListener('change', function () {
+                    var mode = quickSel.value;
+                    apiPost(API.action, {
+                        action: 'update_settings',
+                        account_id: state.accountId,
+                        strategy_mode: mode,
+                    }).then(function () {
+                        if ($('#setStrategyMode')) $('#setStrategyMode').value = mode;
+                        if (name) name.textContent = mode;
+                        toast('Режим стратегии изменён: ' + mode, 'success');
+                        return loadBootstrap();
+                    }).catch(function (err) {
+                        toast(err && err.message ? err.message : 'Не удалось изменить режим стратегии', 'error');
+                    });
+                });
+            }
+        }
         var exec = $('#strategyExecBadge');
         if (exec) exec.innerHTML = '<span class="mode-badge ' + (String(gs.execution_mode || '').toUpperCase() === 'YOLO' ? 'mode-live' : 'mode-paper') + '">' +
             escapeHtml(gs.execution_mode || '—') + '</span>';
@@ -701,8 +746,8 @@
             '<div class="section-label" style="margin-top:8px">Макро</div>' + macroHtml +
             '</div>' +
             '<div class="card"><div class="card-title">Свежие материалы</div>' + videosHtml + '</div>' +
-            '<div class="roadmap-card"><a href="/knowledge/" style="color:#93c5fd;text-decoration:none;"><strong>База знаний (RAG) →</strong></a><br>Фильтры, YouTube, RSS и загрузка файлов.</div>' +
-            '<div class="roadmap-card"><a href="/agents/" style="color:#93c5fd;text-decoration:none;"><strong>MCP Агенты (OpenCode / Hermes) →</strong></a><br>Подключение ИИ-агентов к терминалу.</div>';
+            '<div class="roadmap-card"><a href="/knowledge/' + (state.accountId ? ('?account_id=' + encodeURIComponent(state.accountId)) : '') + '" data-account-link style="color:#93c5fd;text-decoration:none;"><strong>База знаний (RAG) →</strong></a><br>Фильтры, YouTube, RSS и загрузка файлов.</div>' +
+            '<div class="roadmap-card"><a href="/agents/' + (state.accountId ? ('?account_id=' + encodeURIComponent(state.accountId)) : '') + '" data-account-link style="color:#93c5fd;text-decoration:none;"><strong>MCP Агенты (OpenCode / Hermes) →</strong></a><br>Подключение ИИ-агентов к терминалу.</div>';
     }
 
     function renderRightPanel() {
@@ -831,6 +876,7 @@
         var risk = $('#setRisk');
         if (risk && document.activeElement !== risk) risk.value = policy.max_risk_per_trade_pct !== undefined ? String(policy.max_risk_per_trade_pct) : '';
         if ($('#setExecutionMode')) $('#setExecutionMode').value = String(gs.execution_mode || 'SIGNALS');
+        syncStrategyModeOptions($('#setStrategyMode'), gs.strategy_modes);
         if ($('#setStrategyMode')) $('#setStrategyMode').value = String(gs.strategy_mode || 'TRIPLE_SUPERTREND');
         if ($('#setChatId') && document.activeElement !== $('#setChatId')) $('#setChatId').value = String(gs.telegram_chat_id || '');
         if ($('#setAlerts')) $('#setAlerts').checked = !!gs.telegram_alerts_enabled;
@@ -909,7 +955,7 @@
                     tv_symbol: state.bootstrap.tv_symbol
                 });
             } else if (notice) {
-                notice.textContent = 'Нет активных пар. Нажмите «+ Добавить BTC/USDT:USDT» слева или выберите тикер через поиск.';
+                notice.textContent = 'Нет активных пар. Нажмите «Загрузить топ-пары (BTC/ETH/SOL…)» слева или выберите тикер через поиск.';
                 notice.classList.remove('hidden');
             }
             renderRightPanel();
@@ -937,10 +983,17 @@
     }
 
     function loadBootstrap() {
+        var wl = $('#watchList');
+        if (wl && !state.bootstrap) {
+            wl.innerHTML = '<div class="rail-empty"><div class="muted">Загрузка тикеров…</div></div>';
+        }
         return apiGet(bootstrapUrl()).then(function (b) {
             state.bootstrap = b || {};
             if (b && b.selected_symbol) state.symbol = b.selected_symbol;
-            if (b && b.account && b.account.id) state.accountId = b.account.id;
+            if (b && b.account && b.account.id) {
+                state.accountId = b.account.id;
+                if (window.NautilusNav) window.NautilusNav.syncAccountLinks(state.accountId);
+            }
             var prefs = (b && b.preferences) || {};
             state.timeframe = prefs.timeframe || state.timeframe;
             state.chartEngine = prefs.chart_engine || state.chartEngine;
@@ -954,6 +1007,14 @@
             updateUrl();
             return loadChart();
         }).catch(function (err) {
+            if (wl && !state.bootstrap) {
+                wl.innerHTML = '<div class="rail-empty">' +
+                    '<div style="margin-bottom:8px;">Не удалось загрузить тикеры: ' + escapeHtml(err.message || 'ошибка') + '</div>' +
+                    '<button type="button" class="btn-term btn-term-primary btn-term-sm" id="retryBootstrapBtn" style="width:100%;">Повторить</button>' +
+                    '</div>';
+                var retryBtn = $('#retryBootstrapBtn');
+                if (retryBtn) retryBtn.addEventListener('click', function () { loadBootstrap(); });
+            }
             toast('Не удалось загрузить терминал: ' + err.message, 'error');
         });
     }
@@ -999,6 +1060,8 @@
         if (!symbol) return;
         state.symbol = String(symbol);
         state.ticketSide = 'LONG';
+        var entry = $('#ticketEntry');
+        if (entry) entry.value = '';
         updateUrl();
         preserveFocus(function () {
             renderTopbar();
@@ -1276,6 +1339,7 @@
         if (accountSelect) {
             accountSelect.addEventListener('change', function () {
                 state.accountId = this.value;
+                if (window.NautilusNav) window.NautilusNav.syncAccountLinks(state.accountId);
                 updateUrl();
                 loadBootstrap();
             });
@@ -1357,6 +1421,7 @@
                     .then(function (res) {
                         if (res && res.account && res.account.id) {
                             state.accountId = res.account.id;
+                            if (window.NautilusNav) window.NautilusNav.syncAccountLinks(state.accountId);
                             updateUrl();
                             toast('Биржа переключена: ' + exId.toUpperCase(), 'success');
                             return loadBootstrap();
@@ -1400,7 +1465,7 @@
         }
         bindEvents();
         loadBootstrap().then(function () {
-            window.setInterval(poll, 20000);
+            window.setInterval(poll, 60000);
         });
     }
 

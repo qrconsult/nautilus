@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -21,6 +23,7 @@ class RuntimeServiceManager:
     _lock = threading.Lock()
     _stop_events: dict[str, threading.Event] = {}
     _threads: dict[str, threading.Thread] = {}
+    _manually_stopped: set[str] = set()
     _last_fundamentals_daily_sync: datetime | None = None
     _state: dict[str, dict] = {
         'scheduler': {
@@ -152,7 +155,45 @@ class RuntimeServiceManager:
         return (hb.details or {}).get('source') == 'docker' and age_minutes <= 15
 
     @classmethod
-    def start_loop(cls, service: str, interval_min: int | None = None) -> dict:
+    def ensure_scheduler_running(cls, interval_min: int = 5) -> bool:
+        """Auto-start the 5-minute scheduler loop in live server processes unless disabled/external."""
+        if os.getenv('NAUTILUS_AUTO_START_SCHEDULER', '1').strip() in ('0', 'false', 'False', 'no'):
+            return False
+        if 'test' in sys.argv or 'pytest' in sys.modules:
+            return False
+        try:
+            from django.conf import settings as django_settings
+            if getattr(django_settings, 'TESTING', False):
+                return False
+        except Exception:
+            pass
+        if cls.external_scheduler_active():
+            return False
+        with cls._lock:
+            if cls._state['scheduler']['running'] or 'scheduler' in cls._manually_stopped:
+                return cls._state['scheduler']['running']
+        delay_sec = 25
+        try:
+            from django.utils import timezone as dj_tz
+            from apps.core.models import SystemHeartbeat
+
+            hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+            if hb and hb.last_seen:
+                age_sec = (dj_tz.now() - hb.last_seen).total_seconds()
+                if 0 <= age_sec < interval_min * 60:
+                    delay_sec = max(25, int(interval_min * 60 - age_sec))
+        except Exception:
+            pass
+        cls.start_loop('scheduler', interval_min=interval_min, initial_delay_sec=delay_sec)
+        return True
+
+    @classmethod
+    def start_loop(
+        cls,
+        service: str,
+        interval_min: int | None = None,
+        initial_delay_sec: int = 0,
+    ) -> dict:
         if service not in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             raise ValueError(f"Неизвестная фоновая служба: {service}")
         if service == 'scheduler' and cls.external_scheduler_active():
@@ -161,6 +202,7 @@ class RuntimeServiceManager:
             return dict(cls._state[service])
 
         with cls._lock:
+            cls._manually_stopped.discard(service)
             if cls._state[service]['running']:
                 return dict(cls._state[service])
             if interval_min is not None:
@@ -180,6 +222,8 @@ class RuntimeServiceManager:
         runner = runners[service]
 
         def _loop():
+            if initial_delay_sec > 0:
+                stop_event.wait(initial_delay_sec)
             while not stop_event.is_set():
                 try:
                     msg = runner()
@@ -213,6 +257,7 @@ class RuntimeServiceManager:
         if service not in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             raise ValueError(f"Неизвестная фоновая служба: {service}")
         with cls._lock:
+            cls._manually_stopped.add(service)
             ev = cls._stop_events.get(service)
             if ev is not None:
                 ev.set()
@@ -223,8 +268,8 @@ class RuntimeServiceManager:
     @classmethod
     def start_history_sync(cls, days: int = 365, timeframe: str = '4h',
                            symbols: list[str] | None = None) -> dict:
-        if timeframe not in ('15m', '1h', '4h', '1d'):
-            raise ValueError("Таймфрейм должен быть 15m, 1h, 4h или 1d.")
+        if timeframe not in ('15m', '1h', '4h', '12h', '1d'):
+            raise ValueError("Таймфрейм должен быть 15m, 1h, 4h, 12h или 1d.")
         safe_days = max(7, min(int(days or 365), 730))
 
         with cls._lock:

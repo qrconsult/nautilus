@@ -11,6 +11,12 @@ class StrategyParams(models.Model):
     pair = models.ForeignKey(TradingPair, on_delete=models.CASCADE, related_name='strategy_params')
     high_funding_threshold = models.DecimalField(max_digits=12, decimal_places=8, default=0.0003)
     low_funding_threshold = models.DecimalField(max_digits=12, decimal_places=8, default=-0.0002)
+    min_oi_change_24h_pct = models.DecimalField(
+        max_digits=8,
+        decimal_places=4,
+        default=0.0,
+        help_text="Минимальный рост Open Interest за 24ч (%) для входа; 0 = фильтр отключён",
+    )
     stop_loss_pct = models.DecimalField(max_digits=8, decimal_places=6, default=0.015)
     take_profit_pct = models.DecimalField(max_digits=8, decimal_places=6, default=0.045)
     score = models.DecimalField(max_digits=16, decimal_places=6, default=0.0)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Iterable
 
 import ccxt
@@ -92,6 +94,17 @@ def _fetch_exchange_snapshot(exchange_id: str, symbols: list[str]) -> dict:
 class CrossExchangeArbitrageScanner:
     """Computes public cross-exchange price spreads and funding-rate spreads."""
 
+    _cached_scan: dict | None = None
+    _cached_ts: float = 0.0
+
+    @classmethod
+    def get_cached_scan(cls, max_age_sec: int = 300) -> dict | None:
+        if cls._cached_scan is None:
+            return None
+        if (time.monotonic() - cls._cached_ts) > max(1, int(max_age_sec)):
+            return None
+        return dict(cls._cached_scan)
+
     @classmethod
     def scan(
         cls,
@@ -177,7 +190,7 @@ class CrossExchangeArbitrageScanner:
         price_opportunities.sort(key=lambda r: r['net_spread_pct'], reverse=True)
         funding_opportunities.sort(key=lambda r: r['net_apr_pct'], reverse=True)
 
-        return {
+        result = {
             'exchanges': ex_list,
             'symbols': sym_list,
             'notional_usd': notional,
@@ -186,4 +199,9 @@ class CrossExchangeArbitrageScanner:
             'funding_opportunities': funding_opportunities,
             'exchange_errors': exchange_errors,
             'quotes_count': sum(len(v) for v in snapshots.values()),
+            'scanned_at': datetime.now(timezone.utc).strftime('%H:%M:%S UTC'),
         }
+        if result['quotes_count'] > 0:
+            cls._cached_scan = dict(result)
+            cls._cached_ts = time.monotonic()
+        return result

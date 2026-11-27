@@ -168,3 +168,45 @@ class KnowledgeRAGTests(SimpleTestCase):
                 self.assertGreaterEqual(len(ctx['sources_breakdown']), 2)
                 mentioned_syms = [m['symbol'] for m in ctx['ticker_mentions']]
                 self.assertIn('SOL', mentioned_syms)
+
+    def test_rfc2822_freshness_clean_snippets_and_source_diversity(self):
+        from datetime import date
+        from apps.decision.rag import _freshness_weight
+
+        ref = date(2026, 11, 27)
+        self.assertGreater(_freshness_weight('Thu, 26 Nov 2026 09:00:00 GMT', ref_date=ref), 0.99)
+        self.assertGreater(_freshness_weight('Thu, 26 Nov 2026', ref_date=ref), 0.99)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pif_dir = root / 'recent_pifagortrade'
+            pif_dir.mkdir(parents=True)
+            for idx in range(3):
+                (pif_dir / f'20261125_tut0000{idx}_Полное обучение скринер {idx}.txt').write_text(
+                    '[музыка] Сегодня посмотрим рынок сейчас обучение скринер ' * 8,
+                    encoding='utf-8',
+                )
+            front_dir = root / 'recent_frontman'
+            front_dir.mkdir(parents=True)
+            (front_dir / '20261126_frnt0001_BTC Market Outlook.txt').write_text(
+                'По рынку BTC ожидается снижение ликвидности и давление продавцов.',
+                encoding='utf-8',
+            )
+            news_dir = root / 'news'
+            news_dir.mkdir(parents=True)
+            (news_dir / 'rss_coindesk.json').write_text(
+                '{"source_name":"CoinDesk","items":[{"title":"Bitcoin market selloff","summary":"BTC market pressured ahead of Fed","url":"https://coindesk.com/2","published":"Thu, 26 Nov 2026 09:00:00 GMT","source":"CoinDesk"}]}',
+                encoding='utf-8',
+            )
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                res = KnowledgeRAGService.search('рынок BTC сейчас', limit=3, as_of=ref)
+            hit_sources = {r['source'] for r in res['results']}
+            self.assertGreaterEqual(len(hit_sources), 2)
+            self.assertTrue(all('[музыка]' not in r['snippet'].lower() for r in res['results']))
+            news_hits = [r for r in res['results'] if r['source'] == 'CoinDesk']
+            self.assertTrue(news_hits and news_hits[0]['freshness_weight'] > 0.99)
+
+            # Inflected query "рынку" should still match "рынок"/"market" across sources
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                inflected = KnowledgeRAGService.search('рынку сейчас', limit=3, as_of=ref)
+            self.assertIn('CoinDesk', {r['source'] for r in inflected['results']})

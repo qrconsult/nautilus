@@ -22,6 +22,11 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.accounts.services import (
+    safe_int,
+    update_account_deposit_and_risk,
+    update_telegram_settings,
+)
 from apps.decision.arbiter import SignalArbiter
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.telegram import TelegramNotifier
@@ -39,10 +44,16 @@ from apps.market_data.services import CryptoCollector
 from apps.market_data.tasks import _create_manual_signal_proposal
 from apps.risk.services import RiskManager
 from apps.strategies.gate import ResearchGate
+from apps.strategies.models import CarryPosition
+from apps.strategies.resolver import evaluate_active_strategy, required_candle_timeframes
+from apps.strategies.studio import StrategyStudioService
 from apps.strategies.services import (
     FundingOISqueezeStrategy,
+    MeanReversionStrategy,
     ModerateTrendStrategy,
+    TrendBreakoutStrategy,
     TripleSuperTrendStrategy,
+    VolatilitySqueezeStrategy,
     build_trailing_ladder,
 )
 
@@ -124,11 +135,9 @@ def _resolve_user_account(user, account_id=None):
         accounts = ExchangeAccount.objects.filter(user=user).order_by('id')
 
     selected = None
-    if account_id not in (None, ''):
-        try:
-            selected = accounts.filter(id=int(account_id)).first()
-        except (TypeError, ValueError):
-            selected = None
+    parsed_account_id = safe_int(account_id)
+    if parsed_account_id is not None:
+        selected = accounts.filter(id=parsed_account_id).first()
     if selected is None:
         selected = accounts.first()
     return accounts, selected
@@ -185,7 +194,55 @@ class _HoldStrategy:
         }
 
 
+def _resolve_auto_strategies(symbol: str, account, timeframe: str = '4h') -> list:
+    """Подбирает упорядоченный список стратегий под текущий режим рынка (Funding / ADX)."""
+    from apps.market_data.quality import fetch_closed_candles_tuples, fetch_latest_metric
+    from apps.strategies.backtest import Bar, _adx
+
+    tf = timeframe or '4h'
+    pair_qs = TradingPair.objects.filter(symbol=symbol)
+    pair = pair_qs.filter(exchange=account).first() if account is not None else pair_qs.first()
+    if pair is None:
+        return [TrendBreakoutStrategy(timeframe=tf), TripleSuperTrendStrategy(timeframe=tf)]
+
+    metric = fetch_latest_metric(pair)
+    if metric and metric.funding_rate is not None:
+        fr = float(metric.funding_rate)
+        if fr >= 0.0003 or fr <= -0.0002:
+            return [FundingOISqueezeStrategy.from_db(symbol, account)]
+
+    candles = fetch_closed_candles_tuples(pair, tf, lookback=60, cutoff=None)
+    if len(candles) < 30 and tf != '4h':
+        candles = fetch_closed_candles_tuples(pair, '4h', lookback=60, cutoff=None)
+    if len(candles) >= 30:
+        bars = [Bar(ts, o, h, l, c, v) for ts, o, h, l, c, v in candles]
+        adx = _adx(bars, 14)
+        if adx and adx[-1] is not None and adx[-1] >= 24.0:
+            return [
+                TrendBreakoutStrategy(timeframe=tf),
+                TripleSuperTrendStrategy(timeframe=tf),
+            ]
+    return [
+        VolatilitySqueezeStrategy(timeframe=tf),
+        MeanReversionStrategy(timeframe=tf),
+        ModerateTrendStrategy.from_db(symbol, account),
+    ]
+
+
+def _resolve_auto_strategy(symbol: str, account):
+    """Автоматически подбирает основную стратегию по текущему режиму рынка (Funding / ADX)."""
+    return _resolve_auto_strategies(symbol, account, timeframe='4h')[0]
+
+
 def _strategy_for_mode(strategy_mode: str, symbol: str, account):
+    if strategy_mode == 'AUTO':
+        return _resolve_auto_strategy(symbol, account)
+    if strategy_mode == 'TREND_BREAKOUT':
+        return TrendBreakoutStrategy('4h')
+    if strategy_mode == 'VOLATILITY_SQUEEZE':
+        return VolatilitySqueezeStrategy('4h')
+    if strategy_mode == 'MEAN_REVERSION':
+        return MeanReversionStrategy('4h')
     if strategy_mode == 'TRIPLE_SUPERTREND':
         return TripleSuperTrendStrategy()
     if strategy_mode == 'MODERATE_TREND':
@@ -247,10 +304,11 @@ def _serialize_proposal(prop) -> dict:
         'take_profit_price': _float_or_none(prop.take_profit_price),
         'size_usd': float(prop.size_usd),
         'qty': float(ann['qty']) if ann['qty'] else 0.0,
-        'step_r': float(ann['step_r']),
+        'step_r': float(ann['step_r']) if ann['step_r'] is not None else 0.0,
         'ladder': _json_safe(ann['ladder']),
         'reason': prop.reason or '',
         'strategy': ann['strategy'],
+        'strategy_title': ann['strategy_title'],
         'confidence': float(sig.get('confidence') or 0.0),
         'expires_at': prop.expires_at.isoformat() if prop.expires_at else None,
         'created_at': prop.created_at.isoformat() if prop.created_at else None,
@@ -403,6 +461,8 @@ def terminal_view(request):
         'account': account,
         'nav_active': 'terminal',
         'shell_compact': True,
+        'strategy_modes': SystemGlobalSettings.STRATEGY_MODE_CHOICES,
+        'execution_modes': SystemGlobalSettings.EXECUTION_MODE_CHOICES,
         'terminal_config': {
             'account_id': account.id,
             'symbol': pair.symbol if pair else 'BTC/USDT:USDT',
@@ -455,45 +515,50 @@ def api_terminal_bootstrap(request):
     pairs = _ensure_default_pairs(account)
     pair = _select_pair(pairs, request.GET.get('symbol'))
 
+    from apps.market_data.tasks import rotate_stale_proposals
+
     now = timezone.now()
-    TradeProposal.objects.filter(
-        account=account, status='PENDING', expires_at__lte=now,
-    ).update(status='EXPIRED', decided_at=now)
+    rotate_stale_proposals(account)
 
     from apps.decision.trade_card import build_trade_decision_card
     from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+    from apps.market_data.quality import evaluation_cache
     from apps.strategies.resolver import evaluate_active_strategy
 
     global_settings = SystemGlobalSettings.get_settings()
 
+    open_pos_pair_ids = set(
+        Position.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True)
+    )
     watchlist = []
-    for p in pairs:
-        snap = get_pair_market_snapshot(p)
-        action = 'HOLD'
-        bull = bear = 0
-        try:
-            sig = evaluate_active_strategy(p, account, global_settings)
-            action = sig.get('action', 'HOLD')
-            metrics = sig.get('metrics') or {}
-            bull = int(metrics.get('bull_supertrends') or 0)
-            bear = int(metrics.get('bear_supertrends') or 0)
-        except Exception as exc:
-            logger.warning("Terminal watchlist signal failed for %s: %s", p.symbol, exc)
-        watchlist.append({
-            'symbol': p.symbol,
-            'base_asset': p.base_asset,
-            'quote_asset': p.quote_asset,
-            'min_notional': float(p.min_notional or 0),
-            'mark_price': snap['mark_price'],
-            'change_24h_pct': snap['change_24h_pct'],
-            'volume_24h_usd': snap['volume_24h_usd'],
-            'open_interest_usd': snap['open_interest_usd'],
-            'funding_pct': snap['funding_pct'] if snap['funding_pct'] is not None else 0.0,
-            'action': action,
-            'bull_supertrends': bull,
-            'bear_supertrends': bear,
-            'has_open_position': Position.objects.filter(account=account, pair=p, status='OPEN').exists(),
-        })
+    with evaluation_cache():
+        for p in pairs:
+            snap = get_pair_market_snapshot(p)
+            action = 'HOLD'
+            bull = bear = 0
+            try:
+                sig = evaluate_active_strategy(p, account, global_settings)
+                action = sig.get('action', 'HOLD')
+                metrics = sig.get('metrics') or {}
+                bull = int(metrics.get('bull_supertrends') or 0)
+                bear = int(metrics.get('bear_supertrends') or 0)
+            except Exception as exc:
+                logger.warning("Terminal watchlist signal failed for %s: %s", p.symbol, exc)
+            watchlist.append({
+                'symbol': p.symbol,
+                'base_asset': p.base_asset,
+                'quote_asset': p.quote_asset,
+                'min_notional': float(p.min_notional or 0),
+                'mark_price': snap['mark_price'],
+                'change_24h_pct': snap['change_24h_pct'],
+                'volume_24h_usd': snap['volume_24h_usd'],
+                'open_interest_usd': snap['open_interest_usd'],
+                'funding_pct': snap['funding_pct'] if snap['funding_pct'] is not None else 0.0,
+                'action': action,
+                'bull_supertrends': bull,
+                'bear_supertrends': bear,
+                'has_open_position': p.id in open_pos_pair_ids,
+            })
 
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     policy = RiskManager.get_active_policy()
@@ -519,7 +584,9 @@ def api_terminal_bootstrap(request):
     try:
         bases = [p.base_asset for p in pairs if p.base_asset]
         influencer_ctx = _json_safe(
-            InfluencerContextService.get_multi_source_context(limit=20, watchlist_bases=bases or None)
+            InfluencerContextService.get_multi_source_context(
+                limit=80, watchlist_bases=bases or None, user=request.user,
+            )
         )
     except Exception as exc:
         logger.warning("Terminal influencer context unavailable: %s", exc)
@@ -550,6 +617,10 @@ def api_terminal_bootstrap(request):
         'global_settings': {
             'execution_mode': global_settings.execution_mode,
             'strategy_mode': global_settings.strategy_mode,
+            'strategy_modes': [
+                {'value': k, 'label': f'{k} — {lbl}'}
+                for k, lbl in SystemGlobalSettings.STRATEGY_MODE_CHOICES
+            ],
             'allow_live_trading': bool(global_settings.allow_live_trading),
             'require_research_approval': bool(global_settings.require_research_approval),
             'telegram_alerts_enabled': bool(global_settings.telegram_alerts_enabled),
@@ -577,7 +648,13 @@ def api_terminal_chart(request):
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
     pairs = _ensure_default_pairs(account)
     symbol = request.GET.get('symbol')
-    pair = pairs.filter(symbol=symbol).first() if symbol else _select_pair(pairs)
+    if symbol:
+        pair = (
+            pairs.filter(symbol=symbol).first()
+            or TradingPair.objects.filter(exchange=account, symbol=symbol).first()
+        )
+    else:
+        pair = _select_pair(pairs)
     if pair is None:
         return _error(f"Пара '{symbol}' не найдена на этом аккаунте.", 400)
 
@@ -611,26 +688,29 @@ def api_terminal_chart(request):
 
     from apps.decision.trade_card import build_trade_decision_card
     from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+    from apps.market_data.quality import evaluation_cache
     from apps.strategies.resolver import evaluate_active_strategy
 
     global_settings = SystemGlobalSettings.get_settings()
-    try:
-        signal = _json_safe(evaluate_active_strategy(pair, account, global_settings))
-    except Exception as exc:
-        logger.warning("Terminal strategy snapshot failed for %s: %s", pair.symbol, exc)
-        signal = {'action': 'HOLD', 'reason': str(exc)}
+    with evaluation_cache():
+        try:
+            signal = _json_safe(evaluate_active_strategy(pair, account, global_settings))
+        except Exception as exc:
+            logger.warning("Terminal strategy snapshot failed for %s: %s", pair.symbol, exc)
+            signal = {'action': 'HOLD', 'reason': str(exc)}
 
-    gate = ResearchGate.status_for_pair(
-        pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
-    )
-    arbiter = SignalArbiter.evaluate(signal)
-    snapshot = get_pair_market_snapshot(pair)
-    policy = RiskManager.get_active_policy()
-    trade_card = _json_safe(
-        build_trade_decision_card(pair, account, policy, signal, arbiter, snapshot)
-    )
+        gate = ResearchGate.status_for_pair(
+            pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
+        )
+        arbiter = SignalArbiter.evaluate(signal)
+        snapshot = get_pair_market_snapshot(pair)
+        policy = RiskManager.get_active_policy()
+        trade_card = _json_safe(
+            build_trade_decision_card(pair, account, policy, signal, arbiter, snapshot)
+        )
     payload.update({
         'ok': True,
+        'is_active': bool(pair.is_active),
         'price_lines': price_lines,
         'markers': markers,
         'signal': signal,
@@ -671,13 +751,16 @@ def api_terminal_preferences(request):
 
     trade_mode_synced = False
     if 'trade_mode' in data and data['trade_mode'] in UserTradingProfile.ALLOWED_TERMINAL_TRADE_MODES:
-        updated['trade_mode'] = data['trade_mode']
-        from apps.accounts.views import can_switch_trading_mode
+        req_trade_mode = data['trade_mode']
+        if req_trade_mode == 'MANUAL':
+            updated['trade_mode'] = 'MANUAL'
+        else:
+            from apps.accounts.views import can_switch_trading_mode
 
-        if (data['trade_mode'] in ('PAPER', 'LIVE')
-                and can_switch_trading_mode(request.user)):
-            profile.trading_mode = data['trade_mode']
-            trade_mode_synced = True
+            if can_switch_trading_mode(request.user):
+                updated['trade_mode'] = req_trade_mode
+                profile.trading_mode = req_trade_mode
+                trade_mode_synced = True
 
     profile.terminal_preferences = updated
     profile.save(update_fields=['terminal_preferences', 'trading_mode', 'updated_at'])
@@ -698,6 +781,18 @@ def api_terminal_watchlist(request):
         return _error(exc, 400)
     _, account = _resolve_user_account(request.user, data.get('account_id'))
     action = str(data.get('action') or '').strip().lower()
+
+    if action == 'seed_liquid_pool':
+        from apps.market_data.bootstrap_pool import activate_liquid_pool
+        limit_val = safe_int(data.get('limit') if data.get('limit') not in (None, '') else 8)
+        if limit_val is None or limit_val < 1:
+            return _error("Поле limit должно быть положительным целым числом.", 400)
+        activated = activate_liquid_pool(account, limit=min(limit_val, 30))
+        return JsonResponse({
+            'ok': True,
+            'activated': [p.symbol for p in activated],
+        })
+
     symbol = _normalize_symbol(data.get('symbol'))
     if not symbol:
         return _error("Укажите символ тикера (например, SOL или SOL/USDT:USDT).", 400)
@@ -751,15 +846,6 @@ def api_terminal_watchlist(request):
             },
         })
 
-    if action == 'seed_liquid_pool':
-        from apps.market_data.bootstrap_pool import activate_liquid_pool
-        limit = int(data.get('limit') or 8)
-        activated = activate_liquid_pool(account, limit=limit)
-        return JsonResponse({
-            'ok': True,
-            'activated': [p.symbol for p in activated],
-        })
-
     if action == 'remove':
         pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first()
         if pair is not None and pair.is_active:
@@ -771,10 +857,12 @@ def api_terminal_watchlist(request):
 
 
 def _scan_pairs(account, pairs, global_settings) -> dict:
-    """Public-data market scan: MANUAL proposals in SIGNALS mode, no API keys."""
+    """Public-data market scan: MANUAL proposals in SIGNALS mode, unified with resolver.py."""
     influencer_ctx = InfluencerContextService.get_recent_context(limit=10)
     scanned = 0
     created = 0
+    signals_found = 0
+    skipped_open = 0
     errors: list[str] = []
     current_prices: dict[str, Decimal] = {}
 
@@ -783,21 +871,29 @@ def _scan_pairs(account, pairs, global_settings) -> dict:
     except Exception as exc:
         return {'ok': False, 'error': f"Биржа недоступна: {exc}"}
 
+    needed_tfs = list(required_candle_timeframes(global_settings.strategy_mode))
+    if '4h' not in needed_tfs:
+        needed_tfs.append('4h')
+
     for pair in pairs:
         try:
             metric = collector.fetch_and_save_derivatives(pair.symbol, account)
-            collector.fetch_and_save_candles(pair.symbol, '4h', 260, account=account)
-            if global_settings.strategy_mode in ('MODERATE_TREND', 'FUNDING_SQUEEZE'):
-                collector.fetch_and_save_candles(pair.symbol, '1h', 260, account=account)
+            for tf_need in needed_tfs:
+                collector.fetch_and_save_candles(pair.symbol, tf_need, 260, account=account)
             scanned += 1
             if metric and metric.mark_price:
                 current_prices[pair.symbol] = metric.mark_price
 
-            strategy = _strategy_for_mode(global_settings.strategy_mode, pair.symbol, account)
-            sig = strategy.analyze(pair.symbol, account=account)
+            sig = evaluate_active_strategy(pair, account, global_settings)
             if sig.get('action') not in ('LONG', 'SHORT'):
                 continue
-            if Position.objects.filter(account=account, pair=pair, status='OPEN').exists():
+            signals_found += 1
+            already_open = (
+                Position.objects.filter(account=account, pair=pair, status='OPEN').exists()
+                or CarryPosition.objects.filter(account=account, pair=pair, status='OPEN').exists()
+            )
+            if already_open:
+                skipped_open += 1
                 continue
             if global_settings.execution_mode != 'SIGNALS':
                 continue
@@ -825,21 +921,30 @@ def _scan_pairs(account, pairs, global_settings) -> dict:
         except Exception as exc:
             errors.append(f"Трейлинг: {exc}")
 
+    mode_note = (
+        f" Найдено входов по стратегии: {signals_found}, но execution_mode={global_settings.execution_mode} (карточки создаются в SIGNALS)."
+        if signals_found > created and global_settings.execution_mode != 'SIGNALS'
+        else ""
+    )
     return {
         'ok': True,
         'scanned': scanned,
+        'signals_found': signals_found,
         'created': created,
+        'skipped_open': skipped_open,
         'trailing_updates': trailing_updates,
         'errors': errors,
         'summary': (
             f"Скан завершён: проверено пар {scanned}, новых сигналов {created}, "
-            f"обновлений трейлинга {len(trailing_updates)}."
+            f"обновлений трейлинга {len(trailing_updates)}.{mode_note}"
         ),
     }
 
 
 def _take_signal(data: dict, user, global_settings) -> JsonResponse:
-    proposal_id = data.get('proposal_id')
+    proposal_id = safe_int(data.get('proposal_id'))
+    if proposal_id is None:
+        return _error("Некорректный proposal_id.", 400)
     with transaction.atomic():
         proposal = (
             TradeProposal.objects.select_for_update()
@@ -995,7 +1100,9 @@ def _open_trade(data: dict, account, profile, global_settings) -> JsonResponse:
 
 
 def _close_position(data: dict, user) -> JsonResponse:
-    position_id = data.get('position_id')
+    position_id = safe_int(data.get('position_id'))
+    if position_id is None:
+        return _error("Некорректный position_id.", 400)
     pos = (
         Position.objects.filter(id=position_id, account__user=user, status='OPEN')
         .select_related('pair', 'account')
@@ -1058,27 +1165,17 @@ def _update_settings(data: dict, user, account) -> JsonResponse:
     policy = RiskManager.get_active_policy()
     updated: list[str] = []
 
-    if 'balance_usdt' in data:
+    if 'balance_usdt' in data or 'max_risk_per_trade_pct' in data:
         try:
-            balance = _to_decimal(data['balance_usdt'], 'balance_usdt')
+            _, policy, risk_updated = update_account_deposit_and_risk(
+                account,
+                balance_raw=data.get('balance_usdt') if 'balance_usdt' in data else None,
+                risk_pct_raw=data.get('max_risk_per_trade_pct') if 'max_risk_per_trade_pct' in data else None,
+                can_edit_global_risk=True,
+            )
+            updated.extend(risk_updated)
         except ValueError as exc:
             return _error(exc, 400)
-        if balance <= 0:
-            return _error("Депозит должен быть больше нуля.", 400)
-        account.balance_usdt = balance.quantize(Decimal('0.01'))
-        account.save(update_fields=['balance_usdt'])
-        updated.append('balance_usdt')
-
-    if 'max_risk_per_trade_pct' in data:
-        try:
-            risk_pct = _to_decimal(data['max_risk_per_trade_pct'], 'max_risk_per_trade_pct')
-        except ValueError as exc:
-            return _error(exc, 400)
-        if not (Decimal('0.1') <= risk_pct <= Decimal('10.0')):
-            return _error("Риск на сделку должен быть в диапазоне 0.1–10.0%.", 400)
-        policy.max_risk_per_trade_pct = risk_pct.quantize(Decimal('0.01'))
-        policy.save(update_fields=['max_risk_per_trade_pct'])
-        updated.append('max_risk_per_trade_pct')
 
     if user.is_staff:
         if 'execution_mode' in data:
@@ -1093,20 +1190,20 @@ def _update_settings(data: dict, user, account) -> JsonResponse:
                 return _error("Недопустимый strategy_mode.", 400)
             global_settings.strategy_mode = data['strategy_mode']
             updated.append('strategy_mode')
-        if 'telegram_bot_token' in data:
-            global_settings.telegram_bot_token = str(data['telegram_bot_token'] or '').strip()
-            updated.append('telegram_bot_token')
-        if 'telegram_chat_id' in data:
-            global_settings.telegram_chat_id = str(data['telegram_chat_id'] or '').strip()
-            updated.append('telegram_chat_id')
-        if 'telegram_alerts_enabled' in data:
-            global_settings.telegram_alerts_enabled = _as_bool(data['telegram_alerts_enabled'])
-            updated.append('telegram_alerts_enabled')
-        if any(key in updated for key in (
-            'execution_mode', 'strategy_mode', 'telegram_bot_token',
-            'telegram_chat_id', 'telegram_alerts_enabled',
-        )):
-            global_settings.save()
+        if any(k in data for k in ('telegram_bot_token', 'telegram_chat_id', 'telegram_alerts_enabled')):
+            tg_fields = update_telegram_settings(
+                global_settings,
+                raw_token=data.get('telegram_bot_token', ''),
+                chat_id=data.get('telegram_chat_id', global_settings.telegram_chat_id),
+                enabled=_as_bool(data['telegram_alerts_enabled'])
+                if 'telegram_alerts_enabled' in data
+                else global_settings.telegram_alerts_enabled,
+            )
+            updated.extend([f for f in tg_fields if f in data])
+        elif any(key in updated for key in ('execution_mode', 'strategy_mode')):
+            global_settings.save(update_fields=[k for k in ('execution_mode', 'strategy_mode') if k in updated])
+        if 'strategy_mode' in updated:
+            StrategyStudioService.sync_from_global_mode(global_settings.strategy_mode)
 
     return JsonResponse({
         'ok': True,
@@ -1125,7 +1222,13 @@ def _test_telegram() -> JsonResponse:
     )
     sender = getattr(TelegramNotifier, 'send_message', None)
     ok = bool(sender(text)) if callable(sender) else bool(TelegramNotifier._send_html(text))
-    return JsonResponse({'ok': ok, 'sent': ok})
+    if not ok:
+        return JsonResponse({
+            'ok': False,
+            'sent': False,
+            'error': 'Не удалось отправить сообщение в Telegram. Проверьте токен бота, Chat ID и галочку алертов.',
+        }, status=400)
+    return JsonResponse({'ok': True, 'sent': True})
 
 
 @login_required
@@ -1146,17 +1249,23 @@ def api_terminal_action(request):
         if action == 'scan_pair':
             symbol = _normalize_symbol(data.get('symbol'))
             selected = pairs.filter(symbol=symbol).first()
-            pairs = [selected] if selected else []
-        return JsonResponse(_scan_pairs(account, pairs, global_settings))
+            if selected is None:
+                return _error(f"Пара '{symbol or data.get('symbol') or ''}' не найдена в watchlist.", 404)
+            pairs = [selected]
+        scan_res = _scan_pairs(account, pairs, global_settings)
+        return JsonResponse(scan_res, status=200 if scan_res.get('ok') else 400)
 
     if action == 'take_signal':
         return _take_signal(data, request.user, global_settings)
 
     if action == 'skip_signal':
+        proposal_id = safe_int(data.get('proposal_id'))
+        if proposal_id is None:
+            return _error("Некорректный proposal_id.", 400)
         with transaction.atomic():
             proposal = (
                 TradeProposal.objects.select_for_update()
-                .filter(id=data.get('proposal_id'), account__user=request.user, status='PENDING')
+                .filter(id=proposal_id, account__user=request.user, status='PENDING')
                 .first()
             )
             if proposal is None:

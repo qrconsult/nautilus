@@ -7,10 +7,21 @@
 <div class="saas-page" style="max-width:960px;">
     <div class="saas-page-header">
         <div>
-            <h1 class="saas-page-title">Настройки профиля и системы</h1>
-            <p class="saas-page-sub">Пользователь: {{ user.username }} · Режим торговли, исполнение и ИИ-провайдер</p>
+            <h1 class="saas-page-title">Настройки профиля и счёта</h1>
+            <p class="saas-page-sub">Пользователь: {{ user.username }} · Счёт: {{ account.name|default:"—" }} ({{ account.exchange_id|default:""|upper }})</p>
         </div>
-        <a href="/" class="ds-btn"><i class="bi bi-arrow-left"></i> Вернуться в Терминал</a>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            {% if accounts|length > 1 %}
+            <div class="ds-pills">
+                {% for acc in accounts %}
+                <a href="?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
+                    {{ acc.name }} ({{ acc.exchange_id|upper }})
+                </a>
+                {% endfor %}
+            </div>
+            {% endif %}
+            <a href="/?account_id={{ account.id|default:'' }}" data-account-link class="ds-btn"><i class="bi bi-arrow-left"></i> Вернуться в Терминал</a>
+        </div>
     </div>
 
     <!-- 1. Режим торговли -->
@@ -30,6 +41,7 @@
             <form method="POST" class="d-flex flex-wrap gap-2">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="switch_trading_mode">
+                <input type="hidden" name="account_id" value="{{ account.id|default:'' }}">
                 <button type="submit" name="trading_mode" value="PAPER"
                         class="ds-btn {% if profile.trading_mode == 'PAPER' %}ds-btn-long{% endif %}">
                     <i class="bi bi-shield-check"></i> Тестовый режим (PAPER)
@@ -42,6 +54,150 @@
             </form>
             {% else %}
             <p class="small text-muted-ds mb-0">Смену режима может выполнять только администратор.</p>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- 1.5 Депозит счёта, политика риска и API-ключи выбранного счёта -->
+    {% if account %}
+    <div class="row g-3 mb-3">
+        <div class="col-md-6">
+            <div class="ds-card h-100">
+                <div class="ds-card-header">
+                    <span>Депозит и риск ({{ account.name }})</span>
+                    <span class="ds-badge ds-badge-muted">${{ account.balance_usdt|floatformat:2 }}</span>
+                </div>
+                <div class="ds-card-body">
+                    <form method="POST" class="d-flex flex-column gap-2">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="update_account_risk">
+                        <input type="hidden" name="account_id" value="{{ account.id }}">
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">Депозит счёта (USDT)</label>
+                            <input type="number" step="0.01" min="1" name="balance_usdt"
+                                   value="{{ account.balance_usdt|unlocalize }}" class="ds-input">
+                        </div>
+                        <div class="row g-2">
+                            <div class="col-6">
+                                <label class="small text-muted-ds mb-1 d-block">Риск на сделку, %</label>
+                                <input type="number" step="0.1" min="0.1" max="10" name="max_risk_per_trade_pct"
+                                       value="{{ risk_policy.max_risk_per_trade_pct|unlocalize }}" class="ds-input"
+                                       {% if not user.is_staff %}disabled{% endif %}>
+                            </div>
+                            <div class="col-6">
+                                <label class="small text-muted-ds mb-1 d-block">Макс. плечо</label>
+                                <input type="number" step="1" min="1" max="50" name="max_leverage"
+                                       value="{{ risk_policy.max_leverage|unlocalize }}" class="ds-input"
+                                       {% if not user.is_staff %}disabled{% endif %}>
+                            </div>
+                            <div class="col-6">
+                                <label class="small text-muted-ds mb-1 d-block">Макс. размер позиции, %</label>
+                                <input type="number" step="1" min="1" max="100" name="max_position_pct"
+                                       value="{{ risk_policy.max_position_pct|unlocalize }}" class="ds-input"
+                                       {% if not user.is_staff %}disabled{% endif %}>
+                            </div>
+                            <div class="col-6">
+                                <label class="small text-muted-ds mb-1 d-block">Макс. позиций</label>
+                                <input type="number" step="1" min="1" max="30" name="max_open_positions"
+                                       value="{{ risk_policy.max_open_positions|unlocalize }}" class="ds-input"
+                                       {% if not user.is_staff %}disabled{% endif %}>
+                            </div>
+                        </div>
+                        {% if not user.is_staff %}
+                        <div class="small text-muted-ds">Глобальные лимиты риска изменяет администратор (staff).</div>
+                        {% endif %}
+                        <button type="submit" class="ds-btn ds-btn-primary mt-1">
+                            <i class="bi bi-check2"></i> Сохранить депозит{% if user.is_staff %} и риск{% endif %}
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-6">
+            <div class="ds-card h-100">
+                <div class="ds-card-header">
+                    <span>API-ключи биржи ({{ account.exchange_id|upper }})</span>
+                    <span class="ds-badge {% if has_exchange_keys %}ds-badge-long{% else %}ds-badge-muted{% endif %}">
+                        {% if has_exchange_keys %}Подключены{% else %}Без ключей{% endif %}
+                    </span>
+                </div>
+                <div class="ds-card-body">
+                    <form method="POST" class="d-flex flex-column gap-2">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="update_exchange_credentials">
+                        <input type="hidden" name="account_id" value="{{ account.id }}">
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">API Key</label>
+                            <input type="password" name="api_key" value="" autocomplete="new-password"
+                                   class="ds-input" placeholder="{% if has_exchange_keys %}Сохранён (оставьте пустым, чтобы не менять){% else %}API Key (необязательно для SIGNALS/PAPER){% endif %}">
+                        </div>
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">API Secret</label>
+                            <input type="password" name="api_secret" value="" autocomplete="new-password"
+                                   class="ds-input" placeholder="{% if has_exchange_keys %}Сохранён (оставьте пустым, чтобы не менять){% else %}API Secret{% endif %}">
+                        </div>
+                        <div>
+                            <label class="small text-muted-ds mb-1 d-block">Passphrase (OKX / Bitget / KuCoin)</label>
+                            <input type="password" name="api_password" value="" autocomplete="new-password"
+                                   class="ds-input" placeholder="Опционально">
+                        </div>
+                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                            <label class="d-flex align-items-center gap-2 small">
+                                <input type="checkbox" name="is_testnet" {% if account.is_testnet %}checked{% endif %}> Testnet
+                            </label>
+                            {% if has_exchange_keys %}
+                            <label class="d-flex align-items-center gap-2 small text-short">
+                                <input type="checkbox" name="clear_exchange_keys"> Очистить ключи
+                            </label>
+                            {% endif %}
+                        </div>
+                        <button type="submit" class="ds-btn ds-btn-primary mt-auto">
+                            <i class="bi bi-key"></i> Сохранить ключи биржи
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- 1.8 Telegram-алерты (staff) -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span>Telegram-алерты и сигналы</span>
+            <span class="ds-badge {% if global_settings.telegram_alerts_enabled and global_settings.telegram_chat_id %}ds-badge-long{% else %}ds-badge-muted{% endif %}">
+                {% if global_settings.telegram_alerts_enabled and global_settings.telegram_chat_id %}ВКЛ{% else %}ВЫКЛ{% endif %}
+            </span>
+        </div>
+        <div class="ds-card-body">
+            {% if user.is_staff %}
+            <form method="POST" class="row g-2 align-items-end">
+                {% csrf_token %}
+                <input type="hidden" name="account_id" value="{{ account.id|default:'' }}">
+                <div class="col-md-4">
+                    <label class="small text-muted-ds mb-1 d-block">Bot Token</label>
+                    <input type="password" name="telegram_bot_token" value="" autocomplete="new-password"
+                           class="ds-input" placeholder="{% if has_tg_token %}Токен сохранён (оставьте пустым, чтобы не менять){% else %}123456:ABC...{% endif %}">
+                </div>
+                <div class="col-md-3">
+                    <label class="small text-muted-ds mb-1 d-block">Chat ID</label>
+                    <input type="text" name="telegram_chat_id" value="{{ global_settings.telegram_chat_id }}"
+                           class="ds-input" placeholder="-100... или user id">
+                </div>
+                <div class="col-md-2">
+                    <label class="d-flex align-items-center gap-2 small mb-2">
+                        <input type="checkbox" name="telegram_alerts_enabled" {% if global_settings.telegram_alerts_enabled %}checked{% endif %}>
+                        <span>Включить</span>
+                    </label>
+                </div>
+                <div class="col-md-3 d-flex gap-2">
+                    <button type="submit" name="action" value="update_telegram" class="ds-btn ds-btn-primary flex-fill">Сохранить</button>
+                    <button type="submit" name="action" value="test_telegram" class="ds-btn">Тест</button>
+                </div>
+            </form>
+            {% else %}
+            <div class="small text-muted-ds">Настройки Telegram-бота управляются администратором (staff).</div>
             {% endif %}
         </div>
     </div>
@@ -60,6 +216,7 @@
             <form method="POST">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="update_execution_mode">
+                <input type="hidden" name="account_id" value="{{ account.id|default:'' }}">
                 <div class="row g-3">
                     <div class="col-md-6">
                         <label class="small text-muted-ds mb-1 d-block">Режим исполнения</label>
@@ -149,6 +306,7 @@
             <form method="POST">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="update_ai_profile">
+                <input type="hidden" name="account_id" value="{{ account.id|default:'' }}">
                 <label class="d-flex align-items-center gap-2 mb-3">
                     <input type="checkbox" id="overrideCheck" name="override_global_ai"
                            {% if profile.override_global_ai %}checked{% endif %}
@@ -173,7 +331,13 @@
                     </div>
                     <div class="mb-3">
                         <label class="small text-muted-ds mb-1 d-block">Персональный API-ключ</label>
-                        <input type="password" name="custom_api_key" value="{{ profile.custom_api_key }}" class="ds-input" placeholder="sk-...">
+                        <input type="password" name="custom_api_key" value="" autocomplete="new-password"
+                               class="ds-input" placeholder="{% if has_custom_api_key %}Сохранён (оставьте пустым, чтобы не менять){% else %}sk-...{% endif %}">
+                        {% if has_custom_api_key %}
+                        <label class="d-flex align-items-center gap-2 small text-short mt-1">
+                            <input type="checkbox" name="clear_custom_api_key"> Удалить сохранённый ключ
+                        </label>
+                        {% endif %}
                     </div>
                     <div>
                         <label class="small text-muted-ds mb-1 d-block">Индивидуальный системный промпт</label>

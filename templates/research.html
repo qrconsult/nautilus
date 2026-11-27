@@ -11,7 +11,7 @@
         </div>
         <div class="ds-pills">
             {% for acc in accounts %}
-            <a href="?account_id={{ acc.id }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
+            <a href="?account_id={{ acc.id }}&symbol={{ pair.symbol|default:''|urlencode }}&cs_lookback={{ cs_lookback }}&cs_top_k={{ cs_top_k }}" class="ds-pill {% if acc.id == account.id %}active{% endif %}">
                 {{ acc.name }} ({{ acc.exchange_id|upper }})
             </a>
             {% endfor %}
@@ -26,6 +26,9 @@
                     <form method="POST" class="d-flex flex-column gap-2">
                         {% csrf_token %}
                         <input type="hidden" name="action" value="run_backtest">
+                        <input type="hidden" name="account_id" value="{{ account.id|default:'' }}">
+                        <input type="hidden" name="cs_lookback" value="{{ cs_lookback }}">
+                        <input type="hidden" name="cs_top_k" value="{{ cs_top_k }}">
                         <div>
                             <label class="small text-muted-ds mb-1 d-block">Пара</label>
                             <select name="symbol" class="ds-select">
@@ -36,31 +39,38 @@
                         </div>
                         <div>
                             <label class="small text-muted-ds mb-1 d-block">Стратегия</label>
-                            <select name="strategy" class="ds-select">
-                                <option value="moderate_trend">Умеренный тренд (откат)</option>
-                                <option value="trend_breakout">Пробой канала (Donchian)</option>
-                                <option value="funding_squeeze">Funding/OI Squeeze</option>
+                            <select name="strategy" id="researchStrategySelect" class="ds-select">
+                                <option value="trend_breakout">Пробой канала по тренду (trend_breakout)</option>
+                                <option value="triple_supertrend">Тройной SuperTrend (triple_supertrend)</option>
+                                <option value="mean_reversion">Возврат к среднему во флэте (mean_reversion)</option>
+                                <option value="volatility_squeeze">Пробой сжатия волатильности (volatility_squeeze)</option>
+                                <option value="funding_squeeze">Сквиз по фандингу и OI (funding_squeeze)</option>
+                                <option value="moderate_trend">Умеренный тренд EMA + RSI (moderate_trend)</option>
+                                <option value="ema_supertrend">Откат к EMA20 + SuperTrend (ema_supertrend)</option>
+                                <option value="wave_reversal">Волновой разворот WaveTrend (wave_reversal)</option>
                             </select>
+                            <div id="researchStrategyHint" class="small text-muted-ds mt-1" style="line-height:1.35;"></div>
                         </div>
                         <div class="row g-2">
                             <div class="col-4">
                                 <label class="small text-muted-ds mb-1 d-block">Train, дн.</label>
-                                <input type="number" name="train_days" value="90" min="14" max="365" class="ds-input">
+                                <input type="number" name="train_days" value="180" min="14" max="365" class="ds-input">
                             </div>
                             <div class="col-4">
                                 <label class="small text-muted-ds mb-1 d-block">Test, дн.</label>
-                                <input type="number" name="test_days" value="30" min="7" max="180" class="ds-input">
+                                <input type="number" name="test_days" value="60" min="7" max="180" class="ds-input">
                             </div>
                             <div class="col-4">
                                 <label class="small text-muted-ds mb-1 d-block">Step, дн.</label>
-                                <input type="number" name="step_days" value="30" min="7" max="180" class="ds-input">
+                                <input type="number" name="step_days" value="60" min="7" max="180" class="ds-input">
                             </div>
                         </div>
                         <div>
                             <label class="small text-muted-ds mb-1 d-block">Timeframe</label>
                             <select name="timeframe" class="ds-select">
                                 <option value="1h">1h</option>
-                                <option value="4h">4h</option>
+                                <option value="4h" selected>4h</option>
+                                <option value="12h">12h</option>
                                 <option value="1d">1d</option>
                             </select>
                         </div>
@@ -99,6 +109,71 @@
                     {% endif %}
                 </div>
             </div>
+        </div>
+    </div>
+
+    <div class="ds-card mb-3">
+        <div class="ds-card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <span>
+                Кросс-секционный рейтинг монет (Long Top-K / Short Bottom-K)
+                {% if cs_ranking.available %}
+                    <span class="small text-muted-ds ms-2">{{ cs_ranking.universe_size }} монет · 1d · на {{ cs_ranking.as_of|date:"d.m.Y" }}</span>
+                {% endif %}
+            </span>
+            <form method="get" class="d-flex align-items-center gap-2">
+                {% if account %}<input type="hidden" name="account_id" value="{{ account.id }}">{% endif %}
+                {% if pair %}<input type="hidden" name="symbol" value="{{ pair.symbol }}">{% endif %}
+                <select name="cs_lookback" class="ds-select" style="width:auto;padding:4px 8px;" onchange="this.form.submit()">
+                    <option value="7" {% if cs_lookback == 7 %}selected{% endif %}>Окно 7д</option>
+                    <option value="14" {% if cs_lookback == 14 %}selected{% endif %}>Окно 14д</option>
+                    <option value="21" {% if cs_lookback == 21 %}selected{% endif %}>Окно 21д</option>
+                </select>
+                <select name="cs_top_k" class="ds-select" style="width:auto;padding:4px 8px;" onchange="this.form.submit()">
+                    <option value="3" {% if cs_top_k == 3 %}selected{% endif %}>Top 3 / 3</option>
+                    <option value="4" {% if cs_top_k == 4 %}selected{% endif %}>Top 4 / 4</option>
+                    <option value="5" {% if cs_top_k == 5 %}selected{% endif %}>Top 5 / 5</option>
+                </select>
+            </form>
+        </div>
+        <div class="ds-card-body">
+            {% if cs_ranking.available %}
+            <div class="row g-3">
+                <div class="col-md-6">
+                    <div class="small fw-semibold text-long mb-2">LONG кандидаты (сильнейшие по моментуму / волатильности)</div>
+                    <table class="ds-table mb-0">
+                        <thead><tr><th>Монета</th><th class="text-end">Дох. %</th><th class="text-end">Скор</th><th class="text-end">Funding</th></tr></thead>
+                        <tbody>
+                        {% for r in cs_ranking.longs %}
+                            <tr>
+                                <td class="fw-semibold">{{ r.symbol }}</td>
+                                <td class="text-end {% if r.return_pct >= 0 %}text-long{% else %}text-short{% endif %}">{{ r.return_pct|floatformat:1 }}%</td>
+                                <td class="text-end">{{ r.score }}</td>
+                                <td class="text-end text-muted-ds">{{ r.funding_pct }}%</td>
+                            </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="col-md-6">
+                    <div class="small fw-semibold text-short mb-2">SHORT кандидаты (слабейшие для хеджа / рыночной нейтральности)</div>
+                    <table class="ds-table mb-0">
+                        <thead><tr><th>Монета</th><th class="text-end">Дох. %</th><th class="text-end">Скор</th><th class="text-end">Funding</th></tr></thead>
+                        <tbody>
+                        {% for r in cs_ranking.shorts %}
+                            <tr>
+                                <td class="fw-semibold">{{ r.symbol }}</td>
+                                <td class="text-end {% if r.return_pct >= 0 %}text-long{% else %}text-short{% endif %}">{{ r.return_pct|floatformat:1 }}%</td>
+                                <td class="text-end">{{ r.score }}</td>
+                                <td class="text-end text-muted-ds">{{ r.funding_pct }}%</td>
+                            </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            {% else %}
+                <div class="small text-muted-ds">Недостаточно дневных свечей в research-базе. Запустите <code>import_history --preset all_core</code>.</div>
+            {% endif %}
         </div>
     </div>
 
@@ -142,4 +217,24 @@
         </div>
     </div>
 </div>
+<script>
+(function () {
+    const hints = {
+        trend_breakout: 'Трендовая пробойная: покупает пробой максимума за 20–55 свечей выше EMA200 (и шортит пробой минимума ниже EMA200), стоп/тейк по ATR. Лидер замеров на 4h / 12h / 1d.',
+        triple_supertrend: 'Удержание тренда: вход при одновременном развороте 2–3 линий SuperTrend разной чувствительности + ступенчатый трейлинг-стоп. Лучше работает на 4h / 12h / 1d.',
+        mean_reversion: 'Флэтовая (возврат к среднему): работает только при слабом тренде (ADX < 20–25), покупает отклонение Z-Score <= -2σ + RSI < 35 и фиксируется при возврате к средней Bollinger.',
+        volatility_squeeze: 'Пробой сжатия волатильности: ждёт захода Bollinger внутрь Keltner (3–6 свечей) и входит на импульсном пробое с подтверждением объёмом + ступенчатый трейлинг.',
+        funding_squeeze: 'Контртрендовая (деривативы): ловит перегретый funding + рост Open Interest за 24ч (каскад ликвидаций против перегруженной толпы). Точечно эффективна на KAS, VET, ADA, ETH.',
+        moderate_trend: 'Консервативная трендовая: редкие входы по вееру EMA 20/50/200 только после отката RSI(14), стоп/тейк по ATR. Лучше на 4h / 12h.',
+        ema_supertrend: 'Откат к EMA20 внутри тренда EMA200 при подтверждении SuperTrend + ранний выход при смене цвета SuperTrend. Подходит для 12h.',
+        wave_reversal: 'Осцилляторная: ловит разворот WaveTrend из зон перекупленности/перепроданности с фильтром объёма и EMA200.',
+    };
+    const sel = document.getElementById('researchStrategySelect');
+    const box = document.getElementById('researchStrategyHint');
+    if (!sel || !box) return;
+    const render = () => { box.textContent = hints[sel.value] || ''; };
+    sel.addEventListener('change', render);
+    render();
+})();
+</script>
 {% endblock %}

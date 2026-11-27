@@ -39,8 +39,12 @@
                 <div class="ds-card-header">
                     <span>Параметры и блоки правил</span>
                     <div class="d-flex gap-1">
+                        {% if request.user.is_staff %}
                         <button type="button" id="studioActivateBtn" class="ds-btn ds-btn-long ds-btn-sm">Сделать активной</button>
                         <button type="button" id="studioSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить</button>
+                        {% else %}
+                        <span class="ds-badge ds-badge-muted" title="Сохранение и активация доступны только администратору">Только просмотр/тест</span>
+                        {% endif %}
                     </div>
                 </div>
                 <div class="ds-card-body d-flex flex-column gap-3">
@@ -55,6 +59,7 @@
                                 <option value="15m">15m</option>
                                 <option value="1h">1h</option>
                                 <option value="4h">4h</option>
+                                <option value="12h">12h</option>
                                 <option value="1d">1d</option>
                             </select>
                         </div>
@@ -170,10 +175,12 @@
         return m ? decodeURIComponent(m[1]) : '';
     }
 
+    var isStaff = {{ request.user.is_staff|yesno:"true,false" }};
+
     function renderList() {
         document.getElementById('studioList').innerHTML = strategies.map(function (s) {
             var sel = current && s.id === current.id;
-            var del = !s.builtin ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-st="' + esc(s.id) + '">×</button>' : '';
+            var del = (isStaff && !s.builtin) ? '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-st="' + esc(s.id) + '">×</button>' : '';
             return '<div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" data-pick-st="' + esc(s.id) + '" ' +
                 'style="cursor:pointer;background:' + (sel ? 'rgba(59,130,246,0.14)' : 'var(--bg-canvas)') + ';border:1px solid ' + (sel ? 'var(--accent-focus)' : 'var(--border)') + ';">' +
                 '<div style="min-width:0;">' +
@@ -241,13 +248,15 @@
         var del = e.target.closest('[data-del-st]');
         if (del) {
             e.stopPropagation();
-            fetch('/api/studio/strategies/', {
-                method: 'POST', credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-                body: JSON.stringify({ action: 'delete', id: del.getAttribute('data-del-st') })
-            }).then(function (r) { return r.json(); }).then(function (d) {
-                if (d.ok) { strategies = d.strategies; loadForm(strategies[0]); }
-            });
+            var msg = document.getElementById('studioMsg');
+            window.NautilusHTTP.fetchJson('/api/studio/strategies/', {
+                method: 'POST',
+                body: { action: 'delete', id: del.getAttribute('data-del-st') }
+            }).then(function (d) {
+                strategies = d.strategies;
+                loadForm(strategies[0]);
+                if (msg) msg.textContent = 'Стратегия удалена.';
+            }).catch(function (err) { if (msg) msg.textContent = err.message; });
             return;
         }
         var row = e.target.closest('[data-pick-st]');
@@ -266,32 +275,33 @@
         });
     });
 
-    document.getElementById('studioSaveBtn').addEventListener('click', function () {
+    var studioSaveBtn = document.getElementById('studioSaveBtn');
+    if (studioSaveBtn) studioSaveBtn.addEventListener('click', function () {
         var msg = document.getElementById('studioMsg');
-        fetch('/api/studio/strategies/', {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({ action: 'save', strategy: readForm() })
-        }).then(function (r) { return r.json(); }).then(function (d) {
-            if (!d.ok) throw new Error(d.error || 'Ошибка');
+        window.NautilusHTTP.fetchJson('/api/studio/strategies/', {
+            method: 'POST',
+            body: { action: 'save', strategy: readForm() }
+        }).then(function (d) {
             strategies = d.strategies;
             loadForm(d.strategy);
             msg.textContent = 'Стратегия сохранена.';
         }).catch(function (err) { msg.textContent = err.message; });
     });
 
-    document.getElementById('studioActivateBtn').addEventListener('click', function () {
-        if (!current || !current.id) return;
+    var studioActivateBtn = document.getElementById('studioActivateBtn');
+    if (studioActivateBtn) studioActivateBtn.addEventListener('click', function () {
         var msg = document.getElementById('studioMsg');
-        fetch('/api/studio/strategies/', {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({ action: 'activate', id: current.id })
-        }).then(function (r) { return r.json(); }).then(function (d) {
-            if (!d.ok) throw new Error(d.error || 'Ошибка');
+        if (!current || !current.id) {
+            msg.textContent = 'Сначала сохраните новую стратегию перед активацией.';
+            return;
+        }
+        window.NautilusHTTP.fetchJson('/api/studio/strategies/', {
+            method: 'POST',
+            body: { action: 'activate', id: current.id }
+        }).then(function (d) {
             strategies = d.strategies;
             loadForm(d.strategy);
-            msg.textContent = 'Стратегия активирована.';
+            msg.textContent = 'Стратегия активирована (глобальный режим: ' + (d.strategy_mode || 'STUDIO_ACTIVE') + ').';
         }).catch(function (err) { msg.textContent = err.message; });
     });
 
@@ -300,15 +310,14 @@
         var btBox = document.getElementById('studioBtBox');
         liveBox.textContent = 'Расчёт…';
         btBox.textContent = 'Бэктест…';
-        fetch('/api/studio/run/', {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-            body: JSON.stringify({
+        window.NautilusHTTP.fetchJson('/api/studio/run/', {
+            method: 'POST',
+            body: {
                 account_id: accountId,
                 symbol: document.getElementById('studioPair').value,
                 strategy: readForm()
-            })
-        }).then(function (r) { return r.json(); }).then(function (d) {
+            }
+        }).then(function (d) {
             if (!d.ok) throw new Error(d.error || 'Ошибка');
             var l = d.live || {};
             var actCls = l.action === 'LONG' ? 'ds-badge-long' : (l.action === 'SHORT' ? 'ds-badge-short' : 'ds-badge-muted');

@@ -11,9 +11,9 @@
     <style>
         .onboarding-card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 12px; max-width: 850px; margin: 36px auto; padding: 32px; }
         .feature-box { background: var(--bg-canvas); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
-        .mode-option { border: 1px solid var(--border); border-radius: 8px; padding: 16px; cursor: pointer; transition: border-color 0.15s; background: var(--bg-canvas); }
+        .mode-option { border: 1px solid var(--border); border-radius: 8px; padding: 16px; cursor: pointer; transition: border-color 0.15s, background-color 0.15s; background: var(--bg-canvas); }
         .mode-option:hover { border-color: var(--accent-focus); }
-        .form-check-input:checked + .mode-card { border-color: var(--accent-focus); background: var(--bg-elevated); }
+        .form-check-input:checked + .mode-option { border-color: var(--accent-focus); background: var(--bg-elevated); }
     </style>
 </head>
 <body class="p-3">
@@ -62,7 +62,7 @@
                 <div class="col-md-6">
                     <label class="w-100 h-100">
                         <input type="radio" name="trading_mode" value="PAPER" checked class="form-check-input d-none">
-                        <div class="mode-option h-100 border-primary" style="background-color: #16202e;">
+                        <div class="mode-option h-100">
                             <div class="d-flex justify-content-between align-items-center mb-2">
                                 <strong class="text-white fs-5"><i class="bi bi-shield-shaded text-success"></i> Тестовый режим</strong>
                                 <span class="badge bg-success">Рекомендуется</span>
@@ -74,6 +74,7 @@
                     </label>
                 </div>
                 <div class="col-md-6">
+                    {% if can_switch_mode %}
                     <label class="w-100 h-100">
                         <input type="radio" name="trading_mode" value="LIVE" class="form-check-input d-none">
                         <div class="mode-option h-100">
@@ -86,6 +87,17 @@
                             </div>
                         </div>
                     </label>
+                    {% else %}
+                    <div class="mode-option h-100" style="opacity:0.55;cursor:not-allowed;">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <strong class="text-white fs-5"><i class="bi bi-cash-stack text-danger"></i> Живые деньги</strong>
+                            <span class="badge bg-secondary">Только администратор</span>
+                        </div>
+                        <div class="small text-secondary">
+                            Переключение в LIVE-режим доступно только администратору системы. Стартовый профиль создаётся в PAPER.
+                        </div>
+                    </div>
+                    {% endif %}
                 </div>
             </div>
 

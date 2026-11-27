@@ -1,6 +1,8 @@
 import logging
+from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 import ccxt
+from django.conf import settings as django_settings
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
 from django.db import transaction
@@ -8,6 +10,12 @@ from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from apps.accounts.models import UserTradingProfile, SystemGlobalSettings
+from apps.accounts.services import (
+    safe_int,
+    update_account_deposit_and_risk,
+    update_exchange_credentials,
+    update_telegram_settings,
+)
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
@@ -19,7 +27,11 @@ from apps.risk.services import RiskManager
 from apps.execution.services import ExecutionEngine
 from apps.strategies.services import (
     FundingOISqueezeStrategy,
+    MeanReversionStrategy,
+    ModerateTrendStrategy,
+    TrendBreakoutStrategy,
     TripleSuperTrendStrategy,
+    VolatilitySqueezeStrategy,
     build_trailing_ladder,
 )
 from apps.strategies.gate import ResearchGate
@@ -27,12 +39,18 @@ from apps.strategies.orchestrator import Orchestrator
 from apps.strategies.carry import CarryAnalyzer
 from apps.strategies.models import BacktestResult, CarryPosition
 from apps.strategies.backtest import BacktestEngine
+from apps.strategies.resolver import (
+    VALID_RADAR_TIMEFRAMES,
+    evaluate_active_strategy,
+    evaluate_active_strategy_multitf,
+)
+from apps.strategies.studio import StrategyStudioService
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.services import LLMSanityChecker
 from apps.decision.telegram import TelegramNotifier
-from apps.market_data.tasks import _create_manual_signal_proposal
+from apps.market_data.tasks import _create_manual_signal_proposal, rotate_stale_proposals
 
 
 logger = logging.getLogger(__name__)
@@ -51,6 +69,7 @@ def dashboard_view(request):
     - Переключение режимов: Тестовый (Paper) / Живые деньги (Live)
     - Персональные и глобальные настройки ИИ
     """
+    RuntimeServiceManager.ensure_scheduler_running()
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     if not profile.has_completed_onboarding:
         return redirect('onboarding')
@@ -63,8 +82,8 @@ def dashboard_view(request):
         ExchangeAccount.objects.create(user=request.user, name="Binance Futures", exchange_id='binance', balance_usdt=Decimal('5000.0'), is_testnet=True)
         accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
 
-    account_id = request.GET.get('account_id')
-    account = accounts.filter(id=account_id).first() if account_id else accounts.first()
+    account_id = safe_int(request.POST.get('account_id') or request.GET.get('account_id'))
+    account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
     if account is None:
         # Чужой/несуществующий account_id не должен ломать страницу
         account = accounts.first()
@@ -99,10 +118,49 @@ def dashboard_view(request):
             profile.save()
             status = "ВКЛЮЧЕН" if profile.is_autopilot_enabled else "ОТКЛЮЧЕН"
             messages.warning(request, f"🤖 Режим АВТОПИЛОТА {status}!")
-            return redirect(f"/?account_id={account.id}&symbol={_pair_or_empty(pair)}")
+            return redirect(f"/overview/?account_id={account.id}&symbol={_pair_or_empty(pair)}")
+
+        # 2.1 Закрытие позиции из Обзора
+        elif action == "close_position":
+            pos_id = safe_int(request.POST.get("position_id"))
+            if pos_id is None:
+                messages.error(request, "Некорректный идентификатор позиции.")
+                return redirect(f"/overview/?account_id={account.id}")
+            with transaction.atomic():
+                pos = (
+                    Position.objects.select_for_update()
+                    .filter(id=pos_id, account=account, account__user=request.user, status='OPEN')
+                    .select_related('pair', 'account')
+                    .first()
+                )
+                if pos is None:
+                    messages.warning(request, "Открытая позиция не найдена или уже закрыта.")
+                    return redirect(f"/overview/?account_id={account.id}")
+                try:
+                    if pos.mode == 'MANUAL':
+                        ExecutionEngine.close_manual_position(pos)
+                    elif pos.mode == 'PAPER':
+                        metric_px = DerivativesMetric.objects.filter(pair=pos.pair).order_by('-timestamp').first()
+                        exit_px = (
+                            metric_px.mark_price if (metric_px and metric_px.mark_price)
+                            else (pos.current_price or pos.entry_price)
+                        )
+                        ExecutionEngine.finalize_close(
+                            pos, exit_px, "Закрытие из обзора",
+                            order_type='MARKET', apply_slippage=True,
+                        )
+                    elif pos.mode == 'LIVE':
+                        ExecutionEngine._close_live_position(pos, "Закрытие из обзора")
+                    else:
+                        messages.error(request, f"Неизвестный режим позиции: {pos.mode}")
+                        return redirect(f"/overview/?account_id={account.id}")
+                    messages.success(request, f"Позиция {pos.side} {pos.pair.symbol} закрыта.")
+                except Exception as exc:
+                    messages.error(request, f"Не удалось закрыть позицию: {exc}")
+            return redirect(f"/overview/?account_id={account.id}")
 
         # Подключение любой новой биржи из CCXT
-        if action == "add_exchange":
+        elif action == "add_exchange":
             raw_exchange = request.POST.get("acc_exchange_id", "").strip().lower()
             name = request.POST.get("acc_name", "").strip() or f"Биржа {raw_exchange.upper()}"
             api_key = request.POST.get("acc_api_key", "").strip()
@@ -110,10 +168,9 @@ def dashboard_view(request):
             api_password = request.POST.get("acc_api_password", "").strip()
             is_testnet = request.POST.get("acc_is_testnet") == "on"
 
-            # Проверяем, существует ли биржа в CCXT
             if raw_exchange not in ccxt.exchanges:
                 messages.error(request, f"Биржа '{raw_exchange}' не найдена в каталоге CCXT. Выберите существующую из списка.")
-                return redirect(f"/?account_id={account.id}")
+                return redirect(f"/overview/?account_id={account.id}")
 
             new_acc = ExchangeAccount.objects.create(
                 user=request.user,
@@ -126,45 +183,47 @@ def dashboard_view(request):
                 balance_usdt=Decimal('5000.0') if not api_key else Decimal('0.0')
             )
             messages.success(request, f"🎉 Биржа {new_acc.name} ({new_acc.exchange_id.upper()}) успешно подключена!")
-            return redirect(f"/?account_id={new_acc.id}")
+            return redirect(f"/overview/?account_id={new_acc.id}")
 
         # 2.2 Редактирование API-ключей
         elif action == "update_api_keys":
-            account.api_key = request.POST.get("api_key", "").strip()
-            account.api_secret = request.POST.get("api_secret", "").strip()
-            account.api_password = request.POST.get("api_password", "").strip()
-            account.is_testnet = request.POST.get("is_testnet") == "on"
-            account.save()
+            update_exchange_credentials(
+                account,
+                api_key=request.POST.get("api_key", ""),
+                api_secret=request.POST.get("api_secret", ""),
+                api_password=request.POST.get("api_password", ""),
+                is_testnet=request.POST.get("is_testnet") == "on",
+                keep_existing_when_empty=True,
+            )
             messages.success(request, f"🔐 API-ключи для биржи {account.name} сохранены!")
-            return redirect(f"/?account_id={account.id}")
+            return redirect(f"/overview/?account_id={account.id}")
 
         # 2.3 Удаление биржевого аккаунта
         elif action == "delete_exchange":
-            del_id = request.POST.get("account_id")
-            if accounts.count() > 1:
+            del_id = safe_int(request.POST.get("account_id"))
+            if del_id is not None and accounts.count() > 1:
                 ExchangeAccount.objects.filter(id=del_id, user=request.user).delete()
                 messages.info(request, "Биржевой аккаунт удален.")
-            next_acc = ExchangeAccount.objects.filter(user=request.user).first()
-            return redirect(f"/?account_id={next_acc.id}")
+            next_acc = ExchangeAccount.objects.filter(user=request.user).order_by('id').first()
+            return redirect(f"/overview/?account_id={next_acc.id}" if next_acc else "/overview/")
 
         # 2.35 Проверка API подключённой биржи (только чтение)
         elif action == "check_exchange":
-            check_id = request.POST.get("account_id")
-            target = accounts.filter(id=check_id).first()
+            check_id = safe_int(request.POST.get("account_id"))
+            target = accounts.filter(id=check_id).first() if check_id is not None else None
             if not target:
                 messages.error(request, "Аккаунт для проверки не найден.")
-                return redirect(f"/?account_id={account.id}")
+                return redirect(f"/overview/?account_id={account.id}")
             result = ExchangeHealth.check_api(target)
             level = messages.success if result['ok'] else messages.warning
             level(request, " · ".join(result['messages']))
-            return redirect(f"/?account_id={target.id}")
+            return redirect(f"/overview/?account_id={target.id}")
 
         # 2.4 Включение/отключение монеты (чекбокс)
         elif action == "toggle_coin":
             symbol = request.POST.get("symbol", "").strip().upper()
             enable = request.POST.get("enable") == "1"
 
-            # Авто-форматирование под дериватив
             if symbol and not symbol.endswith(":USDT"):
                 clean = symbol.replace('/USDT', '').replace('USDT', '')
                 symbol = f"{clean}/USDT:USDT"
@@ -180,7 +239,7 @@ def dashboard_view(request):
                     pass
                 hint = f" Похожие: {', '.join(suggestions)}" if suggestions else ""
                 messages.error(request, f"{e}{hint}")
-                return redirect(f"/?account_id={account.id}")
+                return redirect(f"/overview/?account_id={account.id}")
 
             p.is_active = enable
             p.save(update_fields=['is_active'])
@@ -197,7 +256,7 @@ def dashboard_view(request):
                 )
             else:
                 messages.info(request, f"Монета {symbol} отключена от торговли.")
-            return redirect(f"/?account_id={account.id}&symbol={symbol}")
+            return redirect(f"/overview/?account_id={account.id}&symbol={symbol}")
 
         # 2.5 Экстренная остановка (Kill Switch)
         elif action == "kill_switch":
@@ -211,7 +270,7 @@ def dashboard_view(request):
             if errors:
                 message += f" Ошибок: {len(errors)} (см. журнал)."
             messages.error(request, message)
-            return redirect(f"/?account_id={account.id}")
+            return redirect(f"/overview/?account_id={account.id}")
 
         # 2.6 Принудительное обновление рынка
         elif action == "refresh_data":
@@ -222,18 +281,16 @@ def dashboard_view(request):
                 except Exception:
                     pass
             messages.success(request, f"🔄 Метрики по активным монетам биржи {account.name} обновлены!")
-            return redirect(f"/?account_id={account.id}")
+            return redirect(f"/overview/?account_id={account.id}")
 
         # 2.8 Запуск оптимизатора Optuna
         elif action == "run_optuna":
             symbol = request.POST.get("symbol", "").strip() or _pair_or_empty(pair)
             if not symbol:
                 messages.error(request, "Символ для оптимизации не определен.")
-                return redirect(f"/?account_id={account.id}")
-            try:
-                trials = max(1, min(100, int(request.POST.get("trials", 20))))
-            except (TypeError, ValueError):
-                trials = 20
+                return redirect(f"/overview/?account_id={account.id}")
+            trials_val = safe_int(request.POST.get("trials", 20))
+            trials = max(1, min(100, trials_val if trials_val is not None else 20))
             try:
                 from apps.strategies.optimizer import StrategyOptimizer
                 opt_res = StrategyOptimizer.optimize_thresholds(symbol, trials, account=account)
@@ -251,7 +308,7 @@ def dashboard_view(request):
                     )
             except Exception as oe:
                 messages.error(request, f"Сбой Optuna: {oe}")
-            return redirect(f"/?account_id={account.id}&symbol={symbol}")
+            return redirect(f"/overview/?account_id={account.id}&symbol={symbol}")
 
         # 2.8b Walk-forward бэктест (research gate)
         elif action == "run_backtest":
@@ -259,11 +316,15 @@ def dashboard_view(request):
             strategy_name = request.POST.get("strategy", "moderate_trend")
             if not symbol:
                 messages.error(request, "Символ для бэктеста не определён.")
-                return redirect(f"/?account_id={account.id}")
+                return redirect(f"/overview/?account_id={account.id}")
             target_pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first() or pair
             try:
-                train_days = max(14, min(365, int(request.POST.get("train_days", 90))))
-                test_days = max(7, min(180, int(request.POST.get("test_days", 30))))
+                raw_train = safe_int(request.POST.get("train_days") if request.POST.get("train_days") not in (None, '') else 90)
+                raw_test = safe_int(request.POST.get("test_days") if request.POST.get("test_days") not in (None, '') else 30)
+                if raw_train is None or raw_test is None:
+                    raise ValueError("Дни train_days и test_days должны быть целыми числами.")
+                train_days = max(14, min(365, raw_train))
+                test_days = max(7, min(180, raw_test))
                 result = BacktestEngine.run_walk_forward(
                     target_pair, strategy=strategy_name, timeframe='1h',
                     train_days=train_days, test_days=test_days, step_days=test_days,
@@ -287,11 +348,14 @@ def dashboard_view(request):
                     )
             except Exception as e:
                 messages.error(request, f"Ошибка бэктеста: {e}")
-            return redirect(f"/?account_id={account.id}&symbol={symbol}")
+            return redirect(f"/overview/?account_id={account.id}&symbol={symbol}")
 
         # 2.9 Ручное подтверждение гибридного входа
         elif action in ("confirm_proposal", "reject_proposal"):
-            proposal_id = request.POST.get("proposal_id")
+            proposal_id = safe_int(request.POST.get("proposal_id"))
+            if proposal_id is None:
+                messages.error(request, "Некорректный идентификатор заявки.")
+                return redirect(f"/overview/?account_id={account.id}")
             with transaction.atomic():
                 proposal = (
                     TradeProposal.objects
@@ -306,21 +370,21 @@ def dashboard_view(request):
                 )
                 if not proposal:
                     messages.error(request, "Proposal not found or already decided.")
-                    return redirect(f"/?account_id={account.id}")
+                    return redirect(f"/overview/?account_id={account.id}")
 
                 if proposal.is_expired:
                     proposal.status = "EXPIRED"
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=["status", "decided_at"])
                     messages.warning(request, "Proposal expired before confirmation.")
-                    return redirect(f"/?account_id={proposal.account_id}")
+                    return redirect(f"/overview/?account_id={proposal.account_id}")
 
                 if action == "reject_proposal":
                     proposal.status = "REJECTED"
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=["status", "decided_at"])
                     messages.info(request, "Proposal rejected.")
-                    return redirect(f"/?account_id={proposal.account_id}")
+                    return redirect(f"/overview/?account_id={proposal.account_id}")
 
                 if proposal.mode == "LIVE":
                     if not global_settings.allow_live_trading:
@@ -329,7 +393,7 @@ def dashboard_view(request):
                         proposal.decided_at = timezone.now()
                         proposal.save(update_fields=["status", "execution_error", "decided_at"])
                         messages.error(request, "LIVE proposal refused: LIVE trading is disabled.")
-                        return redirect(f"/?account_id={proposal.account_id}")
+                        return redirect(f"/overview/?account_id={proposal.account_id}")
                     gate = ResearchGate.evaluate(
                         proposal.pair, global_settings,
                         strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
@@ -340,7 +404,7 @@ def dashboard_view(request):
                         proposal.decided_at = timezone.now()
                         proposal.save(update_fields=["status", "execution_error", "decided_at"])
                         messages.error(request, f"LIVE proposal refused by ResearchGate: {gate.reason}")
-                        return redirect(f"/?account_id={proposal.account_id}")
+                        return redirect(f"/overview/?account_id={proposal.account_id}")
 
                 try:
                     sig_meta = proposal.signal if isinstance(proposal.signal, dict) else {}
@@ -366,43 +430,42 @@ def dashboard_view(request):
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=["status", "execution_error", "decided_at"])
                     messages.error(request, f"Proposal execution failed: {exc}")
-                return redirect(f"/?account_id={proposal.account_id}&symbol={proposal.pair.symbol}")
+                return redirect(f"/overview/?account_id={proposal.account_id}&symbol={proposal.pair.symbol}")
 
         elif action == "approve_hybrid":
             side = request.POST.get("side", "").strip().upper()
             symbol = request.POST.get("symbol")
             p = TradingPair.objects.filter(exchange=account, symbol=symbol).first()
 
-            # Валидация входа: side, пара, корректные положительные цены
             if side not in ('LONG', 'SHORT'):
                 messages.error(request, f"Некорректное направление сделки: '{side}'. Ожидалось LONG или SHORT.")
-                return redirect(f"/?account_id={account.id}&symbol={_pair_or_empty(p)}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={_pair_or_empty(p)}")
             if p is None:
                 messages.error(request, f"Пара {symbol} не найдена на бирже {account.name}.")
-                return redirect(f"/?account_id={account.id}")
+                return redirect(f"/overview/?account_id={account.id}")
             try:
                 entry_price = Decimal(request.POST.get("entry_price"))
                 stop_loss = Decimal(request.POST.get("stop_loss"))
             except (InvalidOperation, TypeError, ValueError):
                 messages.error(request, "Некорректные значения цены входа или стоп-лосса.")
-                return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
             if entry_price <= 0 or stop_loss <= 0:
                 messages.error(request, "Цена входа и стоп-лосс должны быть положительными.")
-                return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
             if side == 'LONG' and stop_loss >= entry_price:
                 messages.error(request, "Для LONG стоп-лосс должен быть ниже цены входа.")
-                return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
             if side == 'SHORT' and stop_loss <= entry_price:
                 messages.error(request, "Для SHORT стоп-лосс должен быть выше цены входа.")
-                return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
             try:
                 size_usd = Decimal(request.POST.get("size_usd", "100.0"))
             except (InvalidOperation, TypeError, ValueError):
                 messages.error(request, "Некорректный размер позиции.")
-                return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
             if size_usd <= 0:
                 messages.error(request, "Размер позиции должен быть положительным.")
-                return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
 
             take_profit = None
             raw_tp = request.POST.get("take_profit", "").strip()
@@ -411,18 +474,17 @@ def dashboard_view(request):
                     take_profit = Decimal(raw_tp)
                 except (InvalidOperation, TypeError, ValueError):
                     messages.error(request, "Некорректное значение тейк-профита.")
-                    return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                    return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
                 if take_profit <= 0:
                     messages.error(request, "Тейк-профит должен быть положительным.")
-                    return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                    return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
                 if side == 'LONG' and take_profit <= entry_price:
                     messages.error(request, "Для LONG тейк-профит должен быть выше цены входа.")
-                    return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                    return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
                 if side == 'SHORT' and take_profit >= entry_price:
                     messages.error(request, "Для SHORT тейк-профит должен быть ниже цены входа.")
-                    return redirect(f"/?account_id={account.id}&symbol={p.symbol}")
+                    return redirect(f"/overview/?account_id={account.id}&symbol={p.symbol}")
 
-            # Режим исполнения зависит от глобальных настроек, профиля и ResearchGate.
             mode = 'PAPER'
             if profile.trading_mode == 'LIVE' and global_settings.allow_live_trading and account.api_key:
                 gate = ResearchGate.evaluate(
@@ -451,7 +513,7 @@ def dashboard_view(request):
                 messages.success(request, f"✅ Сделка {side} {symbol} на ${size_usd} исполнена в режиме [{mode}] со стопом ${stop_loss}!")
             except Exception as e:
                 messages.error(request, f"Отказ Risk Manager: {e}")
-            return redirect(f"/?account_id={account.id}&symbol={_pair_or_empty(p)}")
+            return redirect(f"/overview/?account_id={account.id}&symbol={_pair_or_empty(p)}")
 
     # Метрики по выбранной монете
     metric = None
@@ -469,13 +531,12 @@ def dashboard_view(request):
     ).select_related('pair').order_by('-opened_at')
     recent_orders = Order.objects.filter(position__account=account).order_by('-created_at')[:10]
 
-    # Анализ стратегии и LLM (строго по текущей паре и бирже)
+    # Анализ стратегии и LLM (строго по текущей паре через общий резолвер)
     signal = {"action": "HOLD", "reason": "Нет пары"}
     verdict = None
     if pair:
-        strategy = FundingOISqueezeStrategy.from_db(pair.symbol, account=account)
-        signal = strategy.analyze(pair.symbol, account=account)
-        if signal.get('action') != 'HOLD':
+        signal = evaluate_active_strategy(pair, account, global_settings)
+        if signal.get('action') in ('LONG', 'SHORT'):
             verdict = LLMSanityChecker.evaluate_signal(signal)
 
     # Полный список всех 103+ поддерживаемых CCXT бирж
@@ -543,34 +604,39 @@ def dashboard_view(request):
 def api_markets_view(request):
     """Поиск реально торгуемых символов биржи для автодополнения."""
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
-    account_id = request.GET.get('account_id')
-    account = accounts.filter(id=account_id).first() if account_id else accounts.first()
+    account_id = safe_int(request.GET.get('account_id'))
+    account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
     if not account:
-        return JsonResponse({'markets': [], 'error': 'Нет биржевого аккаунта'}, status=404)
+        return JsonResponse({'ok': False, 'markets': [], 'error': 'Нет биржевого аккаунта'}, status=404)
     query = request.GET.get('q', '')
     try:
         collector = CryptoCollector(account.exchange_id, account)
         markets = collector.fetch_markets(search=query, limit=30)
-        return JsonResponse({'markets': markets, 'exchange': account.exchange_id})
+        return JsonResponse({'ok': True, 'markets': markets, 'exchange': account.exchange_id})
     except Exception as e:
-        return JsonResponse({'markets': [], 'error': str(e)}, status=502)
+        return JsonResponse({'ok': False, 'markets': [], 'error': str(e)}, status=502)
 
 
 @login_required
 def carry_radar_view(request):
     """Carry Radar: net APR после комиссий и деления капитала spot/perp."""
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
-    account_id = request.GET.get('account_id')
-    account = accounts.filter(id=account_id).first() if account_id else accounts.first()
+    account_id = safe_int(request.POST.get('account_id') or request.GET.get('account_id'))
+    account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
     if account is None:
         account = accounts.first()
+
+    if request.method == 'POST' and request.POST.get('action') == 'refresh_carry':
+        settings = SystemGlobalSettings.get_settings()
+        if account:
+            CarryAnalyzer.scan(account, min_net_apr_pct=float(settings.carry_min_net_apr_pct), save=True)
+        messages.info(request, "Carry Radar обновлён по последним данным.")
+        return redirect(f"/carry/?account_id={account.id}" if account else "/carry/")
 
     settings = SystemGlobalSettings.get_settings()
     min_net = float(settings.carry_min_net_apr_pct)
     results = []
     if account:
-        if request.method == 'POST' and request.POST.get('action') == 'refresh_carry':
-            messages.info(request, "Carry Radar обновлён по последним данным.")
         results = CarryAnalyzer.scan(
             account, min_net_apr_pct=min_net, save=True,
         )
@@ -591,15 +657,17 @@ def carry_radar_view(request):
 def research_view(request):
     """История walk-forward бэктестов и управление research gate."""
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
-    account_id = request.GET.get('account_id')
-    account = accounts.filter(id=account_id).first() if account_id else accounts.first()
+    account_id = safe_int(request.POST.get('account_id') or request.GET.get('account_id'))
+    account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
+    if account is None:
+        account = accounts.first()
     pairs_qs = TradingPair.objects.filter(exchange=account).order_by('symbol') if account else TradingPair.objects.none()
     clean_pair_ids = [
         p.id for p in pairs_qs
         if '-' not in p.symbol and p.symbol.count('/') == 1
     ]
     pairs = pairs_qs.filter(id__in=clean_pair_ids) if clean_pair_ids else pairs_qs
-    selected_symbol = request.GET.get('symbol')
+    selected_symbol = request.POST.get('symbol') or request.GET.get('symbol')
     if selected_symbol:
         pair = pairs_qs.filter(symbol=selected_symbol).first()
     else:
@@ -616,6 +684,11 @@ def research_view(request):
             or pairs.first()
         )
 
+    raw_lb = safe_int(request.POST.get('cs_lookback') or request.GET.get('cs_lookback'))
+    cs_lookback = raw_lb if raw_lb in (7, 14, 21) else 14
+    raw_tk = safe_int(request.POST.get('cs_top_k') or request.GET.get('cs_top_k'))
+    cs_top_k = raw_tk if raw_tk in (3, 4, 5) else 3
+
     if request.method == 'POST' and request.POST.get('action') == 'run_backtest':
         target_symbol = request.POST.get('symbol') or (pair.symbol if pair else '')
         target_pair = pairs.filter(symbol=target_symbol).first()
@@ -623,13 +696,18 @@ def research_view(request):
             messages.error(request, "Пара не найдена.")
         else:
             try:
+                raw_train = safe_int(request.POST.get('train_days') if request.POST.get('train_days') not in (None, '') else 90)
+                raw_test = safe_int(request.POST.get('test_days') if request.POST.get('test_days') not in (None, '') else 30)
+                raw_step = safe_int(request.POST.get('step_days') if request.POST.get('step_days') not in (None, '') else 30)
+                if raw_train is None or raw_test is None or raw_step is None:
+                    raise ValueError("Параметры train_days, test_days и step_days должны быть целыми числами.")
                 result = BacktestEngine.run_walk_forward(
                     target_pair,
                     strategy=request.POST.get('strategy', 'moderate_trend'),
                     timeframe=request.POST.get('timeframe', '1h'),
-                    train_days=max(14, min(365, int(request.POST.get('train_days', 90)))),
-                    test_days=max(7, min(180, int(request.POST.get('test_days', 30)))),
-                    step_days=max(7, min(180, int(request.POST.get('step_days', 30)))),
+                    train_days=max(14, min(365, raw_train)),
+                    test_days=max(7, min(180, raw_test)),
+                    step_days=max(7, min(180, raw_step)),
                 )
                 if result.status == 'PASSED':
                     messages.success(request, f"OOS положительный: {result.oos_net_return_pct}% net, {result.oos_trades} сделок.")
@@ -639,11 +717,21 @@ def research_view(request):
                     messages.warning(request, f"OOS отрицательный: {result.oos_net_return_pct}% net. LIVE заблокирован.")
             except Exception as e:
                 messages.error(request, f"Ошибка бэктеста: {e}")
-        return redirect(f"/research/?account_id={account.id}&symbol={target_symbol}" if account else "/research/")
+        return redirect(
+            f"/research/?account_id={account.id}&symbol={target_symbol}&cs_lookback={cs_lookback}&cs_top_k={cs_top_k}"
+            if account else "/research/"
+        )
 
     results = BacktestResult.objects.select_related('pair').order_by('-created_at')[:50]
     if account:
         results = BacktestResult.objects.filter(pair__exchange=account).select_related('pair').order_by('-created_at')[:50]
+    try:
+        from apps.strategies.cross_sectional import CrossSectionalMomentumEngine
+        cs_ranking = CrossSectionalMomentumEngine.get_live_ranking(
+            lookback_bars=cs_lookback, top_k=cs_top_k, timeframe='1d',
+        )
+    except Exception:
+        cs_ranking = {'available': False}
 
     context = {
         'nav_active': 'research',
@@ -652,6 +740,9 @@ def research_view(request):
         'pairs': pairs,
         'pair': pair,
         'results': results,
+        'cs_ranking': cs_ranking,
+        'cs_lookback': cs_lookback,
+        'cs_top_k': cs_top_k,
         'settings': SystemGlobalSettings.get_settings(),
         'gate': ResearchGate.status_for_pair(
             pair,
@@ -663,30 +754,292 @@ def research_view(request):
     return render(request, 'research.html', context)
 
 
-def _annotate_proposal(proposal: TradeProposal) -> dict:
+STRATEGY_HUMAN_META: dict[str, tuple[str, str]] = {
+    'mean_reversion': (
+        'Возврат к среднему (флэт)',
+        'Торговля в боковике: цена сильно отклонилась от средней — ожидаем откат обратно.',
+    ),
+    'trend_breakout': (
+        'Пробой канала по тренду',
+        'Выход цены за границу диапазона по направлению основного тренда.',
+    ),
+    'volatility_squeeze': (
+        'Пробой сжатия волатильности',
+        'Импульсный выход цены из узкой консолидации с подтверждением объёмом.',
+    ),
+    'triple_supertrend': (
+        'Тройной SuperTrend',
+        'Разворот по 3 индикаторам тренда со ступенчатым переносом стопа в безубыток.',
+    ),
+    'moderate_trend': (
+        'Умеренный тренд',
+        'Вход на откате внутри устойчивого тренда по EMA и RSI.',
+    ),
+    'funding_squeeze': (
+        'Сквиз по фандингу и OI',
+        'Перекос ставок финансирования и открытого интереса в одну сторону.',
+    ),
+}
+
+
+def _fmt_price_plain(val) -> str:
+    """Format price without trailing zeros or locale comma for human display and inputs."""
+    if val is None or val == '':
+        return ''
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if num <= 0:
+        return '0'
+    if num >= 1000:
+        return f"{num:.2f}"
+    if num >= 1:
+        text = f"{num:.4f}".rstrip('0').rstrip('.')
+        return text if '.' in text or len(text) > 0 else f"{num:.2f}"
+    return f"{num:.6f}".rstrip('0').rstrip('.')
+
+
+def _fmt_price(val) -> str:
+    plain = _fmt_price_plain(val)
+    if not plain:
+        return '—'
+    try:
+        num = float(plain)
+        if num >= 1000:
+            return f"${num:,.2f}"
+    except (TypeError, ValueError):
+        pass
+    return f"${plain}"
+
+
+def _fmt_usd(val) -> str:
+    if val is None or val == '':
+        return '—'
+    try:
+        return f"${float(val):,.2f}"
+    except (TypeError, ValueError):
+        return f"${val}"
+
+
+def _fmt_qty(val) -> str:
+    if val is None or val == '':
+        return '0'
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if num <= 0:
+        return '0'
+    if num >= 100:
+        return f"{num:.2f}".rstrip('0').rstrip('.')
+    if num >= 1:
+        return f"{num:.4f}".rstrip('0').rstrip('.')
+    return f"{num:.6f}".rstrip('0').rstrip('.')
+
+
+def _display_symbol(symbol: str) -> tuple[str, bool]:
+    sym = str(symbol or '')
+    if sym.endswith(':USDT'):
+        return sym[:-5], True
+    return sym, False
+
+
+def _tz_short_label() -> str:
+    tz = str(getattr(django_settings, 'TIME_ZONE', 'UTC') or 'UTC')
+    if tz == 'Europe/Moscow':
+        return 'МСК'
+    return tz
+
+
+def _format_age_ru(dt) -> str:
+    if not dt:
+        return ''
+    try:
+        secs = max(0, int((timezone.now() - dt).total_seconds()))
+    except Exception:
+        return ''
+    if secs < 90:
+        return 'только что'
+    mins = secs // 60
+    if mins < 60:
+        return f'{mins} мин назад'
+    hours = mins // 60
+    if hours < 24:
+        return f'{hours} ч назад'
+    days = hours // 24
+    return f'{days} дн назад'
+
+
+def _format_remaining_ru(expires_at) -> str:
+    if not expires_at:
+        return ''
+    try:
+        secs = int((expires_at - timezone.now()).total_seconds())
+    except Exception:
+        return ''
+    if secs <= 0:
+        return 'срок истёк'
+    mins = max(1, secs // 60)
+    hours, rem_mins = divmod(mins, 60)
+    if hours > 0:
+        return f'осталось {hours} ч {rem_mins:02d} мин'
+    return f'осталось {mins} мин'
+
+
+def _annotate_proposal(
+    proposal: TradeProposal,
+    analog_plain: str = '',
+    account=None,
+    risk_policy=None,
+    current_price=None,
+    price_updated_at=None,
+) -> dict:
     sig = proposal.signal if isinstance(proposal.signal, dict) else {}
     entry = float(proposal.entry_price)
     stop = float(proposal.stop_loss_price)
-    step_r = float(sig.get('step_r') or 1.0)
-    ladder = sig.get('trailing_ladder') or build_trailing_ladder(
-        proposal.side, entry, stop, step_r=step_r,
+    tp = float(proposal.take_profit_price) if proposal.take_profit_price else 0.0
+    strategy_key = str(sig.get('strategy') or 'triple_supertrend')
+    tf = str(sig.get('timeframe') or '4h')
+
+    raw_step_r = sig.get('step_r')
+    has_explicit_no_ladder = (
+        ('trailing_ladder' in sig and not sig.get('trailing_ladder') and raw_step_r is None)
+        or strategy_key == 'mean_reversion'
     )
+    if has_explicit_no_ladder:
+        step_r = None
+        ladder = []
+    else:
+        step_r = float(raw_step_r or 1.0)
+        ladder = sig.get('trailing_ladder') or build_trailing_ladder(
+            proposal.side, entry, stop, step_r=step_r,
+        )
+
     stop_pct = sig.get('stop_pct')
     if stop_pct is None and entry > 0:
         stop_pct = round(abs(entry - stop) / entry * 100.0, 2)
+    tp_pct = round(abs(tp - entry) / entry * 100.0, 2) if tp > 0 and entry > 0 else None
+    rr_ratio = round(tp_pct / float(stop_pct), 2) if stop_pct and tp_pct and float(stop_pct) > 0 else None
+
     qty = sig.get('qty')
     if not qty and entry > 0 and proposal.size_usd > 0:
         qty = str((proposal.size_usd / proposal.entry_price).quantize(Decimal('0.000001')))
+    size_usd_f = float(proposal.size_usd or 0)
+    risk_usd = round(size_usd_f * abs(entry - stop) / entry, 2) if entry > 0 and stop > 0 and size_usd_f > 0 else 0.0
+    reward_usd = round(size_usd_f * abs(tp - entry) / entry, 2) if entry > 0 and tp > 0 and size_usd_f > 0 else 0.0
+
+    raw_sym = proposal.pair.symbol if proposal.pair else ''
+    display_symbol, is_futures = _display_symbol(raw_sym)
+    base_asset = (getattr(proposal.pair, 'base_asset', '') or display_symbol.split('/')[0]).strip()
+
+    meta_title, meta_hint = STRATEGY_HUMAN_META.get(
+        strategy_key,
+        (sig.get('strategy_label') or strategy_key, 'Торговый сетап активной стратегии.'),
+    )
+    if sig.get('strategy_label') and strategy_key.startswith('custom:'):
+        meta_title = str(sig['strategy_label'])
+
+    tf_labels = {'15m': '15м', '1h': '1ч', '4h': '4ч', '12h': '12ч', '1d': '1д (24ч)'}
+    tf_label = tf_labels.get(tf, tf)
+
+    leverage_hint = ''
+    acc_obj = account or getattr(proposal, 'account', None)
+    if acc_obj and float(getattr(acc_obj, 'balance_usdt', 0) or 0) > 0 and size_usd_f > 0:
+        bal = float(acc_obj.balance_usdt)
+        ratio = size_usd_f / bal
+        max_lev = int(getattr(risk_policy, 'max_leverage', 3) or 3)
+        margin_usd = size_usd_f / max(1, max_lev)
+        if ratio <= 1.0:
+            leverage_hint = f"{ratio * 100:.0f}% от депозита (маржа при {max_lev}× ≈ {_fmt_usd(margin_usd)})"
+        else:
+            leverage_hint = f"~{ratio:.1f}× к депозиту (маржа при {max_lev}× ≈ {_fmt_usd(margin_usd)})"
+
+    created_local = timezone.localtime(proposal.created_at).strftime('%d.%m %H:%M') if proposal.created_at else ''
+    expires_local = timezone.localtime(proposal.expires_at).strftime('%d.%m %H:%M') if proposal.expires_at else ''
+    tz_label = _tz_short_label()
+    expires_in_label = _format_remaining_ru(proposal.expires_at)
+
+    cur_price_fmt = ''
+    entry_diff_label = ''
+    entry_diff_tone = 'muted'
+    price_age_label = _format_age_ru(price_updated_at)
+    if current_price is not None:
+        try:
+            cur_f = float(current_price)
+        except (TypeError, ValueError):
+            cur_f = 0.0
+        if cur_f > 0 and entry > 0:
+            cur_price_fmt = _fmt_price(cur_f)
+            diff_pct = (cur_f - entry) / entry * 100.0
+            if abs(diff_pct) < 0.1:
+                entry_diff_label = 'рядом с входом'
+                entry_diff_tone = 'good'
+            elif proposal.side == 'LONG':
+                if diff_pct < 0:
+                    entry_diff_label = f"ниже входа на {abs(diff_pct):.2f}% (выгоднее)"
+                    entry_diff_tone = 'good'
+                elif diff_pct <= 1.2:
+                    entry_diff_label = f"выше входа на +{diff_pct:.2f}%"
+                    entry_diff_tone = 'muted'
+                else:
+                    entry_diff_label = f"ушла вверх на +{diff_pct:.2f}%"
+                    entry_diff_tone = 'warn'
+            else:
+                if diff_pct > 0:
+                    entry_diff_label = f"выше входа на +{diff_pct:.2f}% (выгоднее)"
+                    entry_diff_tone = 'good'
+                elif abs(diff_pct) <= 1.2:
+                    entry_diff_label = f"ниже входа на {diff_pct:.2f}%"
+                    entry_diff_tone = 'muted'
+                else:
+                    entry_diff_label = f"ушла вниз на {diff_pct:.2f}%"
+                    entry_diff_tone = 'warn'
+
+    arbiter = sig.get('arbiter') if isinstance(sig.get('arbiter'), dict) else {}
     return {
         'obj': proposal,
-        'strategy': sig.get('strategy') or 'triple_supertrend',
-        'timeframe': sig.get('timeframe') or '4h',
+        'strategy': strategy_key,
+        'strategy_title': meta_title,
+        'strategy_hint': meta_hint,
+        'timeframe': tf,
+        'timeframe_label': tf_label,
+        'display_symbol': display_symbol,
+        'is_futures': is_futures,
+        'base_asset': base_asset,
+        'side_human': 'покупка на рост' if proposal.side == 'LONG' else 'продажа на падение',
         'step_r': step_r,
         'stop_pct': stop_pct,
+        'tp_pct': tp_pct,
+        'rr_ratio': rr_ratio,
+        'entry_fmt': _fmt_price(entry),
+        'current_price_fmt': cur_price_fmt,
+        'entry_diff_label': entry_diff_label,
+        'entry_diff_tone': entry_diff_tone,
+        'price_age_label': price_age_label,
+        'stop_fmt': _fmt_price(stop),
+        'tp_fmt': _fmt_price(tp) if tp > 0 else '',
+        'entry_input': _fmt_price_plain(entry),
+        'stop_input': _fmt_price_plain(stop),
+        'size_input': f"{size_usd_f:.2f}" if size_usd_f > 0 else '',
+        'size_usd_fmt': _fmt_usd(size_usd_f),
+        'risk_usd_fmt': _fmt_usd(risk_usd),
+        'reward_usd_fmt': _fmt_usd(reward_usd) if reward_usd > 0 else '',
+        'leverage_hint': leverage_hint,
         'qty': qty or '0',
+        'qty_fmt': _fmt_qty(qty),
+        'created_display': created_local,
+        'expires_display': expires_local,
+        'expires_in_label': expires_in_label,
+        'tz_label': tz_label,
         'ladder': ladder,
         'influencer_summary': sig.get('influencer_summary') or '',
         'influencer_bias': sig.get('influencer_bias') or '',
+        'arbiter': arbiter,
+        'arbiter_verdict': arbiter.get('verdict') or '',
+        'arbiter_label': arbiter.get('label') or '',
+        'arbiter_reasons': list(arbiter.get('reasons') or []),
+        'analog_plain': analog_plain,
     }
 
 
@@ -723,9 +1076,16 @@ def _annotate_manual_position(pos: Position) -> dict:
                 stop_status = "Безубыток (БУ)"
 
     notional_usd = (Decimal(str(pos.size)) * Decimal(str(pos.entry_price))).quantize(Decimal('0.01'))
+    display_symbol, _ = _display_symbol(pos.pair.symbol if pos.pair else '')
     return {
         'obj': pos,
+        'display_symbol': display_symbol,
+        'entry_fmt': _fmt_price(entry),
+        'cur_fmt': _fmt_price(cur),
+        'stop_fmt': _fmt_price(cur_stop),
         'notional_usd': notional_usd,
+        'notional_usd_fmt': _fmt_usd(notional_usd),
+        'pnl_fmt': _fmt_usd(pos.unrealized_pnl),
         'r_multiple': round(r_multiple, 2),
         'step_r': step_r,
         'ladder': ladder,
@@ -733,6 +1093,50 @@ def _annotate_manual_position(pos: Position) -> dict:
         'stop_status': stop_status,
         'initial_stop': pos.initial_stop_price or pos.stop_loss_price,
     }
+
+
+_ANALOG_PLAIN_CACHE: dict[tuple, tuple[float, str]] = {}
+_ANALOG_PLAIN_TTL_SEC = 600.0
+
+
+def _analog_plain_cached(pair) -> str:
+    import time as _time
+    from apps.decision.macro_analogs import MacroAnalogService
+    from apps.market_data.models import Candle, MacroSeriesPoint
+
+    pair_id = getattr(pair, 'id', None)
+    if pair_id is None:
+        return ''
+    latest_macro_id = MacroSeriesPoint.objects.order_by('-id').values_list('id', flat=True).first() or 0
+    candle_cnt = Candle.objects.filter(pair_id=pair_id).count()
+    key = (pair_id, latest_macro_id, candle_cnt)
+    now_mono = _time.monotonic()
+    hit = _ANALOG_PLAIN_CACHE.get(key)
+    if hit and (now_mono - hit[0]) < _ANALOG_PLAIN_TTL_SEC:
+        return hit[1]
+    try:
+        res = MacroAnalogService.find_similar_regimes(pair)
+    except Exception:
+        return ''
+    if not res.get('available'):
+        text = ''
+    else:
+        h7 = ((res.get('horizons') or {}).get(7)) or ((res.get('horizons') or {}).get('7')) or {}
+        if not h7:
+            text = ''
+        else:
+            med = h7.get('median_return_pct', 0)
+            wr = h7.get('win_rate_pct', 0)
+            mae = h7.get('median_mae_pct', 0)
+            med_str = f"+{med}%" if med > 0 else f"{med}%"
+            text = (
+                f"Похожие макро-недели ({res.get('sample_size', 0)} шт.): на горизонте 7 дней спот-цена монеты "
+                f"в среднем менялась на {med_str} (росла в {wr}% случаев, типичная просадка {mae}%)."
+            )
+    if len(_ANALOG_PLAIN_CACHE) > 64:
+        _ANALOG_PLAIN_CACHE.clear()
+    _ANALOG_PLAIN_CACHE[key] = (now_mono, text)
+    return text
 
 
 @login_required
@@ -745,6 +1149,7 @@ def signals_desk_view(request):
     - показывает свежий контекст роликов @crypto_frontman.
     """
     global_settings = SystemGlobalSettings.get_settings()
+    RuntimeServiceManager.ensure_scheduler_running()
     risk_policy = RiskManager.get_active_policy()
 
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
@@ -755,8 +1160,8 @@ def signals_desk_view(request):
         )
         accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
 
-    account_id = request.GET.get('account_id') or request.POST.get('account_id')
-    account = accounts.filter(id=account_id).first() if account_id else accounts.first()
+    account_id = safe_int(request.POST.get('account_id') or request.GET.get('account_id'))
+    account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
     if account is None:
         account = accounts.first()
 
@@ -769,36 +1174,86 @@ def signals_desk_view(request):
             )
         pairs = TradingPair.objects.filter(exchange=account, is_active=True).order_by('symbol')
 
-    redirect_url = f"/signals/?account_id={account.id}"
+    raw_radar_tf = (
+        request.POST.get('radar_tf') or request.POST.get('scan_timeframe')
+        or request.GET.get('radar_tf') or 'ALL'
+    ).strip()
+    radar_tf = raw_radar_tf if raw_radar_tf in VALID_RADAR_TIMEFRAMES else 'ALL'
+
+    valid_radar_strategies = (
+        'ALL', 'AUTO', 'TREND_BREAKOUT', 'VOLATILITY_SQUEEZE', 'MEAN_REVERSION',
+        'TRIPLE_SUPERTREND', 'MODERATE_TREND', 'FUNDING_SQUEEZE', 'STUDIO_ACTIVE',
+    )
+    raw_radar_strategy = (
+        request.POST.get('radar_strategy') or request.GET.get('radar_strategy')
+        or global_settings.strategy_mode or 'AUTO'
+    ).strip().upper()
+    radar_strategy = (
+        raw_radar_strategy if raw_radar_strategy in valid_radar_strategies
+        else (global_settings.strategy_mode or 'AUTO')
+    )
+    raw_side_filter = (request.POST.get('side_filter') or request.GET.get('side_filter') or 'BOTH').strip().upper()
+    side_filter_state = raw_side_filter if raw_side_filter in ('BOTH', 'SHORT', 'LONG') else 'BOTH'
+
+    def _signals_redirect(*, r_strat=None, r_tf=None, s_filter=None):
+        rs = r_strat or radar_strategy
+        rt = r_tf or radar_tf
+        sf = s_filter or side_filter_state
+        return redirect(f"/signals/?account_id={account.id}&radar_tf={rt}&radar_strategy={rs}&side_filter={sf}")
 
     if request.method == 'POST':
         action = request.POST.get('action', '').strip()
 
         if action == 'enable_signals_mode':
+            if not request.user.is_staff:
+                messages.error(request, "Изменение глобального режима доступно только администратору (staff).")
+                return _signals_redirect()
             global_settings.execution_mode = 'SIGNALS'
-            global_settings.strategy_mode = 'TRIPLE_SUPERTREND'
+            persisted_modes = {c[0] for c in SystemGlobalSettings.STRATEGY_MODE_CHOICES}
+            if global_settings.strategy_mode not in persisted_modes:
+                global_settings.strategy_mode = 'TRIPLE_SUPERTREND'
             global_settings.save(update_fields=['execution_mode', 'strategy_mode'])
             messages.success(
                 request,
-                "Режим сигналов (SIGNALS) и стратегия Triple SuperTrend 4h включены. API-ключи биржи не требуются.",
+                f"Режим сигналов (SIGNALS) включён (активный режим стратегии: {global_settings.strategy_mode}). API-ключи биржи не требуются.",
             )
-            return redirect(redirect_url)
+            return _signals_redirect()
+
+        if action == 'set_strategy_mode':
+            if not request.user.is_staff:
+                messages.error(request, "Смена глобальной стратегии доступна только администратору (staff).")
+                return _signals_redirect()
+            chosen = (request.POST.get('scan_strategy') or '').strip().upper()
+            persisted_modes = {c[0] for c in SystemGlobalSettings.STRATEGY_MODE_CHOICES}
+            if chosen in persisted_modes:
+                global_settings.strategy_mode = chosen
+                global_settings.save(update_fields=['strategy_mode'])
+                StrategyStudioService.sync_from_global_mode(chosen)
+                messages.success(request, f"Активная стратегия переключена на {chosen}.")
+                return _signals_redirect(r_strat=chosen)
+            if chosen == 'ALL':
+                messages.info(request, "Радар переключён на проверку всех 6 стратегий (ALL).")
+                return _signals_redirect(r_strat='ALL')
+            messages.warning(request, "Неизвестная стратегия.")
+            return _signals_redirect()
 
         if action == 'save_telegram':
-            raw_token = request.POST.get('telegram_bot_token', '').strip()
-            chat_id = request.POST.get('telegram_chat_id', '').strip()
-            enabled = request.POST.get('telegram_alerts_enabled') in ('on', 'true', '1')
-            update_fields = ['telegram_chat_id', 'telegram_alerts_enabled']
-            if raw_token:
-                global_settings.telegram_bot_token = raw_token
-                update_fields.append('telegram_bot_token')
-            global_settings.telegram_chat_id = chat_id
-            global_settings.telegram_alerts_enabled = enabled
-            global_settings.save(update_fields=update_fields)
+            if not request.user.is_staff:
+                messages.error(request, "Настройка Telegram-бота доступна только администратору (staff).")
+                return _signals_redirect()
+            update_telegram_settings(
+                global_settings,
+                raw_token=request.POST.get('telegram_bot_token', ''),
+                chat_id=request.POST.get('telegram_chat_id', ''),
+                enabled=request.POST.get('telegram_alerts_enabled') in ('on', 'true', '1'),
+            )
             messages.success(request, "Настройки Telegram-бота сохранены.")
-            return redirect(redirect_url)
+            return _signals_redirect()
 
         if action == 'test_telegram':
+            if not request.user.is_staff:
+                messages.error(request, "Проверка Telegram-бота доступна только администратору (staff).")
+                return _signals_redirect()
             ok = TelegramNotifier.send_message(
                 "📡 <b>Crypto Combine — Пульт Сигналов</b>\n"
                 "Проверка связи пройдена. Сюда будут приходить сигналы входа и команды переноса стопа."
@@ -810,64 +1265,192 @@ def signals_desk_view(request):
                     request,
                     "Не удалось отправить сообщение в Telegram. Проверьте токен бота, Chat ID и галочку «Включить алерты».",
                 )
-            return redirect(redirect_url)
+            return _signals_redirect()
 
         if action == 'update_manual_deposit':
             try:
-                deposit = Decimal(request.POST.get('balance_usdt', '').replace(',', '.'))
-                risk_pct = Decimal(request.POST.get('max_risk_per_trade_pct', '').replace(',', '.'))
-            except (InvalidOperation, TypeError, ValueError):
-                messages.error(request, "Некорректные числа для депозита или риска на сделку.")
-                return redirect(redirect_url)
-            if deposit <= 0:
-                messages.error(request, "Депозит должен быть больше 0.")
-                return redirect(redirect_url)
-            if risk_pct < Decimal('0.1') or risk_pct > Decimal('10.0'):
-                messages.error(request, "Риск на сделку должен быть в диапазоне от 0.1% до 10%.")
-                return redirect(redirect_url)
-            account.balance_usdt = deposit.quantize(Decimal('0.01'))
-            account.save(update_fields=['balance_usdt'])
-            risk_policy.max_risk_per_trade_pct = risk_pct.quantize(Decimal('0.01'))
-            risk_policy.save(update_fields=['max_risk_per_trade_pct'])
+                update_account_deposit_and_risk(
+                    account,
+                    balance_raw=request.POST.get('balance_usdt', ''),
+                    risk_pct_raw=request.POST.get('max_risk_per_trade_pct', ''),
+                    can_edit_global_risk=True,
+                )
+                messages.success(
+                    request,
+                    f"Обновлено: депозит ${account.balance_usdt}, риск на сделку {RiskManager.get_active_policy().max_risk_per_trade_pct}%.",
+                )
+            except (ValueError, PermissionError) as exc:
+                messages.error(request, str(exc))
+            return _signals_redirect()
+
+        if action == 'add_top_pairs':
+            from apps.market_data.historical_importer import COIN_PRESETS, to_perp_symbol
+
+            added = 0
+            reactivated = 0
+            for base in COIN_PRESETS['all_core']:
+                if base == 'CSPR':
+                    continue
+                sym = to_perp_symbol(base)
+                pair_obj, created_flag = TradingPair.objects.get_or_create(
+                    exchange=account,
+                    symbol=sym,
+                    defaults={'base_asset': base, 'quote_asset': 'USDT', 'is_active': True},
+                )
+                if created_flag:
+                    added += 1
+                elif not pair_obj.is_active:
+                    pair_obj.is_active = True
+                    pair_obj.save(update_fields=['is_active'])
+                    reactivated += 1
             messages.success(
                 request,
-                f"Обновлено: депозит ${account.balance_usdt}, риск на сделку {risk_policy.max_risk_per_trade_pct}%.",
+                f"Пул монет обновлён на счёте {account.name}: добавлено {added}, активировано {reactivated}. "
+                f"Теперь нажмите «Просканировать рынок сейчас».",
             )
-            return redirect(redirect_url)
+            return _signals_redirect()
+
+        if action in ('materialize_radar_signal', 'materialize_all_radar_signals'):
+            target_symbol = request.POST.get('symbol', '').strip()
+            target_pairs = pairs.filter(symbol=target_symbol) if action == 'materialize_radar_signal' else pairs
+            allowed_sides = ('LONG', 'SHORT') if side_filter_state == 'BOTH' else (side_filter_state,)
+            bases = list(pairs.values_list('base_asset', flat=True))
+            influencer_ctx = InfluencerContextService.get_multi_source_context(
+                limit=80, watchlist_bases=bases or None, user=request.user,
+            )
+            created = 0
+            skipped = 0
+            for p in target_pairs:
+                if radar_tf == 'ALL':
+                    sig = evaluate_active_strategy_multitf(p, account, global_settings, strategy_mode=radar_strategy)
+                else:
+                    sig = evaluate_active_strategy(p, account, global_settings, timeframe=radar_tf, strategy_mode=radar_strategy)
+                if sig.get('action') not in allowed_sides:
+                    continue
+                already_open = (
+                    Position.objects.filter(account=account, pair=p, status='OPEN').exists()
+                    or CarryPosition.objects.filter(account=account, pair=p, status='OPEN').exists()
+                )
+                if already_open:
+                    skipped += 1
+                    continue
+                proposal, size_usd, qty = _create_manual_signal_proposal(
+                    account, p, sig, influencer_ctx=influencer_ctx,
+                )
+                if proposal is not None:
+                    created += 1
+                    TelegramNotifier.send_signal_alert(
+                        sig,
+                        size_usd=size_usd if size_usd > 0 else None,
+                        qty=qty if qty > 0 else None,
+                        influencer_ctx=influencer_ctx,
+                    )
+                else:
+                    skipped += 1
+            if created:
+                messages.success(request, f"Оформлено новых заявок из радара: {created}" + (f" (пропущено уже открытых/дублей: {skipped})." if skipped else "."))
+            else:
+                messages.info(request, f"Новых заявок не создано (подходящих неоформленных входов: 0, пропущено дублей/открытых позиций: {skipped}).")
+            return _signals_redirect()
 
         if action == 'scan_now':
-            influencer_ctx = InfluencerContextService.get_recent_context(limit=10)
-            strategy = TripleSuperTrendStrategy()
+            from apps.execution.terminal_api import _resolve_auto_strategies
+
+            scan_tf = request.POST.get('scan_timeframe') or '4h'
+            if scan_tf not in ('ALL', '1h', '4h', '12h', '1d'):
+                scan_tf = '4h'
+            scan_tfs = ('1h', '4h', '12h', '1d') if scan_tf == 'ALL' else (scan_tf,)
+            side_filter = side_filter_state
+            allowed_sides = ('LONG', 'SHORT') if side_filter == 'BOTH' else (side_filter,)
+
+            scan_strategy = (request.POST.get('scan_strategy') or global_settings.strategy_mode or 'AUTO').upper()
+            if scan_strategy not in valid_radar_strategies:
+                scan_strategy = 'AUTO'
+
+            bases = list(pairs.values_list('base_asset', flat=True))
+            influencer_ctx = InfluencerContextService.get_multi_source_context(
+                limit=80, watchlist_bases=bases or None, user=request.user,
+            )
             current_prices = {}
             scanned = 0
             created = 0
+            skipped_open = 0
             errors = []
             try:
                 collector = CryptoCollector(account.exchange_id, account)
                 for p in pairs:
                     try:
                         metric = collector.fetch_and_save_derivatives(p.symbol, account)
-                        collector.fetch_and_save_candles(p.symbol, '4h', 260, account=account)
+                        for tf_item in scan_tfs:
+                            collector.fetch_and_save_candles(p.symbol, tf_item, 260, account=account)
+                        if scan_strategy in ('AUTO', 'ALL', 'MODERATE_TREND', 'FUNDING_SQUEEZE') and '1h' not in scan_tfs:
+                            collector.fetch_and_save_candles(p.symbol, '1h', 260, account=account)
                         scanned += 1
                         if metric and metric.mark_price:
                             current_prices[p.symbol] = metric.mark_price
-                        sig = strategy.analyze(p.symbol, account=account)
-                        if sig.get('action') in ('LONG', 'SHORT'):
-                            already_open = Position.objects.filter(
-                                account=account, pair=p, status='OPEN',
-                            ).exists()
-                            if not already_open:
-                                proposal, size_usd, qty = _create_manual_signal_proposal(
-                                    account, p, sig, influencer_ctx=influencer_ctx,
+
+                        found_for_pair = False
+                        one_h_anchor_tf = '1h' if '1h' in scan_tfs else scan_tfs[0]
+                        for tf_item in scan_tfs:
+                            if scan_strategy == 'STUDIO_ACTIVE':
+                                sig = evaluate_active_strategy(
+                                    p, account, global_settings, timeframe=tf_item, strategy_mode='STUDIO_ACTIVE',
                                 )
-                                if proposal is not None:
-                                    created += 1
-                                    TelegramNotifier.send_signal_alert(
-                                        sig,
-                                        size_usd=size_usd if size_usd > 0 else None,
-                                        qty=qty if qty > 0 else None,
-                                        influencer_ctx=influencer_ctx,
+                                candidates_sigs = [sig]
+                            else:
+                                if scan_strategy == 'ALL':
+                                    strats = [
+                                        TrendBreakoutStrategy(timeframe=tf_item),
+                                        VolatilitySqueezeStrategy(timeframe=tf_item),
+                                        TripleSuperTrendStrategy(timeframe=tf_item),
+                                        MeanReversionStrategy(timeframe=tf_item),
+                                    ]
+                                    if tf_item == one_h_anchor_tf:
+                                        strats.extend([
+                                            ModerateTrendStrategy.from_db(p.symbol, account),
+                                            FundingOISqueezeStrategy.from_db(p.symbol, account),
+                                        ])
+                                elif scan_strategy == 'TREND_BREAKOUT':
+                                    strats = [TrendBreakoutStrategy(timeframe=tf_item)]
+                                elif scan_strategy == 'VOLATILITY_SQUEEZE':
+                                    strats = [VolatilitySqueezeStrategy(timeframe=tf_item)]
+                                elif scan_strategy == 'MEAN_REVERSION':
+                                    strats = [MeanReversionStrategy(timeframe=tf_item)]
+                                elif scan_strategy == 'AUTO':
+                                    strats = _resolve_auto_strategies(p.symbol, account, timeframe=tf_item)
+                                elif scan_strategy == 'MODERATE_TREND':
+                                    strats = [ModerateTrendStrategy.from_db(p.symbol, account)]
+                                elif scan_strategy == 'FUNDING_SQUEEZE':
+                                    strats = [FundingOISqueezeStrategy.from_db(p.symbol, account)]
+                                else:
+                                    strats = [TripleSuperTrendStrategy(timeframe=tf_item)]
+                                candidates_sigs = [strat.analyze(p.symbol, account=account) for strat in strats]
+
+                            for sig in candidates_sigs:
+                                if sig.get('action') in allowed_sides:
+                                    sig.setdefault('timeframe', tf_item)
+                                    already_open = (
+                                        Position.objects.filter(account=account, pair=p, status='OPEN').exists()
+                                        or CarryPosition.objects.filter(account=account, pair=p, status='OPEN').exists()
                                     )
+                                    if not already_open:
+                                        proposal, size_usd, qty = _create_manual_signal_proposal(
+                                            account, p, sig, influencer_ctx=influencer_ctx,
+                                        )
+                                        if proposal is not None:
+                                            created += 1
+                                            TelegramNotifier.send_signal_alert(
+                                                sig,
+                                                size_usd=size_usd if size_usd > 0 else None,
+                                                qty=qty if qty > 0 else None,
+                                                influencer_ctx=influencer_ctx,
+                                            )
+                                    else:
+                                        skipped_open += 1
+                                    found_for_pair = True
+                                    break
+                            if found_for_pair:
+                                break
                     except Exception as pair_exc:
                         errors.append(f"{p.symbol}: {pair_exc}")
                 trailing_updates = []
@@ -875,7 +1458,12 @@ def signals_desk_view(request):
                     trailing_updates = ExecutionEngine.update_positions_trailing(
                         account, current_prices, modes={'MANUAL'},
                     )
-                summary = f"Скан завершён: проверено пар {scanned}, новых сигналов {created}"
+                summary = (
+                    f"Скан [{scan_strategy}, {scan_tf}, {side_filter}] завершён: "
+                    f"проверено пар {scanned}, новых сигналов {created}"
+                )
+                if skipped_open:
+                    summary += f", уже открытых позиций: {skipped_open}"
                 if trailing_updates:
                     summary += f", обновлений по открытым позициям: {len(trailing_updates)}"
                 messages.success(request, summary + ".")
@@ -883,10 +1471,13 @@ def signals_desk_view(request):
                     messages.warning(request, "Ошибки по отдельным парам: " + "; ".join(errors[:3]))
             except Exception as exc:
                 messages.error(request, f"Не удалось выполнить сканирование: {exc}")
-            return redirect(redirect_url)
+            return _signals_redirect(r_strat=scan_strategy, r_tf=scan_tf, s_filter=side_filter)
 
         if action in ('take_signal', 'skip_signal'):
-            proposal_id = request.POST.get('proposal_id')
+            proposal_id = safe_int(request.POST.get('proposal_id'))
+            if proposal_id is None:
+                messages.warning(request, "Некорректный идентификатор сигнала.")
+                return _signals_redirect()
             with transaction.atomic():
                 proposal = (
                     TradeProposal.objects.select_for_update()
@@ -896,21 +1487,21 @@ def signals_desk_view(request):
                 )
                 if proposal is None:
                     messages.warning(request, "Сигнал уже обработан или не найден.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
 
                 if action == 'skip_signal':
                     proposal.status = 'REJECTED'
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=['status', 'decided_at'])
                     messages.info(request, f"Сигнал {proposal.side} {proposal.pair.symbol} пропущен.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
 
                 if proposal.expires_at <= timezone.now():
                     proposal.status = 'EXPIRED'
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=['status', 'decided_at'])
                     messages.warning(request, "Срок действия сигнала истёк — дождитесь следующей 4h свечи.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
 
                 try:
                     raw_entry = request.POST.get('actual_entry_price', '').strip().replace(',', '.')
@@ -921,17 +1512,17 @@ def signals_desk_view(request):
                     size_usd = Decimal(raw_size) if raw_size else proposal.size_usd
                 except (InvalidOperation, TypeError, ValueError):
                     messages.error(request, "Некорректные значения цены входа, стопа или объёма.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
 
                 if entry <= 0 or stop <= 0 or size_usd <= 0:
                     messages.error(request, "Цена входа, стоп и объём должны быть больше нуля.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
                 if proposal.side == 'LONG' and stop >= entry:
                     messages.error(request, "Для LONG стоп-лосс должен быть ниже цены входа.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
                 if proposal.side == 'SHORT' and stop <= entry:
                     messages.error(request, "Для SHORT стоп-лосс должен быть выше цены входа.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
 
                 sig_meta = proposal.signal if isinstance(proposal.signal, dict) else {}
                 step_r = sig_meta.get('step_r') or 1.0
@@ -959,16 +1550,19 @@ def signals_desk_view(request):
                     )
                 except Exception as exc:
                     messages.error(request, f"Не удалось взять сделку: {exc}")
-                return redirect(redirect_url)
+                return _signals_redirect()
 
         if action == 'close_manual':
-            pos_id = request.POST.get('position_id')
-            pos = Position.objects.filter(
-                id=pos_id, account__user=request.user, mode='MANUAL', status='OPEN',
-            ).select_related('pair', 'account').first()
+            pos_id = safe_int(request.POST.get('position_id'))
+            pos = (
+                Position.objects.filter(
+                    id=pos_id, account__user=request.user, mode='MANUAL', status='OPEN',
+                ).select_related('pair', 'account').first()
+                if pos_id is not None else None
+            )
             if pos is None:
                 messages.warning(request, "Открытая ручная позиция не найдена.")
-                return redirect(redirect_url)
+                return _signals_redirect()
             raw_exit = request.POST.get('actual_exit_price', '').strip().replace(',', '.')
             exit_price = None
             if raw_exit:
@@ -976,10 +1570,10 @@ def signals_desk_view(request):
                     exit_price = Decimal(raw_exit)
                 except (InvalidOperation, TypeError, ValueError):
                     messages.error(request, "Некорректная цена закрытия.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
                 if exit_price <= 0:
                     messages.error(request, "Цена закрытия должна быть больше нуля.")
-                    return redirect(redirect_url)
+                    return _signals_redirect()
             try:
                 closed_at = ExecutionEngine.close_manual_position(pos, exit_price=exit_price)
                 messages.success(
@@ -989,7 +1583,7 @@ def signals_desk_view(request):
                 )
             except Exception as exc:
                 messages.error(request, f"Ошибка закрытия позиции: {exc}")
-            return redirect(redirect_url)
+            return _signals_redirect()
 
         if action == 'create_manual_position':
             symbol = request.POST.get('symbol', '').strip()
@@ -997,7 +1591,7 @@ def signals_desk_view(request):
             p = pairs.filter(symbol=symbol).first()
             if p is None or side not in ('LONG', 'SHORT'):
                 messages.error(request, "Выберите пару и направление (LONG / SHORT).")
-                return redirect(redirect_url)
+                return _signals_redirect()
             try:
                 entry = Decimal(request.POST.get('entry_price', '').strip().replace(',', '.'))
                 stop = Decimal(request.POST.get('stop_loss', '').strip().replace(',', '.'))
@@ -1010,16 +1604,16 @@ def signals_desk_view(request):
                 )
             except (InvalidOperation, TypeError, ValueError):
                 messages.error(request, "Проверьте числовые поля формы ручной сделки.")
-                return redirect(redirect_url)
+                return _signals_redirect()
             if entry <= 0 or stop <= 0 or size_usd <= 0:
                 messages.error(request, "Цена входа, стоп и объём должны быть больше нуля.")
-                return redirect(redirect_url)
+                return _signals_redirect()
             if side == 'LONG' and stop >= entry:
                 messages.error(request, "Для LONG стоп должен быть ниже входа.")
-                return redirect(redirect_url)
+                return _signals_redirect()
             if side == 'SHORT' and stop <= entry:
                 messages.error(request, "Для SHORT стоп должен быть выше входа.")
-                return redirect(redirect_url)
+                return _signals_redirect()
             try:
                 pos = ExecutionEngine.open_position(
                     account=account,
@@ -1038,22 +1632,97 @@ def signals_desk_view(request):
                 )
             except Exception as exc:
                 messages.error(request, f"Не удалось добавить позицию: {exc}")
-            return redirect(redirect_url)
+            return _signals_redirect()
 
     # ---------- GET: сборка данных для Пульта Сигналов (без сетевых вызовов) ----------
     now = timezone.now()
-    TradeProposal.objects.filter(
-        account=account, status='PENDING', expires_at__lte=now,
-    ).update(status='EXPIRED', decided_at=now)
+    open_pair_ids = (
+        set(Position.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True))
+        | set(CarryPosition.objects.filter(account=account, status='OPEN').values_list('pair_id', flat=True))
+    )
+    latest_metrics_by_pair: dict[int, DerivativesMetric] = {}
+    current_prices_map: dict[str, Decimal] = {}
+    for p in pairs:
+        m = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
+        if m is not None:
+            latest_metrics_by_pair[p.id] = m
+            if m.mark_price:
+                current_prices_map[p.symbol] = m.mark_price
 
-    raw_proposals = (
+    rotate_stale_proposals(account, current_prices=current_prices_map, open_pair_ids=open_pair_ids)
+
+    raw_proposals = list(
         TradeProposal.objects.filter(
             account=account, account__user=request.user, status='PENDING', expires_at__gt=now,
         )
         .select_related('pair')
         .order_by('-created_at')
     )
-    pending_proposals = [_annotate_proposal(prop) for prop in raw_proposals]
+
+    from apps.decision.fundamentals import (
+        FundamentalRegimeService,
+        describe_snapshot_human,
+        explain_arbiter_impact,
+    )
+    from apps.decision.macro_analogs import MacroAnalogService
+
+    try:
+        fund_snapshot = FundamentalRegimeService.get_snapshot()
+    except Exception:
+        fund_snapshot = {'available': False, 'is_fresh': False, 'macro_regime': 'UNKNOWN', 'stress_score': 0}
+    fund_human = describe_snapshot_human(fund_snapshot)
+    arbiter_explain = explain_arbiter_impact(fund_snapshot)
+
+    analog_cache: dict[int, str] = {}
+    pending_proposals = []
+    for prop in raw_proposals:
+        if prop.pair_id not in analog_cache:
+            analog_cache[prop.pair_id] = _analog_plain_cached(prop.pair)
+        m = latest_metrics_by_pair.get(prop.pair_id)
+        if m is None and prop.pair_id:
+            m = DerivativesMetric.objects.filter(pair_id=prop.pair_id).order_by('-timestamp').first()
+            if m is not None:
+                latest_metrics_by_pair[prop.pair_id] = m
+        pending_proposals.append(
+            _annotate_proposal(
+                prop,
+                analog_plain=analog_cache[prop.pair_id],
+                account=account,
+                risk_policy=risk_policy,
+                current_price=m.mark_price if m else None,
+                price_updated_at=m.timestamp if m else None,
+            )
+        )
+
+    archived_raw = list(
+        TradeProposal.objects.filter(
+            account=account, account__user=request.user,
+            status__in=('EXPIRED', 'REJECTED', 'CONFIRMED', 'FAILED'),
+        )
+        .select_related('pair')
+        .order_by('-decided_at', '-created_at')[:15]
+    )
+    archived_proposals = []
+    for arch in archived_raw:
+        ann = _annotate_proposal(arch, account=account, risk_policy=risk_policy)
+        if arch.status == 'CONFIRMED':
+            st_cls, st_label, arch_reason = 'ds-badge-long', 'Взят в работу', 'Открыта ручная позиция'
+        elif arch.status == 'REJECTED':
+            st_cls, st_label, arch_reason = 'ds-badge-muted', 'Пропущен', 'Отклонён пользователем'
+        elif arch.status == 'FAILED':
+            st_cls, st_label, arch_reason = 'ds-badge-short', 'Ошибка', arch.execution_error or 'Не удалось оформить'
+        else:
+            st_cls, st_label = 'ds-badge-warn', 'В архиве'
+            arch_reason = arch.execution_error or 'Истёк срок актуальности сигнала'
+        decided_dt = arch.decided_at or arch.expires_at or arch.created_at
+        decided_display = timezone.localtime(decided_dt).strftime('%d.%m %H:%M') if decided_dt else '—'
+        archived_proposals.append({
+            **ann,
+            'status_badge_cls': st_cls,
+            'status_label': st_label,
+            'archive_reason': arch_reason,
+            'decided_display': decided_display,
+        })
 
     raw_open_manual = (
         Position.objects.filter(account=account, mode='MANUAL', status='OPEN')
@@ -1067,27 +1736,116 @@ def signals_desk_view(request):
         .select_related('pair')
         .order_by('-closed_at')[:15]
     )
+    for cp in closed_manual_positions:
+        cp.entry_fmt = _fmt_price(cp.entry_price)
+        cp.exit_fmt = _fmt_price(cp.current_price)
+        cp.display_symbol = _display_symbol(cp.pair.symbol if cp.pair else '')[0]
     closed_manual_pnl = sum(
         (Decimal(str(p.realized_pnl or 0)) for p in closed_manual_positions),
         Decimal('0'),
     )
 
-    from apps.strategies.resolver import evaluate_active_strategy
+    def _fmt_signal_dt(raw_ts) -> str:
+        if not raw_ts:
+            return ''
+        try:
+            dt = (
+                datetime.fromisoformat(str(raw_ts).replace('Z', '+00:00'))
+                if isinstance(raw_ts, str) else raw_ts
+            )
+            if timezone.is_naive(dt):
+                dt = timezone.make_aware(dt, dt_timezone.utc)
+            return timezone.localtime(dt).strftime('%d.%m.%Y %H:%M')
+        except Exception:
+            return ''
+
+    pending_by_pair_id = {prop.pair_id: prop for prop in raw_proposals}
 
     live_scans = []
-    for p in pairs:
-        scan = evaluate_active_strategy(p, account, global_settings)
-        metric = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
-        live_scans.append({
-            'pair': p,
-            'scan': scan,
-            'mark_price': metric.mark_price if metric else None,
-            'funding_pct': float(metric.funding_rate * 100) if metric and metric.funding_rate is not None else None,
-            'updated_at': metric.timestamp if metric else None,
-        })
+    radar_long = 0
+    radar_short = 0
+    in_proposals_cnt = 0
+    open_pos_cnt = 0
+    radar_only_cnt = 0
 
-    influencer_ctx = InfluencerContextService.get_recent_context(limit=15)
+    from apps.market_data.quality import evaluation_cache
+
+    with evaluation_cache():
+        for p in pairs:
+            multi_scan = evaluate_active_strategy_multitf(
+                p, account, global_settings, strategy_mode=radar_strategy,
+            )
+            if radar_tf == 'ALL':
+                scan = multi_scan
+            else:
+                evals_by_tf = multi_scan.get('evals_by_tf') or {}
+                scan = dict(evals_by_tf[radar_tf]) if radar_tf in evals_by_tf else evaluate_active_strategy(
+                    p, account, global_settings, timeframe=radar_tf, strategy_mode=radar_strategy,
+                )
+                scan['tf_matrix'] = multi_scan.get('tf_matrix') or []
+
+            act = str(scan.get('action') or 'HOLD').upper()
+            matched_prop = pending_by_pair_id.get(p.id)
+            has_open = p.id in open_pair_ids
+            reconcile_status = ''
+            if act in ('LONG', 'SHORT'):
+                if act == 'LONG':
+                    radar_long += 1
+                else:
+                    radar_short += 1
+                if matched_prop is not None:
+                    reconcile_status = 'proposal'
+                    in_proposals_cnt += 1
+                elif has_open:
+                    reconcile_status = 'open_position'
+                    open_pos_cnt += 1
+                else:
+                    reconcile_status = 'radar_only'
+                    radar_only_cnt += 1
+
+            metric = latest_metrics_by_pair.get(p.id) or DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
+            live_scans.append({
+                'pair': p,
+                'display_symbol': _display_symbol(p.symbol)[0],
+                'scan': scan,
+                'tf_matrix': scan.get('tf_matrix') or [],
+                'signal_at_display': _fmt_signal_dt(scan.get('signal_at')),
+                'reconcile_status': reconcile_status,
+                'proposal_id': matched_prop.id if matched_prop else None,
+                'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
+                'has_open_position': has_open,
+                'mark_price': metric.mark_price if metric else None,
+                'mark_price_fmt': _fmt_price(metric.mark_price) if (metric and metric.mark_price) else None,
+                'funding_pct': float(metric.funding_rate * 100) if metric and metric.funding_rate is not None else None,
+                'updated_at': metric.timestamp if metric else None,
+            })
+    live_scans.sort(key=lambda r: (0 if r['scan'].get('action') in ('LONG', 'SHORT') else 1, r['pair'].symbol))
+    radar_counts = {
+        'total': len(live_scans),
+        'signals': radar_long + radar_short,
+        'long': radar_long,
+        'short': radar_short,
+        'hold': len(live_scans) - radar_long - radar_short,
+        'in_proposals': in_proposals_cnt,
+        'open_positions': open_pos_cnt,
+        'radar_only': radar_only_cnt,
+    }
+    radar_tf_options = [
+        ('1h', '1h'),
+        ('4h', '4h'),
+        ('12h', '12h'),
+        ('1d', '24h (1d)'),
+        ('ALL', 'Все (лучший по ТФ)'),
+    ]
+
+    bases = list(pairs.values_list('base_asset', flat=True))
+    influencer_ctx = InfluencerContextService.get_multi_source_context(
+        limit=80, watchlist_bases=bases or None, user=request.user,
+    )
     heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+    scheduler_status = RuntimeServiceManager.status().get('scheduler', {})
+    scheduler_external = RuntimeServiceManager.external_scheduler_active()
+    tz_label = _tz_short_label()
 
     context = {
         'nav_active': 'signals',
@@ -1097,12 +1855,131 @@ def signals_desk_view(request):
         'global_settings': global_settings,
         'risk_policy': risk_policy,
         'pending_proposals': pending_proposals,
+        'archived_proposals': archived_proposals,
         'manual_positions': manual_positions,
         'closed_manual_positions': closed_manual_positions,
         'closed_manual_pnl': closed_manual_pnl.quantize(Decimal('0.01')),
         'live_scans': live_scans,
+        'radar_counts': radar_counts,
+        'radar_tf': radar_tf,
+        'radar_tf_options': radar_tf_options,
+        'radar_strategy': radar_strategy,
+        'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,
+        'fund_snapshot': fund_snapshot,
+        'fund_human': fund_human,
+        'arbiter_explain': arbiter_explain,
         'heartbeat': heartbeat,
+        'scheduler_status': scheduler_status,
+        'scheduler_external': scheduler_external,
+        'tz_label': tz_label,
     }
     return render(request, 'signals_desk.html', context)
+
+
+@login_required
+def api_signals_live_view(request):
+    """Live price refresh + stale-signal rotation endpoint for Signals Desk."""
+    if request.method != 'GET':
+        return JsonResponse({'ok': False, 'error': 'Метод не поддерживается.'}, status=405)
+
+    accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
+    if not accounts.exists():
+        return JsonResponse({'ok': False, 'error': 'Нет биржевого аккаунта.'}, status=404)
+
+    account_id = safe_int(request.GET.get('account_id'))
+    account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
+    if account is None:
+        account = accounts.first()
+
+    RuntimeServiceManager.ensure_scheduler_running()
+    pairs = list(TradingPair.objects.filter(exchange=account, is_active=True).order_by('symbol'))
+    do_refresh = request.GET.get('refresh') in ('1', 'true', 'yes')
+
+    current_prices: dict[str, Decimal] = {}
+    latest_metrics_by_pair: dict[int, DerivativesMetric] = {}
+    if do_refresh and pairs:
+        try:
+            collector = CryptoCollector(account.exchange_id, account)
+            for p in pairs:
+                try:
+                    m = collector.fetch_and_save_derivatives(p.symbol, account)
+                    if m is not None:
+                        latest_metrics_by_pair[p.id] = m
+                        if m.mark_price:
+                            current_prices[p.symbol] = m.mark_price
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    for p in pairs:
+        if p.id not in latest_metrics_by_pair:
+            m = DerivativesMetric.objects.filter(pair=p).order_by('-timestamp').first()
+            if m is not None:
+                latest_metrics_by_pair[p.id] = m
+                if m.mark_price:
+                    current_prices.setdefault(p.symbol, m.mark_price)
+
+    if do_refresh and current_prices:
+        try:
+            ExecutionEngine.update_positions_trailing(account, current_prices, modes={'MANUAL'})
+        except Exception:
+            pass
+
+    rotated = rotate_stale_proposals(account, current_prices=current_prices)
+
+    now = timezone.now()
+    pending = list(
+        TradeProposal.objects.filter(
+            account=account, account__user=request.user, status='PENDING', expires_at__gt=now,
+        )
+        .select_related('pair')
+        .order_by('-created_at')
+    )
+    risk_policy = RiskManager.get_active_policy()
+    proposals_payload = {}
+    for prop in pending:
+        m = latest_metrics_by_pair.get(prop.pair_id)
+        if m is None and prop.pair_id:
+            m = DerivativesMetric.objects.filter(pair_id=prop.pair_id).order_by('-timestamp').first()
+        ann = _annotate_proposal(
+            prop,
+            account=account,
+            risk_policy=risk_policy,
+            current_price=m.mark_price if m else None,
+            price_updated_at=m.timestamp if m else None,
+        )
+        proposals_payload[str(prop.id)] = {
+            'id': prop.id,
+            'symbol': prop.pair.symbol if prop.pair else '',
+            'current_price_fmt': ann['current_price_fmt'],
+            'entry_diff_label': ann['entry_diff_label'],
+            'entry_diff_tone': ann['entry_diff_tone'],
+            'price_age_label': ann['price_age_label'],
+            'expires_in_label': ann['expires_in_label'],
+        }
+
+    archived_count = TradeProposal.objects.filter(
+        account=account, account__user=request.user,
+        status__in=('EXPIRED', 'REJECTED', 'CONFIRMED', 'FAILED'),
+    ).count()
+    scheduler_status = RuntimeServiceManager.status().get('scheduler', {})
+    hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+    last_hb = timezone.localtime(hb.last_seen).strftime('%d.%m %H:%M') if hb and hb.last_seen else ''
+    return JsonResponse({
+        'ok': True,
+        'pending_ids': [p.id for p in pending],
+        'pending_count': len(pending),
+        'archived_count': archived_count,
+        'rotated': rotated,
+        'proposals': proposals_payload,
+        'tz_label': _tz_short_label(),
+        'scheduler': {
+            'running': bool(scheduler_status.get('running')) or RuntimeServiceManager.external_scheduler_active(),
+            'external': RuntimeServiceManager.external_scheduler_active(),
+            'interval_min': scheduler_status.get('interval_min') or 5,
+            'last_heartbeat_display': last_hb,
+        },
+    })
 

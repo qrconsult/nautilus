@@ -69,6 +69,14 @@ TIMESTAMP_LINE_RE = re.compile(
 )
 TAG_RE = re.compile(r'<[^>]+>')
 SPACE_RE = re.compile(r'\s+')
+LANG_SUFFIX_RE = re.compile(r'\.[a-z]{2}(?:-[A-Za-z]{2})?\.vtt$')
+NOISE_LINE_RE = re.compile(r'^(\[[^\]]{0,60}\]|\([^)]{0,60}\))$')
+NOISE_PHRASE_RE = re.compile(
+    r'(subscribe to (my|the) channel|smash that (like|subscribe)'
+    r'|link in the (description|bio)|follow me on (twitter|instagram|telegram))',
+    re.IGNORECASE,
+)
+TRANSCRIPT_API_HELPER = Path(__file__).with_name('fetch_transcripts_api.py')
 
 
 def find_ytdlp_cmd() -> list[str]:
@@ -103,7 +111,10 @@ def clean_vtt_to_text(vtt_content: str) -> str:
         line = TAG_RE.sub('', line)
         line = html.unescape(line)
         line = SPACE_RE.sub(' ', line).strip()
-        if not line:
+        if not line or len(line) < 2:
+            continue
+        # Рекламные/шумовые реплики не несут смысла для RAG
+        if NOISE_LINE_RE.match(line) or NOISE_PHRASE_RE.search(line):
             continue
 
         # YouTube auto-subs повторяют предыдущую строку в следующем фрейме
@@ -134,10 +145,10 @@ def convert_folder_vtt_to_txt(raw_dir: Path, txt_dir: Path) -> list[dict]:
         cleaned = clean_vtt_to_text(raw_text)
         # Имя вида: 20250115_[videoId]_Title.ru.vtt -> .txt
         stem = vtt_path.name
-        for suffix in ('.ru.vtt', '.vtt'):
-            if stem.endswith(suffix):
-                stem = stem[: -len(suffix)]
-                break
+        if LANG_SUFFIX_RE.search(stem):
+            stem = LANG_SUFFIX_RE.sub('', stem)
+        elif stem.endswith('.vtt'):
+            stem = stem[: -len('.vtt')]
         txt_path = txt_dir / f'{stem}.txt'
         txt_path.write_text(cleaned, encoding='utf-8')
 
@@ -191,6 +202,112 @@ def download_target(
     return proc.returncode
 
 
+def find_uvx_cmd() -> str:
+    uvx = shutil.which('uvx')
+    if not uvx:
+        raise RuntimeError("Не найден uvx. Установите uv для резервной выгрузки субтитров.")
+    return uvx
+
+
+def fetch_via_transcript_api(
+    base_cmd: list[str],
+    url: str,
+    target_dir: Path,
+    lang: str,
+    date_after: str | None,
+    limit: int | None,
+    sleep_sec: float,
+) -> list[dict]:
+    """Резервный путь, когда yt-dlp не смог скачать субтитры (HTTP 429).
+
+    yt-dlp по-прежнему используется для получения списка видео и дат, а сами
+    субтитры забираются через youtube-transcript-api и проходят ту же очистку.
+    """
+    cmd = [
+        *base_cmd,
+        '--dump-json',
+        '--skip-download',
+        '--ignore-errors',
+        '--playlist-end', str(limit or 20),
+        url,
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True,
+        encoding='utf-8', errors='replace', check=False,
+    )
+    videos: list[dict] = []
+    for line in (proc.stdout or '').splitlines():
+        try:
+            meta = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        video_id = meta.get('id')
+        if not video_id:
+            continue
+        upload_date = str(meta.get('upload_date') or '')
+        if date_after and upload_date and upload_date < date_after:
+            continue
+        videos.append({
+            'id': video_id,
+            'date': upload_date or date.today().strftime('%Y%m%d'),
+            'title': str(meta.get('title') or video_id),
+        })
+    if not videos:
+        return []
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    videos_path = target_dir / '_videos.json'
+    transcripts_path = target_dir / '_transcripts.json'
+    videos_path.write_text(
+        json.dumps(videos, ensure_ascii=False), encoding='utf-8'
+    )
+
+    helper_cmd = [
+        find_uvx_cmd(),
+        '--from', 'youtube-transcript-api',
+        'python', str(TRANSCRIPT_API_HELPER),
+        '--videos-json', str(videos_path),
+        '--out-json', str(transcripts_path),
+        '--lang', lang,
+        '--sleep', str(max(0.5, sleep_sec)),
+    ]
+    print(f"\n>>> Резервная выгрузка субтитров ({lang}): {len(videos)} видео\n", flush=True)
+    subprocess.run(helper_cmd, check=False)
+    if not transcripts_path.exists():
+        return []
+
+    try:
+        transcripts = json.loads(transcripts_path.read_text(encoding='utf-8'))
+    except (ValueError, OSError):
+        return []
+
+    txt_dir = target_dir / 'clean_txt'
+    txt_dir.mkdir(parents=True, exist_ok=True)
+    records: list[dict] = []
+    for video in videos:
+        item = transcripts.get(video['id']) or {}
+        vtt = item.get('vtt')
+        segments = item.get('segments') or []
+        if not vtt and not segments:
+            continue
+        cleaned = clean_vtt_to_text(
+            vtt if vtt else '\n'.join(str(s) for s in segments)
+        )
+        # Короткие реплики бесполезны для поиска — не добавляем в RAG
+        if len(cleaned.split()) < 40:
+            continue
+        safe_title = re.sub(r'[^\w\- ]+', '_', video['title']).strip('_') or video['id']
+        out_name = f"{video['date']}_[{video['id']}]_{safe_title[:90]}.txt"
+        txt_path = txt_dir / out_name
+        txt_path.write_text(cleaned, encoding='utf-8')
+        records.append({
+            'file': str(txt_path.relative_to(target_dir)),
+            'chars': len(cleaned),
+            'words': len(cleaned.split()),
+        })
+    return records
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Выгрузка и очистка субтитров YouTube (без скачивания видео)."
@@ -221,6 +338,10 @@ def main() -> int:
     parser.add_argument(
         '--cookies-from-browser', default='',
         help="Если YouTube просит авторизацию/капчу: chrome, edge, firefox.",
+    )
+    parser.add_argument(
+        '--api-only', action='store_true',
+        help="Сразу выгружать субтитры через youtube-transcript-api, не пробуя yt-dlp.",
     )
     args = parser.parse_args()
 
@@ -254,23 +375,35 @@ def main() -> int:
 
     for name, url in targets:
         target_dir = out_root / name
-        download_target(
-            base_cmd=base_cmd,
-            url=url,
-            target_dir=target_dir,
-            lang=args.lang,
-            date_after=date_after,
-            limit=limit or None,
-            sleep_sec=args.sleep,
-            cookies_from_browser=args.cookies_from_browser or None,
-        )
-        records = convert_folder_vtt_to_txt(
-            raw_dir=target_dir / 'raw_vtt',
-            txt_dir=target_dir / 'clean_txt',
-        )
+        records: list[dict] = []
+        if not args.api_only:
+            download_target(
+                base_cmd=base_cmd,
+                url=url,
+                target_dir=target_dir,
+                lang=args.lang,
+                date_after=date_after,
+                limit=limit or None,
+                sleep_sec=args.sleep,
+                cookies_from_browser=args.cookies_from_browser or None,
+            )
+            records = convert_folder_vtt_to_txt(
+                raw_dir=target_dir / 'raw_vtt',
+                txt_dir=target_dir / 'clean_txt',
+            )
+        if not records:
+            records = fetch_via_transcript_api(
+                base_cmd=base_cmd,
+                url=url,
+                target_dir=target_dir,
+                lang=args.lang,
+                date_after=date_after,
+                limit=limit or None,
+                sleep_sec=args.sleep,
+            )
         all_manifest[name] = records
         print(
-            f"✅ [{name}] очищено и сохранено текстов: {len(records)} "
+            f"[OK] [{name}] очищено и сохранено текстов: {len(records)} "
             f"в {target_dir / 'clean_txt'}",
             flush=True,
         )
@@ -280,7 +413,7 @@ def main() -> int:
         json.dumps(all_manifest, ensure_ascii=False, indent=2),
         encoding='utf-8',
     )
-    print(f"\n📄 Индекс сохранён: {manifest_path}")
+    print(f"\n[INDEX] Индекс сохранён: {manifest_path}")
     return 0
 
 

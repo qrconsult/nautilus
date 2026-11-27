@@ -25,6 +25,7 @@
 | [`OPERATIONS_RUNBOOK.md`](OPERATIONS_RUNBOOK.md) | Ежедневные проверки PAPER/Testnet, Kill Switch, reconciliation drill, требования к LIVE |
 | [`YOLO_ORCHESTRATOR.md`](YOLO_ORCHESTRATOR.md) | Режимы EXPERT / HYBRID / YOLO, PAPER carry executor, ограничения оркестратора |
 | [`FUNCTIONAL_AUDIT.md`](FUNCTIONAL_AUDIT.md) | Что реально проверено в работе: 65 сценариев, найденный дефект Советника и причины «пустых» экранов |
+| [`BACKTEST_BENCHMARK_2022_2026.md`](BACKTEST_BENCHMARK_2022_2026.md) | Справочник стратегий и замеры Walk-Forward за 2022–2026 (24 монеты × 5 стратегий × `1h/4h/12h/1d`, рейтинг и выводы по `ResearchGate`) |
 
 ---
 

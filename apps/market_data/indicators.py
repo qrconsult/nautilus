@@ -24,7 +24,7 @@ ALLOWED_INDICATORS = (
     'figures',
     'forecast_cone',
 )
-ALLOWED_TIMEFRAMES = ('15m', '1h', '4h', '1d')
+ALLOWED_TIMEFRAMES = ('15m', '1h', '4h', '12h', '1d')
 
 BULL_COLOR = '#26a69a'
 BEAR_COLOR = '#ef5350'

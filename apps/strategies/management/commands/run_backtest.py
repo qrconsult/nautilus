@@ -18,8 +18,10 @@ class Command(BaseCommand):
                                 'wave_reversal',
                                 'ema_supertrend',
                                 'triple_supertrend',
+                                'mean_reversion',
+                                'volatility_squeeze',
                             ])
-        parser.add_argument('--timeframe', default='1h', choices=['15m', '1h', '4h', '1d'])
+        parser.add_argument('--timeframe', default='1h', choices=['15m', '1h', '4h', '12h', '1d'])
         parser.add_argument('--train-days', type=int, default=90)
         parser.add_argument('--test-days', type=int, default=30)
         parser.add_argument('--step-days', type=int, default=30)

@@ -485,3 +485,127 @@ class FundamentalRegimeService:
             f"{oil_part} | Геополитика: {geo_stress['level']} | "
             f"Данные: {freshness_label}"
         )
+
+
+REGIME_HUMAN: dict[str, tuple[str, str]] = {
+    'RISK_ON': ('Спокойный рынок', 'Аппетит к риску высокий, макрофон поддерживает покупки.'),
+    'NEUTRAL': ('Смешанный фон', 'Единого перекоса нет: часть индикаторов спокойна, часть напряжена.'),
+    'RISK_OFF': ('Режим страха', 'Инвесторы уходят в защитные активы — покупки (LONG) сейчас опаснее.'),
+    'UNKNOWN': ('Данных пока нет', 'Нажмите «Обновить данные» в Базе знаний, чтобы загрузить макро-показатели.'),
+}
+OIL_HUMAN: dict[str, str] = {
+    'NORMAL': 'Цена стабильна',
+    'SPIKE_UP': 'Резкий скачок вверх (риск инфляции)',
+    'DROP': 'Сильное падение (риск рецессии)',
+    'UNKNOWN': 'Нет данных по нефти',
+}
+GEO_HUMAN: dict[str, str] = {
+    'LOW': 'Спокойный новостной фон',
+    'ELEVATED': 'Напряжённость повышена',
+    'HIGH': 'Острый кризис / всплеск конфликтов',
+    'UNKNOWN': 'Нет данных по геополитике',
+}
+
+
+def humanize_driver(text: str) -> str:
+    """Translate compact technical regime driver text into plain trader Russian."""
+    raw = str(text or '').strip()
+    if raw.startswith('VIX повышен'):
+        return raw + ' — на фондовом рынке нервно (обычно спокойно до 20, тревожно выше 25).'
+    if raw.startswith('Высокий VIX'):
+        return raw + ' — сильная паника на рынках, возможны резкие проливы.'
+    if raw.startswith('Низкий VIX'):
+        return raw + ' — рынки спокойны, страха нет.'
+    if 'DXY' in raw:
+        return raw + ' — сильный доллар обычно давит на крипту, слабый помогает росту.'
+    if 'Нефть' in raw:
+        return raw + ' — резкий рост нефти разгоняет инфляцию и мешает снижению ставок.'
+    if 'GPR' in raw or 'геополит' in raw.lower():
+        return raw + ' — индекс геополитической напряжённости по мировым СМИ.'
+    if 'Стейблкоины' in raw:
+        return raw + ' — приток стейблкоинов означает свежие деньги на рынке.'
+    return raw
+
+
+def explain_arbiter_impact(snapshot: dict | None) -> dict:
+    """Explain how SignalArbiter scores LONG/SHORT given the current fundamental snapshot."""
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    if not (snap.get('available') and snap.get('is_fresh')):
+        return {
+            'mode': 'fallback_rag_keywords',
+            'mode_label': 'Оценка по новостям (нет свежих цифр)',
+            'long_penalty': 0,
+            'short_penalty': 0,
+            'long_label': 'Проверяет новости в RAG',
+            'short_label': 'Проверяет новости в RAG',
+            'explanation': 'Свежих цифр по макро/нефти нет (>3 дней), поэтому фильтр страхуется по тревожным словам в новостях.',
+        }
+    oil_status = str(((snap.get('oil_shock') or {}).get('status')) or 'UNKNOWN').upper()
+    geo_level = str(((snap.get('geo_stress') or {}).get('level')) or 'UNKNOWN').upper()
+    macro_regime = str(snap.get('macro_regime') or 'UNKNOWN').upper()
+
+    if oil_status == 'SPIKE_UP' or geo_level == 'HIGH':
+        triggers = []
+        if oil_status == 'SPIKE_UP':
+            triggers.append('резкий скачок нефти')
+        if geo_level == 'HIGH':
+            triggers.append('острый геополитический кризис')
+        return {
+            'mode': 'quantitative',
+            'mode_label': 'Активен защитный фильтр',
+            'long_penalty': 1,
+            'short_penalty': 1,
+            'long_label': 'Размер сделки ×0.5 (осторожно)',
+            'short_label': 'Размер сделки ×0.5 (осторожно)',
+            'explanation': f"Зафиксирован шок ({', '.join(triggers)}): возможны резкие выносы в обе стороны, поэтому объём новых сделок режется вдвое.",
+        }
+    if macro_regime == 'RISK_OFF':
+        return {
+            'mode': 'quantitative',
+            'mode_label': 'Активен фильтр страха',
+            'long_penalty': 1,
+            'short_penalty': 0,
+            'long_label': 'Размер сделки ×0.5 (осторожно)',
+            'short_label': 'Без ограничений (×1.0)',
+            'explanation': 'На рынке режим бегства из риска: новые покупки (LONG) уменьшаются вдвое, а шорты идут без ограничений.',
+        }
+    return {
+        'mode': 'quantitative',
+        'mode_label': 'Ограничений нет',
+        'long_penalty': 0,
+        'short_penalty': 0,
+        'long_label': 'Полный объём (×1.0)',
+        'short_label': 'Полный объём (×1.0)',
+        'explanation': 'Критических перекосов по нефти, доллару, VIX и геополитике нет — торговля идёт в обычном режиме.',
+    }
+
+
+def describe_snapshot_human(snapshot: dict | None) -> dict:
+    """Convert FundamentalRegimeService.get_snapshot() into plain Russian labels and descriptions."""
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    mr_code = str(snap.get('macro_regime') or 'UNKNOWN').upper()
+    mr_title, mr_desc = REGIME_HUMAN.get(mr_code, REGIME_HUMAN['UNKNOWN'])
+    oil_code = str(((snap.get('oil_shock') or {}).get('status')) or 'UNKNOWN').upper()
+    geo_code = str(((snap.get('geo_stress') or {}).get('level')) or 'UNKNOWN').upper()
+    liq = snap.get('crypto_liquidity') or {}
+    fng_val = liq.get('fear_greed')
+    if fng_val is None:
+        fng_label = 'Нет данных'
+    elif fng_val <= 25:
+        fng_label = f'{fng_val}/100 (Экстремальный страх)'
+    elif fng_val <= 45:
+        fng_label = f'{fng_val}/100 (Осторожность)'
+    elif fng_val <= 60:
+        fng_label = f'{fng_val}/100 (Нейтрально)'
+    elif fng_val <= 75:
+        fng_label = f'{fng_val}/100 (Оптимизм)'
+    else:
+        fng_label = f'{fng_val}/100 (Жадность)'
+    return {
+        'regime_title': mr_title,
+        'regime_desc': mr_desc,
+        'oil_title': OIL_HUMAN.get(oil_code, oil_code),
+        'geo_title': GEO_HUMAN.get(geo_code, geo_code),
+        'fng_label': fng_label,
+        'drivers': [humanize_driver(d) for d in (snap.get('drivers') or [])],
+    }

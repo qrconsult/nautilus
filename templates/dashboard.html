@@ -15,6 +15,7 @@
             <form method="POST" class="d-inline">
                 {% csrf_token %}
                 <input type="hidden" name="action" value="toggle_autopilot">
+                <input type="hidden" name="account_id" value="{{ account.id }}">
                 <button type="submit" class="ds-btn {% if profile.is_autopilot_enabled %}ds-btn-primary{% endif %}">
                     <i class="bi bi-cpu"></i>
                     {% if profile.is_autopilot_enabled %}Автопилот: включён{% else %}Автопилот: выкл{% endif %}
@@ -127,6 +128,7 @@
                                         <form method="POST" class="d-inline">
                                             {% csrf_token %}
                                             <input type="hidden" name="action" value="close_position">
+                                            <input type="hidden" name="account_id" value="{{ account.id }}">
                                             <input type="hidden" name="position_id" value="{{ pos.id }}">
                                             <button type="submit" class="ds-btn ds-btn-danger ds-btn-sm">Закрыть</button>
                                         </form>
@@ -277,6 +279,7 @@
                     <form method="POST" onsubmit="return confirm('Активировать KILL SWITCH для {{ account.name }}? Все открытые позиции будут закрыты.');">
                         {% csrf_token %}
                         <input type="hidden" name="action" value="kill_switch">
+                        <input type="hidden" name="account_id" value="{{ account.id }}">
                         <button type="submit" class="ds-btn ds-btn-danger w-100">
                             <i class="bi bi-exclamation-octagon"></i> Kill Switch
                         </button>
@@ -299,8 +302,9 @@
                 <form method="POST" class="d-flex flex-column gap-2">
                     {% csrf_token %}
                     <input type="hidden" name="action" value="update_api_keys">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
                     <div class="small fw-semibold">Ключи для текущего счёта ({{ account.name }})</div>
-                    <input type="text" name="api_key" class="ds-input" placeholder="API Key (необязательно для сигналов)">
+                    <input type="text" name="api_key" class="ds-input" placeholder="{% if account.api_key %}Сохранён (оставьте пустым, чтобы не менять){% else %}API Key (необязательно для сигналов){% endif %}">
                     <input type="password" name="api_secret" class="ds-input" placeholder="API Secret">
                     <input type="password" name="api_password" class="ds-input" placeholder="Passphrase (если требуется)">
                     <label class="d-flex align-items-center gap-2 small text-muted-ds">
@@ -314,6 +318,7 @@
                 <form method="POST" class="d-flex flex-column gap-2">
                     {% csrf_token %}
                     <input type="hidden" name="action" value="add_exchange">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
                     <div class="small fw-semibold">Добавить новый биржевой счёт</div>
                     <input type="text" name="acc_name" class="ds-input" placeholder="Название (например, Bybit Main)">
                     <select name="acc_exchange_id" class="ds-select">
@@ -335,16 +340,15 @@
 {% block extra_js %}
 <script>
 (function () {
-    function csrf() {
-        var m = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
-        return m ? decodeURIComponent(m[1]) : '';
-    }
     var state = {};
+    var schedExternal = {{ scheduler_external|yesno:"true,false" }};
 
     function paint(services) {
         state = services || {};
+        var hb = state.scheduler_heartbeat || {};
+        var isExt = schedExternal || !!hb.authoritative;
         var map = [
-            { key: 'scheduler', btn: 'btnSvcScheduler', st: 'stSvcScheduler', toggle: true },
+            { key: 'scheduler', btn: 'btnSvcScheduler', st: 'stSvcScheduler', toggle: true, ext: isExt },
             { key: 'arbitrage_rss', btn: 'btnSvcArb', st: 'stSvcArb', toggle: true },
             { key: 'sync_history', btn: 'btnSvcHistory', st: 'stSvcHistory', toggle: false }
         ];
@@ -353,23 +357,45 @@
             var btn = document.getElementById(item.btn);
             var st = document.getElementById(item.st);
             if (st) {
-                st.textContent = (s.last_status || '—') + (s.last_error ? ' · ' + s.last_error : '');
+                if (item.ext && !s.running) {
+                    var ageTxt = hb.age_minutes != null ? ('heartbeat ' + hb.age_minutes + ' мин назад') : 'активен';
+                    st.textContent = 'Управляется внешним процессом (' + ageTxt + ')';
+                } else {
+                    st.textContent = (s.last_status || '—') + (s.last_error ? ' · ' + s.last_error : '');
+                }
             }
             if (btn) {
-                if (item.toggle) {
+                if (item.ext) {
+                    btn.disabled = true;
+                    btn.textContent = 'Внешний';
+                    btn.className = 'ds-btn ds-btn-sm';
+                } else if (item.toggle) {
+                    btn.disabled = false;
                     btn.textContent = s.running ? 'Остановить' : 'Включить';
                     btn.className = 'ds-btn ds-btn-sm ' + (s.running ? 'ds-btn-danger' : 'ds-btn-long');
                 } else {
                     btn.disabled = !!s.running;
-                    btn.textContent = s.running ? 'Загрузка…' : 'Загрузить';
+                    btn.textContent = s.running ? 'Загрузка…' : 'Обновить данные';
                 }
             }
         });
     }
 
+    function showErr(msg) {
+        var box = document.getElementById('bgServicesBox');
+        if (!box) return;
+        var err = document.getElementById('bgServicesErr');
+        if (!err) {
+            err = document.createElement('div');
+            err.id = 'bgServicesErr';
+            err.className = 'small text-short mt-1';
+            box.appendChild(err);
+        }
+        err.textContent = msg || 'Ошибка запроса к /api/system/services/';
+    }
+
     function refresh() {
-        fetch('/api/system/services/', { credentials: 'same-origin' })
-            .then(function (r) { return r.json(); })
+        window.NautilusHTTP.fetchJson('/api/system/services/')
             .then(function (d) { if (d && d.ok) paint(d.services); })
             .catch(function () {});
     }
@@ -378,7 +404,7 @@
     if (box) {
         box.addEventListener('click', function (ev) {
             var btn = ev.target.closest('[data-svc]');
-            if (!btn) return;
+            if (!btn || btn.disabled) return;
             var svc = btn.getAttribute('data-svc');
             var cur = state[svc] || {};
             var payload = svc === 'sync_history'
@@ -387,14 +413,16 @@
                     symbols: (btn.getAttribute('data-symbols') || '').split(',').filter(Boolean)
                 }
                 : { service: svc, action: cur.running ? 'stop' : 'start' };
-            fetch('/api/system/services/', {
+            window.NautilusHTTP.fetchJson('/api/system/services/', {
                 method: 'POST',
-                credentials: 'same-origin',
-                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
-                body: JSON.stringify(payload)
+                body: payload
             })
-            .then(function (r) { return r.json(); })
-            .then(function (d) { if (d && d.ok) paint(d.services); });
+            .then(function (d) {
+                var err = document.getElementById('bgServicesErr');
+                if (err) err.remove();
+                if (d && d.ok) paint(d.services);
+            })
+            .catch(function (e) { showErr(e.message); });
         });
         refresh();
         window.setInterval(refresh, 10000);

@@ -288,20 +288,23 @@ class KnowledgeSourcesService:
         folder = source.get('folder') or f"youtube/{source['id']}"
         out_dir = _memory_root() / folder
         script_path = Path(settings.BASE_DIR) / 'scripts' / 'fetch_youtube_subs.py'
+        cmd = [
+            sys.executable,
+            str(script_path),
+            '--url',
+            source['url'],
+            '--out',
+            str(out_dir),
+            '--limit',
+            str(max(1, min(int(limit), 25))),
+        ]
+        if source.get('api_only'):
+            cmd.append('--api-only')
         proc = subprocess.run(
-            [
-                sys.executable,
-                str(script_path),
-                '--url',
-                source['url'],
-                '--out',
-                str(out_dir),
-                '--limit',
-                str(max(1, min(int(limit), 25))),
-            ],
+            cmd,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=240,
         )
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or 'Ошибка yt-dlp').strip()[:300])

@@ -30,9 +30,14 @@ class ResearchGate:
     ENGINE_VERSION = 'wf-v1'
 
     STRATEGY_BY_MODE = {
+        'AUTO': 'trend_breakout',
+        'TREND_BREAKOUT': 'trend_breakout',
+        'VOLATILITY_SQUEEZE': 'volatility_squeeze',
+        'MEAN_REVERSION': 'mean_reversion',
         'TRIPLE_SUPERTREND': 'triple_supertrend',
         'MODERATE_TREND': 'moderate_trend',
         'FUNDING_SQUEEZE': 'funding_squeeze',
+        'STUDIO_ACTIVE': 'studio_active',
         'CARRY_ONLY': 'funding_squeeze',
     }
 
@@ -46,6 +51,12 @@ class ResearchGate:
         settings = settings or SystemGlobalSettings.get_settings()
         if not settings.require_research_approval:
             return GateDecision(True, "Research gate отключён администратором.")
+
+        if strategy == 'studio_active':
+            return GateDecision(
+                False,
+                "Пользовательская стратегия Strategy Studio не прошла walk-forward допуск wf-v1 для LIVE.",
+            )
 
         result = (
             BacktestResult.objects

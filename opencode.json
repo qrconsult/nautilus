@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "nautilus": {
+      "type": "local",
+      "command": [
+        "D:/qrconsult_backup/nautilus/.venv/Scripts/python.exe",
+        "D:/qrconsult_backup/nautilus/scripts/nautilus_mcp.py"
+      ]
+    }
+  }
+}

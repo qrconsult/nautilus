@@ -152,3 +152,19 @@ class FundamentalMcpAndRuntimeTests(TestCase):
         oil_res = call_tool('nautilus_oil_shock_analysis', {'as_of': '2026-03-01'})
         self.assertTrue(oil_res['available'])
         self.assertAlmostEqual(oil_res['oil_shock']['wti'], 85.25)
+
+    def test_mcp_get_market_strategies_tool(self):
+        import tempfile
+        from pathlib import Path
+        from django.contrib.auth.models import User
+
+        self.assertIn('nautilus_get_market_strategies', {t['name'] for t in TOOLS})
+        user = User.objects.create_user('mcp_strat_user', password='pw')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root):
+                res = call_tool('nautilus_get_market_strategies', {'timeframe': '4h'}, username=user.username)
+        self.assertGreater(res['pairs_count'], 0)
+        joined = '\n'.join(res['tech_lines'])
+        self.assertIn('Режим стратегии:', joined)
+        self.assertIn('Готовые входы по стратегии:', joined)

@@ -1,12 +1,19 @@
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
-from django.contrib.auth.models import User
-from django.shortcuts import render, redirect
+from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
-from django.contrib import messages
-from .models import UserTradingProfile, SystemGlobalSettings
+from django.contrib.auth.models import User
+from django.shortcuts import redirect, render
+from django.urls import reverse
+
+from .models import SystemGlobalSettings, UserTradingProfile
+from .services import (
+    update_account_deposit_and_risk,
+    update_exchange_credentials,
+    update_telegram_settings,
+)
 
 
 def effective_mode(user) -> str:
@@ -26,11 +33,9 @@ def can_switch_trading_mode(user) -> bool:
 
 
 def login_view(request):
-    """
-    Авторизация в системе.
-    """
+    """Авторизация в системе."""
     if request.user.is_authenticated:
-        return redirect('dashboard')
+        return redirect('home')
 
     if request.method == "POST":
         username = request.POST.get("username", "").strip()
@@ -42,34 +47,30 @@ def login_view(request):
             profile, _ = UserTradingProfile.objects.get_or_create(user=user)
             if not profile.has_completed_onboarding:
                 return redirect('onboarding')
-            return redirect('dashboard')
-        else:
-            messages.error(request, "Неверное имя пользователя или пароль.")
+            return redirect('home')
+        messages.error(request, "Неверное имя пользователя или пароль.")
 
     return render(request, 'login.html')
 
 
 def logout_view(request):
-    """
-    Выход из системы.
-    """
+    """Выход из системы."""
     logout(request)
     return redirect('login')
 
 
 @login_required
 def onboarding_view(request):
-    """
-    Инструктаж и первичная настройка при первом входе.
-    """
+    """Инструктаж и первичная настройка при первом входе."""
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     global_settings = SystemGlobalSettings.get_settings()
+    can_switch = can_switch_trading_mode(request.user)
 
     if request.method == "POST":
         trading_mode = request.POST.get("trading_mode", "PAPER")
         if trading_mode not in {'PAPER', 'LIVE'}:
             trading_mode = 'PAPER'
-        if trading_mode == 'LIVE' and not can_switch_trading_mode(request.user):
+        if trading_mode == 'LIVE' and not can_switch:
             trading_mode = profile.trading_mode or 'PAPER'
         override_ai = request.POST.get("override_ai") == "on"
 
@@ -85,10 +86,11 @@ def onboarding_view(request):
         profile.save()
 
         messages.success(request, "🎉 Первичная настройка завершена! Добро пожаловать в торговый терминал.")
-        return redirect('dashboard')
+        return redirect('home')
 
     context = {
         'profile': profile,
+        'can_switch_mode': can_switch,
         'global_settings': global_settings,
         'providers': SystemGlobalSettings.PROVIDER_CHOICES,
     }
@@ -97,31 +99,111 @@ def onboarding_view(request):
 
 @login_required
 def user_settings_view(request):
-    """
-    Индивидуальные настройки пользователя (режим торговли, персональный ИИ).
-    """
+    """Настройки профиля, депозита/риска, API-ключей счёта, Telegram и ИИ."""
+    from apps.decision.telegram import TelegramNotifier
+    from apps.execution.terminal_api import _resolve_user_account
+    from apps.risk.services import RiskManager
+
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     global_settings = SystemGlobalSettings.get_settings()
+    accounts, account = _resolve_user_account(
+        request.user, request.POST.get('account_id') or request.GET.get('account_id'),
+    )
+    risk_policy = RiskManager.get_active_policy()
+
+    req_acc_id = request.POST.get('account_id') or request.GET.get('account_id')
+    settings_url = (
+        f"{reverse('user_settings')}?account_id={account.id}"
+        if req_acc_id and account else reverse('user_settings')
+    )
 
     if request.method == "POST":
         action = request.POST.get("action")
 
         if action == "switch_trading_mode":
             if not can_switch_trading_mode(request.user):
-                messages.error(
-                    request,
-                    "Смену режима торговли может выполнять только администратор.",
-                )
-                return redirect('user_settings')
+                messages.error(request, "Смену режима торговли может выполнять только администратор.")
+                return redirect(settings_url)
             new_mode = request.POST.get("trading_mode")
             if new_mode not in {'PAPER', 'LIVE'}:
                 messages.error(request, "Недопустимый режим торговли.")
-                return redirect('user_settings')
+                return redirect(settings_url)
             profile.trading_mode = new_mode
-            profile.save()
+            profile.save(update_fields=['trading_mode', 'updated_at'])
             mode_name = "Тестовый режим (Paper)" if new_mode == "PAPER" else "Живые деньги (LIVE)"
             messages.warning(request, f"Режим торговли переключен на: {mode_name}")
-            return redirect('dashboard')
+            return redirect(f"/?account_id={account.id}" if account else 'home')
+
+        elif action == "update_account_risk":
+            if account is None:
+                messages.error(request, "Счёт не найден.")
+                return redirect(settings_url)
+            try:
+                is_staff = bool(request.user.is_staff)
+                update_account_deposit_and_risk(
+                    account,
+                    balance_raw=request.POST.get('balance_usdt'),
+                    risk_pct_raw=request.POST.get('max_risk_per_trade_pct') if is_staff else None,
+                    policy_updates={
+                        'max_position_pct': request.POST.get('max_position_pct'),
+                        'max_leverage': request.POST.get('max_leverage'),
+                        'max_open_positions': request.POST.get('max_open_positions'),
+                    } if is_staff else None,
+                    can_edit_global_risk=is_staff,
+                )
+                messages.success(
+                    request,
+                    f"Параметры счёта {account.name} обновлены (баланс ${account.balance_usdt}).",
+                )
+            except (ValueError, PermissionError) as exc:
+                messages.error(request, str(exc))
+            return redirect(settings_url)
+
+        elif action == "update_exchange_credentials":
+            if account is None:
+                messages.error(request, "Счёт не найден.")
+                return redirect(settings_url)
+            clear_keys = request.POST.get('clear_exchange_keys') == 'on'
+            update_exchange_credentials(
+                account,
+                api_key=request.POST.get('api_key', ''),
+                api_secret=request.POST.get('api_secret', ''),
+                api_password=request.POST.get('api_password', ''),
+                is_testnet=request.POST.get('is_testnet') == 'on',
+                clear_keys=clear_keys,
+                keep_existing_when_empty=True,
+            )
+            messages.success(
+                request,
+                f"API-ключи для счёта {account.name} {'очищены' if clear_keys else 'обновлены'}.",
+            )
+            return redirect(settings_url)
+
+        elif action in ("update_telegram", "test_telegram"):
+            if not request.user.is_staff:
+                messages.error(request, "Настройка и тест Telegram доступны только администратору (staff).")
+                return redirect(settings_url)
+            if action == "update_telegram":
+                update_telegram_settings(
+                    global_settings,
+                    raw_token=request.POST.get('telegram_bot_token', ''),
+                    chat_id=request.POST.get('telegram_chat_id', ''),
+                    enabled=request.POST.get('telegram_alerts_enabled') in ('on', 'true', '1'),
+                    clear_token=request.POST.get('clear_telegram_token') == 'on',
+                )
+                messages.success(request, "Настройки Telegram-бота сохранены.")
+            else:
+                ok = TelegramNotifier.send_message(
+                    "📡 <b>Nautilus — Настройки</b>\nТестовое сообщение доставлено успешно."
+                )
+                if ok:
+                    messages.success(request, "Тестовое сообщение отправлено в Telegram.")
+                else:
+                    messages.warning(
+                        request,
+                        "Не удалось отправить сообщение в Telegram. Проверьте токен, Chat ID и галочку алертов.",
+                    )
+            return redirect(settings_url)
 
         elif action == "update_execution_mode":
             if not request.user.is_staff:
@@ -129,7 +211,7 @@ def user_settings_view(request):
                     request,
                     "Only staff can change the global execution mode and risk allocation.",
                 )
-                return redirect('user_settings')
+                return redirect(settings_url)
             valid_modes = {choice[0] for choice in SystemGlobalSettings.EXECUTION_MODE_CHOICES}
             new_mode = request.POST.get("execution_mode", "EXPERT")
             if new_mode not in valid_modes:
@@ -162,8 +244,6 @@ def user_settings_view(request):
             if cash_buffer + max_gross > 100:
                 max_gross = max(Decimal('0'), Decimal('100') - cash_buffer)
 
-            # Carry is PAPER-only here. LIVE remains blocked by PathConfig.live_ready
-            # and the live paired-leg executor is not implemented.
             carry_enabled = request.POST.get('carry_execution_enabled') == 'on'
             carry_min_apr = bounded_decimal(
                 'carry_min_net_apr_pct', global_settings.carry_min_net_apr_pct, 0, 1000,
@@ -207,25 +287,35 @@ def user_settings_view(request):
             messages.success(
                 request,
                 f"Execution mode set to {new_mode}. "
-                f"Cash buffer {cash_buffer}%, max gross {max_gross}%, max per path {max_path}%."
+                f"Cash buffer {cash_buffer}%, max gross {max_gross}%, max per path {max_path}%.",
             )
-            return redirect('user_settings')
+            return redirect(settings_url)
 
         elif action == "update_ai_profile":
             profile.override_global_ai = request.POST.get("override_global_ai") == "on"
             profile.custom_llm_provider = request.POST.get("custom_llm_provider", "google")
             profile.custom_model_name = request.POST.get("custom_model_name", "").strip()
-            profile.custom_api_key = request.POST.get("custom_api_key", "").strip()
+            new_api_key = request.POST.get("custom_api_key", "").strip()
+            if request.POST.get("clear_custom_api_key") == "on":
+                profile.custom_api_key = ""
+            elif new_api_key:
+                profile.custom_api_key = new_api_key
             profile.custom_prompt = request.POST.get("custom_prompt", "").strip()
             profile.save()
             messages.success(request, "Индивидуальные настройки ИИ успешно сохранены!")
-            return redirect('user_settings')
+            return redirect(settings_url)
 
     context = {
         'nav_active': 'settings',
+        'accounts': accounts,
+        'account': account,
         'profile': profile,
+        'risk_policy': risk_policy,
         'effective_mode': effective_mode(request.user),
         'can_switch_mode': can_switch_trading_mode(request.user),
+        'has_custom_api_key': bool(profile.custom_api_key),
+        'has_exchange_keys': bool(account and account.api_key),
+        'has_tg_token': bool(global_settings.telegram_bot_token),
         'global_settings': global_settings,
         'providers': SystemGlobalSettings.PROVIDER_CHOICES,
         'execution_modes': SystemGlobalSettings.EXECUTION_MODE_CHOICES,

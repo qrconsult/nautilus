@@ -91,12 +91,13 @@ class SignalArbiter:
         # 1. Bias alignment check
         if action == 'LONG' and bias == 'BEARISH':
             penalty += 1
-            reasons.append("Конфликт уклона: сигнал LONG против медвежьего фона инфлюенсеров.")
+            reasons.append("Встречный новостной/блогерский фон: сигнал LONG против медвежьего настроения (размер лота снижен).")
         elif action == 'SHORT' and bias == 'BULLISH':
             penalty += 1
-            reasons.append("Конфликт уклона: сигнал SHORT против бычьего фона инфлюенсеров.")
+            reasons.append("Встречный новостной/блогерский фон: сигнал SHORT против бычьего настроения (размер лота снижен).")
         elif (action == 'LONG' and bias == 'BULLISH') or (action == 'SHORT' and bias == 'BEARISH'):
-            reasons.append(f"Уклон инфлюенсеров ({bias}) подтверждает направление {action}.")
+            bias_ru = 'бычий' if bias == 'BULLISH' else 'медвежий'
+            reasons.append(f"Новостной и обзорный фон ({bias_ru}) подтверждает направление {action}.")
 
         # 2. Fundamental regime check (replaces RAG macro keywords when fresh & available)
         use_fundamental = bool(
@@ -148,7 +149,7 @@ class SignalArbiter:
         else:
             verdict, label, mult, risk_level = 'APPROVE', 'Одобрено (100% лота)', 1.0, 'LOW'
             if not reasons:
-                reasons.append("Конфликтов по RAG, новостям и фандингу не выявлено.")
+                reasons.append("Противоречий по новостям, макро-фону и ставке финансирования (funding) не выявлено.")
 
         return {
             'verdict': verdict,

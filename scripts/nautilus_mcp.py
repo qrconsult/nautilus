@@ -60,7 +60,7 @@ TOOLS = [
             'type': 'object',
             'properties': {
                 'symbol': {'type': 'string', 'default': 'BTC/USDT:USDT'},
-                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '1d'], 'default': '4h'},
+                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '12h', '1d'], 'default': '4h'},
                 'indicators': {'type': 'array', 'items': {'type': 'string'}},
                 'limit': {'type': 'integer', 'default': 120},
                 'account_id': {'type': 'integer'},
@@ -96,7 +96,7 @@ TOOLS = [
             'properties': {
                 'question': {'type': 'string'},
                 'symbol': {'type': 'string'},
-                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '1d'], 'default': '4h'},
+                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '12h', '1d'], 'default': '4h'},
                 'account_id': {'type': 'integer'},
             },
         },
@@ -173,6 +173,17 @@ TOOLS = [
                 'symbol': {'type': 'string', 'default': 'BTC/USDT:USDT'},
                 'horizon_days': {'type': 'integer', 'default': 14},
                 'as_of': {'type': 'string'},
+            },
+        },
+    },
+    {
+        'name': 'nautilus_get_market_strategies',
+        'description': 'Get active strategy mode, Strategy Studio parameters, and full indicator/signal breakdown across all active trading pairs.',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'timeframe': {'type': 'string', 'enum': ['15m', '1h', '4h', '12h', '1d'], 'default': '4h'},
+                'account_id': {'type': 'integer'},
             },
         },
     },
@@ -337,12 +348,26 @@ def call_tool(name: str, args: dict, username: str | None = None) -> dict:
             symbol=args.get('symbol'),
             timeframe=str(args.get('timeframe') or '4h'),
             save_history=False,
+            user=user,
         )
 
+    if name == 'nautilus_get_market_strategies':
+        tf = args.get('timeframe') or '4h'
+        ctx = NautilusAdvisorService._build_market_context('', account, symbol='ALL', tf=tf)
+        return {
+            'account': {'id': account.id, 'name': account.name, 'exchange_id': account.exchange_id},
+            'timeframe': tf,
+            'pairs_count': pairs.count(),
+            'tech_lines': ctx.get('tech_lines') or [],
+            'open_positions': ctx.get('pos_summary'),
+            'intel_summary': (ctx.get('intel') or {}).get('summary_line', ''),
+        }
+
     if name == 'nautilus_scan_arbitrage':
+        default_syms = tuple(pairs.values_list('symbol', flat=True)) or ('BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT')
         return CrossExchangeArbitrageScanner.scan(
             exchanges=args.get('exchanges') or ('bybit', 'binance', 'okx', 'bitget'),
-            symbols=args.get('symbols') or ('BTC/USDT:USDT', 'ETH/USDT:USDT', 'SOL/USDT:USDT'),
+            symbols=args.get('symbols') or default_syms,
             notional_usd=float(args.get('notional_usd') or 1000.0),
         )
 
@@ -425,6 +450,10 @@ def main():
     parser = argparse.ArgumentParser(description='Nautilus MCP stdio server')
     parser.add_argument('--user', default=None, help='Django username to scope tools to')
     args = parser.parse_args()
+
+    # Windows: cp1251 в stdout ломает JSON с кириллицей и не-ASCII символами
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
     for line in sys.stdin:
         line = line.strip()

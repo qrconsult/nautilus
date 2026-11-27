@@ -450,6 +450,16 @@ class TerminalApiTests(TestCase):
         self.assertEqual(gs.execution_mode, 'SIGNALS')
         self.assertEqual(gs.strategy_mode, 'TRIPLE_SUPERTREND')
 
+        # Verify terminal page and bootstrap expose all strategy_modes from SystemGlobalSettings
+        page = self.client.get(f'/?account_id={self.account.id}')
+        self.assertEqual(page.status_code, 200)
+        for code, _ in SystemGlobalSettings.STRATEGY_MODE_CHOICES:
+            self.assertContains(page, f'value="{code}"')
+        boot = self.client.get(f'/api/terminal/bootstrap/?account_id={self.account.id}')
+        self.assertEqual(boot.status_code, 200)
+        boot_modes = [m['value'] for m in boot.json()['global_settings']['strategy_modes']]
+        self.assertEqual(boot_modes, [c[0] for c in SystemGlobalSettings.STRATEGY_MODE_CHOICES])
+
     # ---------- 10. Cross-user isolation ----------
 
     def test_cross_user_isolation(self):

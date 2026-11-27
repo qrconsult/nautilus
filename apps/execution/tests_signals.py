@@ -14,7 +14,12 @@ from apps.execution.streaming import RealtimeMonitor
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.market_data.tasks import run_market_data_scheduler
 from apps.risk.models import RiskSettings
-from apps.strategies.services import TripleSuperTrendStrategy
+from apps.strategies.services import (
+    MeanReversionStrategy,
+    TrendBreakoutStrategy,
+    TripleSuperTrendStrategy,
+    VolatilitySqueezeStrategy,
+)
 
 
 class SignalCoPilotTests(TestCase):
@@ -216,6 +221,8 @@ class SignalCoPilotTests(TestCase):
         mock_tg.assert_called_once()
 
     def test_signals_desk_view_full_manual_workflow(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
         self.client.force_login(self.user)
 
         # 1. GET /signals/
@@ -223,7 +230,7 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "Пульт Сигналов")
 
-        # 2. Включение режима SIGNALS + Triple SuperTrend
+        # 2. Включение режима SIGNALS сохраняет валидную MODERATE_TREND без затирания
         resp = self.client.post("/signals/", {
             "action": "enable_signals_mode",
             "account_id": self.account.id,
@@ -231,6 +238,16 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 302)
         gs = SystemGlobalSettings.get_settings()
         self.assertEqual(gs.execution_mode, "SIGNALS")
+        self.assertEqual(gs.strategy_mode, "MODERATE_TREND")
+
+        # 2b. Явное переключение на TRIPLE_SUPERTREND через set_strategy_mode
+        resp = self.client.post("/signals/", {
+            "action": "set_strategy_mode",
+            "account_id": self.account.id,
+            "scan_strategy": "TRIPLE_SUPERTREND",
+        })
+        self.assertEqual(resp.status_code, 302)
+        gs.refresh_from_db()
         self.assertEqual(gs.strategy_mode, "TRIPLE_SUPERTREND")
 
         # 3. Обновление ручного депозита и риска
@@ -319,3 +336,420 @@ class SignalCoPilotTests(TestCase):
         custom_pos = Position.objects.get(account=self.account, mode="MANUAL", status="OPEN")
         self.assertEqual(custom_pos.strategy_name, "manual_custom")
         self.assertEqual(custom_pos.trailing_step_r, Decimal("1.00"))
+
+    def _seed_trend_breakout_4h(self, count: int = 230):
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        end_ts = now - timedelta(hours=8)
+        start_ts = end_ts - timedelta(hours=4 * (count - 1))
+        candles = []
+        for idx in range(count):
+            ts = start_ts + timedelta(hours=4 * idx)
+            if idx < count - 25:
+                price = 40000.0 + idx * 120.0
+                hi, lo = price + 220.0, price - 220.0
+            elif idx < count - 1:
+                # 24-bar sideways channel around 64500..65200 above EMA200
+                price = 64800.0 + ((idx % 4) - 1.5) * 150.0
+                hi, lo = price + 350.0, price - 350.0
+            else:
+                # Breakout above 20-bar high on the latest closed 4h bar
+                price = 66800.0
+                hi, lo = 67000.0, 64900.0
+            candles.append(Candle(
+                pair=self.pair,
+                timeframe="4h",
+                timestamp=ts,
+                open=Decimal(f"{price - 80:.2f}"),
+                high=Decimal(f"{hi:.2f}"),
+                low=Decimal(f"{lo:.2f}"),
+                close=Decimal(f"{price:.2f}"),
+                volume=Decimal("1200.0"),
+            ))
+        Candle.objects.bulk_create(candles)
+        DerivativesMetric.objects.update_or_create(
+            pair=self.pair,
+            timestamp=timezone.now(),
+            defaults={
+                "funding_rate": Decimal("0.0001"),
+                "open_interest": Decimal("5000.0"),
+                "open_interest_usd": Decimal("500000000"),
+                "mark_price": Decimal("66800.00"),
+            },
+        )
+
+    def test_new_live_strategies_produce_real_signals(self):
+        self._seed_trend_breakout_4h()
+        tb_sig = TrendBreakoutStrategy("4h").analyze(self.pair.symbol, account=self.account)
+        self.assertEqual(tb_sig["action"], "LONG", msg=f"TrendBreakout returned: {tb_sig}")
+        self.assertEqual(tb_sig["strategy"], "trend_breakout")
+        self.assertLess(tb_sig["stop_loss"], tb_sig["entry_price"])
+        self.assertGreater(tb_sig["take_profit"], tb_sig["entry_price"])
+        self.assertGreater(len(tb_sig["trailing_ladder"]), 0)
+
+        # Volatility Squeeze on separate pair
+        sq_pair = TradingPair.objects.create(
+            exchange=self.account, symbol="ETH/USDT:USDT", base_asset="ETH", quote_asset="USDT", is_active=True,
+        )
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        end_ts = now - timedelta(hours=8)
+        start_ts = end_ts - timedelta(hours=4 * 79)
+        sq_candles = []
+        for i in range(80):
+            ts = start_ts + timedelta(hours=4 * i)
+            if i < 50:
+                o, h, l, c, v = 100.0, 106.0, 94.0, 100.0 + ((-1) ** i) * 3.0, 100.0
+            elif i < 79:
+                o, h, l, c, v = 100.0, 100.6, 99.4, 100.0 + ((-1) ** i) * 0.15, 80.0
+            else:
+                o, h, l, c, v = 100.2, 105.0, 100.0, 104.5, 300.0
+            sq_candles.append(Candle(
+                pair=sq_pair, timeframe="4h", timestamp=ts,
+                open=Decimal(f"{o:.2f}"), high=Decimal(f"{h:.2f}"),
+                low=Decimal(f"{l:.2f}"), close=Decimal(f"{c:.2f}"), volume=Decimal(f"{v:.2f}"),
+            ))
+        Candle.objects.bulk_create(sq_candles)
+        DerivativesMetric.objects.create(
+            pair=sq_pair, timestamp=timezone.now(), funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("1000"), open_interest_usd=Decimal("100000"), mark_price=Decimal("104.50"),
+        )
+        sq_sig = VolatilitySqueezeStrategy("4h").analyze(sq_pair.symbol, account=self.account)
+        self.assertEqual(sq_sig["action"], "LONG", msg=f"VolatilitySqueeze returned: {sq_sig}")
+        self.assertEqual(sq_sig["strategy"], "volatility_squeeze")
+        self.assertEqual(sq_sig["step_r"], 1.0)
+
+        # Mean Reversion in flat range
+        mr_pair = TradingPair.objects.create(
+            exchange=self.account, symbol="XMR/USDT:USDT", base_asset="XMR", quote_asset="USDT", is_active=True,
+        )
+        import math
+        mr_candles = []
+        for i in range(80):
+            ts = start_ts + timedelta(hours=4 * i)
+            base = 100.0 + math.sin(i * 0.6) * 1.2
+            if i == 79:
+                c, l, h = 92.5, 92.0, max(base, 92.5) + 0.5
+            else:
+                c, l, h = base, base - 1.0, base + 1.0
+            mr_candles.append(Candle(
+                pair=mr_pair, timeframe="4h", timestamp=ts,
+                open=Decimal(f"{base:.2f}"), high=Decimal(f"{h:.2f}"),
+                low=Decimal(f"{l:.2f}"), close=Decimal(f"{c:.2f}"), volume=Decimal("100.0"),
+            ))
+        Candle.objects.bulk_create(mr_candles)
+        DerivativesMetric.objects.create(
+            pair=mr_pair, timestamp=timezone.now(), funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("1000"), open_interest_usd=Decimal("100000"), mark_price=Decimal("92.50"),
+        )
+        mr_sig = MeanReversionStrategy("4h").analyze(mr_pair.symbol, account=self.account)
+        self.assertEqual(mr_sig["action"], "LONG", msg=f"MeanReversion returned: {mr_sig}")
+        self.assertEqual(mr_sig["strategy"], "mean_reversion")
+        self.assertIsNone(mr_sig["step_r"])
+        self.assertEqual(mr_sig["trailing_ladder"], [])
+
+    @patch("apps.execution.views.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.execution.views.CryptoCollector")
+    def test_signals_desk_scan_now_all_and_auto_wire_new_strategies(self, mock_collector_cls, mock_tg):
+        self.client.force_login(self.user)
+        self._seed_trend_breakout_4h()
+        metric = DerivativesMetric.objects.filter(pair=self.pair).first()
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = metric
+        mock_collector.fetch_and_save_candles.return_value = 0
+
+        resp = self.client.post("/signals/", {
+            "action": "scan_now",
+            "account_id": self.account.id,
+            "scan_strategy": "ALL",
+            "scan_timeframe": "4h",
+            "side_filter": "BOTH",
+        })
+        self.assertEqual(resp.status_code, 302)
+        prop = TradeProposal.objects.filter(account=self.account, pair=self.pair, status="PENDING").first()
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop.side, "LONG")
+        self.assertEqual(prop.signal.get("strategy"), "trend_breakout")
+        mock_tg.assert_called_once()
+
+        # Verify MODERATE_TREND and AUTO modes execute cleanly without NameError
+        for mode in ("MODERATE_TREND", "AUTO"):
+            resp_mode = self.client.post("/signals/", {
+                "action": "scan_now",
+                "account_id": self.account.id,
+                "scan_strategy": mode,
+                "scan_timeframe": "4h",
+                "side_filter": "BOTH",
+            })
+            self.assertEqual(resp_mode.status_code, 302)
+
+    def test_signals_desk_pulls_all_knowledge_sources_and_coins(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from apps.decision.rag import KnowledgeRAGService
+
+        TradingPair.objects.create(
+            exchange=self.account, symbol="SOL/USDT:USDT", base_asset="SOL", quote_asset="USDT", is_active=True,
+        )
+        TradingPair.objects.create(
+            exchange=self.account, symbol="LINK/USDT:USDT", base_asset="LINK", quote_asset="USDT", is_active=True,
+        )
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            news_dir = root / "news"
+            news_dir.mkdir(parents=True, exist_ok=True)
+            for idx, (src, title, body) in enumerate([
+                ("CoinDesk", "Solana breakout rally", "SOL strong rally and BTC institutional demand."),
+                ("ForkLog", "Chainlink oracle expansion", "LINK integration grows while ETH consolidates."),
+                ("Bits.media (RU)", "Обзор альткоинов", "По XRP и SOL наблюдается рост объёма торгов."),
+            ]):
+                (news_dir / f"feed_{idx}.json").write_text(json.dumps({
+                    "source_name": src,
+                    "items": [{
+                        "title": title,
+                        "summary": body,
+                        "published": "2026-11-26",
+                        "url": f"https://example.com/{idx}",
+                    }],
+                }, ensure_ascii=False), encoding="utf-8")
+            yt_dir = root / "recent_frontman"
+            yt_dir.mkdir(parents=True, exist_ok=True)
+            (yt_dir / "20261126_[vid12345]_Утренний обзор.txt").write_text(
+                "Биткоин и эфир в боковике, смотрим на SOL и LINK.", encoding="utf-8",
+            )
+            with patch("apps.decision.rag._memory_root", return_value=root):
+                ctx = KnowledgeRAGService.list_documents()
+                self.assertEqual(len(ctx), 4)
+                resp = self.client.get(f"/signals/?account_id={self.account.id}")
+                self.assertEqual(resp.status_code, 200)
+                self.assertContains(resp, "Все источники (4)")
+                self.assertContains(resp, "SOL")
+                self.assertContains(resp, "LINK")
+                self.assertContains(resp, "CoinDesk")
+                self.assertContains(resp, "ForkLog")
+
+    def test_signals_desk_shows_macro_climate_and_arbiter_explanation(self):
+        from datetime import date
+        from apps.market_data.models import MacroSeriesPoint
+
+        today = timezone.now().date()
+        now_dt = timezone.now()
+        for day_offset in range(7):
+            d = today - timedelta(days=6 - day_offset)
+            for code, val in (('VIXCLS', '31.5'), ('DTWEXBGS', '106.0'), ('DCOILWTICO', '82.0'), ('GPR_INDEX', '130.0')):
+                MacroSeriesPoint.objects.create(
+                    series_code=code, source='fred', observation_date=d, published_at=now_dt, value=Decimal(val),
+                )
+
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("350.00"),
+            entry_price=Decimal("90000.00"),
+            stop_loss_price=Decimal("88200.00"),
+            reason="Пробой канала 4h",
+            signal={
+                "strategy": "trend_breakout",
+                "timeframe": "4h",
+                "step_r": 1.0,
+                "arbiter": {
+                    "verdict": "REDUCE_50",
+                    "label": "Снизить объём ×0.5",
+                    "reasons": ["Макро-режим RISK_OFF: повышенный риск для LONG."],
+                },
+            },
+            expires_at=timezone.now() + timedelta(hours=4),
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Как фильтр (SignalArbiter) влияет на размер")
+        self.assertContains(resp, "Фильтр: Снизить объём ×0.5")
+        self.assertContains(resp, "Оценка фильтра (Arbiter):")
+        self.assertContains(resp, "Макро-режим RISK_OFF: повышенный риск для LONG.")
+
+    def test_signals_desk_radar_timeframe_switcher(self):
+        self.client.force_login(self.user)
+        for tf in ('1h', '4h', '12h', '1d', 'ALL'):
+            resp = self.client.get(f"/signals/?account_id={self.account.id}&radar_tf={tf}")
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, "Все (лучший по ТФ)")
+            self.assertEqual(resp.context['radar_tf'], tf)
+            if tf != 'ALL':
+                self.assertContains(resp, f">{tf}<")
+
+    def test_signals_desk_strategy_selector_updates_mode_and_radar(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+        resp = self.client.post("/signals/", {
+            "action": "set_strategy_mode",
+            "account_id": self.account.id,
+            "scan_strategy": "AUTO",
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("radar_strategy=AUTO", resp["Location"])
+        self.assertEqual(SystemGlobalSettings.get_settings().strategy_mode, "AUTO")
+
+        page_all = self.client.get(f"/signals/?account_id={self.account.id}&radar_strategy=ALL&radar_tf=4h")
+        self.assertEqual(page_all.status_code, 200)
+        self.assertContains(page_all, "Статус радара (ALL)")
+
+    def test_signal_card_is_human_readable_with_tp_money_risk_and_exchange_qty(self):
+        link_pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="LINK/USDT:USDT",
+            base_asset="LINK",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        DerivativesMetric.objects.create(
+            pair=link_pair,
+            timestamp=timezone.now(),
+            mark_price=Decimal("9.71000000"),
+            funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("100000"),
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=link_pair,
+            mode="MANUAL",
+            side="SHORT",
+            size_usd=Decimal("1211.86"),
+            entry_price=Decimal("9.66900000"),
+            stop_loss_price=Decimal("10.06781818"),
+            take_profit_price=Decimal("9.22600000"),
+            reason="Боковик (сила тренда ADX 18), цена перекуплена и отклонилась от средней на +2.3σ (RSI 69).",
+            signal={
+                "strategy": "mean_reversion",
+                "timeframe": "4h",
+                "step_r": None,
+                "trailing_ladder": [],
+                "qty": "125.334574",
+                "arbiter": {
+                    "verdict": "APPROVE",
+                    "label": "Одобрено (100% лота)",
+                    "reasons": ["Противоречий по новостям, макро-фону и ставке финансирования (funding) не выявлено."],
+                },
+            },
+            expires_at=timezone.now() + timedelta(hours=4),
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+
+        # Human-readable strategy, pair, current price next to entry, TP, dollar risk/reward, and exchange order quantity
+        self.assertIn("LINK/USDT", html)
+        self.assertIn("USDT-фьючерс", html)
+        self.assertIn("Возврат к среднему (флэт) · 4ч", html)
+        self.assertIn("Ориентир входа / Текущая цена", html)
+        self.assertIn("$9.669", html)
+        self.assertIn("$9.71", html)
+        self.assertIn("$10.0678", html)
+        self.assertIn("$9.226", html)
+        self.assertIn("$1,211.86", html)
+        self.assertIn("125.33 LINK", html)
+        self.assertIn("Take-Profit (цель)", html)
+        self.assertIn("−$49.99", html)
+        self.assertIn("+$55.52", html)
+        self.assertIn("Что сделать на бирже вручную:", html)
+        self.assertIn("фиксированный Take-Profit у средней цены", html)
+
+        # No raw 8-decimal robot numbers or fake trailing ladder for mean_reversion
+        self.assertNotIn("9,66900000", html)
+        self.assertNotIn("9.66900000", html)
+        self.assertNotIn("1211,86000000", html)
+        self.assertNotIn("Кол-во монет", html)
+        self.assertNotIn("Лесенка переноса стопа (шаг", html)
+
+    def test_signal_rotation_archives_expired_sl_hit_and_superseded_and_live_endpoint(self):
+        from apps.market_data.tasks import _create_manual_signal_proposal, rotate_stale_proposals
+
+        link_pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="LINK/USDT:USDT",
+            base_asset="LINK",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        # 1. Expired by TTL -> archived with reason
+        expired_prop = TradeProposal.objects.create(
+            account=self.account, pair=link_pair, mode="MANUAL", side="SHORT",
+            size_usd=Decimal("500.00"), entry_price=Decimal("10.00"),
+            stop_loss_price=Decimal("10.50"), take_profit_price=Decimal("9.20"),
+            signal={"strategy": "mean_reversion", "timeframe": "4h"},
+            expires_at=timezone.now() - timedelta(minutes=5),
+        )
+        rotated = rotate_stale_proposals(self.account)
+        self.assertEqual(len(rotated), 1)
+        expired_prop.refresh_from_db()
+        self.assertEqual(expired_prop.status, "EXPIRED")
+        self.assertIn("Истёк срок", expired_prop.execution_error)
+
+        # 2. Live price crosses Stop-Loss -> archived immediately
+        sl_prop = TradeProposal.objects.create(
+            account=self.account, pair=link_pair, mode="MANUAL", side="SHORT",
+            size_usd=Decimal("500.00"), entry_price=Decimal("10.00"),
+            stop_loss_price=Decimal("10.50"), take_profit_price=Decimal("9.20"),
+            signal={"strategy": "mean_reversion", "timeframe": "4h"},
+            expires_at=timezone.now() + timedelta(hours=4),
+        )
+        rotate_stale_proposals(self.account, current_prices={"LINK/USDT:USDT": Decimal("10.60")})
+        sl_prop.refresh_from_db()
+        self.assertEqual(sl_prop.status, "EXPIRED")
+        self.assertIn("Stop-Loss", sl_prop.execution_error)
+
+        # 3. Fresh signal replaces older setup on same pair instead of being blocked
+        old_prop = TradeProposal.objects.create(
+            account=self.account, pair=link_pair, mode="MANUAL", side="SHORT",
+            size_usd=Decimal("500.00"), entry_price=Decimal("10.00"),
+            stop_loss_price=Decimal("10.50"), take_profit_price=Decimal("9.20"),
+            signal={"strategy": "mean_reversion", "timeframe": "4h", "signal_at": "2026-11-27T04:00:00+00:00"},
+            expires_at=timezone.now() + timedelta(hours=4),
+        )
+        new_prop, _, _ = _create_manual_signal_proposal(
+            self.account,
+            link_pair,
+            {
+                "pair": "LINK/USDT:USDT",
+                "action": "LONG",
+                "strategy": "trend_breakout",
+                "timeframe": "1h",
+                "signal_at": "2026-11-27T09:00:00+00:00",
+                "entry_price": Decimal("10.10"),
+                "stop_loss": Decimal("9.70"),
+                "take_profit": Decimal("10.90"),
+                "reason": "Свежий пробой вверх",
+            },
+        )
+        self.assertIsNotNone(new_prop)
+        old_prop.refresh_from_db()
+        self.assertEqual(old_prop.status, "EXPIRED")
+        self.assertIn("Заменён", old_prop.execution_error)
+
+        # 4. Live JSON endpoint + Archive visible on /signals/
+        DerivativesMetric.objects.create(
+            pair=link_pair, timestamp=timezone.now(),
+            mark_price=Decimal("10.12"), funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("100000"),
+        )
+        self.client.force_login(self.user)
+        live_resp = self.client.get(f"/api/signals/live/?account_id={self.account.id}&refresh=0")
+        self.assertEqual(live_resp.status_code, 200)
+        live_data = live_resp.json()
+        self.assertTrue(live_data["ok"])
+        self.assertEqual(live_data["pending_ids"], [new_prop.id])
+        self.assertEqual(live_data["proposals"][str(new_prop.id)]["current_price_fmt"], "$10.12")
+
+        page = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(page.status_code, 200)
+        html = page.content.decode("utf-8")
+        self.assertIn("Архив и ротация сигналов", html)
+        self.assertIn("Заменён более свежим сигналом", html)

@@ -24,10 +24,10 @@ def api_candles_view(request):
         account = ExchangeAccount.objects.filter(id=account_id, user=request.user).first()
         pair = pair_qs.filter(exchange=account).first() if account else None
     else:
-        pair = pair_qs.filter(exchange__isnull=False).order_by('id').first() or pair_qs.first()
+        pair = pair_qs.filter(exchange__user=request.user).order_by('id').first()
 
     if not pair:
-        return JsonResponse({'error': f'Пара {symbol} не найдена'}, status=404)
+        return JsonResponse({'ok': False, 'error': f'Пара {symbol} не найдена'}, status=404)
 
     # Если свечей в базе мало, подтягиваем с биржи через CCXT
     candles_qs = Candle.objects.filter(pair=pair, timeframe=timeframe).order_by('timestamp')
@@ -51,4 +51,4 @@ def api_candles_view(request):
         })
 
     exchange_id = pair.exchange.exchange_id if pair.exchange else None
-    return JsonResponse({'symbol': symbol, 'timeframe': timeframe, 'exchange': exchange_id, 'candles': data})
+    return JsonResponse({'ok': True, 'symbol': symbol, 'timeframe': timeframe, 'exchange': exchange_id, 'candles': data})
