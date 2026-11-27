@@ -3,6 +3,7 @@ import hashlib
 import logging
 import math
 import statistics
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -139,7 +140,7 @@ def _sma(values: list[float | None], period: int) -> list[float | None]:
 def _bollinger_stats(closes: list[float], period: int = 20, std_mult: float = 2.0) -> tuple[
     list[float | None], list[float | None], list[float | None], list[float | None]
 ]:
-    """Return (mid, upper, lower, z_score) strictly without lookahead."""
+    """Return (mid, upper, lower, z_score) strictly without lookahead in O(N) time."""
     n = len(closes)
     mid: list[float | None] = [None] * n
     upper: list[float | None] = [None] * n
@@ -147,16 +148,79 @@ def _bollinger_stats(closes: list[float], period: int = 20, std_mult: float = 2.
     zscore: list[float | None] = [None] * n
     if period <= 1 or n < period:
         return mid, upper, lower, zscore
-    for i in range(period - 1, n):
-        window = closes[i - period + 1:i + 1]
-        m = sum(window) / period
-        var = sum((x - m) ** 2 for x in window) / period
+
+    reanchor_step = max(period, 256)
+
+    def _window_sums(start: int) -> tuple[float, float, float]:
+        anch = closes[start]
+        s_d = 0.0
+        s_d2 = 0.0
+        for j in range(start, start + period):
+            d = closes[j] - anch
+            s_d += d
+            s_d2 += d * d
+        return anch, s_d, s_d2
+
+    def _record(idx: int, anch: float, s_d: float, s_d2: float) -> None:
+        mean_d = s_d / period
+        m = anch + mean_d
+        var = max(0.0, (s_d2 / period) - mean_d * mean_d)
         sd = math.sqrt(var)
-        mid[i] = m
-        upper[i] = m + std_mult * sd
-        lower[i] = m - std_mult * sd
-        zscore[i] = ((closes[i] - m) / sd) if sd > 1e-12 else 0.0
+        mid[idx] = m
+        upper[idx] = m + std_mult * sd
+        lower[idx] = m - std_mult * sd
+        zscore[idx] = ((closes[idx] - m) / sd) if sd > 1e-12 else 0.0
+
+    anchor, sum_d, sum_d2 = _window_sums(0)
+    _record(period - 1, anchor, sum_d, sum_d2)
+
+    for i in range(period, n):
+        start = i - period + 1
+        if start % reanchor_step == 0:
+            anchor, sum_d, sum_d2 = _window_sums(start)
+        else:
+            d_new = closes[i] - anchor
+            d_old = closes[i - period] - anchor
+            sum_d += d_new - d_old
+            sum_d2 += d_new * d_new - d_old * d_old
+        _record(i, anchor, sum_d, sum_d2)
+
     return mid, upper, lower, zscore
+
+
+def _donchian(bars: list[Bar], lookback: int) -> tuple[list[float | None], list[float | None]]:
+    """Return Donchian (upper, lower) over previous `lookback` bars in O(N) time without lookahead."""
+    n = len(bars)
+    upper: list[float | None] = [None] * n
+    lower: list[float | None] = [None] * n
+    if lookback <= 0 or n <= lookback:
+        return upper, lower
+
+    max_dq: deque[int] = deque()
+    min_dq: deque[int] = deque()
+
+    for i in range(n):
+        expired = i - lookback - 1
+        while max_dq and max_dq[0] <= expired:
+            max_dq.popleft()
+        while min_dq and min_dq[0] <= expired:
+            min_dq.popleft()
+
+        if i >= lookback:
+            upper[i] = bars[max_dq[0]].high
+            lower[i] = bars[min_dq[0]].low
+
+        h_i = bars[i].high
+        while max_dq and bars[max_dq[-1]].high <= h_i:
+            max_dq.pop()
+        max_dq.append(i)
+
+        l_i = bars[i].low
+        while min_dq and bars[min_dq[-1]].low >= l_i:
+            min_dq.pop()
+        min_dq.append(i)
+
+    return upper, lower
 
 
 def _adx(bars: list[Bar], period: int = 14) -> list[float | None]:
@@ -567,8 +631,16 @@ class BacktestEngine:
 
         # Канал считается по предыдущим барам, без текущего (иначе close >= high
         # почти никогда не выполняется).
-        upper = max(b.high for b in bars[i - lookback:i])
-        lower = min(b.low for b in bars[i - lookback:i])
+        dc_upper = indicators.get('dc_upper')
+        dc_lower = indicators.get('dc_lower')
+        if dc_upper is not None and dc_lower is not None:
+            upper = dc_upper[i]
+            lower = dc_lower[i]
+            if upper is None or lower is None:
+                return None
+        else:
+            upper = max(b.high for b in bars[i - lookback:i])
+            lower = min(b.low for b in bars[i - lookback:i])
         rate = 0.0
         if funding:
             close_ts = bars[i].ts + timedelta(minutes=TIMEFRAME_MINUTES.get(timeframe, 60))
@@ -1194,12 +1266,20 @@ class BacktestEngine:
 
     @classmethod
     def _indicator_cache_key(cls, strategy: str, params: dict) -> tuple:
-        if strategy in ('moderate_trend', 'trend_breakout'):
+        if strategy == 'moderate_trend':
             return (
                 strategy,
                 int(params.get('ema_fast', 20)),
                 int(params.get('ema_slow', 50)),
                 int(params.get('ema_trend', 200)),
+            )
+        if strategy == 'trend_breakout':
+            return (
+                strategy,
+                int(params.get('ema_fast', 20)),
+                int(params.get('ema_slow', 50)),
+                int(params.get('ema_trend', 200)),
+                int(params.get('lookback', 20)),
             )
         if strategy == 'wave_reversal':
             return (
@@ -1233,13 +1313,18 @@ class BacktestEngine:
     def _build_indicators(cls, bars: list[Bar], strategy: str, params: dict) -> dict:
         closes = [b.close for b in bars]
         if strategy in ('moderate_trend', 'trend_breakout'):
-            return {
+            ind = {
                 'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
                 'ema_slow': _ema(closes, int(params.get('ema_slow', 50))),
                 'ema_trend': _ema(closes, int(params.get('ema_trend', 200))),
                 'rsi': _rsi(closes, 14),
                 'atr': _atr(bars, 14),
             }
+            if strategy == 'trend_breakout':
+                dc_upper, dc_lower = _donchian(bars, int(params.get('lookback', 20)))
+                ind['dc_upper'] = dc_upper
+                ind['dc_lower'] = dc_lower
+            return ind
         if strategy == 'wave_reversal':
             wt1, wt2 = _wavetrend(bars, int(params.get('wt_n1', 10)), int(params.get('wt_n2', 21)))
             return {
