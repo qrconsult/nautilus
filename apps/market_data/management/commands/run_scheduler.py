@@ -15,14 +15,30 @@ _LAST_RSS_SYNC_TS: float | None = None
 
 
 def backfill_funding():
-    """Обновить расчётную историю funding по активным парам."""
+    """Обновить расчётную историю funding по активным деривативным парам.
+
+    Спотовые пары пропускаются: у спота нет funding, и запрос истории
+    гарантированно падает ('only support linear and inverse market'),
+    давая по два бесполезных обращения к бирже на каждую пару.
+    Пары, которых нет в каталоге биржи, тоже пропускаются — истории по ним нет.
+    """
     from apps.exchanges.models import TradingPair
     from apps.market_data.services import CryptoCollector
 
     updated = 0
+    collectors: dict[int, CryptoCollector] = {}
     for pair in TradingPair.objects.filter(is_active=True).select_related('exchange'):
-        try:
+        if pair.exchange is None:
+            continue
+        if ':' not in pair.symbol:
+            continue
+        collector = collectors.get(pair.exchange_id)
+        if collector is None:
             collector = CryptoCollector(pair.exchange.exchange_id, pair.exchange)
+            collectors[pair.exchange_id] = collector
+        try:
+            if collector.get_market(pair.symbol) is None:
+                continue
             updated += collector.backfill_funding_for_pair(pair, days=30)
         except Exception as exc:
             logger.warning("Funding backfill failed for %s: %s", pair.symbol, exc)

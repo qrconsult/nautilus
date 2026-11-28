@@ -211,21 +211,23 @@ class CryptoCollector:
             )
 
             ex_client, source_id = self._public_exchange_for(symbol)
+            derivative = self.is_derivative(symbol)
             funding_rate = Decimal('0.0')
             mark_price = Decimal('0.0')
             predicted_funding_rate = None
             next_funding_time = None
 
-            # 1. Запрос Funding Rate (если биржа деривативная)
-            try:
-                funding_info = ex_client.fetch_funding_rate(symbol)
-                funding_rate = Decimal(str(funding_info.get('fundingRate') or 0.0))
-                mark_price = Decimal(str(funding_info.get('markPrice') or 0.0))
-                if funding_info.get('nextFundingRate') is not None:
-                    predicted_funding_rate = Decimal(str(funding_info['nextFundingRate']))
-                next_funding_time = self._parse_funding_time(funding_info)
-            except Exception as fe:
-                logger.debug(f"[{source_id}] Funding rate недоступен для {symbol}: {fe}")
+            # 1. Запрос Funding Rate (только для деривативов)
+            if derivative:
+                try:
+                    funding_info = ex_client.fetch_funding_rate(symbol)
+                    funding_rate = Decimal(str(funding_info.get('fundingRate') or 0.0))
+                    mark_price = Decimal(str(funding_info.get('markPrice') or 0.0))
+                    if funding_info.get('nextFundingRate') is not None:
+                        predicted_funding_rate = Decimal(str(funding_info['nextFundingRate']))
+                    next_funding_time = self._parse_funding_time(funding_info)
+                except Exception as fe:
+                    logger.debug(f"[{source_id}] Funding rate недоступен для {symbol}: {fe}")
 
             # 2. Если цена не пришла через Funding, берем из Ticker
             if mark_price == Decimal('0.0'):
@@ -241,15 +243,16 @@ class CryptoCollector:
             if base.upper() in ('BTC', 'ETH'):
                 spot_price = self.fetch_spot_price(symbol)
 
-            # 3. Запрос Open Interest (OI)
+            # 3. Запрос Open Interest (OI) — только для деривативов
             open_interest = Decimal('0.0')
             open_interest_usd = Decimal('0.0')
-            try:
-                oi_info = ex_client.fetch_open_interest(symbol)
-                open_interest = Decimal(str(oi_info.get('openInterestAmount') or 0.0))
-                open_interest_usd = Decimal(str(oi_info.get('openInterestValue') or (open_interest * mark_price)))
-            except Exception as oie:
-                logger.debug(f"[{source_id}] Open interest недоступен для {symbol}: {oie}")
+            if derivative:
+                try:
+                    oi_info = ex_client.fetch_open_interest(symbol)
+                    open_interest = Decimal(str(oi_info.get('openInterestAmount') or 0.0))
+                    open_interest_usd = Decimal(str(oi_info.get('openInterestValue') or (open_interest * mark_price)))
+                except Exception as oie:
+                    logger.debug(f"[{source_id}] Open interest недоступен для {symbol}: {oie}")
 
             metric = DerivativesMetric.objects.create(
                 pair=pair,
@@ -264,22 +267,28 @@ class CryptoCollector:
             )
 
             # Keep settled FundingHistory fresh automatically if missing or >12h stale
-            try:
-                from apps.market_data.models import FundingHistory
+            if derivative:
+                try:
+                    from apps.market_data.models import FundingHistory
 
-                last_fh = FundingHistory.objects.filter(pair=pair).order_by('-timestamp').first()
-                if last_fh is None or (timezone.now() - last_fh.timestamp).total_seconds() > 12 * 3600:
-                    self.backfill_funding_for_pair(pair, days=7)
-            except Exception as bfe:
-                logger.debug(f"[{source_id}] Auto funding backfill skipped for {symbol}: {bfe}")
+                    last_fh = FundingHistory.objects.filter(pair=pair).order_by('-timestamp').first()
+                    if last_fh is None or (timezone.now() - last_fh.timestamp).total_seconds() > 12 * 3600:
+                        self.backfill_funding_for_pair(pair, days=7)
+                except Exception as bfe:
+                    logger.debug(f"[{source_id}] Auto funding backfill skipped for {symbol}: {bfe}")
 
             basis = ''
             if spot_price and spot_price > 0:
                 basis = f" | basis {(mark_price / spot_price - 1) * 100:.3f}%"
-            logger.info(
-                f"[{source_id.upper()} {symbol}] Price: {mark_price} | "
-                f"FR: {funding_rate*100:.4f}% | OI: ${open_interest_usd:,.0f}{basis}"
-            )
+            if derivative:
+                logger.info(
+                    f"[{source_id.upper()} {symbol}] Price: {mark_price} | "
+                    f"FR: {funding_rate*100:.4f}% | OI: ${open_interest_usd:,.0f}{basis}"
+                )
+            else:
+                logger.info(
+                    f"[{source_id.upper()} {symbol}] Price: {mark_price} | spot (без funding/OI){basis}"
+                )
             return metric
         except Exception as e:
             logger.error(f"Ошибка запроса деривативов для {symbol} на {self.exchange_id}: {e}")
@@ -534,6 +543,26 @@ class CryptoCollector:
         if not market or not market.get('active', True):
             return None
         return market
+
+    def is_derivative(self, symbol: str) -> bool:
+        """True для контрактов (perp/futures), False для спота.
+
+        Funding Rate и Open Interest существуют только у деривативов.
+        Для спотовых пар запрос истории funding гарантированно падает
+        ('only support linear and inverse market'), поэтому такие пары
+        нельзя гонять через funding-ветки сбора.
+        """
+        try:
+            market = self.get_market(symbol)
+        except Exception:
+            market = None
+        if market:
+            if market.get('swap') or market.get('contract') or market.get('future'):
+                return True
+            if market.get('spot'):
+                return False
+        # Фолбэк без загрузки каталога: контракты ccxt имеют суффикс расчёта.
+        return ':' in symbol
 
     def ensure_pair(self, symbol: str) -> TradingPair:
         """Создаёт/обновляет TradingPair только если символ есть на бирже."""
