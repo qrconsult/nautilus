@@ -24,6 +24,9 @@ from apps.execution.streaming import (
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.risk.models import RiskSettings
 from apps.risk.services import RiskManager
+from apps.strategies.lab_jobs import LabJobManager
+from apps.strategies.models import LabJob
+from apps.strategies.studio import config_hash as studio_config_hash
 
 
 class ExecutionTestCase(TestCase):
@@ -990,3 +993,157 @@ class RealtimeStreamTests(ExecutionTestCase):
     def test_command_user_mode_requires_keys(self):
         with self.assertRaises(CommandError):
             call_command('run_stream', account=self.account.id, mode='user', duration=0.1)
+
+
+class ResearchJobTests(ExecutionTestCase):
+    """Research запускается фоновой задачей, а не в HTTP-запросе."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.user)
+        self.job = LabJob.objects.create(
+            kind='research_wf', account=self.account, pair=self.pair,
+            params_json={'symbol': self.pair.symbol, 'strategy': 'moderate_trend'},
+            status='DONE', stage='done', progress_pct=100,
+            result_json={
+                'ok': True, 'backtest_result_id': 1, 'status': 'PASSED',
+                'oos_net_return_pct': 1.5, 'deflated_sharpe': 0.4,
+            },
+            created_by_id=self.user.id,
+        )
+
+    def _params(self, **overrides):
+        params = {
+            'symbol': self.pair.symbol, 'strategy': 'trend_breakout',
+            'timeframe': '4h', 'train_days': 90, 'test_days': 30, 'step_days': 30,
+        }
+        params.update(overrides)
+        return params
+
+    def test_research_get_with_job_id_polls_and_does_not_run_backtest_inline(self):
+        self.client.force_login(self.user)
+        with patch('apps.execution.views.BacktestEngine.run_walk_forward') as mock_run:
+            resp = self.client.get('/research/?account_id=1&job_id=' + str(self.job.id))
+        mock_run.assert_not_called()
+        self.assertContains(resp, 'job-progress')
+
+    def test_research_get_without_job_id_uses_latest_job_for_pair_within_24h(self):
+        stale = LabJob.objects.create(
+            kind='research_wf', account=self.account, pair=self.pair,
+            params_json=self._params(), status='DONE', created_by_id=self.user.id,
+        )
+        LabJob.objects.filter(id=stale.id).update(started_at=timezone.now() - timedelta(days=2))
+        resp = self.client.get(
+            f'/research/?account_id={self.account.id}&symbol={self.pair.symbol}'
+        )
+        self.assertContains(resp, 'job-progress')
+        self.assertContains(resp, str(self.job.id))
+        self.assertNotContains(resp, str(stale.id))
+
+    def test_research_get_has_no_js_confirm(self):
+        resp = self.client.get('/research/')
+        self.assertNotContains(resp, "confirm('Запустить walk-forward")
+
+    def test_research_post_enqueues_job_and_redirects_with_job_id(self):
+        with patch('apps.execution.views.BacktestEngine.run_walk_forward') as mock_run:
+            resp = self.client.post('/research/', {
+                'action': 'run_backtest', 'account_id': self.account.id,
+                'symbol': self.pair.symbol, 'strategy': 'moderate_trend',
+                'timeframe': '1h', 'train_days': '90', 'test_days': '30',
+                'step_days': '30', 'cs_lookback': '14', 'cs_top_k': '3',
+            })
+        mock_run.assert_not_called()
+        self.assertEqual(resp.status_code, 302)
+        job = LabJob.objects.filter(
+            kind='research_wf', created_by_id=self.user.id,
+        ).exclude(id=self.job.id).first()
+        self.assertIsNotNone(job)
+        self.assertIn(f'job_id={job.id}', resp['Location'])
+        self.assertEqual(job.params_json['symbol'], self.pair.symbol)
+        self.assertEqual(job.params_json['strategy'], 'moderate_trend')
+
+    def test_executor_resolves_pair_from_account_and_symbol_without_job_pair(self):
+        job = LabJob.objects.create(
+            kind='research_wf', account=self.account, pair=None,
+            params_json=self._params(), status='QUEUED', created_by_id=self.user.id,
+        )
+        fake_result = MagicMock(
+            id=77, status='PASSED', oos_net_return_pct=2.5, oos_trades=12,
+            deflated_sharpe=0.8, approved_for_live=True,
+        )
+        with patch(
+            'apps.strategies.backtest.BacktestEngine.run_walk_forward',
+            return_value=fake_result,
+        ) as mock_run:
+            LabJobManager._execute_job(job.id)
+
+        mock_run.assert_called_once()
+        args, kwargs = mock_run.call_args
+        self.assertEqual(args[0].id, self.pair.id)
+        self.assertEqual(kwargs['strategy'], 'trend_breakout')
+        self.assertEqual(kwargs['timeframe'], '4h')
+        self.assertEqual(kwargs['train_days'], 90)
+        self.assertEqual(kwargs['test_days'], 30)
+        self.assertEqual(kwargs['step_days'], 30)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'DONE')
+        self.assertEqual(job.result_json['backtest_result_id'], 77)
+        self.assertEqual(job.result_json['deflated_sharpe'], 0.8)
+        self.assertNotIn('fold_results', job.result_json)
+
+    def test_executor_refuses_studio_hash_mismatch(self):
+        cfg = {'id': 'preset_triple_st', 'name': 'Preset', 'config_hash': 'a1' * 32}
+        job = LabJob.objects.create(
+            kind='research_wf', account=self.account, pair=self.pair,
+            params_json=self._params(
+                strategy='studio_rules', config_id=cfg['id'], config_hash='b2' * 32,
+            ),
+            status='QUEUED', created_by_id=self.user.id,
+        )
+        with patch(
+            'apps.strategies.studio.StrategyStudioService.list_strategies',
+            return_value=[cfg],
+        ), patch(
+            'apps.strategies.backtest.BacktestEngine.run_walk_forward',
+        ) as mock_run:
+            LabJobManager._execute_job(job.id)
+
+        mock_run.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'FAILED')
+        self.assertIn('хэш', job.error_text.lower())
+
+    def test_executor_passes_bound_studio_recipe_as_grid(self):
+        cfg = {
+            'id': 'preset_triple_st',
+            'name': 'Preset',
+            'timeframe': '4h',
+            'rules': {'ema_trend': {'enabled': True, 'period': 200}},
+        }
+        cfg['config_hash'] = studio_config_hash(cfg)
+        job = LabJob.objects.create(
+            kind='research_wf', account=self.account, pair=self.pair,
+            params_json=self._params(
+                strategy='studio_rules', config_id=cfg['id'],
+                config_hash=cfg['config_hash'],
+            ),
+            status='QUEUED', created_by_id=self.user.id,
+        )
+        fake_result = MagicMock(
+            id=88, status='PASSED', oos_net_return_pct=3.0, oos_trades=7,
+            deflated_sharpe=0.9, approved_for_live=True,
+        )
+        with patch(
+            'apps.strategies.studio.StrategyStudioService.list_strategies',
+            return_value=[cfg],
+        ), patch(
+            'apps.strategies.backtest.BacktestEngine.run_walk_forward',
+            return_value=fake_result,
+        ) as mock_run:
+            LabJobManager._execute_job(job.id)
+
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.kwargs['grid'][0]['id'], cfg['id'])
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'DONE')
+        self.assertEqual(job.result_json['backtest_result_id'], 88)

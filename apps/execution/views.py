@@ -1,4 +1,5 @@
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 import ccxt
@@ -42,7 +43,8 @@ from apps.strategies.orchestrator import Orchestrator
 from apps.strategies.carry import CarryAnalyzer  # noqa: F401
 from apps.strategies.carry_radar import CarryRadarService
 from apps.strategies.lab_jobs import LabJobManager
-from apps.strategies.models import BacktestResult, CarryPosition, RadarSnapshot
+from apps.strategies.models import BacktestResult, CarryPosition, LabJob, RadarSnapshot
+# Keep the engine importable from views: tests patch it to prove research is async.
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.resolver import (
     VALID_RADAR_TIMEFRAMES,
@@ -348,46 +350,6 @@ def dashboard_view(request):
                     )
             except Exception as oe:
                 messages.error(request, f"Сбой Optuna: {oe}")
-            return redirect(f"/overview/?account_id={account.id}&symbol={symbol}")
-
-        # 2.8b Walk-forward бэктест (research gate)
-        elif action == "run_backtest":
-            symbol = request.POST.get("symbol", "").strip() or _pair_or_empty(pair)
-            strategy_name = request.POST.get("strategy", "moderate_trend")
-            if not symbol:
-                messages.error(request, "Символ для бэктеста не определён.")
-                return redirect(f"/overview/?account_id={account.id}")
-            target_pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first() or pair
-            try:
-                raw_train = safe_int(request.POST.get("train_days") if request.POST.get("train_days") not in (None, '') else 90)
-                raw_test = safe_int(request.POST.get("test_days") if request.POST.get("test_days") not in (None, '') else 30)
-                if raw_train is None or raw_test is None:
-                    raise ValueError("Дни train_days и test_days должны быть целыми числами.")
-                train_days = max(14, min(365, raw_train))
-                test_days = max(7, min(180, raw_test))
-                result = BacktestEngine.run_walk_forward(
-                    target_pair, strategy=strategy_name, timeframe='1h',
-                    train_days=train_days, test_days=test_days, step_days=test_days,
-                )
-                if result.status == 'INSUFFICIENT':
-                    messages.warning(request, f"Бэктест: недостаточно данных — {result.failure_reason}")
-                elif result.status == 'PASSED':
-                    messages.success(
-                        request,
-                        f"✅ OOS положительный: net {result.oos_net_return_pct}%, "
-                        f"DD {result.oos_max_drawdown_pct}%, сделок {result.oos_trades}, "
-                        f"DSR {result.deflated_sharpe}. LIVE gate: "
-                        f"{'PASS' if result.approved_for_live else 'BLOCK'}."
-                    )
-                else:
-                    messages.warning(
-                        request,
-                        f"❌ OOS отрицательный: net {result.oos_net_return_pct}%, "
-                        f"DD {result.oos_max_drawdown_pct}%, сделок {result.oos_trades}. "
-                        f"LIVE остаётся заблокированным."
-                    )
-            except Exception as e:
-                messages.error(request, f"Ошибка бэктеста: {e}")
             return redirect(f"/overview/?account_id={account.id}&symbol={symbol}")
 
         # 2.9 Ручное подтверждение гибридного входа
@@ -753,8 +715,11 @@ def research_view(request):
     if request.method == 'POST' and request.POST.get('action') == 'run_backtest':
         target_symbol = request.POST.get('symbol') or (pair.symbol if pair else '')
         target_pair = pairs.filter(symbol=target_symbol).first()
+        job = None
         if not target_pair:
             messages.error(request, "Пара не найдена.")
+        elif account is None:
+            messages.error(request, "Нет биржевого аккаунта.")
         else:
             try:
                 raw_train = safe_int(request.POST.get('train_days') if request.POST.get('train_days') not in (None, '') else 90)
@@ -762,26 +727,61 @@ def research_view(request):
                 raw_step = safe_int(request.POST.get('step_days') if request.POST.get('step_days') not in (None, '') else 30)
                 if raw_train is None or raw_test is None or raw_step is None:
                     raise ValueError("Параметры train_days, test_days и step_days должны быть целыми числами.")
-                result = BacktestEngine.run_walk_forward(
-                    target_pair,
-                    strategy=request.POST.get('strategy', 'moderate_trend'),
-                    timeframe=request.POST.get('timeframe', '1h'),
-                    train_days=max(14, min(365, raw_train)),
-                    test_days=max(7, min(180, raw_test)),
-                    step_days=max(7, min(180, raw_step)),
+                params = {
+                    'symbol': target_symbol,
+                    'strategy': request.POST.get('strategy', 'moderate_trend'),
+                    'timeframe': request.POST.get('timeframe', '1h'),
+                    'train_days': max(14, min(365, raw_train)),
+                    'test_days': max(7, min(180, raw_test)),
+                    'step_days': max(7, min(180, raw_step)),
+                }
+                job, reused = LabJobManager.enqueue_or_reuse(
+                    kind='research_wf', account=account, pair=target_pair,
+                    params=params, user_id=request.user.id,
                 )
-                if result.status == 'PASSED':
-                    messages.success(request, f"OOS положительный: {result.oos_net_return_pct}% net, {result.oos_trades} сделок.")
-                elif result.status == 'INSUFFICIENT':
-                    messages.warning(request, f"Недостаточно данных: {result.failure_reason}")
-                else:
-                    messages.warning(request, f"OOS отрицательный: {result.oos_net_return_pct}% net. LIVE заблокирован.")
+                suffix = ' (уже выполняется).' if reused else '.'
+                messages.info(
+                    request,
+                    f"Walk-forward поставлен в очередь: задача {str(job.id)[:8]}{suffix} "
+                    "Результат появится здесь автоматически.",
+                )
             except Exception as e:
-                messages.error(request, f"Ошибка бэктеста: {e}")
-        return redirect(
-            f"/research/?account_id={account.id}&symbol={target_symbol}&cs_lookback={cs_lookback}&cs_top_k={cs_top_k}"
-            if account else "/research/"
+                messages.error(request, f"Ошибка постановки задачи: {e}")
+        if account is None:
+            return redirect('/research/')
+        query = (
+            f"account_id={account.id}&symbol={target_symbol}"
+            f"&cs_lookback={cs_lookback}&cs_top_k={cs_top_k}"
         )
+        if job is not None:
+            query += f"&job_id={job.id}"
+        return redirect(f"/research/?{query}")
+
+    # Явный job_id переживает редирект и перезагрузку страницы; без него
+    # показываем последнюю задачу по выбранной паре за последние сутки.
+    job = None
+    requested_job_id = str(request.GET.get('job_id') or '').strip()
+    if requested_job_id:
+        try:
+            parsed_job_id = uuid.UUID(requested_job_id)
+        except (ValueError, AttributeError, TypeError):
+            parsed_job_id = None
+        if parsed_job_id is not None:
+            jobs = LabJob.objects.filter(
+                id=parsed_job_id, kind='research_wf',
+                created_by_id=request.user.id,
+            )
+            if account is not None:
+                jobs = jobs.filter(account=account)
+            job = jobs.first()
+    elif pair is not None and account is not None:
+        job = LabJob.objects.filter(
+            kind='research_wf', created_by_id=request.user.id,
+            account=account, pair=pair,
+            started_at__gte=timezone.now() - timedelta(hours=24),
+        ).order_by('-started_at').first()
+    job_id = str(job.id) if job is not None else ''
+    research_job = LabJobManager.serialize(job) if job is not None else None
 
     results = BacktestResult.objects.select_related('pair').order_by('-created_at')[:50]
     if account:
@@ -811,6 +811,8 @@ def research_view(request):
         'cs_top_k': cs_top_k,
         'data_as_of': data_as_of,
         'freshness_warning': _freshness_warning(data_as_of),
+        'job_id': job_id,
+        'research_job': research_job,
         'settings': SystemGlobalSettings.get_settings(),
         'gate': ResearchGate.status_for_pair(
             pair,

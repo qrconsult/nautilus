@@ -26,6 +26,15 @@
         {% endif %}
     </div>
 
+    {% if job_id %}
+    <div id="job-progress" class="ds-alert ds-alert-info small mb-3" data-job-id="{{ job_id }}">
+        Walk-forward: <span id="job-progress-status">{{ research_job.status|default:"в очереди" }}</span>
+        · <span id="job-progress-stage">{{ research_job.stage|default:"queued" }}</span>
+        · <span id="job-progress-pct">{{ research_job.progress_pct|default:0 }}%</span>
+        <span id="job-progress-detail"></span>
+    </div>
+    {% endif %}
+
     <div class="row g-3 mb-3">
         <div class="col-lg-5">
             <div class="ds-card">
@@ -82,7 +91,7 @@
                                 <option value="1d">1d</option>
                             </select>
                         </div>
-                        <button type="submit" class="ds-btn ds-btn-primary mt-1" onclick="return confirm('Запустить walk-forward? Это может занять несколько минут.')">
+                        <button type="submit" class="ds-btn ds-btn-primary mt-1">
                             <i class="bi bi-play-fill"></i> Запустить бэктест
                         </button>
                     </form>
@@ -243,6 +252,54 @@
     const render = () => { box.textContent = hints[sel.value] || ''; };
     sel.addEventListener('change', render);
     render();
+})();
+</script>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    var box = document.getElementById('job-progress');
+    if (!box || !box.dataset.jobId || !window.NautilusHTTP) return;
+    var jobId = box.dataset.jobId;
+    var statusEl = document.getElementById('job-progress-status');
+    var stageEl = document.getElementById('job-progress-stage');
+    var pctEl = document.getElementById('job-progress-pct');
+    var detailEl = document.getElementById('job-progress-detail');
+    var timer = null;
+    var finished = false;
+
+    function render(job) {
+        if (!job) return;
+        if (statusEl) statusEl.textContent = job.status || '';
+        if (stageEl) stageEl.textContent = job.stage || '';
+        if (pctEl) pctEl.textContent = (job.progress_pct || 0) + '%';
+        var detail = '';
+        if (job.error_text) {
+            detail = job.error_text;
+        } else if (job.result && job.result.backtest_result_id) {
+            detail = 'Результат #' + job.result.backtest_result_id +
+                ' · ' + (job.result.status || '') +
+                ' · OOS ' + (job.result.oos_net_return_pct || 0) + '%' +
+                ' · DSR ' + (job.result.deflated_sharpe || 0) +
+                (job.result.failure_reason ? ' · ' + job.result.failure_reason : '');
+        }
+        if (detailEl) detailEl.textContent = detail ? ' — ' + detail : '';
+        if (job.status === 'DONE' || job.status === 'FAILED') {
+            finished = true;
+            if (timer) { window.clearInterval(timer); timer = null; }
+        }
+    }
+
+    function tick() {
+        if (finished) return;
+        window.NautilusHTTP.fetchJson('/api/lab/jobs/?job_id=' + encodeURIComponent(jobId))
+            .then(function (data) { if (data && data.ok) render(data.job); })
+            .catch(function () {});
+    }
+
+    timer = window.setInterval(tick, 1800);
+    tick();
 })();
 </script>
 {% endblock %}

@@ -172,9 +172,95 @@ class LabJobManager:
         """Выполнить задачу по её типу."""
         if job.kind == 'carry_scan':
             return cls._execute_carry_scan(job)
+        if job.kind == 'research_wf':
+            return cls._execute_research_wf(job)
         if not isinstance(job.params_json, dict):
             raise ValueError("Параметры задачи должны быть объектом.")
         return {'ok': True}
+
+    @staticmethod
+    def _int_param(params: dict, key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            value = int(params.get(key) or default)
+        except (TypeError, ValueError):
+            value = default
+        return max(lo, min(hi, value))
+
+    @classmethod
+    def _execute_research_wf(cls, job: LabJob) -> dict:
+        """Один walk-forward: одна пара и один зафиксированный рецепт."""
+        from apps.exchanges.models import TradingPair
+        from apps.strategies.backtest import BacktestEngine
+
+        params = job.params_json if isinstance(job.params_json, dict) else {}
+        symbol = str(params.get('symbol') or '').strip()
+        if not symbol:
+            # Старые задачи без символа не имеют объекта исследования;
+            # сохраняем исторический ответ, чтобы не ломать уже созданные задачи.
+            return {'ok': True}
+
+        # Источник истины — аккаунт задачи и символ из params: ``job.pair``
+        # может отсутствовать (Studio ставит задачи с pair=None).
+        pair = TradingPair.objects.filter(exchange=job.account, symbol=symbol).first()
+        if (pair is None and job.pair_id and job.pair is not None
+                and job.pair.symbol == symbol):
+            pair = job.pair
+        if pair is None:
+            raise ValueError(
+                f"Пара {symbol} не найдена для аккаунта {job.account_id}."
+            )
+
+        strategy = str(params.get('strategy') or '').strip() or 'moderate_trend'
+        grid = None
+        if strategy == 'studio_rules':
+            from apps.strategies.studio import (
+                StrategyStudioService, config_hash as recipe_hash,
+            )
+
+            config_id = str(params.get('config_id') or '').strip()
+            expected_hash = str(params.get('config_hash') or '').strip()
+            config = next(
+                (item for item in StrategyStudioService.list_strategies()
+                 if str(item.get('id') or '') == config_id),
+                None,
+            )
+            if config is None:
+                raise ValueError(f"Конфигурация Studio {config_id!r} не найдена.")
+            if not expected_hash or recipe_hash(config) != expected_hash:
+                raise ValueError(
+                    "Хэш рецепта Studio не совпадает с хэшом задачи: "
+                    "результат нельзя привязать к запущенной конфигурации."
+                )
+            # Не даём движку подменить рецепт активной конфигурацией, которая
+            # могла измениться после постановки задачи.
+            grid = [config]
+
+        kwargs = {
+            'strategy': strategy,
+            'timeframe': str(params.get('timeframe') or '1h'),
+            'train_days': cls._int_param(params, 'train_days', 90, 14, 365),
+            'test_days': cls._int_param(params, 'test_days', 30, 7, 180),
+            'step_days': cls._int_param(params, 'step_days', 30, 7, 180),
+        }
+        if grid is not None:
+            kwargs['grid'] = grid
+
+        result = BacktestEngine.run_walk_forward(pair, **kwargs)
+        summary = {
+            'ok': True,
+            'backtest_result_id': result.id,
+            'status': result.status,
+            'oos_net_return_pct': float(result.oos_net_return_pct or 0),
+            'deflated_sharpe': float(result.deflated_sharpe or 0),
+            'oos_trades': int(result.oos_trades or 0),
+            'approved_for_live': bool(result.approved_for_live),
+            'strategy': strategy,
+            'symbol': symbol,
+        }
+        failure = getattr(result, 'failure_reason', '') or ''
+        if isinstance(failure, str) and failure:
+            summary['failure_reason'] = failure
+        return summary
 
     @classmethod
     def _execute_carry_scan(cls, job: LabJob) -> dict:
