@@ -2,6 +2,7 @@ import logging
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone as dt_timezone
 import ccxt
+from django.db import transaction
 from django.utils import timezone
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import DerivativesMetric, Candle
@@ -724,6 +725,18 @@ class CryptoCollector:
         чтобы не появлялись пары-дубликаты с exchange=None.
         """
         try:
+            ex_client, _ = self._public_exchange_for(symbol)
+            try:
+                markets = ex_client.markets or ex_client.load_markets()
+            except Exception:
+                markets = None  # каталог недоступен — не мешаем сбору
+            if markets is not None and not markets.get(symbol):
+                # Пара-призрак (есть в базе, но на бирже не торгуется): раньше
+                # каждый цикл делал запрос свечей и писал трассировку.
+                logger.warning(
+                    f"[{self.exchange_id.upper()} {symbol}] нет в каталоге биржи — свечи не запрашиваем"
+                )
+                return 0
             base = symbol.split('/')[0]
             defaults = {
                 'base_asset': base,
@@ -734,25 +747,51 @@ class CryptoCollector:
                 pair, _ = TradingPair.objects.get_or_create(symbol=symbol, exchange=account, defaults=defaults)
             else:
                 pair, _ = TradingPair.objects.get_or_create(symbol=symbol, defaults=defaults)
-            ex_client, _ = self._public_exchange_for(symbol)
             ohlcv = ex_client.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-            saved = 0
+            rows: dict[datetime, dict] = {}
             for item in ohlcv:
                 ts = datetime.fromtimestamp(item[0] / 1000, tz=dt_timezone.utc)
-                Candle.objects.update_or_create(
-                    pair=pair,
-                    timeframe=timeframe,
-                    timestamp=ts,
-                    defaults={
-                        'open': Decimal(str(item[1])),
-                        'high': Decimal(str(item[2])),
-                        'low': Decimal(str(item[3])),
-                        'close': Decimal(str(item[4])),
-                        'volume': Decimal(str(item[5])),
-                    }
+                rows[ts] = {
+                    'open': Decimal(str(item[1])),
+                    'high': Decimal(str(item[2])),
+                    'low': Decimal(str(item[3])),
+                    'close': Decimal(str(item[4])),
+                    'volume': Decimal(str(item[5])),
+                }
+            if not rows:
+                return 0
+            existing = {
+                c.timestamp: c
+                for c in Candle.objects.filter(
+                    pair=pair, timeframe=timeframe, timestamp__in=list(rows),
                 )
-                saved += 1
-            return saved
+            }
+            to_create = []
+            to_update = []
+            for ts, values in rows.items():
+                candle = existing.get(ts)
+                if candle is None:
+                    to_create.append(Candle(
+                        pair=pair, timeframe=timeframe, timestamp=ts, **values,
+                    ))
+                    continue
+                if any(getattr(candle, field) != value for field, value in values.items()):
+                    for field, value in values.items():
+                        setattr(candle, field, value)
+                    to_update.append(candle)
+            # Одна транзакция на всю пачку вместо 300 отдельных update_or_create:
+            # каждая отдельная запись держала блокировку SQLite и провоцировала
+            # 'database is locked' у параллельного сбора.
+            with transaction.atomic():
+                if to_create:
+                    Candle.objects.bulk_create(to_create, batch_size=500, ignore_conflicts=True)
+                if to_update:
+                    Candle.objects.bulk_update(
+                        to_update,
+                        ['open', 'high', 'low', 'close', 'volume'],
+                        batch_size=500,
+                    )
+            return len(to_create) + len(to_update)
         except Exception as e:
             logger.error(f"Ошибка сбора свечей для {symbol}: {e}")
             return 0

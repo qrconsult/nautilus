@@ -161,3 +161,148 @@ class BackfillFundingCommandTests(TestCase):
         self.assertEqual(requested, ['BTC/USDT:USDT'])
 
 
+class CandleBatchWriteTests(TestCase):
+    """Свечи пишутся пачкой: новые вставляются, существующие обновляются."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('candle_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT',
+            base_asset='BTC', quote_asset='USDT',
+        )
+        self.base_ms = 1_700_000_000_000
+
+    def _row(self, hours_offset, close, volume=10.0):
+        return [self.base_ms + hours_offset * 3_600_000,
+                100.0, 105.0, 99.0, close, volume]
+
+    def test_batch_write_creates_and_updates_in_one_pass(self):
+        from datetime import datetime, timezone as dt_timezone
+
+        from apps.market_data.models import Candle
+
+        older = datetime.fromtimestamp(self.base_ms / 1000, tz=dt_timezone.utc)
+        middle = datetime.fromtimestamp((self.base_ms + 3_600_000) / 1000, tz=dt_timezone.utc)
+        Candle.objects.create(
+            pair=self.pair, timeframe='1h', timestamp=older,
+            open=Decimal('1'), high=Decimal('1'), low=Decimal('1'),
+            close=Decimal('1'), volume=Decimal('1'),
+        )
+        Candle.objects.create(
+            pair=self.pair, timeframe='1h', timestamp=middle,
+            open=Decimal('100'), high=Decimal('105'), low=Decimal('99'),
+            close=Decimal('100'), volume=Decimal('10'),
+        )
+
+        rows = [
+            self._row(0, 101.0, 11.0),
+            self._row(1, 102.0, 12.0),
+            self._row(2, 103.0, 13.0),
+        ]
+
+        class FakeExchange:
+            def fetch_ohlcv(self, symbol, timeframe='1h', limit=30):
+                return rows
+
+        collector = CryptoCollector('bybit', self.account)
+        with patch.object(CryptoCollector, '_load_markets', return_value={}), \
+             patch.object(CryptoCollector, '_public_exchange_for',
+                          return_value=(FakeExchange(), 'bybit')):
+            saved = collector.fetch_and_save_candles('BTC/USDT:USDT', '1h', limit=3,
+                                                     account=self.account)
+
+        self.assertEqual(saved, 3)
+        rows = {c.timestamp: c for c in Candle.objects.filter(pair=self.pair, timeframe='1h')}
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[older].close, Decimal('101'))
+        self.assertEqual(rows[middle].close, Decimal('102'))
+        newest = datetime.fromtimestamp((self.base_ms + 7_200_000) / 1000, tz=dt_timezone.utc)
+        self.assertEqual(rows[newest].close, Decimal('103'))
+
+    def test_batch_write_reports_zero_when_nothing_changed(self):
+        from datetime import datetime, timezone as dt_timezone
+
+        from apps.market_data.models import Candle
+
+        stamp = datetime.fromtimestamp(self.base_ms / 1000, tz=dt_timezone.utc)
+        Candle.objects.create(
+            pair=self.pair, timeframe='1h', timestamp=stamp,
+            open=Decimal('100'), high=Decimal('105'), low=Decimal('99'),
+            close=Decimal('101'), volume=Decimal('11'),
+        )
+
+        base_ms = self.base_ms
+
+        class FakeExchange:
+            def fetch_ohlcv(self, symbol, timeframe='1h', limit=30):
+                return [[base_ms, 100.0, 105.0, 99.0, 101.0, 11.0]]
+
+        collector = CryptoCollector('bybit', self.account)
+        with patch.object(CryptoCollector, '_load_markets', return_value={}), \
+             patch.object(CryptoCollector, '_public_exchange_for',
+                          return_value=(FakeExchange(), 'bybit')):
+            saved = collector.fetch_and_save_candles('BTC/USDT:USDT', '1h', limit=1,
+                                                     account=self.account)
+
+        self.assertEqual(saved, 0)
+
+
+class GhostPairCandleTests(TestCase):
+    """Символ, которого нет в каталоге биржи, не должен дёргать запрос свечей."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('ghost_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Binance', exchange_id='binance', balance_usdt=Decimal('1000'),
+        )
+
+    def test_symbol_absent_from_catalog_is_skipped(self):
+        from apps.market_data.models import Candle
+
+        calls = []
+
+        class FakeExchange:
+            markets = {}
+
+            def load_markets(self):
+                return {}
+
+            def fetch_ohlcv(self, symbol, timeframe='1h', limit=30):
+                calls.append(symbol)
+                return []
+
+        collector = CryptoCollector('binance', self.account)
+        with patch.object(CryptoCollector, '_public_exchange_for',
+                          return_value=(FakeExchange(), 'binance')):
+            saved = collector.fetch_and_save_candles('CSPR/USDT:USDT', '1h', limit=10,
+                                                     account=self.account)
+
+        self.assertEqual(saved, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(Candle.objects.count(), 0)
+
+    def test_unreachable_catalog_does_not_block_collection(self):
+        from apps.market_data.models import Candle
+
+        class FakeExchange:
+            @property
+            def markets(self):
+                raise RuntimeError('catalog unavailable')
+
+            def fetch_ohlcv(self, symbol, timeframe='1h', limit=30):
+                return [[1_700_000_000_000, 1.0, 2.0, 0.5, 1.5, 100.0]]
+
+        collector = CryptoCollector('binance', self.account)
+        with patch.object(CryptoCollector, '_public_exchange_for',
+                          return_value=(FakeExchange(), 'binance')):
+            saved = collector.fetch_and_save_candles('BTC/USDT:USDT', '1h', limit=1,
+                                                     account=self.account)
+
+        self.assertEqual(saved, 1)
+        self.assertEqual(Candle.objects.count(), 1)
+
+
+
