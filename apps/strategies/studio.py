@@ -16,7 +16,9 @@ from apps.market_data.bootstrap_pool import get_pair_market_snapshot
 from apps.market_data.indicators import _bollinger, _donchian
 from apps.market_data.models import Candle
 from apps.market_data.quality import closed_candle_cutoff
-from apps.strategies.backtest import Bar, _atr, _ema, _rsi, _supertrend, _wavetrend
+from apps.strategies.backtest import (
+    Bar, _adx, _atr, _ema, _rsi, _sma, _supertrend, _wavetrend,
+)
 
 DEFAULT_STRATEGIES = [
     {
@@ -206,6 +208,38 @@ def config_hash(raw: dict) -> str:
     return _canonical_config_hash(_recipe_hash_fields(_sanitize_core(raw)))
 
 
+# Диапазоны параметров блоков. Заимствованы из практики публичных
+# freqtrade-стратегий (NostalgiaForInfinity, freqtrade-strategies), но
+# расширены до разумных границ: значения от LLM/пользователя не должны
+# ронять весь бэктест.
+RULE_RANGES: dict[str, dict[str, tuple[float, float]]] = {
+    'ema_trend': {'period': (5, 400)},
+    'supertrend': {'period': (3, 50), 'mult': (0.5, 8.0)},
+    'rsi': {'period': (3, 50), 'oversold': (1, 49), 'overbought': (51, 99)},
+    'wavetrend': {'n1': (3, 40), 'n2': (5, 60)},
+    'donchian': {'period': (5, 100)},
+    'bollinger': {'period': (5, 100), 'std_mult': (0.5, 5.0)},
+    'adx_filter': {'period': (5, 50), 'min_strength': (5, 100)},
+    'atr_volatility': {'period': (5, 50), 'min_pct': (0, 20), 'max_pct': (0, 30)},
+    'ema_cross': {'fast': (3, 100), 'slow': (5, 400)},
+    'macd': {'fast': (3, 100), 'slow': (5, 200), 'signal': (2, 50)},
+    'stochastic': {
+        'k_period': (3, 60), 'd_period': (2, 20),
+        'oversold': (1, 49), 'overbought': (51, 99),
+    },
+    'volume_spike': {'period': (5, 100), 'multiplier': (1, 10)},
+    'mfi': {'period': (3, 50), 'oversold': (1, 49), 'overbought': (51, 99)},
+    'cci': {'period': (3, 100), 'threshold': (50, 500)},
+    'supertrend2': {'period': (3, 50), 'mult': (0.5, 8.0)},
+    'supertrend3': {'period': (3, 50), 'mult': (0.5, 8.0)},
+    'funding_oi': {
+        'high_threshold': (-1.0, 1.0), 'low_threshold': (-1.0, 1.0),
+        'min_oi_change': (0, 100),
+    },
+    'rag_arbiter': {},
+}
+
+
 def _sanitize_strategy(raw: dict) -> dict:
     """Sanitized-конфигурация с добавленным полем ``config_hash``."""
     cfg = _sanitize_core(raw)
@@ -243,14 +277,23 @@ def _sanitize_core(raw: dict) -> dict:
         src = rules_in.get(key) if isinstance(rules_in.get(key), dict) else {}
         out = dict(defaults)
         out['enabled'] = bool(src.get('enabled', defaults.get('enabled', False)))
+        ranges = RULE_RANGES.get(key, {})
         for k, dv in defaults.items():
             if k == 'enabled':
                 continue
+            value = dv
             if k in src and src[k] not in (None, ''):
                 try:
-                    out[k] = type(dv)(src[k])
+                    value = type(dv)(src[k])
                 except (TypeError, ValueError):
-                    out[k] = dv
+                    value = dv
+            if k in ranges:
+                lo, hi = ranges[k]
+                try:
+                    value = max(lo, min(hi, float(value)))
+                except (TypeError, ValueError):
+                    value = dv
+            out[k] = type(dv)(value)
         return out
 
     return {
@@ -272,12 +315,128 @@ def _sanitize_core(raw: dict) -> dict:
             'wavetrend': _rule('wavetrend', {'enabled': False, 'n1': 10, 'n2': 21}),
             'donchian': _rule('donchian', {'enabled': False, 'period': 20}),
             'bollinger': _rule('bollinger', {'enabled': False, 'period': 20, 'std_mult': 2.0}),
+            'adx_filter': _rule('adx_filter', {
+                'enabled': False, 'period': 14, 'min_strength': 20,
+            }),
+            'atr_volatility': _rule('atr_volatility', {
+                'enabled': False, 'period': 14, 'min_pct': 0.5, 'max_pct': 8.0,
+            }),
+            'ema_cross': _rule('ema_cross', {
+                'enabled': False, 'fast': 12, 'slow': 26,
+            }),
+            'macd': _rule('macd', {
+                'enabled': False, 'fast': 12, 'slow': 26, 'signal': 9,
+            }),
+            'stochastic': _rule('stochastic', {
+                'enabled': False, 'k_period': 14, 'd_period': 3,
+                'oversold': 20, 'overbought': 80,
+            }),
+            'volume_spike': _rule('volume_spike', {
+                'enabled': False, 'period': 20, 'multiplier': 1.5,
+            }),
+            'mfi': _rule('mfi', {
+                'enabled': False, 'period': 14, 'oversold': 20, 'overbought': 80,
+            }),
+            'cci': _rule('cci', {
+                'enabled': False, 'period': 20, 'threshold': 100,
+            }),
+            'supertrend2': _rule('supertrend2', {
+                'enabled': False, 'period': 7, 'mult': 3.0,
+            }),
+            'supertrend3': _rule('supertrend3', {
+                'enabled': False, 'period': 21, 'mult': 1.5,
+            }),
+            'funding_oi': _rule('funding_oi', {
+                'enabled': False, 'high_threshold': 0.01,
+                'low_threshold': -0.01, 'min_oi_change': 0,
+            }),
             'rag_arbiter': _rule('rag_arbiter', {'enabled': True}),
         },
     }
 
 
-def _precompute_series(bars: list[Bar], cfg: dict) -> dict:
+def _mfi(bars: list[Bar], period: int) -> list[float | None]:
+    """Money Flow Index: RSI с учётом объёма."""
+    n = len(bars)
+    out: list[float | None] = [None] * n
+    if n <= period:
+        return out
+    tp = [(b.high + b.low + b.close) / 3.0 for b in bars]
+    raw = [tp[i] * bars[i].volume for i in range(n)]
+    pos = [0.0] * n
+    neg = [0.0] * n
+    for i in range(1, n):
+        if tp[i] > tp[i - 1]:
+            pos[i] = raw[i]
+        elif tp[i] < tp[i - 1]:
+            neg[i] = raw[i]
+    for i in range(period, n):
+        up = sum(pos[i - period + 1:i + 1])
+        down = sum(neg[i - period + 1:i + 1])
+        if down <= 0:
+            out[i] = 100.0
+        elif up <= 0:
+            out[i] = 0.0
+        else:
+            out[i] = 100.0 - 100.0 / (1.0 + up / down)
+    return out
+
+
+def _cci(bars: list[Bar], period: int) -> list[float | None]:
+    """Commodity Channel Index на типичной цене."""
+    n = len(bars)
+    out: list[float | None] = [None] * n
+    if n < period:
+        return out
+    tp = [(b.high + b.low + b.close) / 3.0 for b in bars]
+    means = _sma(tp, period)
+    for i in range(period - 1, n):
+        mean = means[i]
+        if mean is None:
+            continue
+        window = tp[i - period + 1:i + 1]
+        dev = sum(abs(x - mean) for x in window) / period
+        out[i] = 0.0 if dev == 0 else (tp[i] - mean) / (0.015 * dev)
+    return out
+
+
+def _stochastic(
+    bars: list[Bar], k_period: int, d_period: int,
+) -> tuple[list[float | None], list[float | None]]:
+    """Стохастик: %K и сглаженная %D."""
+    n = len(bars)
+    k_values: list[float | None] = [None] * n
+    if n >= k_period:
+        for i in range(k_period - 1, n):
+            window = bars[i - k_period + 1:i + 1]
+            hi = max(b.high for b in window)
+            lo = min(b.low for b in window)
+            k_values[i] = 50.0 if hi <= lo else (bars[i].close - lo) / (hi - lo) * 100.0
+    return k_values, _sma(k_values, d_period)
+
+
+def _macd_series(
+    closes: list[float], fast: int, slow: int, signal: int,
+) -> tuple[list[float | None], list[float | None]]:
+    fast_ema = _ema(closes, fast)
+    slow_ema = _ema(closes, slow)
+    macd: list[float | None] = [
+        None if f is None or s is None else f - s
+        for f, s in zip(fast_ema, slow_ema)
+    ]
+    # _ema не принимает None, поэтому разрыв до прогрева заполняется нулями,
+    # а затем снова помечается как отсутствующее значение.
+    dense_signal = _ema([m if m is not None else 0.0 for m in macd], signal)
+    signal_values = [
+        None if m is None else dense_signal[i]
+        for i, m in enumerate(macd)
+    ]
+    return macd, signal_values
+
+
+def _precompute_series(
+    bars: list[Bar], cfg: dict, market_context: dict | None = None,
+) -> dict:
     closes = [b.close for b in bars]
     rules = cfg['rules']
     out = {'atr': _atr(bars, 14)}
@@ -299,6 +458,70 @@ def _precompute_series(bars: list[Bar], cfg: dict) -> dict:
         p = max(5, min(int(rules['bollinger']['period']), 100))
         sm = max(0.5, min(float(rules['bollinger']['std_mult']), 5.0))
         out['bb_u'], out['bb_m'], out['bb_l'] = _bollinger(closes, period=p, std_mult=sm)
+
+    # Новые блоки считаются лениво: только если они включены в рецепте.
+    needs_direction = (
+        rules['adx_filter']['enabled'] or rules['atr_volatility']['enabled']
+    )
+    if needs_direction:
+        trend_ema = _ema(closes, 50)
+        out['ema_dir'] = [
+            0 if v is None else (1 if close > v else (-1 if close < v else 0))
+            for close, v in zip(closes, trend_ema)
+        ]
+    if rules['adx_filter']['enabled']:
+        out['adx'] = _adx(bars, int(rules['adx_filter']['period']))
+    if rules['atr_volatility']['enabled']:
+        atr = _atr(bars, int(rules['atr_volatility']['period']))
+        out['atr_pct'] = [
+            None if a is None or c <= 0 else a / c * 100.0
+            for a, c in zip(atr, closes)
+        ]
+    if rules['ema_cross']['enabled']:
+        fast = _ema(closes, int(rules['ema_cross']['fast']))
+        slow = _ema(closes, int(rules['ema_cross']['slow']))
+        out['ema_fast'] = fast
+        out['ema_slow'] = slow
+        out['ema_fast_prev'] = [None] + fast[:-1]
+        out['ema_slow_prev'] = [None] + slow[:-1]
+    if rules['macd']['enabled']:
+        out['macd'], out['macd_signal'] = _macd_series(
+            closes,
+            int(rules['macd']['fast']),
+            int(rules['macd']['slow']),
+            int(rules['macd']['signal']),
+        )
+    if rules['stochastic']['enabled']:
+        out['stoch_k'], out['stoch_d'] = _stochastic(
+            bars,
+            int(rules['stochastic']['k_period']),
+            int(rules['stochastic']['d_period']),
+        )
+    if rules['volume_spike']['enabled']:
+        out['vol_sma'] = _sma(
+            [b.volume for b in bars], int(rules['volume_spike']['period']),
+        )
+    if rules['mfi']['enabled']:
+        out['mfi'] = _mfi(bars, int(rules['mfi']['period']))
+    if rules['cci']['enabled']:
+        out['cci'] = _cci(bars, int(rules['cci']['period']))
+    for key, suffix in (('supertrend2', '2'), ('supertrend3', '3')):
+        if rules[key]['enabled']:
+            band, direction = _supertrend(
+                bars,
+                int(rules[key]['period']),
+                float(rules[key]['mult']),
+            )
+            out[f'st_band{suffix}'] = band
+            out[f'st_dir{suffix}'] = direction
+    if rules['funding_oi']['enabled']:
+        rate = (market_context or {}).get('funding_pct')
+        out['funding_rate'] = [
+            float(rate) if rate is not None else None for _ in bars
+        ]
+        # Исторический OI в Studio не загружается: блок работает как фильтр
+        # текущего фандинга, а при включённом min_oi_change голоса не даёт.
+        out['oi_change'] = [None] * len(bars)
     return out
 
 
@@ -377,6 +600,111 @@ def _score_bar(i: int, bars: list[Bar], series: dict, cfg: dict) -> tuple[str, i
                 vote = 'SHORT'
                 short_votes += 1
             details.append({'rule': 'Bollinger', 'vote': vote, 'value': round(close, 4)})
+
+    def _add_vote(vote: str, label: str, value: float) -> None:
+        nonlocal long_votes, short_votes
+        if vote == 'LONG':
+            long_votes += 1
+        elif vote == 'SHORT':
+            short_votes += 1
+        details.append({'rule': label, 'vote': vote, 'value': round(value, 4)})
+
+    def _at(key: str):
+        values = series.get(key)
+        if not values or i >= len(values):
+            return None
+        return values[i]
+
+    if rules['adx_filter']['enabled']:
+        adx = _at('adx')
+        direction = _at('ema_dir')
+        if adx is not None and direction in (1, -1) and adx >= float(rules['adx_filter']['min_strength']):
+            _add_vote('LONG' if direction == 1 else 'SHORT',
+                      f"ADX{int(rules['adx_filter']['period'])}", adx)
+
+    if rules['atr_volatility']['enabled']:
+        atr_pct = _at('atr_pct')
+        direction = _at('ema_dir')
+        if (atr_pct is not None and direction in (1, -1)
+                and float(rules['atr_volatility']['min_pct']) <= atr_pct <= float(rules['atr_volatility']['max_pct'])):
+            _add_vote('LONG' if direction == 1 else 'SHORT', 'ATR Vol', atr_pct)
+
+    if rules['ema_cross']['enabled']:
+        fast, slow = _at('ema_fast'), _at('ema_slow')
+        fast_prev, slow_prev = _at('ema_fast_prev'), _at('ema_slow_prev')
+        if None not in (fast, slow, fast_prev, slow_prev):
+            vote = 'HOLD'
+            if fast_prev <= slow_prev and fast > slow:
+                vote = 'LONG'
+            elif fast_prev >= slow_prev and fast < slow:
+                vote = 'SHORT'
+            if vote != 'HOLD':
+                _add_vote(vote, f"EMA {int(rules['ema_cross']['fast'])}/{int(rules['ema_cross']['slow'])} Cross", fast)
+
+    if rules['macd']['enabled']:
+        macd, signal = _at('macd'), _at('macd_signal')
+        if macd is not None and signal is not None:
+            _add_vote('LONG' if macd > signal else 'SHORT', 'MACD', macd)
+
+    if rules['stochastic']['enabled']:
+        k = _at('stoch_k')
+        if k is not None:
+            vote = 'HOLD'
+            if k <= float(rules['stochastic']['oversold']):
+                vote = 'LONG'
+            elif k >= float(rules['stochastic']['overbought']):
+                vote = 'SHORT'
+            if vote != 'HOLD':
+                _add_vote(vote, 'Stochastic', k)
+
+    if rules['volume_spike']['enabled']:
+        vol_sma = _at('vol_sma')
+        if vol_sma and bars[i].volume >= vol_sma * float(rules['volume_spike']['multiplier']):
+            _add_vote('LONG' if bars[i].close >= bars[i].open else 'SHORT',
+                      'Volume Spike', bars[i].volume / vol_sma)
+
+    if rules['mfi']['enabled']:
+        mfi = _at('mfi')
+        if mfi is not None:
+            vote = 'HOLD'
+            if mfi <= float(rules['mfi']['oversold']):
+                vote = 'LONG'
+            elif mfi >= float(rules['mfi']['overbought']):
+                vote = 'SHORT'
+            if vote != 'HOLD':
+                _add_vote(vote, f"MFI{int(rules['mfi']['period'])}", mfi)
+
+    if rules['cci']['enabled']:
+        cci = _at('cci')
+        threshold = float(rules['cci']['threshold'])
+        if cci is not None:
+            vote = 'HOLD'
+            if cci <= -threshold:
+                vote = 'LONG'
+            elif cci >= threshold:
+                vote = 'SHORT'
+            if vote != 'HOLD':
+                _add_vote(vote, f"CCI{int(rules['cci']['period'])}", cci)
+
+    for key, suffix in (('supertrend2', '2'), ('supertrend3', '3')):
+        if rules[key]['enabled']:
+            direction = _at(f'st_dir{suffix}')
+            band = _at(f'st_band{suffix}')
+            if direction in (1, -1):
+                _add_vote('LONG' if direction == 1 else 'SHORT',
+                          f'SuperTrend{suffix}', band or 0.0)
+
+    if rules['funding_oi']['enabled']:
+        rate, oi_change = _at('funding_rate'), _at('oi_change')
+        min_oi = float(rules['funding_oi']['min_oi_change'])
+        if rate is not None and (min_oi <= 0 or (oi_change is not None and oi_change >= min_oi)):
+            vote = 'HOLD'
+            if rate >= float(rules['funding_oi']['high_threshold']):
+                vote = 'SHORT'
+            elif rate <= float(rules['funding_oi']['low_threshold']):
+                vote = 'LONG'
+            if vote != 'HOLD':
+                _add_vote(vote, 'Funding/OI', rate)
 
     min_v = int(cfg['min_votes'])
     action = 'HOLD'
@@ -588,7 +916,10 @@ class StrategyStudioService:
         ]
 
     @classmethod
-    def evaluate_live(cls, raw_cfg: dict, pair: TradingPair) -> dict:
+    def evaluate_live(
+        cls, raw_cfg: dict, pair: TradingPair,
+        market_context: dict | None = None,
+    ) -> dict:
         cfg = _sanitize_strategy(raw_cfg)
         bars = cls._load_bars(pair, cfg['timeframe'], limit=300)
         if len(bars) < 30:
@@ -604,7 +935,7 @@ class StrategyStudioService:
                 'reason': f"Недостаточно закрытых свечей ({len(bars)} < 30). Загрузите историю в Сводке.",
             }
 
-        series = _precompute_series(bars, cfg)
+        series = _precompute_series(bars, cfg, market_context=market_context)
         i = len(bars) - 1
         action, lv, sv, details = _score_bar(i, bars, series, cfg)
         entry = round(bars[i].close, 6)
@@ -647,13 +978,15 @@ class StrategyStudioService:
         арбитр сам читает глобальные настройки, базу знаний и контекст источников.
         """
         cfg = _sanitize_strategy(raw_cfg)
-        live = cls.evaluate_live(cfg, pair)
-
         try:
             snapshot = get_pair_market_snapshot(pair)
             funding_pct = snapshot.get('funding_pct')
         except Exception:
+            snapshot = {}
             funding_pct = None
+        # Блок фандинга работает в живом сигнале; в бэктесте исторический
+        # фандинг/OI в Studio не загружается, поэтому голоса он не даёт.
+        live = cls.evaluate_live(cfg, pair, market_context=snapshot)
         funding_available = funding_pct is not None
         if not funding_available:
             note = 'Нет данных о фандинге по паре: арбитр использует значение 0.'

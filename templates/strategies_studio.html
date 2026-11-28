@@ -127,13 +127,17 @@
                         <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
                             <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rRsiEn"> <strong>RSI Зоны</strong></label>
                             <div class="d-flex align-items-center gap-1 small text-muted-ds">
-                                &le;<input type="number" id="rRsiOs" class="ds-input" style="width:52px;padding:3px 6px;">
-                                &ge;<input type="number" id="rRsiOb" class="ds-input" style="width:52px;padding:3px 6px;">
+                                P <input type="number" id="rRsiP" class="ds-input" style="width:48px;padding:3px 6px;">
+                                &le;<input type="number" id="rRsiOs" class="ds-input" style="width:44px;padding:3px 6px;">
+                                &ge;<input type="number" id="rRsiOb" class="ds-input" style="width:44px;padding:3px 6px;">
                             </div>
                         </div>
                         <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
                             <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rWtEn"> <strong>WaveTrend (WT1/WT2)</strong></label>
-                            <span class="small text-muted-ds">10 / 21</span>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">
+                                N1 <input type="number" id="rWtN1" class="ds-input" style="width:48px;padding:3px 6px;">
+                                N2 <input type="number" id="rWtN2" class="ds-input" style="width:48px;padding:3px 6px;">
+                            </div>
                         </div>
                         <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
                             <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rDcEn"> <strong>Donchian Пробой</strong></label>
@@ -141,12 +145,64 @@
                         </div>
                         <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
                             <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rBbEn"> <strong>Bollinger Отскок</strong></label>
-                            <div class="d-flex align-items-center gap-1 small text-muted-ds">P <input type="number" id="rBbP" class="ds-input" style="width:62px;padding:3px 6px;"></div>
+                            <div class="d-flex align-items-center gap-1 small text-muted-ds">
+                                P <input type="number" id="rBbP" class="ds-input" style="width:52px;padding:3px 6px;">
+                                &sigma; <input type="number" id="rBbSigma" step="0.1" class="ds-input" style="width:52px;padding:3px 6px;">
+                            </div>
                         </div>
                         <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
                             <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rRagEn"> <strong>ИИ-Арбитр (RAG + Новости)</strong></label>
                             <span class="ds-badge ds-badge-info">Фильтр риска</span>
                         </div>
+                        <details class="small">
+                            <summary class="text-muted-ds" style="cursor:pointer;padding:2px 0;">Дополнительные блоки (11) — нажать для настройки</summary>
+                            <div class="d-flex flex-column gap-2 pt-2">
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rAdxEn"> <strong>ADX — сила тренда</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rAdxP" class="ds-input" style="width:48px;padding:3px 6px;"> &ge; <input type="number" id="rAdxMin" class="ds-input" style="width:48px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rAtrEn"> <strong>ATR — волатильность</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rAtrP" class="ds-input" style="width:44px;padding:3px 6px;"> % <input type="number" id="rAtrMin" step="0.1" class="ds-input" style="width:44px;padding:3px 6px;">–<input type="number" id="rAtrMax" step="0.1" class="ds-input" style="width:44px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rEcEn"> <strong>EMA fast/slow — пересечение</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">F <input type="number" id="rEcFast" class="ds-input" style="width:48px;padding:3px 6px;"> S <input type="number" id="rEcSlow" class="ds-input" style="width:48px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rMacdEn"> <strong>MACD</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">F <input type="number" id="rMacdF" class="ds-input" style="width:44px;padding:3px 6px;"> S <input type="number" id="rMacdS" class="ds-input" style="width:44px;padding:3px 6px;"> Sig <input type="number" id="rMacdSig" class="ds-input" style="width:44px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rStochEn"> <strong>Stochastic — зоны</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">K <input type="number" id="rStochK" class="ds-input" style="width:44px;padding:3px 6px;"> D <input type="number" id="rStochD" class="ds-input" style="width:44px;padding:3px 6px;"> &le;<input type="number" id="rStochOs" class="ds-input" style="width:40px;padding:3px 6px;"> &ge;<input type="number" id="rStochOb" class="ds-input" style="width:40px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rVolEn"> <strong>Объём — всплеск</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rVolP" class="ds-input" style="width:48px;padding:3px 6px;"> &times; <input type="number" id="rVolMult" step="0.1" class="ds-input" style="width:48px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rMfiEn"> <strong>MFI — поток денег</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rMfiP" class="ds-input" style="width:44px;padding:3px 6px;"> &le;<input type="number" id="rMfiOs" class="ds-input" style="width:40px;padding:3px 6px;"> &ge;<input type="number" id="rMfiOb" class="ds-input" style="width:40px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rCciEn"> <strong>CCI — экстремумы</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rCciP" class="ds-input" style="width:48px;padding:3px 6px;"> &plusmn; <input type="number" id="rCciT" class="ds-input" style="width:52px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rSt2En"> <strong>SuperTrend 2</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rSt2P" class="ds-input" style="width:44px;padding:3px 6px;"> M <input type="number" id="rSt2M" step="0.1" class="ds-input" style="width:44px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rSt3En"> <strong>SuperTrend 3</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rSt3P" class="ds-input" style="width:44px;padding:3px 6px;"> M <input type="number" id="rSt3M" step="0.1" class="ds-input" style="width:44px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rFundEn"> <strong>Фандинг / OI</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">Hi <input type="number" id="rFundHi" step="0.001" class="ds-input" style="width:52px;padding:3px 6px;"> Lo <input type="number" id="rFundLo" step="0.001" class="ds-input" style="width:52px;padding:3px 6px;"></div>
+                                </div>
+                            </div>
+                        </details>
                     </div>
                     <div id="studioMsg" class="small text-muted-ds"></div>
                 </div>
@@ -216,6 +272,18 @@
         }).join('');
     }
 
+    function val(id, fallback) {
+        var el = document.getElementById(id);
+        if (!el || el.value === '') return fallback;
+        var n = Number(el.value);
+        return isFinite(n) ? n : fallback;
+    }
+
+    function on(id) {
+        var el = document.getElementById(id);
+        return !!(el && el.checked);
+    }
+
     function loadForm(s) {
         if (!s) return;
         current = s;
@@ -228,20 +296,33 @@
         document.getElementById('stTpR').value = s.take_profit_r || 0;
         document.getElementById('stStepR').value = s.trailing_step_r || 1.0;
 
-        document.getElementById('rEmaEn').checked = !!(r.ema_trend && r.ema_trend.enabled);
-        document.getElementById('rEmaP').value = (r.ema_trend && r.ema_trend.period) || 200;
-        document.getElementById('rStEn').checked = !!(r.supertrend && r.supertrend.enabled);
-        document.getElementById('rStP').value = (r.supertrend && r.supertrend.period) || 11;
-        document.getElementById('rStM').value = (r.supertrend && r.supertrend.mult) || 2.0;
-        document.getElementById('rRsiEn').checked = !!(r.rsi && r.rsi.enabled);
-        document.getElementById('rRsiOs').value = (r.rsi && r.rsi.oversold) || 35;
-        document.getElementById('rRsiOb').value = (r.rsi && r.rsi.overbought) || 65;
-        document.getElementById('rWtEn').checked = !!(r.wavetrend && r.wavetrend.enabled);
-        document.getElementById('rDcEn').checked = !!(r.donchian && r.donchian.enabled);
-        document.getElementById('rDcP').value = (r.donchian && r.donchian.period) || 20;
-        document.getElementById('rBbEn').checked = !!(r.bollinger && r.bollinger.enabled);
-        document.getElementById('rBbP').value = (r.bollinger && r.bollinger.period) || 20;
-        document.getElementById('rRagEn').checked = !!(r.rag_arbiter && r.rag_arbiter.enabled);
+        var set = function (id, v) {
+            var el = document.getElementById(id);
+            if (el && v !== undefined && v !== null) el.value = v;
+        };
+        var check = function (id, v) {
+            var el = document.getElementById(id);
+            if (el) el.checked = !!v;
+        };
+        check('rEmaEn', r.ema_trend && r.ema_trend.enabled); set('rEmaP', r.ema_trend && r.ema_trend.period);
+        check('rStEn', r.supertrend && r.supertrend.enabled); set('rStP', r.supertrend && r.supertrend.period); set('rStM', r.supertrend && r.supertrend.mult);
+        check('rRsiEn', r.rsi && r.rsi.enabled); set('rRsiP', r.rsi && r.rsi.period); set('rRsiOs', r.rsi && r.rsi.oversold); set('rRsiOb', r.rsi && r.rsi.overbought);
+        check('rWtEn', r.wavetrend && r.wavetrend.enabled); set('rWtN1', r.wavetrend && r.wavetrend.n1); set('rWtN2', r.wavetrend && r.wavetrend.n2);
+        check('rDcEn', r.donchian && r.donchian.enabled); set('rDcP', r.donchian && r.donchian.period);
+        check('rBbEn', r.bollinger && r.bollinger.enabled); set('rBbP', r.bollinger && r.bollinger.period); set('rBbSigma', r.bollinger && r.bollinger.std_mult);
+        check('rRagEn', r.rag_arbiter && r.rag_arbiter.enabled);
+
+        check('rAdxEn', r.adx_filter && r.adx_filter.enabled); set('rAdxP', r.adx_filter && r.adx_filter.period); set('rAdxMin', r.adx_filter && r.adx_filter.min_strength);
+        check('rAtrEn', r.atr_volatility && r.atr_volatility.enabled); set('rAtrP', r.atr_volatility && r.atr_volatility.period); set('rAtrMin', r.atr_volatility && r.atr_volatility.min_pct); set('rAtrMax', r.atr_volatility && r.atr_volatility.max_pct);
+        check('rEcEn', r.ema_cross && r.ema_cross.enabled); set('rEcFast', r.ema_cross && r.ema_cross.fast); set('rEcSlow', r.ema_cross && r.ema_cross.slow);
+        check('rMacdEn', r.macd && r.macd.enabled); set('rMacdF', r.macd && r.macd.fast); set('rMacdS', r.macd && r.macd.slow); set('rMacdSig', r.macd && r.macd.signal);
+        check('rStochEn', r.stochastic && r.stochastic.enabled); set('rStochK', r.stochastic && r.stochastic.k_period); set('rStochD', r.stochastic && r.stochastic.d_period); set('rStochOs', r.stochastic && r.stochastic.oversold); set('rStochOb', r.stochastic && r.stochastic.overbought);
+        check('rVolEn', r.volume_spike && r.volume_spike.enabled); set('rVolP', r.volume_spike && r.volume_spike.period); set('rVolMult', r.volume_spike && r.volume_spike.multiplier);
+        check('rMfiEn', r.mfi && r.mfi.enabled); set('rMfiP', r.mfi && r.mfi.period); set('rMfiOs', r.mfi && r.mfi.oversold); set('rMfiOb', r.mfi && r.mfi.overbought);
+        check('rCciEn', r.cci && r.cci.enabled); set('rCciP', r.cci && r.cci.period); set('rCciT', r.cci && r.cci.threshold);
+        check('rSt2En', r.supertrend2 && r.supertrend2.enabled); set('rSt2P', r.supertrend2 && r.supertrend2.period); set('rSt2M', r.supertrend2 && r.supertrend2.mult);
+        check('rSt3En', r.supertrend3 && r.supertrend3.enabled); set('rSt3P', r.supertrend3 && r.supertrend3.period); set('rSt3M', r.supertrend3 && r.supertrend3.mult);
+        check('rFundEn', r.funding_oi && r.funding_oi.enabled); set('rFundHi', r.funding_oi && r.funding_oi.high_threshold); set('rFundLo', r.funding_oi && r.funding_oi.low_threshold);
         renderList();
     }
 
@@ -261,11 +342,22 @@
             rules: {
                 ema_trend: { enabled: document.getElementById('rEmaEn').checked, period: Number(document.getElementById('rEmaP').value || 200) },
                 supertrend: { enabled: document.getElementById('rStEn').checked, period: Number(document.getElementById('rStP').value || 11), mult: Number(document.getElementById('rStM').value || 2.0) },
-                rsi: { enabled: document.getElementById('rRsiEn').checked, period: 14, oversold: Number(document.getElementById('rRsiOs').value || 35), overbought: Number(document.getElementById('rRsiOb').value || 65) },
-                wavetrend: { enabled: document.getElementById('rWtEn').checked, n1: 10, n2: 21 },
-                donchian: { enabled: document.getElementById('rDcEn').checked, period: Number(document.getElementById('rDcP').value || 20) },
-                bollinger: { enabled: document.getElementById('rBbEn').checked, period: Number(document.getElementById('rBbP').value || 20), std_mult: 2.0 },
-                rag_arbiter: { enabled: document.getElementById('rRagEn').checked }
+                rsi: { enabled: on('rRsiEn'), period: val('rRsiP', 14), oversold: val('rRsiOs', 35), overbought: val('rRsiOb', 65) },
+                wavetrend: { enabled: on('rWtEn'), n1: val('rWtN1', 10), n2: val('rWtN2', 21) },
+                donchian: { enabled: on('rDcEn'), period: val('rDcP', 20) },
+                bollinger: { enabled: on('rBbEn'), period: val('rBbP', 20), std_mult: val('rBbSigma', 2.0) },
+                adx_filter: { enabled: on('rAdxEn'), period: val('rAdxP', 14), min_strength: val('rAdxMin', 20) },
+                atr_volatility: { enabled: on('rAtrEn'), period: val('rAtrP', 14), min_pct: val('rAtrMin', 0.5), max_pct: val('rAtrMax', 8.0) },
+                ema_cross: { enabled: on('rEcEn'), fast: val('rEcFast', 12), slow: val('rEcSlow', 26) },
+                macd: { enabled: on('rMacdEn'), fast: val('rMacdF', 12), slow: val('rMacdS', 26), signal: val('rMacdSig', 9) },
+                stochastic: { enabled: on('rStochEn'), k_period: val('rStochK', 14), d_period: val('rStochD', 3), oversold: val('rStochOs', 20), overbought: val('rStochOb', 80) },
+                volume_spike: { enabled: on('rVolEn'), period: val('rVolP', 20), multiplier: val('rVolMult', 1.5) },
+                mfi: { enabled: on('rMfiEn'), period: val('rMfiP', 14), oversold: val('rMfiOs', 20), overbought: val('rMfiOb', 80) },
+                cci: { enabled: on('rCciEn'), period: val('rCciP', 20), threshold: val('rCciT', 100) },
+                supertrend2: { enabled: on('rSt2En'), period: val('rSt2P', 7), mult: val('rSt2M', 3.0) },
+                supertrend3: { enabled: on('rSt3En'), period: val('rSt3P', 21), mult: val('rSt3M', 1.5) },
+                funding_oi: { enabled: on('rFundEn'), high_threshold: val('rFundHi', 0.01), low_threshold: val('rFundLo', -0.01) },
+                rag_arbiter: { enabled: on('rRagEn') }
             }
         };
     }
