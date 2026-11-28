@@ -7,6 +7,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.core.models import SystemHeartbeat
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import Position, TradeProposal
 from apps.execution.services import ExecutionEngine
@@ -813,7 +814,84 @@ class SignalCoPilotTests(TestCase):
         self.assertIsNotNone(resp.context["radar_snapshot_age_minutes"])
         self.assertGreaterEqual(resp.context["radar_snapshot_age_minutes"], 15.0)
         self.assertContains(resp, "Снимки устарели")
-        self.assertContains(resp, r"scripts\start_dev.ps1")
+        self.assertContains(resp, "Авто-сканер на паузе")
+
+    def test_signals_page_shows_worker_buttons_for_staff(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+        with patch("apps.execution.views.read_launch", return_value=None):
+            resp = self.client.get(
+                "/signals/?account_id=1&radar_tf=ALL&radar_strategy=AUTO"
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "btnRefreshNow")
+        self.assertContains(resp, "btnWorkerToggle")
+        self.assertFalse(resp.context["worker_active"])
+        self.assertNotRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnRefreshNow"[^>]*\bdisabled\b',
+        )
+        self.assertTrue(resp.context["worker_managed"] in (True, False))
+
+    def test_signals_page_hides_worker_buttons_for_non_staff(self):
+        self.client.force_login(self.user)
+        with patch("apps.execution.views.read_launch", return_value=None):
+            resp = self.client.get("/signals/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, "btnWorkerToggle")
+        self.assertNotContains(resp, "btnRefreshNow")
+
+    def test_signals_page_shows_stop_action_for_ui_managed_worker(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        SystemHeartbeat.objects.update_or_create(
+            name="market_data_scheduler",
+            defaults={
+                "last_seen": timezone.now(),
+                "details": {"source": "worker", "pid": 4321},
+            },
+        )
+        self.client.force_login(self.user)
+        with patch("apps.execution.views.read_launch", return_value={
+            "pid": 4321, "started_at": timezone.now().isoformat(),
+        }):
+            resp = self.client.get("/signals/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context["worker_active"])
+        self.assertTrue(resp.context["worker_managed"])
+        self.assertEqual(resp.context["worker_pid"], 4321)
+        self.assertIsNotNone(resp.context["data_as_of_display"])
+        self.assertContains(resp, "Выключить авто-сканер")
+        # Spec §8.1: разовый цикл недоступен, пока работает внешний воркер.
+        self.assertRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnRefreshNow"[^>]*\bdisabled\b',
+        )
+
+    def test_signals_page_shows_readonly_badge_for_external_worker(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        SystemHeartbeat.objects.update_or_create(
+            name="market_data_scheduler",
+            defaults={
+                "last_seen": timezone.now(),
+                "details": {"source": "docker", "pid": 9999},
+            },
+        )
+        self.client.force_login(self.user)
+        with patch("apps.execution.views.read_launch", return_value=None):
+            resp = self.client.get("/signals/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.context["worker_active"])
+        self.assertFalse(resp.context["worker_managed"])
+        self.assertIsNone(resp.context["worker_pid"])
+        self.assertContains(resp, "внешний воркер")
+        self.assertNotIn(b'id="btnWorkerToggle"', resp.content)
+        self.assertRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnRefreshNow"[^>]*\bdisabled\b',
+        )
 
     @patch("apps.decision.telegram.TelegramNotifier.send_signal_alert", return_value=True)
     @patch("apps.execution.views.CryptoCollector")

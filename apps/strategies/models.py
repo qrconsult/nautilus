@@ -360,6 +360,7 @@ class LabJob(models.Model):
         ('research_wf', 'Исследование walk-forward'),
         ('carry_scan', 'Скан carry'),
         ('arb_scan', 'Скан арбитража'),
+        ('scheduler_once', 'Разовый цикл планировщика'),
     ]
     STATUS_CHOICES = [
         ('QUEUED', 'В очереди'),

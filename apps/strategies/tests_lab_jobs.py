@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -23,6 +24,20 @@ class LabJobManagerTests(TestCase):
         self.pair = TradingPair.objects.create(
             symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC', quote_asset='USDT',
         )
+
+    def test_enqueue_requires_user_id(self):
+        with self.assertRaises(TypeError):
+            LabJobManager.enqueue_or_reuse(kind='carry_scan', account=self.account, params={})
+
+    def test_execute_validates_params_before_dispatch(self):
+        job = LabJob.objects.create(
+            kind='carry_scan', account=self.account, status='QUEUED',
+            params_json='not-a-dict', created_by_id=self.user.id,
+        )
+        with patch('apps.strategies.carry.CarryAnalyzer.scan') as mock_scan:
+            with self.assertRaises(ValueError):
+                LabJobManager._execute(job)
+        mock_scan.assert_not_called()
 
     def test_enqueue_or_reuse_is_single_flight_and_rejects_foreign_account(self):
         job1, reused1 = LabJobManager.enqueue_or_reuse(kind='research_wf', account=self.account, params={'strategy': 'trend_breakout'}, user_id=self.user.id)
@@ -138,4 +153,32 @@ class LabJobsApiTests(TestCase):
     def test_get_malformed_job_id_is_not_found(self):
         response = self.client.get('/api/lab/jobs/', {'job_id': 'not-a-uuid'})
         self.assertEqual(response.status_code, 404)
+        self.assertFalse(json.loads(response.content)['ok'])
+
+    def _post_scheduler_once(self):
+        return self.client.post(
+            '/api/lab/jobs/',
+            data=json.dumps({
+                'action': 'enqueue',
+                'kind': 'scheduler_once',
+                'account_id': self.account.id,
+                'params': {},
+            }),
+            content_type='application/json',
+        )
+
+    def test_scheduler_once_rejected_while_external_worker_active(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        with patch(
+            'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
+            return_value=True,
+        ):
+            response = self._post_scheduler_once()
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(json.loads(response.content)['ok'])
+
+    def test_scheduler_once_is_staff_only(self):
+        response = self._post_scheduler_once()
+        self.assertEqual(response.status_code, 403)
         self.assertFalse(json.loads(response.content)['ok'])

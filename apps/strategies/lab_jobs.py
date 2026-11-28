@@ -15,7 +15,7 @@ from apps.strategies.models import LabJob
 
 logger = logging.getLogger(__name__)
 
-KINDS = ('research_wf', 'carry_scan', 'arb_scan')
+KINDS = ('research_wf', 'carry_scan', 'arb_scan', 'scheduler_once')
 ACTIVE_STATUSES = ('QUEUED', 'RUNNING')
 STALE_MINUTES = 30
 _STALE_ERROR = 'Задача не обновлялась более 30 минут и признана устаревшей.'
@@ -59,7 +59,7 @@ class LabJobManager:
         account,
         pair=None,
         params: dict,
-        user_id: int | None = None,
+        user_id: int,
         run_sync: bool = False,
     ) -> tuple[LabJob, bool]:
         """Вернуть активную задачу с теми же параметрами или поставить новую.
@@ -170,14 +170,16 @@ class LabJobManager:
     @classmethod
     def _execute(cls, job: LabJob) -> dict:
         """Выполнить задачу по её типу."""
+        if not isinstance(job.params_json, dict):
+            raise ValueError("Параметры задачи должны быть объектом.")
         if job.kind == 'carry_scan':
             return cls._execute_carry_scan(job)
         if job.kind == 'research_wf':
             return cls._execute_research_wf(job)
         if job.kind == 'arb_scan':
             return cls._execute_arb_scan(job)
-        if not isinstance(job.params_json, dict):
-            raise ValueError("Параметры задачи должны быть объектом.")
+        if job.kind == 'scheduler_once':
+            return cls._execute_scheduler_once(job)
         return {'ok': True}
 
     @staticmethod
@@ -362,4 +364,40 @@ class LabJobManager:
             'actionable': actionable,
             'exchange_errors': errors,
             'scanned_at': payload.get('scanned_at'),
+        }
+
+    @classmethod
+    def _execute_scheduler_once(cls, job: LabJob) -> dict:
+        """Один цикл планировщика; внешний воркер имеет приоритет."""
+        from apps.core.models import SystemHeartbeat
+        from apps.core.runtime_manager import RuntimeServiceManager
+        from apps.market_data.tasks import run_market_data_scheduler
+
+        # Проверка в API не гарантирует, что воркер не появился между
+        # постановкой задачи и её выполнением: перепроверяем перед запуском.
+        if RuntimeServiceManager.external_scheduler_active():
+            raise RuntimeError(
+                "Внешний планировщик активен: разовый цикл не запущен."
+            )
+
+        updated_count = run_market_data_scheduler()
+        heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+        details = heartbeat.details if heartbeat and isinstance(heartbeat.details, dict) else {}
+
+        try:
+            fallback_updated = int(updated_count or 0)
+        except (TypeError, ValueError):
+            fallback_updated = 0
+
+        def _counter(key: str, default: int = 0) -> int:
+            try:
+                return int(details.get(key, default) or default)
+            except (TypeError, ValueError):
+                return default
+
+        return {
+            'ok': True,
+            'updated': _counter('pairs_updated', fallback_updated),
+            'signals': _counter('signals_found'),
+            'carry_opened': _counter('carry_opened'),
         }

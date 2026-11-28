@@ -600,6 +600,7 @@ class StrategyStudioService:
                 'long_votes': 0,
                 'short_votes': 0,
                 'rule_votes': [],
+                'arbiter': None,
                 'reason': f"Недостаточно закрытых свечей ({len(bars)} < 30). Загрузите историю в Сводке.",
             }
 

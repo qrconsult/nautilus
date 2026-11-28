@@ -246,32 +246,6 @@ class CrossExchangeArbitrageScanner:
         return rows
 
     @classmethod
-    def get_cached_scan(cls, max_age_sec: int = 300) -> dict | None:
-        """Return the latest persisted scan within its freshness window.
-
-        Kept for the existing arbitrage page contract; the data now comes from
-        ArbScan instead of a process-local class attribute.
-        """
-        try:
-            from apps.strategies.models import ArbScan
-
-            row = ArbScan.objects.order_by('-created_at').first()
-            if row is None or row.created_at is None:
-                return None
-            created_at = row.created_at
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            now = datetime.now(created_at.tzinfo)
-            if (now - created_at).total_seconds() > max(1, int(max_age_sec)):
-                return None
-            payload = dict(row.payload_json or {})
-            payload.setdefault('exchange_errors', dict(row.exchange_errors or {}))
-            return payload
-        except Exception as exc:
-            logger.debug("Persisted arbitrage scan unavailable: %s", exc)
-            return None
-
-    @classmethod
     def scan(
         cls,
         exchanges: Iterable[str] = DEFAULT_ARB_EXCHANGES,

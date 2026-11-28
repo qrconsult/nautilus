@@ -108,6 +108,16 @@ class StrategyStudioTests(TestCase):
         mock_eval.assert_not_called()
         self.assertIsNone(live['arbiter'])
 
+    def test_live_early_return_also_exposes_arbiter_none(self):
+        empty_pair = TradingPair.objects.create(
+            symbol='ETH/USDT:USDT', exchange=self.account, base_asset='ETH',
+            quote_asset='USDT', is_active=True,
+        )
+        live = StrategyStudioService.evaluate_live(self.cfg, empty_pair)
+        self.assertEqual(live['action'], 'HOLD')
+        self.assertIn('arbiter', live)
+        self.assertIsNone(live['arbiter'])
+
     @patch('apps.strategies.studio.SignalArbiter.evaluate')
     @patch('apps.strategies.studio.get_pair_market_snapshot')
     def test_preview_uses_real_funding_and_reports_absent_funding(self, mock_snapshot, mock_eval):

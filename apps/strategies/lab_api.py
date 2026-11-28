@@ -7,6 +7,7 @@ from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 
+from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.strategies.lab_jobs import KINDS, LabJobManager
 from apps.strategies.models import LabJob
@@ -55,6 +56,15 @@ def api_lab_jobs(request):
     kind = str(data.get('kind') or '').strip()
     if kind not in KINDS:
         return _error("Неизвестный тип задачи.")
+    if kind == 'scheduler_once':
+        if not request.user.is_staff:
+            return _error(
+                "Разовый цикл планировщика доступен только администратору.", 403,
+            )
+        if RuntimeServiceManager.external_scheduler_active():
+            return _error(
+                "Внешний планировщик активен: разовый цикл недоступен.", 409,
+            )
 
     account_id = _as_id(data.get('account_id'))
     if account_id is None:

@@ -1,14 +1,11 @@
-from datetime import timedelta
 from unittest.mock import patch
 
-from django.test import SimpleTestCase, TestCase
-from django.utils import timezone
+from django.test import SimpleTestCase
 
 from apps.strategies.arbitrage import (
     CrossExchangeArbitrageScanner,
     _fetch_exchange_snapshot,
 )
-from apps.strategies.models import ArbScan
 
 
 class ArbitrageScannerTests(SimpleTestCase):
@@ -205,27 +202,3 @@ class ArbitrageScannerTests(SimpleTestCase):
                 },
             )
         self.assertTrue(res['price_opportunities'][0]['actionable'])
-
-
-class ArbScanPersistenceTests(TestCase):
-    def test_get_cached_scan_reads_latest_persisted_scan(self):
-        ArbScan.objects.create(
-            quotes_count=6,
-            payload_json={'scanned_at': '12:00:00 UTC', 'price_opportunities': []},
-            exchange_errors={'bybit': 'timeout'},
-        )
-        cached = CrossExchangeArbitrageScanner.get_cached_scan(max_age_sec=300)
-        self.assertIsNotNone(cached)
-        self.assertEqual(cached['scanned_at'], '12:00:00 UTC')
-        self.assertEqual(cached['exchange_errors'], {'bybit': 'timeout'})
-
-    def test_get_cached_scan_rejects_stale_scan(self):
-        row = ArbScan.objects.create(
-            quotes_count=6,
-            payload_json={'scanned_at': '12:00:00 UTC'},
-            exchange_errors={},
-        )
-        ArbScan.objects.filter(pk=row.pk).update(
-            created_at=timezone.now() - timedelta(hours=1),
-        )
-        self.assertIsNone(CrossExchangeArbitrageScanner.get_cached_scan(max_age_sec=300))

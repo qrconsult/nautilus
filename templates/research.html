@@ -18,8 +18,8 @@
         </div>
     </div>
 
-    <div class="ds-alert ds-alert-info small mb-3">
-        Данные: {{ data_as_of|default:"нет" }}
+    <div class="ds-alert ds-alert-info small mb-3" data-as-of="{{ data_as_of|default:'' }}">
+        Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span>
         {% if freshness_warning %}
         <span class="ds-badge ds-badge-warn ms-2">устарело</span>
         <span class="ms-1">{{ freshness_warning }}</span>
@@ -276,6 +276,25 @@
 {% block extra_js %}
 <script>
 (function () {
+    // Показываем локальное время, не меняя ISO-строку в данных страницы.
+    var banner = document.querySelector('[data-as-of]');
+    var display = banner ? banner.querySelector('.js-as-of-display') : null;
+    if (!banner || !display) return;
+    var iso = banner.getAttribute('data-as-of');
+    if (!iso) return;
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return;
+    var dataAsOfDisplay = d.toLocaleString('ru-RU', {
+        timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit',
+        year: 'numeric', hour: '2-digit', minute: '2-digit'
+    });
+    display.textContent = dataAsOfDisplay;
+    var tz = banner.querySelector('.js-as-of-tz');
+    if (tz) tz.style.display = '';
+})();
+</script>
+<script>
+(function () {
     var box = document.getElementById('job-progress');
     if (!box || !box.dataset.jobId || !window.NautilusHTTP) return;
     var jobId = box.dataset.jobId;
@@ -285,6 +304,12 @@
     var detailEl = document.getElementById('job-progress-detail');
     var timer = null;
     var finished = false;
+    var pollStarted = 0;
+    var POLL_TIMEOUT_MS = 6 * 60 * 1000;
+
+    function stopPolling() {
+        if (timer) { window.clearInterval(timer); timer = null; }
+    }
 
     function render(job) {
         if (!job) return;
@@ -304,17 +329,24 @@
         if (detailEl) detailEl.textContent = detail ? ' — ' + detail : '';
         if (job.status === 'DONE' || job.status === 'FAILED') {
             finished = true;
-            if (timer) { window.clearInterval(timer); timer = null; }
+            stopPolling();
         }
     }
 
     function tick() {
-        if (finished) return;
+        if (finished) { stopPolling(); return; }
+        if (Date.now() - pollStarted >= POLL_TIMEOUT_MS) {
+            stopPolling();
+            if (detailEl) detailEl.textContent = ' — Опрос задачи остановлен по таймауту, обновите страницу.';
+            return;
+        }
         window.NautilusHTTP.fetchJson('/api/lab/jobs/?job_id=' + encodeURIComponent(jobId))
             .then(function (data) { if (data && data.ok) render(data.job); })
             .catch(function () {});
     }
 
+    window.addEventListener('pagehide', stopPolling);
+    pollStarted = Date.now();
     timer = window.setInterval(tick, 1800);
     tick();
 })();
