@@ -183,6 +183,7 @@ class FundingOISqueezeStrategy:
                 "action": "LONG",
                 "confidence": 0.82,
                 "entry_price": current_price,
+                "entry_type": "MARKET",
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
                 "reason": (
@@ -211,6 +212,7 @@ class FundingOISqueezeStrategy:
                 "action": "SHORT",
                 "confidence": 0.85,
                 "entry_price": current_price,
+                "entry_type": "MARKET",
                 "stop_loss": stop_loss,
                 "take_profit": take_profit,
                 "reason": (
@@ -331,6 +333,7 @@ class ModerateTrendStrategy:
                 "action": "LONG",
                 "confidence": 0.70,
                 "entry_price": price,
+                "entry_type": "MARKET",
                 "stop_loss": price * (1 - stop_pct),
                 "take_profit": price * (1 + tp_pct),
                 "reason": (
@@ -353,6 +356,7 @@ class ModerateTrendStrategy:
                 "action": "SHORT",
                 "confidence": 0.70,
                 "entry_price": price,
+                "entry_type": "MARKET",
                 "stop_loss": price * (1 + stop_pct),
                 "take_profit": price * (1 - tp_pct),
                 "reason": (
@@ -547,6 +551,7 @@ class TripleSuperTrendStrategy:
                         "action": "LONG",
                         "confidence": 0.75,
                         "entry_price": price,
+                        "entry_type": "MARKET",
                         "stop_loss": stop_loss,
                         "take_profit": take_profit,
                         "stop_pct": round(stop_pct * 100.0, 2),
@@ -575,6 +580,7 @@ class TripleSuperTrendStrategy:
                         "action": "SHORT",
                         "confidence": 0.75,
                         "entry_price": price,
+                        "entry_type": "MARKET",
                         "stop_loss": stop_loss,
                         "take_profit": take_profit,
                         "stop_pct": round(stop_pct * 100.0, 2),
@@ -744,6 +750,7 @@ class _BacktestParityLiveStrategy:
             "action": action,
             "confidence": 0.78,
             "entry_price": price,
+            "entry_type": "MARKET",
             "stop_loss": stop_loss,
             "take_profit": take_profit,
             "step_r": step_r,

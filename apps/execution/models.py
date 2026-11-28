@@ -200,6 +200,8 @@ class TradeProposal(models.Model):
     outcome_mae_r = models.FloatField(null=True, blank=True)
     outcome_bars_checked = models.PositiveIntegerField(default=0)
     outcome_evaluated_at = models.DateTimeField(null=True, blank=True)
+    outcome_entry_type = models.CharField(max_length=12, blank=True, default='')
+    outcome_failure_reason = models.CharField(max_length=24, blank=True, default='')
     macro_regime = models.CharField(max_length=16, blank=True, default='', db_index=True)
 
     class Meta:

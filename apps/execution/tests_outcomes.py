@@ -657,3 +657,67 @@ class SignalOutcomeEvaluatorTests(TestCase):
         res_unlinked.refresh_from_db()
         self.assertIsNone(res_unlinked.position)
         self.assertEqual(res_unlinked.outcome_mode, "SIMULATED")
+
+
+class ProposalEntryStampingTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="stamping_tester", password="secret")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Stamping",
+            exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+
+    def _make_signal(self, **extra) -> dict:
+        signal = {
+            "pair": self.pair.symbol,
+            "action": "LONG",
+            "strategy": "triple_supertrend",
+            "timeframe": "1h",
+            "entry_price": Decimal("100.0"),
+            "stop_loss": Decimal("95.0"),
+            "take_profit": Decimal("110.0"),
+            "reason": "Тестовый сигнал",
+        }
+        signal.update(extra)
+        return signal
+
+    def test_new_proposal_stamps_market_entry_type(self):
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        prop, _, _ = _create_manual_signal_proposal(self.account, self.pair, self._make_signal())
+        self.assertEqual(prop.outcome_entry_type, "MARKET")
+        self.assertEqual(prop.outcome_failure_reason, "")
+
+    def test_new_proposal_preserves_explicit_limit_entry_type(self):
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        prop, _, _ = _create_manual_signal_proposal(
+            self.account, self.pair, self._make_signal(entry_type="LIMIT"),
+        )
+        self.assertEqual(prop.outcome_entry_type, "LIMIT")
+
+    def test_model_defaults_leave_both_fields_blank(self):
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.0"),
+            entry_price=Decimal("100.0"),
+            stop_loss_price=Decimal("95.0"),
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        self.assertEqual(prop.outcome_entry_type, "")
+        self.assertEqual(prop.outcome_failure_reason, "")
