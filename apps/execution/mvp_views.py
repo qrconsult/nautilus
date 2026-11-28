@@ -17,7 +17,12 @@ from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
 from apps.accounts.services import safe_int
 from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
-from apps.decision.advisor import NautilusAdvisorService
+from apps.decision.advisor import (
+    NautilusAdvisorService,
+    cancel_advisor_request,
+    get_advisor_queue_size,
+    get_advisor_status,
+)
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService
@@ -30,6 +35,7 @@ from apps.execution.terminal_api import (
 )
 from apps.execution.views import _as_of_iso, _freshness_warning
 from apps.exchanges.models import ExchangeAccount
+from apps.market_data.fundamentals_ingestion import is_russian_text as _is_russian_title
 from apps.market_data.models import Candle
 from apps.market_data.quality import closed_candle_cutoff
 from apps.strategies.arbitrage import DEFAULT_ARB_EXCHANGES, DEFAULT_ARB_SYMBOLS
@@ -421,9 +427,14 @@ def _build_knowledge_fundamental_context(
             'severity': int(ev.severity),
             'tone': ev.tone,
             'url': ev.url,
+            'is_russian': _is_russian_title(ev.title),
         }
-        for ev in ev_qs.order_by('-severity', '-published_at')[:40]
+        for ev in ev_qs.order_by('-published_at')[:200]
     ]
+    # Пользователь читает новости на русском: русскоязычные события идут первыми,
+    # англоязычные остаются ниже как резерв, пока русских материалов мало.
+    geo_events.sort(key=lambda item: not item['is_russian'])
+    geo_events = geo_events[:40]
 
     all_regions = sorted({r for r in GeopoliticalEvent.objects.values_list('region', flat=True).distinct() if r})
     all_topics = sorted({t for t in GeopoliticalEvent.objects.values_list('topic', flat=True).distinct() if t})
@@ -1138,6 +1149,14 @@ def advisor_view(request):
 @login_required
 def api_advisor_config(request):
     if request.method == 'GET':
+        if str(request.GET.get('action') or '').strip().lower() == 'models':
+            wants_refresh = str(request.GET.get('refresh') or '').strip() in ('1', 'true', 'yes')
+            result = NautilusAdvisorService.list_models(
+                str(request.GET.get('backend') or '').strip(),
+                # Сброс кэша запускает дочерний процесс — только для staff.
+                refresh=wants_refresh and request.user.is_staff,
+            )
+            return JsonResponse(result)
         return JsonResponse({
             'ok': True,
             'config': NautilusAdvisorService.get_config(mask_secret=True),
@@ -1211,10 +1230,85 @@ def api_advisor_ask(request):
         chats = NautilusAdvisorService.list_chats(user=request.user)
         return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
 
+    if action == 'status':
+        status = get_advisor_status(data.get('request_id'))
+        return JsonResponse({'ok': True, 'status': status, **status})
+    if action == 'cancel':
+        request_id = str(data.get('request_id') or '').strip()
+        cancelled = cancel_advisor_request(request_id)
+        return JsonResponse({
+            'ok': True,
+            'cancelled': cancelled,
+            'status': get_advisor_status(request_id),
+        })
+    if action == 'feedback':
+        msg_id = str(data.get('msg_id') or '').strip()
+        rating = str(data.get('rating') or '').strip().lower()
+        try:
+            chat = NautilusAdvisorService.set_message_feedback(
+                chat_id=chat_id, msg_id=msg_id, rating=rating, user=request.user,
+            )
+        except ValueError as exc:
+            return _error(exc, 400)
+        return JsonResponse({
+            'ok': True,
+            'chat': chat,
+            'feedback': {'msg_id': msg_id, 'rating': rating},
+        })
+    if action == 'export_chat':
+        markdown = NautilusAdvisorService.export_chat_markdown(chat_id=chat_id, user=request.user)
+        return JsonResponse({'ok': True, 'markdown': markdown})
+    if action == 'set_chat_settings':
+        chat_settings = data.get('settings')
+        if not isinstance(chat_settings, dict):
+            return _error("Параметры чата должны быть JSON-объектом.", 400)
+        try:
+            chat = NautilusAdvisorService.set_chat_settings(
+                chat_id, chat_settings, user=request.user,
+            )
+        except ValueError as exc:
+            return _error(exc, 400)
+        return JsonResponse({'ok': True, 'chat': chat, 'settings': chat.get('settings') or {}})
+    if action == 'set_chat_tags':
+        tags = data.get('tags')
+        if not isinstance(tags, (list, tuple)):
+            return _error("Теги чата должны быть списком строк.", 400)
+        try:
+            chat = NautilusAdvisorService.set_chat_tags(chat_id, tags, user=request.user)
+        except ValueError as exc:
+            return _error(exc, 400)
+        return JsonResponse({'ok': True, 'chat': chat, 'tags': chat.get('tags') or []})
+    if action == 'search_chats':
+        return JsonResponse({
+            'ok': True,
+            'chats': NautilusAdvisorService.search_chats(str(data.get('q') or ''), user=request.user),
+        })
+    if action == 'telegram_status':
+        tg = RuntimeServiceManager.status().get('telegram_advisor', {}) or {}
+        # Очередь Telegram и очередь запросов советника — разные вещи: не подменяем одну другой.
+        raw_queue = tg.get('queue')
+        try:
+            queue = None if raw_queue is None else max(0, int(raw_queue))
+        except (TypeError, ValueError):
+            queue = None
+        return JsonResponse({
+            'ok': True,
+            'enabled': bool(tg.get('running')),
+            'status': str(tg.get('last_status') or 'Остановлен'),
+            'last_message_at': tg.get('last_message_at') or tg.get('last_run'),
+            'queue': queue,
+            'advisor_queue': get_advisor_queue_size(),
+            'telegram': tg,
+        })
+
     _, account = _resolve_user_account(request.user, data.get('account_id'))
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     raw_show_reasoning = data.get('show_reasoning')
     show_reasoning = None if raw_show_reasoning is None else bool(raw_show_reasoning)
+    raw_attachments = data.get('attachments')
+    attachments = raw_attachments if isinstance(raw_attachments, list) else None
+    raw_attach_context = data.get('attach_context')
+    attach_context = None if raw_attach_context is None else bool(raw_attach_context)
     try:
         entry = NautilusAdvisorService.ask(
             question=str(data.get('question') or ''),
@@ -1226,6 +1320,12 @@ def api_advisor_ask(request):
             user=request.user,
             reasoning_effort=str(data.get('effort') or data.get('reasoning_effort') or '').strip().lower() or None,
             show_reasoning=show_reasoning,
+            attachments=attachments,
+            request_id=str(data.get('request_id') or '').strip() or None,
+            regenerate=bool(data.get('regenerate')),
+            regenerate_msg_id=str(data.get('regenerate_msg_id') or '').strip() or None,
+            model_override=str(data.get('model') or '').strip() or None,
+            attach_context=attach_context,
         )
     except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)

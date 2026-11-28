@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -38,6 +39,128 @@ ALLOWED_BACKENDS = (
 )
 
 ALLOWED_EFFORT_LEVELS = ('low', 'medium', 'high')
+
+# Прогресс активных запросов советника (стадия/отмена), доступен из разных потоков.
+_advisor_requests: dict[str, dict] = {}
+_advisor_requests_lock = threading.Lock()
+# Сериализует цикл «прочитать JSON чатов -> изменить -> записать»:
+# без этого два параллельных запроса затирают сообщения друг друга.
+_chats_file_lock = threading.RLock()
+
+
+def _locked_chats(method):
+    """Выполняет мутирующий метод чатов под общим локом файла (RLock — вложенность безопасна)."""
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        with _chats_file_lock:
+            return method(*args, **kwargs)
+
+    return wrapper
+
+ADVISOR_STAGES = ('context', 'rag', 'provider', 'postprocess', 'done')
+
+
+def start_advisor_request(request_id: str | None) -> None:
+    """Регистрирует запрос советника и выставляет начальную стадию."""
+    rid = str(request_id or '').strip()
+    if not rid:
+        return
+    with _advisor_requests_lock:
+        existing = _advisor_requests.get(rid)
+        if existing is not None and not existing.get('done'):
+            # Отмена могла поступить до начала обработки — сохраняем её.
+            existing['stage'] = 'context'
+            return
+        if existing is not None and existing.get('cancelled'):
+            # Отмена пришла раньше старта (пользователь нажал STOP сразу).
+            # Оживляем запись, но оставляем флаг отмены, чтобы запрос не выполнялся.
+            existing['stage'] = 'context'
+            existing['done'] = False
+            return
+        # Не даём словарю расти бесконечно: выбрасываем старые завершённые записи.
+        if len(_advisor_requests) >= 200:
+            stale = [k for k, v in _advisor_requests.items() if v.get('done')][:100]
+            for key in stale:
+                _advisor_requests.pop(key, None)
+        _advisor_requests[rid] = {'stage': 'context', 'done': False, 'cancelled': False}
+
+
+def set_advisor_stage(request_id: str | None, stage: str) -> None:
+    """Обновляет текущую стадию обработки запроса (для индикатора прогресса)."""
+    rid = str(request_id or '').strip()
+    if not rid:
+        return
+    with _advisor_requests_lock:
+        state = _advisor_requests.get(rid)
+        if state is not None:
+            state['stage'] = str(stage or 'context')
+
+
+def _finish_advisor_request(request_id: str | None) -> None:
+    """Отмечает запрос завершённым, сохраняя флаг отмены для опроса статуса."""
+    rid = str(request_id or '').strip()
+    if not rid:
+        return
+    with _advisor_requests_lock:
+        state = _advisor_requests.get(rid)
+        if state is not None:
+            state['done'] = True
+
+
+def _is_advisor_cancelled(request_id: str | None) -> bool:
+    rid = str(request_id or '').strip()
+    if not rid:
+        return False
+    with _advisor_requests_lock:
+        return bool(_advisor_requests.get(rid, {}).get('cancelled'))
+
+
+def cancel_advisor_request(request_id: str | None) -> bool:
+    """Запрашивает отмену выполнения; True, если запрос уже был зарегистрирован.
+
+    Для незарегистрированного id всё равно ставится «надгробие» с флагом отмены:
+    иначе STOP, нажатый за доли секунды до старта обработки, терялся бы.
+    """
+    rid = str(request_id or '').strip()
+    if not rid:
+        return False
+    with _advisor_requests_lock:
+        state = _advisor_requests.get(rid)
+        if state is None:
+            if len(_advisor_requests) >= 200:
+                stale = [k for k, v in _advisor_requests.items() if v.get('done')][:100]
+                for key in stale:
+                    _advisor_requests.pop(key, None)
+            _advisor_requests[rid] = {'stage': 'done', 'done': True, 'cancelled': True}
+            return False
+        state['cancelled'] = True
+        if state.get('done'):
+            state['stage'] = 'done'
+        return True
+
+
+def get_advisor_status(request_id: str | None) -> dict:
+    """Возвращает снимок стадии, флагов завершения и отмены запроса."""
+    rid = str(request_id or '').strip()
+    if not rid:
+        return {'stage': 'unknown', 'done': True, 'cancelled': False}
+    with _advisor_requests_lock:
+        state = _advisor_requests.get(rid)
+        return dict(state) if state else {'stage': 'unknown', 'done': True, 'cancelled': False}
+
+
+def get_advisor_queue_size() -> int:
+    """Количество незавершённых запросов (для статуса Telegram-очереди)."""
+    with _advisor_requests_lock:
+        return sum(1 for state in _advisor_requests.values() if not state.get('done'))
+
+
+def _raise_if_advisor_cancelled(request_id: str | None) -> None:
+    if _is_advisor_cancelled(request_id):
+        raise AdvisorCancelledError("Запрос отменён пользователем.")
+
 
 DEFAULT_ADVISOR_CONFIG = {
     'backend': 'quant_local',
@@ -102,7 +225,10 @@ def _fmt_price(val: float | None) -> str:
     return f"${v:,.6f}".rstrip('0').rstrip('.')
 
 
-def _call_openai_compat(base_url: str, api_key: str, model: str, messages: list[dict]) -> str:
+def _call_openai_compat(
+    base_url: str, api_key: str, model: str, messages: list[dict],
+    usage_out: dict | None = None,
+) -> str:
     url = base_url.rstrip('/') + '/chat/completions'
     payload = json.dumps({
         'model': model or 'gpt-4o-mini',
@@ -115,6 +241,10 @@ def _call_openai_compat(base_url: str, api_key: str, model: str, messages: list[
     req = urllib.request.Request(url, data=payload, headers=headers, method='POST')
     with urllib.request.urlopen(req, timeout=45) as resp:
         data = json.loads(resp.read().decode('utf-8'))
+    if usage_out is not None and isinstance(data.get('usage'), dict):
+        u = data['usage']
+        usage_out['tokens_in'] = u.get('prompt_tokens')
+        usage_out['tokens_out'] = u.get('completion_tokens')
     choices = data.get('choices') or []
     if not choices:
         raise RuntimeError("Провайдер вернул пустой ответ.")
@@ -226,39 +356,259 @@ def _call_hermes_cli(prompt: str, model: str = '', base_url: str = '') -> str:
             pass
 
 
-def _call_opencode_cli(prompt: str, model: str = '') -> str:
+# Бюджет вызова LLM-провайдера. Обычный ответ занимает 25-40 с, поэтому 75 с
+# на попытку — двойной запас. Зависание бесплатной очереди не лечится долгим
+# ожиданием, поэтому вместо одного вызова на 240 с делаем до двух попыток:
+# повтор часто попадает в другую очередь и отвечает штатно. Общий бюджет 160 с
+# ограничивает худший случай двумя попытками с небольшим запасом.
+_OPENCODE_CLI_ATTEMPT_TIMEOUT_SEC = 75
+_OPENCODE_CLI_MAX_ATTEMPTS = 2
+_OPENCODE_CLI_TOTAL_BUDGET_SEC = 160
+
+# Признаки детерминированной ошибки: повторять бессмысленно, только ждать дважды.
+_FATAL_PROVIDER_MARKERS = (
+    'model', 'not found', 'unknown', 'invalid', 'unauthorized', 'forbidden',
+    'authentication', 'не найден', 'неизвестн', 'неверн', 'недопустим',
+)
+
+
+class AdvisorCancelledError(RuntimeError):
+    """Запрос отменён пользователем — повторять нельзя."""
+
+
+class ProviderRetryableError(RuntimeError):
+    """Сбой провайдера, который имеет смысл повторить."""
+
+
+class ProviderEmptyAnswerError(ProviderRetryableError):
+    """Провайдер ответил пустым текстом — повтор может помочь."""
+
+
+class ProviderTransientError(ProviderRetryableError):
+    """Временный сбой CLI или сети — повтор может помочь."""
+
+
+class ProviderFatalError(RuntimeError):
+    """Детерминированная ошибка (нет CLI, неверная модель) — повтор не поможет."""
+
+
+def _is_fatal_provider_message(text: str) -> bool:
+    lowered = (text or '').lower()
+    return any(marker in lowered for marker in _FATAL_PROVIDER_MARKERS)
+
+
+def _kill_process_tree(proc) -> None:
+    """Убивает процесс вместе с потомками.
+
+    На Windows `opencode` запускается через обёртку `opencode.CMD`, поэтому proc.kill()
+    завершает только cmd.exe, а настоящий opencode.exe остаётся жить и жжёт CPU.
+    """
+    if proc is None:
+        return
+    pid = getattr(proc, 'pid', None)
+    if os.name == 'nt' and pid:
+        try:
+            subprocess.run(
+                ['taskkill', '/F', '/T', '/PID', str(pid)],
+                capture_output=True, timeout=15,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - деградируем до обычного kill
+            logger.warning("taskkill failed for pid %s: %s", pid, exc)
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _call_opencode_cli_once(
+    prompt: str,
+    model: str = '',
+    request_id: str | None = None,
+    timeout_sec: float = _OPENCODE_CLI_ATTEMPT_TIMEOUT_SEC,
+) -> str:
+    """Одна попытка запуска OpenCode CLI с отменой и таймаутом.
+
+    Важно: пайпы вычитываются в отдельном потоке. Если опрашивать процесс, не читая
+    stdout/stderr, дочерний процесс блокируется на заполненном буфере (в Windows — ~4 КБ)
+    и запрос всегда уходит в таймаут. Именно это и вызывало постоянный fallback.
+    """
     oc_bin = shutil.which('opencode')
     if not oc_bin:
-        raise RuntimeError("CLI 'opencode' не найден в PATH.")
+        raise ProviderFatalError("CLI 'opencode' не найден в PATH.")
     with tempfile.NamedTemporaryFile('w', suffix='.md', delete=False, encoding='utf-8') as tf:
         tf.write(prompt)
         tmp_path = tf.name
+    proc = None
+    killed = False
     try:
         cmd = [oc_bin, 'run', '--auto', '--archived', '-f', tmp_path]
         if model:
             cmd.extend(['-m', model])
         cmd.append('Проанализируй приложенный файл с вопросом пользователя и живым контекстом терминала Nautilus и ответь по делу на русском языке.')
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(settings.BASE_DIR),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding='utf-8',
             errors='replace',
-            timeout=90,
         )
-        out = _strip_ansi(proc.stdout)
+        captured: dict[str, str] = {}
+
+        def _drain() -> None:
+            try:
+                out, err = proc.communicate()
+                captured['stdout'] = out or ''
+                captured['stderr'] = err or ''
+            except Exception as exc:  # noqa: BLE001 - поток не должен ронять запрос
+                captured['error'] = str(exc)
+
+        reader = threading.Thread(target=_drain, name='advisor-opencode-drain', daemon=True)
+        reader.start()
+        deadline = time.monotonic() + timeout_sec
+        while reader.is_alive():
+            if _is_advisor_cancelled(request_id):
+                killed = True
+                _kill_process_tree(proc)
+                reader.join(5)
+                raise AdvisorCancelledError("Запрос отменён пользователем.")
+            if time.monotonic() >= deadline:
+                killed = True
+                _kill_process_tree(proc)
+                reader.join(5)
+                raise subprocess.TimeoutExpired(cmd, timeout_sec)
+            reader.join(0.2)
+        if captured.get('error'):
+            raise ProviderFatalError(f"OpenCode CLI: {captured['error'][:280]}")
+        out = _strip_ansi(captured.get('stdout') or '')
         if proc.returncode != 0 or not out:
-            err = _strip_ansi(proc.stderr) or out
+            err = _strip_ansi(captured.get('stderr') or '') or out
             if not err:
-                err = f'вернул пустой ответ (код {proc.returncode}; проверьте имя модели)'
-            raise RuntimeError(f"OpenCode CLI: {err[:280]}")
+                raise ProviderEmptyAnswerError(
+                    f'OpenCode CLI вернул пустой ответ (код {proc.returncode}; проверьте имя модели)'
+                )
+            message = f"OpenCode CLI: {err[:280]}"
+            if _is_fatal_provider_message(err):
+                raise ProviderFatalError(message)
+            raise ProviderTransientError(message)
         return out
     finally:
+        if proc is not None and not killed and proc.poll() is None:
+            _kill_process_tree(proc)
         try:
             Path(tmp_path).unlink(missing_ok=True)
         except Exception:
             pass
+
+
+def _call_opencode_cli(prompt: str, model: str = '', request_id: str | None = None) -> str:
+    """Запуск OpenCode CLI с одной повторной попыткой при таймауте или пустом ответе.
+
+    Бесплатная очередь провайдера иногда «залипает»: тот же запрос либо отвечает
+    за 27-40 с, либо молчит до таймаута. Ждать дольше бессмысленно — повтор
+    попадает в другую очередь и обычно отвечает штатно. Отмену пользователя и
+    детерминированные ошибки (нет CLI, неверная модель) не повторяем.
+    """
+    deadline = time.monotonic() + _OPENCODE_CLI_TOTAL_BUDGET_SEC
+    last_error: Exception | None = None
+    attempts = 0
+    for attempt in range(1, _OPENCODE_CLI_MAX_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            break
+        attempt_timeout = min(_OPENCODE_CLI_ATTEMPT_TIMEOUT_SEC, remaining)
+        attempts = attempt
+        try:
+            return _call_opencode_cli_once(prompt, model, request_id, attempt_timeout)
+        except (AdvisorCancelledError, ProviderFatalError):
+            raise
+        except (subprocess.TimeoutExpired, ProviderRetryableError) as exc:
+            last_error = exc
+            if attempt >= _OPENCODE_CLI_MAX_ATTEMPTS:
+                break
+            logger.warning(
+                "OpenCode CLI attempt %s/%s failed (%s); повторяю запрос",
+                attempt, _OPENCODE_CLI_MAX_ATTEMPTS, exc,
+            )
+            if _is_advisor_cancelled(request_id):
+                raise AdvisorCancelledError("Запрос отменён пользователем.")
+    if isinstance(last_error, subprocess.TimeoutExpired):
+        # Сколько попыток реально было — чтобы объяснение не выглядело как одна попытка.
+        last_error.attempts = attempts
+        raise last_error
+    if last_error is not None:
+        raise last_error
+    raise ProviderTransientError('Провайдер не ответил: бюджет времени на попытки исчерпан.')
+
+
+def _describe_provider_error(exc: Exception) -> str:
+    """Короткое человеческое объяснение сбоя провайдера.
+
+    Сырой текст исключения содержит полную командную строку CLI и пути к временным
+    файлам — в ответе пользователю это выглядело как технический мусор.
+    """
+    if isinstance(exc, AdvisorCancelledError):
+        return 'запрос отменён пользователем'
+    if isinstance(exc, subprocess.TimeoutExpired):
+        attempts = int(getattr(exc, 'attempts', 1) or 1)
+        seconds = int(exc.timeout or 0)
+        if attempts > 1:
+            return f'провайдер не ответил ({attempts} попытки по {seconds} с)'
+        return f'провайдер не ответил за {seconds} с'
+    text = ' '.join(str(exc).split())
+    if not text:
+        return 'провайдер вернул пустой ответ'
+    return text[:160]
+
+
+# Список моделей у CLI-провайдеров запрашивается через дочерний процесс, поэтому
+# кэшируем результат, чтобы открытие настроек не запускало CLI каждый раз.
+_MODELS_CACHE: dict[str, tuple[float, dict]] = {}
+_MODELS_CACHE_TTL_SEC = 300
+_MODELS_CMD_TIMEOUT_SEC = 25
+
+_FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
+    'google': ('gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'),
+    'anthropic': ('claude-3-5-haiku-20241022', 'claude-3-5-sonnet-20241022'),
+}
+
+
+def _parse_model_lines(text: str) -> list[str]:
+    """Достаёт имена моделей из вывода CLI (по одному в строке)."""
+    seen: set[str] = set()
+    models: list[str] = []
+    for raw in (text or '').splitlines():
+        name = raw.strip()
+        if not name or ' ' in name or name.startswith(('#', '-', '>')):
+            continue
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/@+-]*', name):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        models.append(name)
+    return models
+
+
+def _run_cli_models(cmd: list[str]) -> list[str]:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        stdin=subprocess.DEVNULL,
+        timeout=_MODELS_CMD_TIMEOUT_SEC,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or '').strip()
+        raise RuntimeError(detail[:200] or f"{cmd[0]} завершился с кодом {proc.returncode}")
+    return _parse_model_lines(proc.stdout)
 
 
 class NautilusAdvisorService:
@@ -355,6 +705,103 @@ class NautilusAdvisorService:
         return {'ok': True, 'detail': 'Проверка не требует ключа.'}
 
     @classmethod
+    def list_models(cls, backend: str = '', refresh: bool = False) -> dict:
+        """Вернуть список моделей, доступных у выбранного провайдера.
+
+        Источник — сам провайдер: `opencode models` для CLI, `/models` для
+        OpenAI-совместимых API, SDK-листинг для Gemini/Anthropic. Результат
+        кэшируется на 5 минут, чтобы открытие настроек не дёргало CLI каждый раз.
+        """
+        backend = (backend or '').strip() or str(cls.get_config().get('backend') or '')
+        if backend not in ALLOWED_BACKENDS:
+            return {
+                'ok': False,
+                'backend': backend,
+                'models': [],
+                'detail': f'Неизвестный бэкенд: {backend}',
+            }
+        now = time.monotonic()
+        cached = _MODELS_CACHE.get(backend)
+        if cached and not refresh and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
+            return {**cached[1], 'cached': True}
+        try:
+            models, detail = cls._fetch_models(backend)
+        except Exception as exc:  # noqa: BLE001 - показываем причину в интерфейсе
+            logger.warning("Advisor model list failed for %s: %s", backend, exc)
+            return {
+                'ok': False,
+                'backend': backend,
+                'models': [],
+                'detail': _describe_provider_error(exc),
+            }
+        result = {'ok': True, 'backend': backend, 'models': models, 'detail': detail}
+        _MODELS_CACHE[backend] = (now, result)
+        return {**result, 'cached': False}
+
+    @classmethod
+    def _fetch_models(cls, backend: str) -> tuple[list[str], str]:
+        if backend == 'quant_local':
+            return [], 'Локальному разбору внешняя модель не нужна.'
+        if backend == 'opencode_cli':
+            binary = shutil.which('opencode')
+            if not binary:
+                raise RuntimeError('CLI opencode не найден в PATH.')
+            models = _run_cli_models([binary, 'models'])
+            return models, f'Найдено моделей: {len(models)}.'
+        if backend == 'hermes_cli':
+            binary = shutil.which('hermes')
+            if not binary:
+                raise RuntimeError('CLI hermes не найден в PATH.')
+            return [], 'Hermes CLI не умеет перечислять модели — укажите имя вручную.'
+        if backend == 'openai_compat':
+            import requests
+
+            cfg = cls.get_config(mask_secret=False)
+            base = (cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
+            key = cfg.get('api_key') or ''
+            headers = {'Authorization': f'Bearer {key}'} if key else {}
+            resp = requests.get(f'{base}/models', headers=headers, timeout=15)
+            resp.raise_for_status()
+            payload = resp.json() or {}
+            rows = payload.get('data') or payload.get('models') or []
+            models = sorted({
+                str(item.get('id') or item.get('name') or '').strip()
+                for item in rows
+                if isinstance(item, dict) and (item.get('id') or item.get('name'))
+            })
+            return models, f'Найдено моделей: {len(models)}.'
+        if backend == 'google':
+            cfg = cls.get_config(mask_secret=False)
+            key = cfg.get('api_key') or os.getenv('GEMINI_API_KEY') or ''
+            if not key:
+                raise RuntimeError('Не указан API-ключ Google Gemini.')
+            try:
+                from google import genai
+
+                client = genai.Client(api_key=key)
+                models = sorted({
+                    str(getattr(m, 'name', '') or '').removeprefix('models/')
+                    for m in client.models.list()
+                } - {''})
+            except Exception:
+                models = list(_FALLBACK_MODELS['google'])
+            return models, f'Найдено моделей: {len(models)}.'
+        if backend == 'anthropic':
+            cfg = cls.get_config(mask_secret=False)
+            key = cfg.get('api_key') or os.getenv('ANTHROPIC_API_KEY') or ''
+            if not key:
+                raise RuntimeError('Не указан API-ключ Anthropic.')
+            try:
+                from anthropic import Anthropic
+
+                client = Anthropic(api_key=key)
+                models = sorted({str(getattr(m, 'id', '') or '') for m in client.models.list()} - {''})
+            except Exception:
+                models = list(_FALLBACK_MODELS['anthropic'])
+            return models, f'Найдено моделей: {len(models)}.'
+        return [], 'Для этого провайдера список моделей недоступен.'
+
+    @classmethod
     def _load_chats_raw(cls, user=None) -> list[dict]:
         path = _chats_path(user=user)
         if path.exists():
@@ -389,7 +836,12 @@ class NautilusAdvisorService:
     def _save_chats_raw(cls, chats: list[dict], user=None) -> None:
         path = _chats_path(user=user)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(chats, ensure_ascii=False, indent=2), encoding='utf-8')
+        payload = json.dumps(chats, ensure_ascii=False, indent=2)
+        # Атомарная запись: обрыв процесса не оставит полупустой JSON с потерей всех чатов.
+        tmp_path = path.with_suffix(path.suffix + '.tmp')
+        with _chats_file_lock:
+            tmp_path.write_text(payload, encoding='utf-8')
+            os.replace(tmp_path, path)
 
     @staticmethod
     def _summarize_chat(chat: dict) -> dict:
@@ -403,6 +855,9 @@ class NautilusAdvisorService:
             'updated_at': chat.get('updated_at') or chat.get('created_at') or '',
             'message_count': len(msgs),
             'preview': preview,
+            # Чаты, сохранённые до появления этих полей, получают пустые значения по умолчанию.
+            'settings': dict(chat.get('settings') or {}),
+            'tags': [str(t) for t in (chat.get('tags') or [])],
         }
 
     @classmethod
@@ -432,6 +887,7 @@ class NautilusAdvisorService:
         return {**cls._summarize_chat(target), 'messages': msgs}
 
     @classmethod
+    @_locked_chats
     def create_chat(cls, title: str = '', user=None) -> dict:
         chats = cls._load_chats_raw(user=user)
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -448,6 +904,7 @@ class NautilusAdvisorService:
         return {**cls._summarize_chat(chat), 'messages': []}
 
     @classmethod
+    @_locked_chats
     def rename_chat(cls, chat_id: str, title: str, user=None) -> dict:
         clean_title = str(title or '').strip()[:60]
         if not clean_title:
@@ -462,6 +919,7 @@ class NautilusAdvisorService:
         return cls._summarize_chat(target)
 
     @classmethod
+    @_locked_chats
     def delete_chat(cls, chat_id: str, user=None) -> dict:
         chats = cls._load_chats_raw(user=user)
         remaining = [c for c in chats if c.get('id') != chat_id]
@@ -483,6 +941,7 @@ class NautilusAdvisorService:
         return chat['messages']
 
     @classmethod
+    @_locked_chats
     def _append_history(cls, entry: dict, chat_id: str | None = None, user=None) -> str:
         chats = cls._load_chats_raw(user=user)
         target = None
@@ -526,6 +985,7 @@ class NautilusAdvisorService:
         return str(target['id'])
 
     @classmethod
+    @_locked_chats
     def clear_history(cls, chat_id: str | None = None, user=None) -> None:
         chats = cls._load_chats_raw(user=user)
         if chat_id:
@@ -543,6 +1003,7 @@ class NautilusAdvisorService:
                 path.write_text('[]', encoding='utf-8')
 
     @classmethod
+    @_locked_chats
     def delete_message(cls, chat_id: str | None, msg_id: str, user=None) -> dict:
         chats = cls._load_chats_raw(user=user)
         target = next((c for c in chats if c.get('id') == chat_id), None) if chat_id else (chats[0] if chats else None)
@@ -559,6 +1020,193 @@ class NautilusAdvisorService:
             target['updated_at'] = datetime.now(timezone.utc).isoformat()
             cls._save_chats_raw(chats, user=user)
         return cls.get_chat(chat_id=target.get('id'), user=user)
+
+    @staticmethod
+    def _resolve_chat_target(chats: list[dict], chat_id: str | None) -> dict | None:
+        """Тот же порядок выбора чата, что и при записи истории (по updated_at)."""
+        if chat_id:
+            return next((c for c in chats if c.get('id') == chat_id), None)
+        if not chats:
+            return None
+        return max(
+            chats,
+            key=lambda c: str(c.get('updated_at') or c.get('created_at') or ''),
+        )
+
+    @classmethod
+    @_locked_chats
+    def _drop_last_message(
+        cls, chat_id: str | None, user=None, msg_id: str | None = None,
+    ) -> None:
+        """Regenerate: удаляем запись перед повторной генерацией ответа.
+
+        Если передан msg_id — удаляется именно это сообщение (кнопка «перегенерировать»
+        есть у любого ответа, не только у последнего). Без msg_id — последнее.
+        """
+        chats = cls._load_chats_raw(user=user)
+        target = cls._resolve_chat_target(chats, chat_id)
+        if target is None or not (target.get('messages') or []):
+            return
+        messages = list(target['messages'])
+        clean_id = str(msg_id or '').strip()
+        if clean_id:
+            remaining = [
+                msg for idx, msg in enumerate(messages)
+                if str(msg.get('id') or msg.get('timestamp') or idx) != clean_id
+            ]
+            # Если идентификатор не найден, ничего не удаляем: лучше сохранить историю,
+            # чем потерять чужое сообщение.
+            if len(remaining) == len(messages):
+                return
+            messages = remaining
+        else:
+            messages = messages[:-1]
+        target['messages'] = messages
+        target['updated_at'] = datetime.now(timezone.utc).isoformat()
+        cls._save_chats_raw(chats, user=user)
+        if target.get('id') == 'default' and user is None:
+            hist_path = _history_path()
+            hist_path.parent.mkdir(parents=True, exist_ok=True)
+            hist_path.write_text(
+                json.dumps(target['messages'][-40:], ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+
+    @classmethod
+    @_locked_chats
+    def set_chat_settings(cls, chat_id: str | None, settings: dict, user=None) -> dict:
+        """Сохраняет локальные настройки чата; старые чаты получают пустой dict."""
+        incoming = settings if isinstance(settings, dict) else {}
+        patch: dict = {}
+        if 'model' in incoming:
+            patch['model'] = str(incoming.get('model') or '').strip()[:120]
+        if 'effort' in incoming:
+            effort = str(incoming.get('effort') or 'medium').strip().lower()
+            patch['effort'] = effort if effort in ALLOWED_EFFORT_LEVELS else 'medium'
+        for key in ('attach_context', 'show_reasoning'):
+            if key in incoming:
+                patch[key] = bool(incoming[key])
+        chats = cls._load_chats_raw(user=user)
+        target = cls._resolve_chat_target(chats, chat_id)
+        if target is None:
+            raise ValueError('Чат не найден.')
+        stored = dict(target.get('settings') or {})
+        stored.update(patch)
+        target['settings'] = stored
+        target['updated_at'] = datetime.now(timezone.utc).isoformat()
+        cls._save_chats_raw(chats, user=user)
+        return cls.get_chat(chat_id=str(target.get('id') or ''), user=user)
+
+    @classmethod
+    @_locked_chats
+    def set_chat_tags(cls, chat_id: str | None, tags: list, user=None) -> dict:
+        """Сохраняет теги чата (без дублей и лишнего мусора)."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in (tags if isinstance(tags, (list, tuple)) else []):
+            tag = str(raw or '').strip()[:32]
+            if tag and tag.casefold() not in seen:
+                seen.add(tag.casefold())
+                cleaned.append(tag)
+            if len(cleaned) >= 12:
+                break
+        chats = cls._load_chats_raw(user=user)
+        target = cls._resolve_chat_target(chats, chat_id)
+        if target is None:
+            raise ValueError('Чат не найден.')
+        target['tags'] = cleaned
+        target['updated_at'] = datetime.now(timezone.utc).isoformat()
+        cls._save_chats_raw(chats, user=user)
+        return cls.get_chat(chat_id=str(target.get('id') or ''), user=user)
+
+    @classmethod
+    def search_chats(cls, q: str, user=None) -> list[dict]:
+        """Поиск по названию, тегам и превью последнего сообщения (без учёта регистра)."""
+        needle = str(q or '').strip().casefold()
+        if not needle:
+            return cls.list_chats(user=user)
+        results: list[dict] = []
+        for chat in cls._load_chats_raw(user=user):
+            summary = cls._summarize_chat(chat)
+            haystack = ' '.join([
+                summary['title'],
+                summary['preview'],
+                ' '.join(summary['tags']),
+            ]).casefold()
+            if needle in haystack:
+                results.append(summary)
+        return sorted(
+            results,
+            key=lambda c: str(c.get('updated_at') or c.get('created_at') or ''),
+            reverse=True,
+        )
+
+    @classmethod
+    def export_chat_markdown(cls, chat_id: str | None = None, user=None) -> str:
+        """Экспорт всей переписки в Markdown с вердиктом, ответом и датами источников."""
+        chat = cls.get_chat(chat_id=chat_id, limit=1000, user=user)
+        lines = [
+            f"# {chat['title']}",
+            '',
+            f"ID чата: `{chat['id']}`",
+            f"Сообщений: {chat['message_count']}",
+            '',
+        ]
+        for idx, msg in enumerate(chat['messages'] or [], 1):
+            lines.append(f"## {idx}. Вопрос")
+            lines.append(str(msg.get('question') or '').strip() or '—')
+            meta = []
+            if msg.get('verdict'):
+                meta.append(f"Вердикт: {msg['verdict']}")
+            if msg.get('confidence'):
+                meta.append(f"Уверенность: {msg['confidence']}")
+            if msg.get('risk_level'):
+                meta.append(f"Риск: {msg['risk_level']}")
+            if msg.get('timestamp'):
+                meta.append(f"Дата: {msg['timestamp']}")
+            if meta:
+                lines.append(' · '.join(meta))
+            lines.extend(['', '**Ответ:**', str(msg.get('answer') or '').strip() or '—'])
+            sources = msg.get('sources') or []
+            if sources:
+                lines.extend(['', '**Источники:**'])
+                for src in sources:
+                    if isinstance(src, dict):
+                        title = str(src.get('title') or 'Без названия')
+                        source = str(src.get('source') or 'источник не указан')
+                        date = str(src.get('date') or 'дата не указана')
+                        lines.append(f"- {title} — {source} ({date})")
+                    else:
+                        lines.append(f"- {src}")
+            if msg.get('feedback'):
+                lines.extend(['', f"Оценка ответа: {msg['feedback']}"])
+            lines.append('')
+        return '\n'.join(lines).strip() + '\n'
+
+    @classmethod
+    @_locked_chats
+    def set_message_feedback(cls, chat_id: str | None, msg_id: str, rating: str, user=None) -> dict:
+        """Ставит оценку up/down на конкретное сообщение чата."""
+        clean_rating = str(rating or '').strip().lower()
+        if clean_rating not in ('up', 'down'):
+            raise ValueError('Некорректная оценка ответа.')
+        chats = cls._load_chats_raw(user=user)
+        target = cls._resolve_chat_target(chats, chat_id)
+        if target is None:
+            raise ValueError('Чат не найден.')
+        mid = str(msg_id or '').strip()
+        found = False
+        for idx, msg in enumerate(target.get('messages') or []):
+            cur_id = str(msg.get('id') or msg.get('timestamp') or idx)
+            if cur_id == mid:
+                msg['feedback'] = clean_rating
+                found = True
+                break
+        if not found:
+            raise ValueError('Сообщение не найдено.')
+        target['updated_at'] = datetime.now(timezone.utc).isoformat()
+        cls._save_chats_raw(chats, user=user)
+        return cls.get_chat(chat_id=str(target.get('id') or ''), user=user)
 
     @classmethod
     def _build_market_context(cls, q: str, account, symbol: str | None, tf: str) -> dict:
@@ -976,19 +1624,73 @@ class NautilusAdvisorService:
         user=None,
         reasoning_effort: str | None = None,
         show_reasoning: bool | None = None,
+        attachments: list[dict] | None = None,
+        request_id: str | None = None,
+        regenerate: bool = False,
+        regenerate_msg_id: str | None = None,
+        model_override: str | None = None,
+        attach_context: bool | None = None,
+    ) -> dict:
+        """Публичная точка входа: генерация с отслеживанием стадий и отмены запроса."""
+        start_advisor_request(request_id)
+        try:
+            set_advisor_stage(request_id, 'context')
+            return cls._ask_impl(
+                question, account, symbol=symbol, timeframe=timeframe,
+                user_profile=user_profile, save_history=save_history, chat_id=chat_id,
+                user=user, reasoning_effort=reasoning_effort, show_reasoning=show_reasoning,
+                attachments=attachments, request_id=request_id, regenerate=regenerate,
+                regenerate_msg_id=regenerate_msg_id, model_override=model_override,
+                attach_context=attach_context,
+            )
+        finally:
+            _finish_advisor_request(request_id)
+
+    @classmethod
+    def _ask_impl(
+        cls,
+        question: str,
+        account,
+        symbol: str | None = None,
+        timeframe: str = '4h',
+        user_profile: UserTradingProfile | None = None,
+        save_history: bool = True,
+        chat_id: str | None = None,
+        user=None,
+        reasoning_effort: str | None = None,
+        show_reasoning: bool | None = None,
+        attachments: list[dict] | None = None,
+        request_id: str | None = None,
+        regenerate: bool = False,
+        regenerate_msg_id: str | None = None,
+        model_override: str | None = None,
+        attach_context: bool | None = None,
     ) -> dict:
         t0 = time.monotonic()
         q = str(question or '').strip()
         if not q:
             raise ValueError("Введите сообщение для советника.")
         tf = timeframe if timeframe in ('15m', '1h', '4h', '12h', '1d') else '4h'
+        if regenerate:
+            cls._drop_last_message(chat_id, user=user, msg_id=regenerate_msg_id)
 
         cfg = cls.get_config(mask_secret=False)
+        # Настройки конкретного чата перекрывают глобальные (модель и подмешивание контекста).
+        clean_model = str(model_override or '').strip()[:120]
+        if clean_model:
+            cfg['model'] = clean_model
+        use_market_context = (
+            bool(cfg.get('attach_market_context', True))
+            if attach_context is None else bool(attach_context)
+        )
         effort_raw = str(reasoning_effort or cfg.get('reasoning_effort') or 'medium').strip().lower()
         effort = effort_raw if effort_raw in ALLOWED_EFFORT_LEVELS else 'medium'
         want_reasoning = bool(cfg.get('show_reasoning', True)) if show_reasoning is None else bool(show_reasoning)
 
+        set_advisor_stage(request_id, 'rag')
+        _raise_if_advisor_cancelled(request_id)
         ctx = cls._build_market_context(q, account, symbol, tf)
+        _raise_if_advisor_cancelled(request_id)
         backend = cfg['backend']
         base_prompt = cfg.get('system_prompt') or DEFAULT_ADVISOR_CONFIG['system_prompt']
         sys_prompt = f"{base_prompt}\n{_effort_prompt_suffix(effort, want_reasoning)}".strip()
@@ -1004,15 +1706,34 @@ class NautilusAdvisorService:
 
         user_msg = (
             f"{q}\n\n[Живой контекст терминала Nautilus]\n{ctx['facts_text']}"
-            if cfg.get('attach_market_context', True) else q
+            if use_market_context else q
         )
+
+        # Приложенные пользователем материалы попадают в промпт с явной меткой.
+        clean_attachments: list[dict] = []
+        for raw in (attachments if isinstance(attachments, (list, tuple)) else []):
+            if not isinstance(raw, dict):
+                continue
+            att_name = str(raw.get('name') or 'вложение').strip()[:120] or 'вложение'
+            att_text = str(raw.get('text') or '').strip()[:12000]
+            if att_text:
+                clean_attachments.append({'name': att_name, 'text': att_text})
+        if clean_attachments:
+            attach_block = '[Приложенные материалы]\n' + '\n\n'.join(
+                f"--- {a['name']} ---\n{a['text']}" for a in clean_attachments
+            )
+            user_msg = f"{user_msg}\n\n{attach_block}"
         messages.append({'role': 'user', 'content': user_msg})
 
         answer = None
         used_mode = backend
         error_note = None
+        provider_usage = {'tokens_in': None, 'tokens_out': None}
         max_tokens_by_effort = {'low': 600, 'medium': 1200, 'high': 2000}[effort]
 
+        set_advisor_stage(request_id, 'provider')
+        _raise_if_advisor_cancelled(request_id)
+        provider_started = time.monotonic()
         try:
             if backend == 'hermes_cli':
                 answer = _call_hermes_cli(
@@ -1024,6 +1745,7 @@ class NautilusAdvisorService:
                 answer = _call_opencode_cli(
                     f"{sys_prompt}\n\n{user_msg}",
                     model=cfg.get('model', ''),
+                    request_id=request_id,
                 )
             elif backend == 'openai_compat':
                 key = cfg.get('api_key') or os.getenv('OPENAI_API_KEY') or ''
@@ -1032,6 +1754,7 @@ class NautilusAdvisorService:
                     key,
                     cfg.get('model') or 'gpt-4o-mini',
                     messages,
+                    usage_out=provider_usage,
                 )
             elif backend == 'google':
                 from google import genai
@@ -1045,6 +1768,10 @@ class NautilusAdvisorService:
                     config={'system_instruction': sys_prompt, 'max_output_tokens': max_tokens_by_effort},
                 )
                 answer = (resp.text or '').strip()
+                usage_meta = getattr(resp, 'usage_metadata', None)
+                if usage_meta is not None:
+                    provider_usage['tokens_in'] = getattr(usage_meta, 'prompt_token_count', None)
+                    provider_usage['tokens_out'] = getattr(usage_meta, 'candidates_token_count', None)
             elif backend == 'anthropic':
                 from anthropic import Anthropic
                 key = cfg.get('api_key') or (user_profile.custom_api_key if user_profile else '') or os.getenv('ANTHROPIC_API_KEY')
@@ -1058,9 +1785,20 @@ class NautilusAdvisorService:
                     messages=[m for m in messages if m['role'] != 'system'],
                 )
                 answer = (msg.content[0].text or '').strip()
+                usage_meta = getattr(msg, 'usage', None)
+                if usage_meta is not None:
+                    provider_usage['tokens_in'] = getattr(usage_meta, 'input_tokens', None)
+                    provider_usage['tokens_out'] = getattr(usage_meta, 'output_tokens', None)
         except Exception as exc:
-            error_note = str(exc)
+            error_note = _describe_provider_error(exc)
             logger.warning("Advisor provider %s failed: %s", backend, exc)
+
+        # Сколько секунд занял провайдер: без этой цифры деградацию модели
+        # невозможно заметить, пока она не превратится в таймауты.
+        provider_latency_sec = round(time.monotonic() - provider_started, 1)
+
+        set_advisor_stage(request_id, 'postprocess')
+        _raise_if_advisor_cancelled(request_id)
 
         raw_reasoning, answer = _extract_reasoning_and_answer(answer or '')
 
@@ -1076,7 +1814,7 @@ class NautilusAdvisorService:
                 ctx.get('pair'), account, policy, ctx.get('studio_live'), ctx.get('arbiter'), snap,
             )
             plan = card['plan']
-            prefix = f"[Провайдер {backend} недоступен: {error_note} — переключено на локальный разбор]\n\n" if error_note else ""
+            prefix = f"[Резервный режим: {backend} — {error_note}. Ответ собран локально.]\n\n" if error_note else ""
             lines = [
                 f"1. Рынок ({ctx['pair_symbol']} · {tf}):",
                 *(f"   • {line}" for line in (ctx['tech_lines'] or ['Нет свежих свечей по паре — обновите данные в Терминале.'])),
@@ -1126,6 +1864,38 @@ class NautilusAdvisorService:
             score += 0.2
         confidence = 'high' if score >= 0.8 else ('medium' if score >= 0.6 else 'low')
 
+        # Человекочитаемое объяснение эвристики уверенности (RAG / качество / арбитр).
+        rag_note = (
+            f"RAG: найдено {len(ctx['rag_hits'])} релевантных материалов (+0.20)"
+            if ctx['rag_hits'] else "RAG: релевантных материалов нет (+0.00)"
+        )
+        if quality is None:
+            quality_note = 'Качество данных: проверка недоступна (+0.00)'
+        elif quality.get('ok'):
+            quality_note = 'Качество данных: проверка пройдена (+0.20)'
+        else:
+            quality_note = 'Качество данных: проверка не пройдена (+0.00)'
+        if ctx['arbiter'] and ctx['arbiter'].get('verdict') not in (None, 'HOLD'):
+            arbiter_note = (
+                f"Арбитр: {ctx['arbiter'].get('label') or 'сигнал'} — "
+                f"{ctx['arbiter'].get('verdict')} (+0.20)"
+            )
+        else:
+            arbiter_note = 'Арбитр: активного направленного сигнала нет (+0.00)'
+        confidence_reason = (
+            f"{rag_note}; {quality_note}; {arbiter_note}. "
+            f"База 0.40, итого {score:.2f} из 1.00 → уверенность {confidence}."
+        )
+        attachments_summary = (
+            f"Приложено материалов: {len(clean_attachments)} "
+            f"({', '.join(a['name'] for a in clean_attachments[:5])})"
+            if clean_attachments else ''
+        )
+        fallback = bool(error_note and used_mode == 'quant_local')
+        if fallback:
+            # При резервном ответе токены основного провайдера не отражают реальную генерацию.
+            provider_usage = {'tokens_in': None, 'tokens_out': None}
+
         entry = {
             'id': uuid.uuid4().hex[:10],
             'verdict': (ctx['studio_live'] or {}).get('action', 'HOLD'),
@@ -1135,7 +1905,11 @@ class NautilusAdvisorService:
             'reasoning': reasoning_text,
             'duration_ms': duration_ms,
             'sources': [
-                {'title': h.get('title', ''), 'source': h.get('source', ''), 'date': h.get('date', '')}
+                {
+                    'title': h.get('title') or '',
+                    'source': h.get('source') or '',
+                    'date': h.get('date') or '',
+                }
                 for h in ctx['rag_hits'][:4]
             ],
             'gates': {
@@ -1151,13 +1925,36 @@ class NautilusAdvisorService:
             'arbiter': ctx['arbiter'],
             'studio_live': ctx['studio_live'],
             'rag_hits': [
-                {'title': h['title'], 'source': h['source'], 'date': h['date'], 'url': h['url']}
+                {
+                    'title': h.get('title') or '',
+                    'source': h.get('source') or '',
+                    'date': h.get('date') or '',
+                    'url': h.get('url') or '',
+                }
                 for h in ctx['rag_hits'][:4]
             ],
+            'confidence_reason': confidence_reason,
+            'fallback': fallback,
+            # Причина резервного ответа — чтобы пользователь видел, почему нет ответа модели.
+            'fallback_reason': error_note or '',
+            'usage': {
+                # Провайдер, который фактически дал ответ: при fallback это quant_local,
+                # иначе карточка «провайдер: opencode_cli» противоречила бы режиму ответа.
+                'provider': used_mode,
+                'requested_provider': backend,
+                'tokens_in': provider_usage['tokens_in'],
+                'tokens_out': provider_usage['tokens_out'],
+                'cost_usd': None,
+                # Время ожидания провайдера: видно деградацию модели до таймаутов.
+                'latency_sec': provider_latency_sec,
+            },
+            'attachments_summary': attachments_summary,
+            'attachments': [{'name': a['name'], 'chars': len(a['text'])} for a in clean_attachments],
         }
         if save_history:
             resolved_chat_id = cls._append_history(entry, chat_id=chat_id, user=user)
             entry['chat_id'] = resolved_chat_id
         elif chat_id:
             entry['chat_id'] = chat_id
+        set_advisor_stage(request_id, 'done')
         return entry

@@ -1,14 +1,25 @@
+import json
+import subprocess
 import tempfile
+import threading
+import time
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.test import Client, TestCase
 from django.utils import timezone
 
-from apps.decision.advisor import NautilusAdvisorService
+from apps.decision import advisor as advisor_module
+from apps.decision.advisor import (
+    NautilusAdvisorService,
+    _call_opencode_cli,
+    cancel_advisor_request,
+    get_advisor_status,
+    start_advisor_request,
+)
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle
 
@@ -50,6 +61,54 @@ class AdvisorConnectionTests(TestCase):
             result = NautilusAdvisorService.check_connection('hermes_cli')
         self.assertFalse(result['ok'])
         self.assertIn('hermes', result['detail'].lower())
+
+    def test_list_models_opencode_reads_cli_output(self):
+        from apps.decision.advisor import _MODELS_CACHE
+
+        with patch.dict(_MODELS_CACHE, {}, clear=True), \
+             patch('apps.decision.advisor.shutil.which', return_value='opencode'), \
+             patch('apps.decision.advisor._run_cli_models', return_value=['opencode/hy4-flash-free', 'opencode/beam-free']) as run:
+            result = NautilusAdvisorService.list_models('opencode_cli')
+
+        run.assert_called_once_with(['opencode', 'models'])
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['models'], ['opencode/hy4-flash-free', 'opencode/beam-free'])
+        self.assertFalse(result['cached'])
+
+    def test_list_models_are_cached_until_refresh(self):
+        from apps.decision.advisor import _MODELS_CACHE
+
+        with patch.dict(_MODELS_CACHE, {}, clear=True), \
+             patch('apps.decision.advisor.shutil.which', return_value='opencode'), \
+             patch('apps.decision.advisor._run_cli_models', return_value=['opencode/beam-free']) as run:
+            first = NautilusAdvisorService.list_models('opencode_cli')
+            second = NautilusAdvisorService.list_models('opencode_cli')
+            third = NautilusAdvisorService.list_models('opencode_cli', refresh=True)
+
+        self.assertFalse(first['cached'])
+        self.assertTrue(second['cached'])
+        self.assertFalse(third['cached'])
+        self.assertEqual(run.call_count, 2)
+
+    def test_list_models_unknown_backend(self):
+        result = NautilusAdvisorService.list_models('nope')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['models'], [])
+
+    def test_list_models_endpoint_returns_provider_models(self):
+        user = User.objects.create_user(username='adv_models', password='pw')
+        self.client.force_login(user)
+        from apps.decision.advisor import _MODELS_CACHE
+
+        with patch.dict(_MODELS_CACHE, {}, clear=True), \
+             patch('apps.decision.advisor.shutil.which', return_value='opencode'), \
+             patch('apps.decision.advisor._run_cli_models', return_value=['opencode/beam-free']):
+            resp = self.client.get('/api/advisor/config/?action=models&backend=opencode_cli')
+
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['models'], ['opencode/beam-free'])
 
 
 class AdvisorTests(TestCase):
@@ -347,3 +406,599 @@ class AdvisorTests(TestCase):
                 kept_ids = [m['id'] for m in del_resp.json()['chat']['messages']]
                 self.assertNotIn(entry['id'], kept_ids)
                 self.assertEqual(len(kept_ids), 1)
+
+
+class AdvisorExpandedContractTests(TestCase):
+    """Расширенный контракт советника: вложения, стадии, отмена и чаты."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('expanded_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='SOL/USDT:USDT', base_asset='SOL',
+            quote_asset='USDT', is_active=True,
+        )
+        self.client.force_login(self.user)
+
+    def _post(self, payload, url='/api/advisor/ask/'):
+        return self.client.post(url, data=json.dumps(payload), content_type='application/json')
+
+    def test_ask_entry_fields_and_confidence_explanation(self):
+        hit = {
+            'id': 'rag-1', 'title': 'Обзор рынка', 'source': 'CoinDesk',
+            'date': '2026-11-27', 'snippet': 'Короткая выдержка', 'url': 'https://example.com/1',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'), \
+                 patch('apps.decision.advisor.KnowledgeRAGService.search', return_value={'results': [hit]}):
+                entry = NautilusAdvisorService.ask(
+                    'Кратко по рынку', account=self.account, save_history=False,
+                )
+                self.assertTrue(entry['sources'])
+                self.assertEqual(entry['sources'][0]['date'], '2026-11-27')
+                for src in entry['sources']:
+                    self.assertIn('date', src)
+                self.assertIn('RAG', entry['confidence_reason'])
+                self.assertIn('Качество данных', entry['confidence_reason'])
+                self.assertIn('Арбитр', entry['confidence_reason'])
+                self.assertFalse(entry['fallback'])
+                self.assertEqual(entry['usage']['provider'], 'quant_local')
+                self.assertEqual(entry['usage']['requested_provider'], 'quant_local')
+                self.assertIsNone(entry['usage']['tokens_in'])
+                self.assertIsNone(entry['usage']['tokens_out'])
+                self.assertIsNone(entry['usage']['cost_usd'])
+                # Время ожидания провайдера — чтобы деградацию модели было видно.
+                self.assertIsInstance(entry['usage']['latency_sec'], float)
+                self.assertGreaterEqual(entry['usage']['latency_sec'], 0.0)
+                self.assertEqual(entry['attachments_summary'], '')
+
+    def test_provider_failure_sets_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'hermes_cli'})
+                with patch('apps.decision.advisor._call_hermes_cli', side_effect=RuntimeError('сбой провайдера')):
+                    entry = NautilusAdvisorService.ask('Разбор', account=self.account, save_history=False)
+        self.assertTrue(entry['fallback'])
+        self.assertEqual(entry['mode'], 'quant_local')
+        # Провайдер в usage — фактический автор ответа, запрошенный сохраняется отдельно.
+        self.assertEqual(entry['usage']['provider'], 'quant_local')
+        self.assertEqual(entry['usage']['requested_provider'], 'hermes_cli')
+        self.assertIsNone(entry['usage']['tokens_in'])
+        self.assertEqual(entry['fallback_reason'], 'сбой провайдера')
+
+    def test_provider_timeout_is_reported_without_technical_dump(self):
+        """Сырой TimeoutExpired содержит командную строку CLI — пользователю его не показываем."""
+        long_cmd = ['C:\\Users\\user\\AppData\\Roaming\\npm\\opencode.CMD', 'run', '--auto', '-f', 'C:\\Temp\\x.md']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'opencode_cli'})
+                with patch(
+                    'apps.decision.advisor._call_opencode_cli',
+                    side_effect=subprocess.TimeoutExpired(long_cmd, 90),
+                ):
+                    entry = NautilusAdvisorService.ask('Разбор', account=self.account, save_history=False)
+        self.assertTrue(entry['fallback'])
+        self.assertEqual(entry['fallback_reason'], 'провайдер не ответил за 90 с')
+        self.assertNotIn('opencode.CMD', entry['answer'])
+        self.assertNotIn('AppData', entry['answer'])
+        self.assertIn('Резервный режим', entry['answer'])
+        self.assertIn('провайдер не ответил за 90 с', entry['answer'])
+
+    def test_describe_provider_error_shortens_long_messages(self):
+        from apps.decision.advisor import _describe_provider_error
+
+        self.assertEqual(
+            _describe_provider_error(subprocess.TimeoutExpired(['x'], 90)),
+            'провайдер не ответил за 90 с',
+        )
+        self.assertEqual(_describe_provider_error(RuntimeError('')), 'провайдер вернул пустой ответ')
+        long_text = 'OpenCode CLI: ' + ('очень длинный хвост ' * 40)
+        shortened = _describe_provider_error(RuntimeError(long_text))
+        self.assertLessEqual(len(shortened), 160)
+        self.assertTrue(shortened.startswith('OpenCode CLI:'))
+
+    def test_opencode_cli_retries_once_after_timeout(self):
+        """Зависший первый вызов не должен сразу отдавать fallback: есть вторая попытка."""
+        with patch('apps.decision.advisor._call_opencode_cli_once', side_effect=[
+            subprocess.TimeoutExpired(['opencode'], 75), 'Ответ со второй попытки',
+        ]) as once:
+            out = _call_opencode_cli('вопрос')
+        self.assertEqual(out, 'Ответ со второй попытки')
+        self.assertEqual(once.call_count, 2)
+
+    def test_opencode_cli_retries_empty_answer(self):
+        from apps.decision.advisor import ProviderEmptyAnswerError
+
+        with patch('apps.decision.advisor._call_opencode_cli_once', side_effect=[
+            ProviderEmptyAnswerError('пусто'), 'Ответ',
+        ]) as once:
+            self.assertEqual(_call_opencode_cli('вопрос'), 'Ответ')
+        self.assertEqual(once.call_count, 2)
+
+    def test_opencode_cli_does_not_retry_on_cancel(self):
+        from apps.decision.advisor import AdvisorCancelledError
+
+        with patch(
+            'apps.decision.advisor._call_opencode_cli_once',
+            side_effect=AdvisorCancelledError('отмена'),
+        ) as once:
+            with self.assertRaises(AdvisorCancelledError):
+                _call_opencode_cli('вопрос')
+        self.assertEqual(once.call_count, 1)
+
+    def test_opencode_cli_does_not_retry_on_fatal_error(self):
+        from apps.decision.advisor import ProviderFatalError
+
+        with patch(
+            'apps.decision.advisor._call_opencode_cli_once',
+            side_effect=ProviderFatalError('OpenCode CLI: model not found'),
+        ) as once:
+            with self.assertRaises(ProviderFatalError):
+                _call_opencode_cli('вопрос')
+        self.assertEqual(once.call_count, 1)
+
+    def test_opencode_cli_stops_after_two_attempts_and_reports_attempts(self):
+        from apps.decision.advisor import _describe_provider_error
+
+        with patch(
+            'apps.decision.advisor._call_opencode_cli_once',
+            side_effect=subprocess.TimeoutExpired(['opencode'], 75),
+        ) as once:
+            with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                _call_opencode_cli('вопрос')
+        self.assertEqual(once.call_count, 2)
+        self.assertEqual(ctx.exception.attempts, 2)
+        self.assertIn('2 попытки', _describe_provider_error(ctx.exception))
+
+    def test_opencode_cli_classifies_errors_for_retry(self):
+        from apps.decision.advisor import (
+            ProviderEmptyAnswerError,
+            ProviderFatalError,
+            ProviderTransientError,
+        )
+
+        def proc(returncode, stdout='', stderr=''):
+            fake = MagicMock()
+            fake.poll.return_value = returncode
+            fake.returncode = returncode
+            fake.communicate.return_value = (stdout, stderr)
+            return fake
+
+        cases = [
+            (proc(0, '', ''), ProviderEmptyAnswerError),
+            (proc(1, '', 'Error: model not found'), ProviderFatalError),
+            (proc(1, '', 'Connection reset by peer'), ProviderTransientError),
+        ]
+        for fake_proc, expected in cases:
+            with patch('apps.decision.advisor.shutil.which', return_value='/bin/opencode'), \
+                 patch('apps.decision.advisor.subprocess.Popen', return_value=fake_proc):
+                with self.assertRaises(expected):
+                    advisor_module._call_opencode_cli_once('вопрос')
+
+    def test_google_usage_is_captured(self):
+        import sys
+        import types
+
+        fake_google = types.ModuleType('google')
+        fake_google.genai = MagicMock()
+        response = MagicMock()
+        response.text = 'Ответ Google'
+        response.usage_metadata.prompt_token_count = 11
+        response.usage_metadata.candidates_token_count = 7
+        fake_google.genai.Client.return_value.models.generate_content.return_value = response
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'), \
+                 patch.dict(sys.modules, {'google': fake_google}):
+                NautilusAdvisorService.save_config({'backend': 'google', 'api_key': 'test-key'})
+                entry = NautilusAdvisorService.ask('Разбор', account=self.account, save_history=False)
+        self.assertEqual(entry['answer'], 'Ответ Google')
+        self.assertEqual(entry['usage']['provider'], 'google')
+        self.assertEqual(entry['usage']['tokens_in'], 11)
+        self.assertEqual(entry['usage']['tokens_out'], 7)
+        self.assertIsNone(entry['usage']['cost_usd'])
+
+    def test_attachments_reach_provider_and_regenerate_replaces_last_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'hermes_cli'})
+                chat = NautilusAdvisorService.create_chat(user=self.user)
+                prompts = []
+
+                def fake_call(prompt, model='', base_url=''):
+                    prompts.append(prompt)
+                    return 'Ответ советника'
+
+                with patch('apps.decision.advisor._call_hermes_cli', side_effect=fake_call):
+                    first = NautilusAdvisorService.ask(
+                        'Первый вопрос', account=self.account, chat_id=chat['id'], user=self.user,
+                        attachments=[{'name': 'report.txt', 'text': 'Данные из отчёта: рост 5%'}],
+                        request_id='req-attachments-first',
+                    )
+                    NautilusAdvisorService.ask(
+                        'Второй вопрос', account=self.account, chat_id=chat['id'], user=self.user,
+                        regenerate=True,
+                    )
+                self.assertIn('[Приложенные материалы]', prompts[0])
+                self.assertIn('report.txt', prompts[0])
+                self.assertIn('Данные из отчёта', prompts[0])
+                self.assertIn('report.txt', first['attachments_summary'])
+                self.assertEqual(get_advisor_status('req-attachments-first')['stage'], 'done')
+                msgs = NautilusAdvisorService.get_history(chat_id=chat['id'], user=self.user)
+                self.assertEqual(len(msgs), 1)
+                self.assertEqual(msgs[0]['question'], 'Второй вопрос')
+
+    def test_request_registry_stages_and_cancel(self):
+        rid = 'req-cancel-direct'
+        start_advisor_request(rid)
+        self.assertEqual(get_advisor_status(rid), {
+            'stage': 'context', 'done': False, 'cancelled': False,
+        })
+        advisor_module.set_advisor_stage(rid, 'rag')
+        self.assertEqual(get_advisor_status(rid)['stage'], 'rag')
+        self.assertTrue(cancel_advisor_request(rid))
+        self.assertTrue(get_advisor_status(rid)['cancelled'])
+        self.assertFalse(cancel_advisor_request('req-does-not-exist'))
+        # STOP, нажатый до старта обработки, не должен теряться.
+        self.assertTrue(get_advisor_status('req-does-not-exist')['cancelled'])
+        start_advisor_request('req-does-not-exist')
+        self.assertTrue(get_advisor_status('req-does-not-exist')['cancelled'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                with self.assertRaises(RuntimeError):
+                    NautilusAdvisorService.ask(
+                        'Отменённый запрос', account=self.account, save_history=False, request_id=rid,
+                    )
+                with self.assertRaises(RuntimeError):
+                    NautilusAdvisorService.ask(
+                        'Отмена пришла раньше старта', account=self.account,
+                        save_history=False, request_id='req-does-not-exist',
+                    )
+        status = get_advisor_status(rid)
+        self.assertTrue(status['done'])
+        self.assertTrue(status['cancelled'])
+        self.assertEqual(get_advisor_status(None)['done'], True)
+
+    def test_opencode_cli_popen_cancel_and_success(self):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.communicate.return_value = ('', '')
+        with patch('apps.decision.advisor.shutil.which', return_value='/bin/opencode'), \
+             patch('apps.decision.advisor.subprocess.Popen', return_value=proc), \
+             patch('apps.decision.advisor.time.sleep'):
+            start_advisor_request('req-cli-cancel')
+            cancel_advisor_request('req-cli-cancel')
+            with self.assertRaises(RuntimeError):
+                _call_opencode_cli('вопрос', request_id='req-cli-cancel')
+        proc.kill.assert_called_once()
+
+        success_proc = MagicMock()
+        success_proc.poll.return_value = 0
+        success_proc.communicate.return_value = ('Ответ CLI', '')
+        success_proc.returncode = 0
+        with patch('apps.decision.advisor.shutil.which', return_value='/bin/opencode'), \
+             patch('apps.decision.advisor.subprocess.Popen', return_value=success_proc), \
+             patch('apps.decision.advisor.time.sleep'):
+            self.assertEqual(_call_opencode_cli('вопрос'), 'Ответ CLI')
+
+        # Процесс, который «висит»: communicate не возвращается до kill.
+        hung = MagicMock()
+        hung.poll.return_value = None
+        release = threading.Event()
+
+        def _hang():
+            release.wait(5)
+            return ('', '')
+
+        hung.communicate.side_effect = _hang
+        clock = {'t': 0.0}
+
+        def fast_clock():
+            # Часы прыгают вперёд: таймаут срабатывает без реального ожидания.
+            clock['t'] += 100.0
+            return clock['t']
+
+        with patch('apps.decision.advisor.shutil.which', return_value='/bin/opencode'), \
+             patch('apps.decision.advisor.subprocess.Popen', return_value=hung), \
+             patch('apps.decision.advisor.time.sleep'), \
+             patch('apps.decision.advisor._kill_process_tree', side_effect=lambda p: release.set()), \
+             patch('apps.decision.advisor.time.monotonic', side_effect=fast_clock):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _call_opencode_cli('вопрос')
+
+    def test_timeout_kills_whole_process_tree(self):
+        """Регресс: proc.kill() убивал только .CMD-обёртку, opencode.exe оставался жить."""
+        proc = MagicMock()
+        proc.pid = 4321
+        with patch('apps.decision.advisor.os.name', 'nt'), \
+             patch('apps.decision.advisor.subprocess.run') as run:
+            advisor_module._kill_process_tree(proc)
+        args = run.call_args[0][0]
+        self.assertEqual(args[:3], ['taskkill', '/F', '/T'])
+        self.assertIn('4321', args)
+        proc.kill.assert_not_called()
+
+    def test_timeout_kills_process_when_taskkill_unavailable(self):
+        proc = MagicMock()
+        proc.pid = 99
+        with patch('apps.decision.advisor.os.name', 'posix'):
+            advisor_module._kill_process_tree(proc)
+        proc.kill.assert_called_once()
+
+    def test_opencode_cli_reads_large_stdout_without_deadlock(self):
+        """Регресс: без вычитывания пайпов CLI блокировался на буфере и уходил в таймаут."""
+        import sys
+
+        real_popen = subprocess.Popen
+        script = "import sys; sys.stdout.write('x' * 200000); sys.stdout.flush()"
+
+        def fake_popen(cmd, **kwargs):  # noqa: ANN001 - тестовая обёртка
+            return real_popen([sys.executable, '-c', script], **kwargs)
+
+        started = time.monotonic()
+        with patch('apps.decision.advisor.shutil.which', return_value='/bin/opencode'), \
+             patch('apps.decision.advisor.subprocess.Popen', side_effect=fake_popen):
+            out = _call_opencode_cli('вопрос')
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(out.strip()), 200000)
+        self.assertLess(elapsed, 60, 'ответ должен приходить, а не уходить в таймаут')
+
+    def test_chat_settings_tags_search_export_and_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                chat = NautilusAdvisorService.create_chat(title='Биткоин обзор', user=self.user)
+                updated = NautilusAdvisorService.set_chat_settings(chat['id'], {
+                    'model': 'm1', 'effort': 'high',
+                    'attach_context': False, 'show_reasoning': False,
+                }, user=self.user)
+                self.assertEqual(updated['settings']['model'], 'm1')
+                self.assertFalse(updated['settings']['attach_context'])
+                tagged = NautilusAdvisorService.set_chat_tags(
+                    chat['id'], ['Крипто', 'обзор', 'Крипто'], user=self.user,
+                )
+                self.assertEqual(tagged['tags'], ['Крипто', 'обзор'])
+                self.assertEqual(len(NautilusAdvisorService.search_chats('ОБЗОР', user=self.user)), 1)
+                self.assertEqual(NautilusAdvisorService.search_chats('нет-такого', user=self.user), [])
+
+                NautilusAdvisorService._append_history({
+                    'id': 'msg-1', 'question': 'Что по BTC?',
+                    'verdict': 'HOLD', 'confidence': 'medium',
+                    'answer': 'Держим позицию.', 'timestamp': '2026-11-27T10:00:00+00:00',
+                    'sources': [{'title': 'Материал', 'source': 'CoinDesk', 'date': '2026-11-26'}],
+                }, chat_id=chat['id'], user=self.user)
+                markdown = NautilusAdvisorService.export_chat_markdown(chat['id'], user=self.user)
+                for fragment in ('Биткоин обзор', 'Что по BTC?', 'HOLD', 'medium',
+                                 'Держим позицию.', 'CoinDesk', '2026-11-26'):
+                    self.assertIn(fragment, markdown)
+                with self.assertRaises(ValueError):
+                    NautilusAdvisorService.set_message_feedback(chat['id'], 'msg-1', 'maybe', user=self.user)
+                rated = NautilusAdvisorService.set_message_feedback(chat['id'], 'msg-1', 'up', user=self.user)
+                self.assertEqual(rated['messages'][0]['feedback'], 'up')
+
+    def test_api_actions_for_expanded_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                new_chat = self._post({'action': 'new_chat', 'title': 'Тест расширенного чата'})
+                self.assertEqual(new_chat.status_code, 200)
+                cid = new_chat.json()['chat']['id']
+
+                asked = self._post({
+                    'account_id': self.account.id, 'chat_id': cid, 'symbol': 'SOL/USDT:USDT',
+                    'question': 'Разбор с вложением', 'request_id': 'req-api-ask',
+                    'attachments': [{'name': 'notes.md', 'text': 'Заметки по сделке'}],
+                })
+                self.assertEqual(asked.status_code, 200)
+                entry = asked.json()['entry']
+                self.assertIn('notes.md', entry['attachments_summary'])
+                self.assertIn('confidence_reason', entry)
+                self.assertEqual(entry['usage']['provider'], 'quant_local')
+
+                status = self._post({'action': 'status', 'request_id': 'req-api-ask'})
+                self.assertTrue(status.json()['ok'])
+                self.assertEqual(status.json()['status']['stage'], 'done')
+                self.assertTrue(status.json()['done'])
+
+                start_advisor_request('req-api-cancel')
+                cancelled = self._post({'action': 'cancel', 'request_id': 'req-api-cancel'})
+                self.assertTrue(cancelled.json()['cancelled'])
+                self.assertTrue(cancelled.json()['status']['cancelled'])
+                unknown = self._post({'action': 'cancel', 'request_id': 'req-unknown'})
+                self.assertFalse(unknown.json()['cancelled'])
+
+                msg_id = entry['id']
+                feedback = self._post({
+                    'action': 'feedback', 'chat_id': cid, 'msg_id': msg_id, 'rating': 'down',
+                })
+                self.assertEqual(feedback.status_code, 200)
+                rated = next(m for m in feedback.json()['chat']['messages'] if m['id'] == msg_id)
+                self.assertEqual(rated['feedback'], 'down')
+
+                exported = self._post({'action': 'export_chat', 'chat_id': cid})
+                self.assertIn('Разбор с вложением', exported.json()['markdown'])
+
+                settings = self._post({
+                    'action': 'set_chat_settings', 'chat_id': cid,
+                    'settings': {'model': 'gpt-test', 'effort': 'low', 'show_reasoning': False},
+                })
+                self.assertEqual(settings.json()['settings']['model'], 'gpt-test')
+                tags = self._post({
+                    'action': 'set_chat_tags', 'chat_id': cid, 'tags': ['btc', 'обзор'],
+                })
+                self.assertEqual(tags.json()['tags'], ['btc', 'обзор'])
+                found = self._post({'action': 'search_chats', 'q': 'ОБЗОР'})
+                self.assertEqual(len(found.json()['chats']), 1)
+
+                with patch('apps.execution.mvp_views.RuntimeServiceManager.status', return_value={
+                    'telegram_advisor': {
+                        'running': True, 'last_status': 'Слушает сообщения',
+                        'last_run': '2026-11-27T10:00:00+00:00', 'queue': 3,
+                    },
+                }):
+                    tg = self._post({'action': 'telegram_status'})
+                self.assertEqual(tg.status_code, 200)
+                self.assertTrue(tg.json()['enabled'])
+                self.assertEqual(tg.json()['status'], 'Слушает сообщения')
+                self.assertEqual(tg.json()['last_message_at'], '2026-11-27T10:00:00+00:00')
+                self.assertEqual(tg.json()['queue'], 3)
+
+                bad_rating = self._post({
+                    'action': 'feedback', 'chat_id': cid, 'msg_id': msg_id, 'rating': 'sideways',
+                })
+                self.assertEqual(bad_rating.status_code, 400)
+
+
+class AdvisorRegenerateTargetTests(TestCase):
+    """Перегенерация должна удалять именно то сообщение, у которого нажата кнопка."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('adv_regen_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+
+    def test_regenerate_msg_id_keeps_newest_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'hermes_cli'})
+                chat = NautilusAdvisorService.create_chat(user=self.user)
+                with patch('apps.decision.advisor._call_hermes_cli', return_value='Ответ'):
+                    first = NautilusAdvisorService.ask(
+                        'Вопрос 1', account=self.account, chat_id=chat['id'], user=self.user,
+                    )
+                    second = NautilusAdvisorService.ask(
+                        'Вопрос 2', account=self.account, chat_id=chat['id'], user=self.user,
+                    )
+                    NautilusAdvisorService.ask(
+                        'Вопрос 1', account=self.account, chat_id=chat['id'], user=self.user,
+                        regenerate=True, regenerate_msg_id=first['id'],
+                    )
+                msgs = NautilusAdvisorService.get_history(chat_id=chat['id'], user=self.user)
+                ids = [m['id'] for m in msgs]
+                self.assertNotIn(first['id'], ids, 'старое сообщение должно быть заменено')
+                self.assertIn(second['id'], ids, 'последнее сообщение не должно пострадать')
+                self.assertEqual([m['question'] for m in msgs], ['Вопрос 2', 'Вопрос 1'])
+
+    def test_unknown_regenerate_msg_id_keeps_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'hermes_cli'})
+                chat = NautilusAdvisorService.create_chat(user=self.user)
+                with patch('apps.decision.advisor._call_hermes_cli', return_value='Ответ'):
+                    NautilusAdvisorService.ask(
+                        'Единственный вопрос', account=self.account, chat_id=chat['id'], user=self.user,
+                    )
+                    NautilusAdvisorService._drop_last_message(
+                        chat['id'], user=self.user, msg_id='несуществующий',
+                    )
+                msgs = NautilusAdvisorService.get_history(chat_id=chat['id'], user=self.user)
+                self.assertEqual(len(msgs), 1)
+
+
+class AdvisorChatOverridesTests(TestCase):
+    """Настройки чата (модель, подмешивание контекста) должны реально применяться."""
+
+    def setUp(self):
+        self.user = User.objects.create_user('adv_override_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit', balance_usdt=Decimal('1000'),
+        )
+
+    def test_chat_model_and_context_flag_are_applied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                NautilusAdvisorService.save_config({'backend': 'hermes_cli', 'model': 'global-model'})
+                chat = NautilusAdvisorService.create_chat(user=self.user)
+                seen = {}
+
+                def fake_call(prompt, model='', base_url=''):
+                    seen['model'] = model
+                    seen['prompt'] = prompt
+                    return 'Ответ'
+
+                with patch('apps.decision.advisor._call_hermes_cli', side_effect=fake_call):
+                    NautilusAdvisorService.ask(
+                        'Проверка', account=self.account, chat_id=chat['id'], user=self.user,
+                        model_override='chat-model', attach_context=False,
+                    )
+                self.assertEqual(seen['model'], 'chat-model')
+                self.assertNotIn('Живой контекст терминала', seen['prompt'])
+
+    def test_telegram_queue_absent_is_not_faked(self):
+        client = Client()
+        client.force_login(self.user)
+        with patch('apps.execution.mvp_views.RuntimeServiceManager.status', return_value={
+            'telegram_advisor': {'running': False, 'last_status': 'Остановлен'},
+        }):
+            resp = client.post(
+                '/api/advisor/ask/',
+                data=json.dumps({'action': 'telegram_status'}),
+                content_type='application/json',
+            )
+        payload = resp.json()
+        self.assertIsNone(payload['queue'])
+        self.assertIsInstance(payload['advisor_queue'], int)
+
+    def test_parallel_history_appends_do_not_lose_messages(self):
+        """Два одновременных запроса не должны затирать сообщения друг друга."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                chat = NautilusAdvisorService.create_chat(user=self.user)
+                errors = []
+
+                def append(idx):
+                    try:
+                        NautilusAdvisorService._append_history({
+                            'id': f'msg-{idx}',
+                            'question': f'Вопрос {idx}',
+                            'answer': 'Ответ',
+                            'timestamp': f'2026-11-28T10:00:{idx:02d}+00:00',
+                        }, chat_id=chat['id'], user=self.user)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=append, args=(i,)) for i in range(10)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(20)
+                self.assertEqual(errors, [])
+                msgs = NautilusAdvisorService.get_history(chat_id=chat['id'], user=self.user)
+                ids = {m['id'] for m in msgs}
+                self.assertEqual(len(ids), 10, f'потеряны сообщения: {sorted(ids)}')

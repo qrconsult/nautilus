@@ -475,6 +475,62 @@
     .adv-threads { display: none; }
     .adv-threads.open-mobile { display: flex; position: fixed; left: 0; top: 0; bottom: 0; z-index: 60; box-shadow: 4px 0 24px rgba(0, 0, 0, 0.45); }
 }
+/* === expanded advisor UI === */
+.adv-stage-timeline { display: flex; flex-direction: column; gap: 5px; }
+.adv-stage-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-muted); }
+.adv-stage-dot { width: 11px; height: 11px; border-radius: 50%; border: 1px solid var(--border-strong); flex-shrink: 0; box-sizing: border-box; }
+.adv-stage-row.is-active { color: #93c5fd; }
+.adv-stage-row.is-active .adv-stage-dot { background: #3b82f6; border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18); }
+.adv-stage-row.is-done { color: #86efac; }
+.adv-stage-row.is-done .adv-stage-dot { background: #22c55e; border-color: #22c55e; }
+.adv-stop-btn { margin-top: 2px; }
+.adv-verdict-card {
+    border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.35);
+    padding: 9px 11px; margin: 0 0 10px 0; display: flex; flex-direction: column; gap: 6px;
+}
+.adv-verdict-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.adv-conf-reason { font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; }
+.adv-gates { display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px; }
+.adv-usage { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.adv-fallback-banner {
+    border-left: 3px solid #f59e0b; background: rgba(245, 158, 11, 0.12); color: #fbbf24;
+    padding: 6px 10px; border-radius: 0 6px 6px 0; font-size: 11.5px;
+}
+.adv-followups { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); }
+.adv-error-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    border-left: 3px solid #ef4444; background: rgba(239, 68, 68, 0.10);
+    padding: 8px 11px; border-radius: 0 6px 6px 0; font-size: 12px;
+}
+.adv-error-text { color: #fca5a5; flex: 1 1 220px; }
+.adv-followup-chip {
+    border: 1px solid var(--border-strong); background: var(--bg-canvas); color: #93c5fd;
+    border-radius: 14px; padding: 3px 10px; font-size: 11px; cursor: pointer;
+}
+.adv-followup-chip:hover { background: rgba(59, 130, 246, 0.16); border-color: rgba(59, 130, 246, 0.5); }
+.adv-answer-md ul ul, .adv-answer-md ol ol, .adv-answer-md ul ol, .adv-answer-md ol ul { margin: 2px 0 4px 0; }
+.adv-answer-md li.adv-task { list-style: none; margin-left: -18px; }
+.adv-answer-md input[type="checkbox"] { margin-right: 6px; vertical-align: middle; }
+.adv-attach-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.adv-attach-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.adv-attach-chip {
+    display: inline-flex; align-items: center; gap: 5px; background: rgba(59, 130, 246, 0.12);
+    border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 6px; padding: 2px 6px 2px 9px;
+    font-size: 11px; color: var(--text-primary);
+}
+.adv-attach-chip button { border: none; background: transparent; color: var(--text-muted); cursor: pointer; font-size: 12px; line-height: 1; padding: 0 2px; }
+.adv-attach-chip button:hover { color: #f87171; }
+.adv-threads-search { padding: 7px 8px; border-bottom: 1px solid var(--border); }
+.adv-threads-search input {
+    width: 100%; padding: 5px 9px; font-size: 11.5px; background: var(--bg-canvas);
+    border: 1px solid var(--border); border-radius: 6px; color: var(--text-primary); outline: none;
+}
+.adv-threads-search input:focus { border-color: var(--accent-focus); }
+.adv-chat-settings { display: flex; flex-direction: column; gap: 7px; }
+.adv-chat-settings label { font-size: 11px; color: var(--text-muted); display: block; margin-bottom: 3px; }
+.adv-tg-row { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 11.5px; color: var(--text-secondary); margin-bottom: 8px; }
+.adv-tg-row b { color: var(--text-primary); font-weight: 600; }
+.adv-inflight-note { font-size: 11px; color: #93c5fd; }
 </style>
 {% endblock %}
 
@@ -487,6 +543,9 @@
             <button type="button" id="advNewChatBtn" class="ds-btn ds-btn-primary ds-btn-sm" title="Создать новый чат" style="white-space:nowrap;">
                 <i class="bi bi-plus-lg"></i> Новый
             </button>
+        </div>
+        <div class="adv-threads-search">
+            <input type="text" id="advChatSearch" placeholder="Поиск по чатам…" autocomplete="off">
         </div>
         <div class="adv-threads-list" id="advThreadsList">
             {% for ch in chats %}
@@ -530,6 +589,9 @@
                 </select>
             </div>
             <div class="d-flex align-items-center gap-2" style="flex-shrink:0;">
+                <button type="button" id="advExportBtn" class="ds-btn ds-btn-sm" title="Экспортировать чат в Markdown" style="white-space:nowrap;">
+                    <i class="bi bi-download"></i> Экспорт
+                </button>
                 <button type="button" id="advClearBtn" class="ds-btn ds-btn-sm" title="Очистить текущий чат" style="white-space:nowrap;">
                     <i class="bi bi-eraser"></i> Очистить
                 </button>
@@ -551,7 +613,14 @@
             {% endif %}
 
             {% for item in history %}
-            <div class="adv-turn" data-msg-id="{{ item.id|default:item.timestamp }}">
+            <div class="adv-turn" data-msg-id="{{ item.id|default:item.timestamp }}"
+                 data-question="{{ item.question }}"
+                 data-symbol="{{ item.symbol|default:'' }}"
+                 data-timeframe="{{ item.timeframe|default:'' }}"
+                 data-effort="{{ item.effort|default:'' }}"
+                 data-verdict="{{ item.verdict|default:'' }}"
+                 data-risk="{{ item.risk_level|default:'' }}"
+                 data-confidence="{{ item.confidence|default:'' }}">
                 <div class="adv-user-row">
                     <div class="adv-bubble-user">{{ item.question }}</div>
                     <div class="adv-msg-actions">
@@ -574,8 +643,37 @@
                             {% endif %}
                             <span class="ds-badge ds-badge-info">{{ item.mode }}</span>
                             <button type="button" class="adv-icon-btn" data-msg-copy title="Копировать ответ"><i class="bi bi-clipboard"></i></button>
+                            <button type="button" class="adv-icon-btn" data-msg-feedback="up" title="Хороший ответ"><i class="bi bi-hand-thumbs-up"></i></button>
+                            <button type="button" class="adv-icon-btn" data-msg-feedback="down" title="Плохой ответ"><i class="bi bi-hand-thumbs-down"></i></button>
+                            <button type="button" class="adv-icon-btn" data-msg-regenerate title="Перегенерировать ответ"><i class="bi bi-arrow-clockwise"></i></button>
                         </div>
                     </div>
+                    {% if item.risk_level or item.confidence_reason or item.fallback or item.gates or item.usage %}
+                    <div class="adv-verdict-card">
+                        {% if item.fallback %}<div class="adv-fallback-banner">Резервный режим: модель недоступна{% if item.fallback_reason %} ({{ item.fallback_reason }}){% endif %} — ответ собран по локальным данным.</div>{% endif %}
+                        <div class="adv-verdict-badges">
+                            {% if item.verdict %}<span class="ds-badge ds-badge-info">Вердикт: {{ item.verdict }}</span>{% endif %}
+                            {% if item.risk_level %}<span class="ds-badge ds-badge-warn">Риск: {{ item.risk_level }}</span>{% endif %}
+                            {% if item.confidence %}<span class="ds-badge ds-badge-muted" title="{{ item.confidence_reason|default:'Уверенность модели' }}">Уверенность: {{ item.confidence }}</span>{% endif %}
+                        </div>
+                        {% if item.confidence_reason %}<div class="adv-conf-reason">{{ item.confidence_reason }}</div>{% endif %}
+                        {% if item.gates %}
+                        <div class="adv-gates">
+                            <span class="ds-badge {% if item.gates.quality_ok %}ds-badge-long{% else %}ds-badge-warn{% endif %}">проверка данных: {% if item.gates.quality_ok %}ок{% else %}нет{% endif %}</span>
+                            <span class="ds-badge {% if item.gates.research_allowed %}ds-badge-long{% else %}ds-badge-warn{% endif %}">исследование: {% if item.gates.research_allowed %}разрешено{% else %}запрещено{% endif %}</span>
+                        </div>
+                        {% endif %}
+                        {% if item.usage %}
+                        <div class="adv-usage">
+                            <span>провайдер: {{ item.usage.provider|default_if_none:'—' }}</span>
+                            {% if item.usage.requested_provider and item.usage.requested_provider != item.usage.provider %}<span>запрошен: {{ item.usage.requested_provider }}</span>{% endif %}
+                            <span>токены: {{ item.usage.tokens_in|default_if_none:'—' }} / {{ item.usage.tokens_out|default_if_none:'—' }}</span>
+                            {% if item.usage.latency_sec is not None %}<span>ожидание: {{ item.usage.latency_sec }} с</span>{% endif %}
+                            <span>стоимость: {{ item.usage.cost_usd|default_if_none:'—' }}</span>
+                        </div>
+                        {% endif %}
+                    </div>
+                    {% endif %}
                     {% if item.reasoning %}
                     <details class="adv-reasoning" {% if advisor_config.show_reasoning %}open{% endif %}>
                         <summary><i class="bi bi-cpu"></i> Ход рассуждений{% if item.effort %} · {{ item.effort }}{% endif %}</summary>
@@ -586,10 +684,11 @@
                     {% if item.rag_hits %}
                     <div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">
                         {% for h in item.rag_hits %}
-                        <a href="{% if h.url %}{{ h.url }}{% else %}/knowledge/{% if account %}?account_id={{ account.id }}{% endif %}{% endif %}" {% if not h.url %}data-account-link{% endif %} target="_blank" rel="noopener noreferrer" class="ds-badge ds-badge-muted text-decoration-none">{{ h.source }} · {{ h.title|truncatechars:32 }}</a>
+                        <a href="{% if h.url %}{{ h.url }}{% else %}/knowledge/{% if account %}?account_id={{ account.id }}{% endif %}{% endif %}" {% if not h.url %}data-account-link{% endif %} target="_blank" rel="noopener noreferrer" class="ds-badge ds-badge-muted text-decoration-none">{{ h.source }} · {{ h.title|truncatechars:32 }}{% if h.date %} · {{ h.date }}{% endif %}</a>
                         {% endfor %}
                     </div>
                     {% endif %}
+                    <div class="adv-followups"></div>
                 </div>
             </div>
             {% endfor %}
@@ -599,7 +698,7 @@
             <div class="adv-composer-inner">
                 <div class="adv-queue-panel" id="advQueuePanel">
                     <div class="adv-queue-head">
-                        <span><i class="bi bi-list-task"></i> Очередь отправки: <span id="advQueueCount">0</span></span>
+                        <span><i class="bi bi-list-task"></i> Очередь отправки: <span id="advQueueCount">0</span><span id="advInFlightNote" class="adv-inflight-note"></span></span>
                         <button type="button" id="advQueueClearBtn" class="adv-icon-btn" title="Очистить очередь" style="width:auto;padding:0 6px;font-size:11px;">Очистить</button>
                     </div>
                     <div class="d-flex flex-column gap-1" id="advQueueList"></div>
@@ -623,8 +722,16 @@
                         </label>
                     </div>
                 </div>
+                <div class="adv-attach-row">
+                    <label class="ds-btn ds-btn-sm" title="Прикрепить файлы (.txt, .md, .vtt, .json, .csv)" style="white-space:nowrap;cursor:pointer;">
+                        <i class="bi bi-paperclip"></i> Файлы
+                        <input type="file" id="advAttachInput" accept=".txt,.md,.vtt,.json,.csv" multiple style="display:none;">
+                    </label>
+                    <span id="advAttachHint" class="small text-muted-ds" style="font-size:11px;">до 4 файлов, 200 КБ всего</span>
+                    <div class="adv-attach-chips" id="advAttachChips"></div>
+                </div>
                 <div class="adv-input-row">
-                    <textarea id="advInput" rows="1" placeholder="Напиши сообщение… (Enter — отправить или поставить в очередь, Shift+Enter — перенос)"></textarea>
+                    <textarea id="advInput" rows="1" placeholder="Напиши сообщение… (Enter — отправить или поставить в очередь, Ctrl+Enter — отправить сразу, Shift+Enter — перенос)"></textarea>
                     <button type="button" id="advSendBtn" class="ds-btn ds-btn-primary" style="height:44px;padding:0 16px;white-space:nowrap;">
                         <i class="bi bi-send"></i>
                     </button>
@@ -635,6 +742,35 @@
 
     <!-- ==================== PROVIDER & TELEGRAM PANEL ==================== -->
     <aside class="adv-side" id="advSide">
+        <div>
+            <div class="adv-sec-title">Настройки текущего чата</div>
+            <div class="adv-chat-settings">
+                <div>
+                    <label for="advChatModel">Модель</label>
+                    <input type="text" id="advChatModel" class="ds-input" list="advChatModelOptions" autocomplete="off" placeholder="по умолчанию (провайдер)">
+                    <datalist id="advChatModelOptions"></datalist>
+                </div>
+                <div>
+                    <label for="advChatEffort">Усилие</label>
+                    <select id="advChatEffort" class="ds-select">
+                        <option value="">как глобально</option>
+                        <option value="low">Низкое</option>
+                        <option value="medium">Среднее</option>
+                        <option value="high">Высокое</option>
+                    </select>
+                </div>
+                <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="advChatAttachCtx"> Подмешивать контекст</label>
+                <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="advChatShowReasoning"> Показывать рассуждения</label>
+                <button type="button" id="advChatSettingsSave" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить настройки чата</button>
+                <div id="advChatSettingsStatus" class="small text-muted-ds"></div>
+            </div>
+        </div>
+        <div class="pt-3 border-top" style="border-color:var(--border) !important;">
+            <div class="adv-sec-title">Метки чата</div>
+            <input type="text" id="advChatTags" class="ds-input" placeholder="тренд, брокер, сетап">
+            <button type="button" id="advChatTagsSave" class="ds-btn ds-btn-sm mt-2">Сохранить метки</button>
+            <div id="advChatTagsStatus" class="small text-muted-ds"></div>
+        </div>
         {% if request.user.is_staff %}
         <div>
             <div class="adv-sec-title">Провайдер / Внешний агент</div>
@@ -652,7 +788,12 @@
                 </div>
                 <div>
                     <label class="small text-muted-ds mb-1 d-block">Модель</label>
-                    <input type="text" id="cfgModel" class="ds-input" placeholder="opencode/hy4-flash-free / llama3.1 / deepseek-chat">
+                    <div class="d-flex gap-2">
+                        <input type="text" id="cfgModel" class="ds-input" list="cfgModelOptions" autocomplete="off" placeholder="Нажмите «Загрузить», чтобы увидеть модели провайдера">
+                        <datalist id="cfgModelOptions"></datalist>
+                        <button type="button" id="cfgModelRefresh" class="ds-btn ds-btn-sm" title="Запросить список моделей у провайдера">Загрузить</button>
+                    </div>
+                    <div id="cfgModelHint" class="small text-muted-ds mt-1"></div>
                 </div>
                 <div>
                     <label class="small text-muted-ds mb-1 d-block">Base URL (для Ollama / OpenRouter / Hermes)</label>
@@ -699,8 +840,10 @@
             <p class="small text-muted-ds mb-2">
                 Пиши вопросы своему Telegram-боту с телефона — Советник ответит через выбранный выше провайдер (включая Hermes / OpenCode / Ollama) с живыми данными Nautilus.
             </p>
+            <div class="adv-tg-row" id="tgAdvInfo">
+                <span>Состояние: <b id="tgAdvStatus">{{ tg_status.last_status|default:"Остановлен" }}</b></span>
+            </div>
             <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
-                <span class="small" id="tgAdvStatus">{{ tg_status.last_status|default:"Остановлен" }}</span>
                 <button type="button" id="tgAdvToggleBtn" class="ds-btn ds-btn-sm {% if tg_status.running %}ds-btn-danger{% else %}ds-btn-long{% endif %}">
                     {% if tg_status.running %}Остановить{% else %}Включить{% endif %}
                 </button>
@@ -787,6 +930,22 @@
         return aligns;
     }
 
+    function listIsItem(t) { return /^[-*•]\s+/.test(t) || /^\d+\.\s+/.test(t); }
+    function listIsOrdered(t) { return /^\d+\.\s+/.test(t); }
+    function listText(t) { return t.replace(/^(?:[-*•]|\d+\.)\s+/, ''); }
+    function leadingSpaces(s) {
+        var m = s.match(/^\s*/);
+        return m ? m[0].replace(/\t/g, '    ').length : 0;
+    }
+    function listItemHtml(raw) {
+        var task = raw.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+            return '<li class="adv-task"><input type="checkbox" disabled' + (task[1].toLowerCase() === 'x' ? ' checked' : '') + '> ' + renderInlineMd(task[2]) + '</li>';
+        }
+        return '<li>' + renderInlineMd(raw) + '</li>';
+    }
+    function isRuleLine(t) { return /^(-{3,}|\*{3,}|_{3,})$/.test(t.replace(/\s+/g, '')); }
+
     function renderMd(text) {
         var src = String(text == null ? '' : text).replace(/\r\n/g, '\n');
         var lines = src.split('\n');
@@ -822,8 +981,7 @@
                 if (headerCells && headerCells.length >= 2 && aligns) {
                     var tbl = '<div class="adv-table-wrap"><table class="adv-md-table"><thead><tr>';
                     for (var hc = 0; hc < headerCells.length; hc++) {
-                        var hAlign = aligns[hc] || 'left';
-                        tbl += '<th style="text-align:' + hAlign + ';">' + renderInlineMd(headerCells[hc]) + '</th>';
+                        tbl += '<th style="text-align:' + (aligns[hc] || 'left') + ';">' + renderInlineMd(headerCells[hc]) + '</th>';
                     }
                     tbl += '</tr></thead><tbody>';
                     i += 2;
@@ -832,9 +990,7 @@
                         if (!rowCells) break;
                         tbl += '<tr>';
                         for (var rc = 0; rc < headerCells.length; rc++) {
-                            var rAlign = aligns[rc] || 'left';
-                            var cellVal = rc < rowCells.length ? rowCells[rc] : '';
-                            tbl += '<td style="text-align:' + rAlign + ';">' + renderInlineMd(cellVal) + '</td>';
+                            tbl += '<td style="text-align:' + (aligns[rc] || 'left') + ';">' + renderInlineMd(rc < rowCells.length ? rowCells[rc] : '') + '</td>';
                         }
                         tbl += '</tr>';
                         i++;
@@ -846,7 +1002,7 @@
             }
 
             // Horizontal rule
-            if (/^([-*_])\1{2,}$/.test(trimmed)) {
+            if (isRuleLine(trimmed)) {
                 out.push('<hr>');
                 i++;
                 continue;
@@ -855,13 +1011,12 @@
             // Heading
             var hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
             if (hMatch) {
-                var lvl = hMatch[1].length;
-                out.push('<h' + lvl + '>' + renderInlineMd(hMatch[2]) + '</h' + lvl + '>');
+                out.push('<h' + hMatch[1].length + '>' + renderInlineMd(hMatch[2]) + '</h' + hMatch[1].length + '>');
                 i++;
                 continue;
             }
 
-            // Blockquote
+            // Blockquote (consecutive '>' lines)
             if (/^>\s?/.test(trimmed)) {
                 var qLines = [];
                 while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
@@ -872,25 +1027,39 @@
                 continue;
             }
 
-            // Unordered list
-            if (/^[-*•]\s+/.test(trimmed)) {
-                var ulItems = [];
-                while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-                    ulItems.push('<li>' + renderInlineMd(lines[i].trim().replace(/^[-*•]\s+/, '')) + '</li>');
+            // Lists with up to two nesting levels, including task items
+            if (listIsItem(trimmed)) {
+                var baseIndent = leadingSpaces(line);
+                var stack = [];
+                var html = '';
+                while (i < lines.length && listIsItem(lines[i].trim())) {
+                    var rawLine = lines[i];
+                    var tLine = rawLine.trim();
+                    var ind = leadingSpaces(rawLine);
+                    var lvl = ind <= baseIndent ? 0 : (ind <= baseIndent + 3 ? 1 : 2);
+                    if (lvl > 1) lvl = 1;
+                    var eff = baseIndent + lvl * 4;
+                    var kind = listIsOrdered(tLine) ? 'ol' : 'ul';
+                    while (stack.length) {
+                        var top = stack[stack.length - 1];
+                        if (top.indent > eff || (top.indent === eff && top.tag !== kind)) {
+                            html += '</' + top.tag + '>';
+                            stack.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    if (!stack.length || stack[stack.length - 1].indent < eff) {
+                        html += '<' + kind + '>';
+                        stack.push({ tag: kind, indent: eff });
+                    }
+                    html += listItemHtml(listText(tLine));
                     i++;
                 }
-                out.push('<ul>' + ulItems.join('') + '</ul>');
-                continue;
-            }
-
-            // Ordered list
-            if (/^\d+\.\s+/.test(trimmed)) {
-                var olItems = [];
-                while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-                    olItems.push('<li>' + renderInlineMd(lines[i].trim().replace(/^\d+\.\s+/, '')) + '</li>');
-                    i++;
+                while (stack.length) {
+                    html += '</' + stack.pop().tag + '>';
                 }
-                out.push('<ol>' + olItems.join('') + '</ol>');
+                out.push(html);
                 continue;
             }
 
@@ -901,7 +1070,7 @@
                 var curTrim = curLine.trim();
                 if (!curTrim) break;
                 if (/^```/.test(curTrim) || /^(#{1,4})\s+/.test(curTrim) || /^>\s?/.test(curTrim) ||
-                    /^[-*•]\s+/.test(curTrim) || /^\d+\.\s+/.test(curTrim) || /^([-*_])\1{2,}$/.test(curTrim)) {
+                    listIsItem(curTrim) || isRuleLine(curTrim)) {
                     break;
                 }
                 if (curLine.indexOf('|') !== -1 && i + 1 < lines.length && parseTableAlignments(lines[i + 1])) {
@@ -915,6 +1084,13 @@
             }
         }
         return out.join('');
+    }
+
+    function respOk(d) {
+        if (d === true) return true;
+        if (!d || typeof d !== 'object') return false;
+        if (d.error) return false;
+        return d.ok !== false;
     }
 
     function csrf() {
@@ -942,8 +1118,9 @@
         } catch (e) {}
     }
 
-    function renderChatList(chats) {
+    function renderChatList(chats, isSearch) {
         chatsList = Array.isArray(chats) ? chats : chatsList;
+        if (!isSearch) allChatsList = chatsList.slice();
         var container = document.getElementById('advThreadsList');
         if (!container) return;
         container.innerHTML = chatsList.map(function (ch) {
@@ -976,7 +1153,9 @@
             return;
         }
         messages.forEach(function (entry) {
-            appendTurn(entry.question || '', entry);
+            appendTurn(entry.question || '', entry, {
+                symbol: entry.symbol, timeframe: entry.timeframe, effort: entry.effort
+            });
         });
         scrollBottom();
     }
@@ -996,9 +1175,52 @@
             syncChatQueryParam(activeChatId);
             renderChatList(d.chats);
             renderChatMessages(d.chat.messages || []);
+            if (d.chat && d.chat.settings) chatSettingsMap[activeChatId] = d.chat.settings;
+            if (d.chat && d.chat.tags) chatTagsMap[activeChatId] = d.chat.tags;
+            applyChatSettingsToForm();
+            applyChatTagsToForm();
             var threadsEl = document.getElementById('advThreads');
             if (threadsEl && window.innerWidth <= 980) threadsEl.classList.remove('open-mobile');
         }).catch(function (err) { alert(err.message); });
+    }
+
+    function loadProviderModels(backend, refresh) {
+        var hint = document.getElementById('cfgModelHint');
+        var list = document.getElementById('cfgModelOptions');
+        var chatList = document.getElementById('advChatModelOptions');
+        var btn = document.getElementById('cfgModelRefresh');
+        var backendEl = document.getElementById('cfgBackend');
+        backend = backend || (backendEl ? backendEl.value : '') || (cfg && cfg.backend) || '';
+        if (!backend || (!list && !chatList)) return;
+        if (btn) { btn.disabled = true; btn.textContent = 'Загрузка…'; }
+        if (hint) hint.textContent = 'Запрашиваю список моделей у провайдера…';
+        var url = '/api/advisor/config/?action=models&backend=' + encodeURIComponent(backend) + (refresh ? '&refresh=1' : '');
+        window.NautilusHTTP.fetchJson(url).then(function (d) {
+            [list, chatList].forEach(function (target) {
+                if (!target) return;
+                target.innerHTML = '';
+                (d.models || []).forEach(function (name) {
+                    var opt = document.createElement('option');
+                    opt.value = name;
+                    target.appendChild(opt);
+                });
+            });
+            if (hint) {
+                if (d.ok) {
+                    hint.textContent = (d.detail || '') + ' Выберите модель из списка или введите имя вручную.';
+                } else {
+                    hint.textContent = 'Список недоступен: ' + (d.detail || 'неизвестная ошибка');
+                }
+            }
+            var modelEl = document.getElementById('cfgModel');
+            if (modelEl && !modelEl.value && (d.models || []).length) {
+                modelEl.value = d.models[0];
+            }
+        }).catch(function (err) {
+            if (hint) hint.textContent = 'Список недоступен: ' + err.message;
+        }).then(function () {
+            if (btn) { btn.disabled = false; btn.textContent = 'Загрузить'; }
+        });
     }
 
     function applyConfigToForm(c) {
@@ -1027,6 +1249,17 @@
     var pendingQueue = [];
     var editingQueueId = null;
     var inFlightJob = null;
+    var activeAttachments = [];
+    var chatSettingsMap = {};
+    var chatTagsMap = {};
+    var allChatsList = chatsList.slice();
+    var statusPollTimer = null;
+    var cancelledRequests = {};
+    var turnContextByMsgId = {};
+    var STAGES = [
+        ['context', 'контекст'], ['rag', 'RAG'], ['provider', 'провайдер'],
+        ['postprocess', 'постобработка'], ['done', 'готово']
+    ];
 
     function syncReasoningControls() {
         document.querySelectorAll('#advEffortGroup [data-effort]').forEach(function (btn) {
@@ -1041,6 +1274,8 @@
     }
 
     function updateSendButtonState() {
+        var note = document.getElementById('advInFlightNote');
+        if (note) note.textContent = inFlightJob ? ' · отправляется 1' : '';
         var btn = document.getElementById('advSendBtn');
         if (!btn) return;
         if (inFlightJob) {
@@ -1090,7 +1325,64 @@
         }
     }
 
-    function appendTurn(question, entry) {
+    function buildVerdictCard(entry) {
+        var v = entry.verdict || '';
+        var risk = entry.risk_level || '';
+        var conf = entry.confidence || '';
+        var reason = entry.confidence_reason || '';
+        var gates = entry.gates || {};
+        var usage = entry.usage || {};
+        var dash = function (x) { return (x === null || x === undefined || x === '') ? '—' : esc(x); };
+        var vCls = v === 'LONG' ? 'ds-badge-long' : (v === 'SHORT' ? 'ds-badge-short' : 'ds-badge-warn');
+        var html = '<div class="adv-verdict-card">';
+        if (entry.fallback) {
+            html += '<div class="adv-fallback-banner">Резервный режим: модель недоступна' +
+                (entry.fallback_reason ? ' (' + esc(entry.fallback_reason) + ')' : '') +
+                ' — ответ собран по локальным данным.</div>';
+        }
+        html += '<div class="adv-verdict-badges">';
+        if (v) html += '<span class="ds-badge ' + vCls + '" title="Вердикт">Вердикт: ' + esc(v) + '</span>';
+        if (risk) html += '<span class="ds-badge ds-badge-warn" title="Уровень риска">Риск: ' + esc(risk) + '</span>';
+        if (conf) html += '<span class="ds-badge ds-badge-muted" title="' + esc(reason || 'Уверенность модели') + '">Уверенность: ' + esc(conf) + '</span>';
+        html += '</div>';
+        if (reason) html += '<div class="adv-conf-reason">' + esc(reason) + '</div>';
+        html += '<div class="adv-gates">' +
+            '<span class="ds-badge ' + (gates.quality_ok ? 'ds-badge-long' : 'ds-badge-warn') + '">проверка данных: ' + (gates.quality_ok ? 'ок' : 'нет') + '</span>' +
+            '<span class="ds-badge ' + (gates.research_allowed ? 'ds-badge-long' : 'ds-badge-warn') + '">исследование: ' + (gates.research_allowed ? 'разрешено' : 'запрещено') + '</span>' +
+        '</div>';
+        html += '<div class="adv-usage">' +
+            '<span>провайдер: ' + dash(usage.provider) + '</span>' +
+            (usage.requested_provider && usage.requested_provider !== usage.provider
+                ? '<span>запрошен: ' + dash(usage.requested_provider) + '</span>' : '') +
+            '<span>токены: ' + dash(usage.tokens_in) + ' / ' + dash(usage.tokens_out) + '</span>' +
+            (usage.latency_sec === null || usage.latency_sec === undefined
+                ? '' : '<span>ожидание: ' + esc(usage.latency_sec) + ' с</span>') +
+            '<span>стоимость: ' + (usage.cost_usd === null || usage.cost_usd === undefined ? '—' : '$' + Number(usage.cost_usd).toFixed(4)) + '</span>' +
+        '</div>';
+        html += '</div>';
+        return html;
+    }
+
+    function followUpList(verdict, risk, confidence, gates) {
+        var out = [];
+        out.push(verdict ? ('Почему ' + String(verdict).toUpperCase() + '?') : 'Почему такой вердикт?');
+        out.push('Какие уровни отмены?');
+        if (risk || (gates && gates.research_allowed === false) || (gates && gates.quality_ok === false) ||
+            /low|низк/i.test(String(confidence || ''))) {
+            out.push('Риски по данным');
+        }
+        out.push('Сравнить с прошлым разбором');
+        return out;
+    }
+
+    function followUpHtml(verdict, risk, confidence, gates) {
+        return followUpList(verdict, risk, confidence, gates).map(function (s) {
+            return '<button type="button" class="adv-followup-chip" data-followup="' + esc(s) + '">' + esc(s) + '</button>';
+        }).join('');
+    }
+
+    function appendTurn(question, entry, ctx) {
+        ctx = ctx || {};
         var empty = document.getElementById('advEmptyState');
         if (empty) empty.remove();
         var box = document.getElementById('advMessages');
@@ -1098,10 +1390,28 @@
         var msgId = entry.id || entry.timestamp || '';
         wrap.className = 'adv-turn';
         if (msgId) wrap.setAttribute('data-msg-id', msgId);
+        wrap.setAttribute('data-question', String(question || ''));
+        wrap.setAttribute('data-symbol', String(entry.symbol || ctx.symbol || ''));
+        wrap.setAttribute('data-timeframe', String(entry.timeframe || ctx.timeframe || ''));
+        wrap.setAttribute('data-effort', String(entry.effort || ctx.effort || ''));
+        wrap.setAttribute('data-verdict', String(entry.verdict || ''));
+        wrap.setAttribute('data-risk', String(entry.risk_level || ''));
+        wrap.setAttribute('data-confidence', String(entry.confidence || ''));
+        if (msgId) {
+            turnContextByMsgId[msgId] = {
+                question: question,
+                symbol: entry.symbol || ctx.symbol || '',
+                timeframe: entry.timeframe || ctx.timeframe || '',
+                effort: entry.effort || ctx.effort || '',
+                attachments: ctx.attachments || []
+            };
+        }
         var hits = (entry.rag_hits || []).map(function (h) {
             var knFallback = '/knowledge/' + (accountId ? ('?account_id=' + encodeURIComponent(accountId)) : '');
             var href = h.url && /^https?:\/\//i.test(h.url) ? esc(h.url) : knFallback;
-            return '<a href="' + href + '" target="_blank" rel="noopener noreferrer" class="ds-badge ds-badge-muted text-decoration-none">' + esc(h.source) + ' · ' + esc((h.title || '').slice(0, 32)) + '</a>';
+            var datePart = h.date ? ' · ' + esc(h.date) : '';
+            return '<a href="' + href + '" target="_blank" rel="noopener noreferrer" class="ds-badge ds-badge-muted text-decoration-none">' +
+                esc(h.source) + ' · ' + esc((h.title || '').slice(0, 32)) + datePart + '</a>';
         }).join('');
         var v = String(entry.verdict || '').toUpperCase();
         var vCls = v === 'LONG' ? 'v-long' : (v === 'SHORT' ? 'v-short' : 'v-wait');
@@ -1109,6 +1419,7 @@
         var cBadge = entry.confidence ? '<span class="ds-badge ds-badge-muted">' + esc(entry.confidence) + '</span>' : '';
         var eBadge = entry.effort ? '<span class="ds-badge ds-badge-muted">усилие: ' + esc(entry.effort) + '</span>' : '';
         var dBadge = entry.duration_ms ? '<span class="ds-badge ds-badge-muted num">' + (Number(entry.duration_ms) / 1000).toFixed(1) + 'с</span>' : '';
+        var hasStructured = !!(entry.fallback || entry.confidence_reason || entry.risk_level || entry.gates || entry.usage);
         var reasoningBlock = '';
         if (entry.reasoning) {
             reasoningBlock = '<details class="adv-reasoning" style="' + (showReasoning ? '' : 'display:none;') + '"' + (showReasoning ? ' open' : '') + '>' +
@@ -1125,15 +1436,106 @@
                 '</div>' +
             '</div>' +
             '<div class="adv-bubble-bot ' + vCls + '">' +
-                '<div class="adv-bubble-meta"><span class="num fw-semibold">' + esc(entry.symbol) + ' · ' + esc(entry.timeframe) + '</span>' +
+                '<div class="adv-bubble-meta"><span class="num fw-semibold">' + esc(entry.symbol || ctx.symbol) + ' · ' + esc(entry.timeframe || ctx.timeframe) + '</span>' +
                 '<div class="d-flex align-items-center gap-1 flex-wrap">' + vBadge + cBadge + eBadge + dBadge + '<span class="ds-badge ds-badge-info">' + esc(entry.mode) + '</span>' +
-                '<button type="button" class="adv-icon-btn" data-msg-copy title="Копировать ответ"><i class="bi bi-clipboard"></i></button></div></div>' +
+                '<button type="button" class="adv-icon-btn" data-msg-copy title="Копировать ответ"><i class="bi bi-clipboard"></i></button>' +
+                '<button type="button" class="adv-icon-btn" data-msg-feedback="up" title="Хороший ответ"><i class="bi bi-hand-thumbs-up"></i></button>' +
+                '<button type="button" class="adv-icon-btn" data-msg-feedback="down" title="Плохой ответ"><i class="bi bi-hand-thumbs-down"></i></button>' +
+                '<button type="button" class="adv-icon-btn" data-msg-regenerate title="Перегенерировать ответ"><i class="bi bi-arrow-clockwise"></i></button>' +
+                '</div></div>' +
                 reasoningBlock +
+                (hasStructured ? buildVerdictCard(entry) : '') +
                 '<div class="adv-answer-md">' + renderMd(entry.answer) + '</div>' +
                 (hits ? '<div class="mt-2 pt-2 border-top d-flex flex-wrap gap-1" style="border-color:var(--border) !important;">' + hits + '</div>' : '') +
+                '<div class="adv-followups">' + followUpHtml(entry.verdict, entry.risk_level, entry.confidence, entry.gates) + '</div>' +
             '</div>';
         box.appendChild(wrap);
         scrollBottom();
+    }
+
+    function renderAttachChips() {
+        var box = document.getElementById('advAttachChips');
+        var hint = document.getElementById('advAttachHint');
+        if (!box) return;
+        box.innerHTML = activeAttachments.map(function (a, idx) {
+            return '<span class="adv-attach-chip" title="' + esc(a.name) + '">' + esc(a.name) +
+                '<button type="button" data-attach-remove="' + idx + '" title="Удалить">×</button></span>';
+        }).join('');
+        if (hint) {
+            hint.textContent = activeAttachments.length
+                ? (activeAttachments.length + ' из 4 файлов')
+                : 'до 4 файлов, 200 КБ всего';
+        }
+    }
+
+    function applyChatSettingsToForm() {
+        var cs = chatSettingsMap[activeChatId] || {};
+        var m = document.getElementById('advChatModel');
+        var e = document.getElementById('advChatEffort');
+        var a = document.getElementById('advChatAttachCtx');
+        var s = document.getElementById('advChatShowReasoning');
+        if (m) m.value = cs.model || '';
+        if (e) e.value = cs.effort || '';
+        if (a) a.checked = cs.attach_context !== false;
+        if (s) s.checked = (cs.show_reasoning !== undefined && cs.show_reasoning !== null) ? !!cs.show_reasoning : showReasoning;
+    }
+
+    function applyChatTagsToForm() {
+        var inp = document.getElementById('advChatTags');
+        if (inp) inp.value = (chatTagsMap[activeChatId] || []).join(', ');
+    }
+
+    function augmentServerTurns() {
+        document.querySelectorAll('.adv-turn[data-msg-id]').forEach(function (turn) {
+            var mid = turn.getAttribute('data-msg-id');
+            if (mid && !turnContextByMsgId[mid]) {
+                var bubble = turn.querySelector('.adv-bubble-user');
+                turnContextByMsgId[mid] = {
+                    question: turn.getAttribute('data-question') || (bubble ? bubble.textContent : '') || '',
+                    symbol: turn.getAttribute('data-symbol') || '',
+                    timeframe: turn.getAttribute('data-timeframe') || '',
+                    effort: turn.getAttribute('data-effort') || '',
+                    attachments: []
+                };
+            }
+            var holder = turn.querySelector('.adv-followups');
+            if (holder && !holder.children.length) {
+                holder.innerHTML = followUpHtml(
+                    turn.getAttribute('data-verdict'), turn.getAttribute('data-risk'),
+                    turn.getAttribute('data-confidence'), null
+                );
+            }
+        });
+    }
+
+    function formatTgTime(ts) {
+        if (!ts) return '—';
+        try { return new Date(ts).toLocaleString('ru-RU'); }
+        catch (e) { return String(ts); }
+    }
+
+    function refreshTelegramStatus() {
+        var box = document.getElementById('tgAdvInfo');
+        if (!box) return;
+        chatApi({ action: 'telegram_status' }).then(function (d) {
+            if (d && d.error) throw new Error(d.error);
+            if (!d) throw new Error('Пустой ответ сервера');
+            var enabled = !!d.enabled;
+            tgRunning = enabled;
+            var btn = document.getElementById('tgAdvToggleBtn');
+            if (btn) {
+                btn.textContent = enabled ? 'Остановить' : 'Включить';
+                btn.className = 'ds-btn ds-btn-sm ' + (enabled ? 'ds-btn-danger' : 'ds-btn-long');
+            }
+            box.innerHTML =
+                '<span>Состояние: <b>' + esc(d.status || (enabled ? 'Активен' : 'Остановлен')) + '</b></span>' +
+                '<span>Включён: <b>' + (enabled ? 'да' : 'нет') + '</b></span>' +
+                '<span>Последнее сообщение: <b>' + esc(formatTgTime(d.last_message_at)) + '</b></span>' +
+                '<span>Очередь: <b>' + (d.queue === null || d.queue === undefined ? '—' : Number(d.queue)) + '</b></span>' +
+                '<span>Запросов в работе: <b>' + Number(d.advisor_queue || 0) + '</b></span>';
+        }).catch(function (err) {
+            box.innerHTML = '<span class="text-muted-ds">' + esc(err.message) + '</span>';
+        });
     }
 
     function autoResizeInput() {
@@ -1141,6 +1543,49 @@
         if (!inp) return;
         inp.style.height = 'auto';
         inp.style.height = Math.min(inp.scrollHeight, 160) + 'px';
+    }
+
+    function buildStageTimelineHtml() {
+        return STAGES.map(function (s) {
+            return '<div class="adv-stage-row" data-stage="' + s[0] + '"><span class="adv-stage-dot"></span><span>' + s[1] + '</span></div>';
+        }).join('');
+    }
+
+    function updateStageTimeline(root, stage, done, cancelled) {
+        if (!root) return;
+        var order = STAGES.map(function (s) { return s[0]; });
+        var idx = done ? order.length - 1 : order.indexOf(stage);
+        root.querySelectorAll('.adv-stage-row').forEach(function (row) {
+            var rIdx = order.indexOf(row.getAttribute('data-stage'));
+            row.classList.remove('is-active', 'is-done');
+            if (cancelled) {
+                row.classList.toggle('is-done', rIdx <= idx);
+            } else if (done || (idx >= 0 && rIdx < idx)) {
+                row.classList.add('is-done');
+            } else if (rIdx === idx) {
+                row.classList.add('is-active');
+            }
+        });
+    }
+
+    function stopStagePolling() {
+        if (statusPollTimer) {
+            clearInterval(statusPollTimer);
+            statusPollTimer = null;
+        }
+    }
+
+    function startStagePolling(requestId, root) {
+        stopStagePolling();
+        function tick() {
+            chatApi({ action: 'status', request_id: requestId }).then(function (d) {
+                if (!d) return;
+                updateStageTimeline(root, d.stage, d.done, d.cancelled);
+                if (d.done || d.cancelled) stopStagePolling();
+            }).catch(function () { /* transient status errors are ignored */ });
+        }
+        tick();
+        statusPollTimer = setInterval(tick, 700);
     }
 
     function pumpQueue() {
@@ -1158,61 +1603,113 @@
         var box = document.getElementById('advMessages');
         var pending = document.createElement('div');
         pending.className = 'adv-turn';
+        var requestId = 'r_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+        var cs = chatSettingsMap[activeChatId] || {};
+        var askEffort = cs.effort || currentEffort;
+        var askModel = String(cs.model || '').trim();
         pending.innerHTML =
             '<div class="adv-user-row"><div class="adv-bubble-user">' + esc(job.question) + '</div></div>' +
-            '<div class="adv-bubble-bot"><div class="adv-typing"><div class="adv-dots"><span></span><span></span><span></span></div>' +
-            '<span>Советник анализирует свечи, стратегию и RAG (усилие: ' + esc(job.effort) + ')…</span></div></div>';
+            '<div class="adv-bubble-bot">' +
+                '<div class="adv-typing" style="margin-bottom:8px;"><div class="adv-dots"><span></span><span></span><span></span></div><span>Советник работает…</span></div>' +
+                '<div class="adv-stage-timeline">' + buildStageTimelineHtml() + '</div>' +
+                '<button type="button" class="ds-btn ds-btn-sm ds-btn-danger adv-stop-btn" data-adv-stop="' + esc(requestId) + '"><i class="bi bi-stop-fill"></i> STOP</button>' +
+            '</div>';
         box.appendChild(pending);
         scrollBottom();
+        startStagePolling(requestId, pending);
 
         fetch('/api/advisor/ask/', {
             method: 'POST', credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf() },
             body: JSON.stringify({
+                action: 'ask',
                 account_id: accountId,
                 chat_id: activeChatId,
                 symbol: job.symbol,
                 timeframe: job.timeframe,
-                effort: job.effort,
+                effort: askEffort,
+                reasoning_effort: askEffort,
                 show_reasoning: job.showReasoning,
-                question: job.question
+                question: job.question,
+                attachments: job.attachments || [],
+                request_id: requestId,
+                regenerate: !!job.regenerate,
+                regenerate_msg_id: job.regenerateMsgId || '',
+                model: askModel,
+                attach_context: (cs.attach_context === undefined || cs.attach_context === null)
+                    ? null : !!cs.attach_context
             })
         }).then(parseJsonResp).then(function (d) {
-            pending.remove();
+            stopStagePolling();
+            // Отменённый запрос убираем молча: пользователь сам нажал STOP.
+            if (cancelledRequests[requestId]) {
+                pending.remove();
+                return;
+            }
             if (!d.ok) throw new Error(d.error || 'Ошибка');
+            pending.remove();
+            // При перегенерации сервер удалил старую запись — убираем и её пузырь,
+            // иначе после перезагрузки страницы ответ «исчезает» и это выглядит как потеря.
+            if (job.regenerate && job.regenerateMsgId) {
+                var oldTurn = document.querySelector(
+                    '.adv-turn[data-msg-id="' + String(job.regenerateMsgId).replace(/"/g, '\\"') + '"]'
+                );
+                if (oldTurn) oldTurn.remove();
+            }
             if (d.entry && d.entry.chat_id) {
                 activeChatId = d.entry.chat_id;
                 syncChatQueryParam(activeChatId);
             }
-            appendTurn(job.question, d.entry);
+            appendTurn(job.question, d.entry, {
+                symbol: job.symbol, timeframe: job.timeframe,
+                effort: askEffort, attachments: job.attachments || []
+            });
             if (d.chats) renderChatList(d.chats);
         }).catch(function (err) {
-            pending.querySelector('.adv-bubble-bot').textContent = 'Ошибка: ' + err.message;
+            stopStagePolling();
+            // Ошибку показываем на месте вопроса: молчаливое исчезновение пузыря
+            // выглядело как «ничего не произошло».
+            var bot = pending.querySelector('.adv-bubble-bot');
+            if (!bot) return;
+            bot.innerHTML =
+                '<div class="adv-error-row">' +
+                    '<span class="adv-error-text">Не удалось получить ответ: ' + esc(err.message) + '</span>' +
+                    '<button type="button" class="ds-btn ds-btn-sm" data-adv-retry="' + esc(requestId) + '">Повторить</button>' +
+                    '<button type="button" class="adv-icon-btn" data-adv-dismiss title="Скрыть"><i class="bi bi-x-lg"></i></button>' +
+                '</div>';
+            pending.setAttribute('data-failed-question', job.question);
+            pending._advJob = job;
         }).finally(function () {
+            stopStagePolling();
+            delete cancelledRequests[requestId];
             inFlightJob = null;
             updateSendButtonState();
             pumpQueue();
         });
     }
 
-    function sendMessage(text) {
+    function sendMessage(text, force) {
         var q = String(text || '').trim();
         if (!q) return;
         var inp = document.getElementById('advInput');
         inp.value = '';
         autoResizeInput();
-        pendingQueue.push({
+        var cs = chatSettingsMap[activeChatId] || {};
+        var job = {
             uid: 'q_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
             question: q,
             symbol: document.getElementById('advSymbol').value,
             timeframe: document.getElementById('advTf').value,
-            effort: currentEffort,
-            showReasoning: showReasoning
-        });
+            effort: cs.effort || currentEffort,
+            showReasoning: (cs.show_reasoning !== undefined && cs.show_reasoning !== null) ? !!cs.show_reasoning : showReasoning,
+            attachments: activeAttachments.slice()
+        };
+        if (force && inFlightJob) pendingQueue.unshift(job);
+        else pendingQueue.push(job);
+        activeAttachments = [];
+        renderAttachChips();
         renderQueuePanel();
-        if (!inFlightJob) {
-            pumpQueue();
-        }
+        if (!inFlightJob) pumpQueue();
         inp.focus();
     }
 
@@ -1223,6 +1720,8 @@
             syncChatQueryParam(activeChatId);
             renderChatList(d.chats);
             renderChatMessages([]);
+            applyChatSettingsToForm();
+            applyChatTagsToForm();
             document.getElementById('advInput').focus();
         }).catch(function (err) { alert(err.message); });
     });
@@ -1232,7 +1731,8 @@
         if (renBtn) {
             e.stopPropagation();
             var cid = renBtn.getAttribute('data-chat-rename');
-            var cur = (chatsList.find(function (c) { return c.id === cid; }) || {}).title || '';
+            var cur = ((chatsList.find(function (c) { return c.id === cid; }) ||
+                allChatsList.find(function (c) { return c.id === cid; })) || {}).title || '';
             var next = window.prompt('Новое название чата:', cur);
             if (next && next.trim()) {
                 chatApi({ action: 'rename_chat', chat_id: cid, title: next.trim() }).then(function (d) {
@@ -1253,6 +1753,8 @@
                 syncChatQueryParam(activeChatId);
                 renderChatList(d.chats);
                 renderChatMessages(d.chat.messages || []);
+                applyChatSettingsToForm();
+                applyChatTagsToForm();
             }).catch(function (err) { alert(err.message); });
             return;
         }
@@ -1277,7 +1779,16 @@
     document.getElementById('advInput').addEventListener('keydown', function (e) {
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            sendMessage(this.value);
+            sendMessage(this.value, e.ctrlKey || e.metaKey);
+        }
+    });
+    document.addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            var inp = document.getElementById('advInput');
+            if (inp && document.activeElement !== inp) {
+                e.preventDefault();
+                sendMessage(inp.value, true);
+            }
         }
     });
     document.querySelectorAll('[data-prompt]').forEach(function (b) {
@@ -1365,6 +1876,88 @@
     });
 
     document.getElementById('advMessages').addEventListener('click', function (e) {
+        var retryBtn = e.target.closest('[data-adv-retry]');
+        if (retryBtn) {
+            var failedTurn = retryBtn.closest('.adv-turn');
+            var failedJob = failedTurn && failedTurn._advJob;
+            if (failedJob) {
+                pendingQueue.unshift(failedJob);
+                if (failedTurn) failedTurn.remove();
+                renderQueuePanel();
+                if (!inFlightJob) pumpQueue();
+            }
+            return;
+        }
+        var dismissBtn = e.target.closest('[data-adv-dismiss]');
+        if (dismissBtn) {
+            var dismissed = dismissBtn.closest('.adv-turn');
+            if (dismissed) dismissed.remove();
+            return;
+        }
+        var stopBtn = e.target.closest('[data-adv-stop]');
+        if (stopBtn) {
+            var rid = stopBtn.getAttribute('data-adv-stop');
+            if (!rid) return;
+            cancelledRequests[rid] = true;
+            stopBtn.disabled = true;
+            stopBtn.innerHTML = '<i class="bi bi-hourglass-split"></i> Остановка…';
+            chatApi({ action: 'cancel', request_id: rid }).then(function () {
+                stopBtn.innerHTML = '<i class="bi bi-stop-fill"></i> Остановлено';
+            }).catch(function () {
+                stopBtn.disabled = false;
+                stopBtn.innerHTML = '<i class="bi bi-stop-fill"></i> STOP';
+            });
+            return;
+        }
+        var fbBtn = e.target.closest('[data-msg-feedback]');
+        if (fbBtn) {
+            var fbTurn = fbBtn.closest('.adv-turn');
+            var midFb = fbTurn ? fbTurn.getAttribute('data-msg-id') : '';
+            var rating = fbBtn.getAttribute('data-msg-feedback');
+            if (!midFb) return;
+            chatApi({ action: 'feedback', chat_id: activeChatId, msg_id: midFb, rating: rating }).then(function (d) {
+                if (!respOk(d)) throw new Error((d && d.error) || 'Ошибка');
+                fbBtn.innerHTML = '<i class="bi bi-check-lg"></i>';
+                setTimeout(function () {
+                    fbBtn.innerHTML = '<i class="bi bi-' + (rating === 'up' ? 'hand-thumbs-up' : 'hand-thumbs-down') + '"></i>';
+                }, 1200);
+            }).catch(function () { /* feedback is best-effort */ });
+            return;
+        }
+        var regenBtn = e.target.closest('[data-msg-regenerate]');
+        if (regenBtn) {
+            var turn = regenBtn.closest('.adv-turn');
+            if (!turn) return;
+            var bubble = turn.querySelector('.adv-bubble-user');
+            var qRegen = (turn.getAttribute('data-question') || (bubble ? bubble.textContent : '') || '').trim();
+            if (!qRegen) return;
+            var ridRegen = turn.getAttribute('data-msg-id');
+            var ctxRegen = ridRegen ? (turnContextByMsgId[ridRegen] || {}) : {};
+            pendingQueue.unshift({
+                uid: 'q_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+                question: qRegen,
+                symbol: turn.getAttribute('data-symbol') || ctxRegen.symbol || document.getElementById('advSymbol').value,
+                timeframe: turn.getAttribute('data-timeframe') || ctxRegen.timeframe || document.getElementById('advTf').value,
+                effort: turn.getAttribute('data-effort') || ctxRegen.effort || currentEffort,
+                showReasoning: showReasoning,
+                attachments: ctxRegen.attachments || [],
+                regenerate: true,
+                regenerateMsgId: ridRegen || ''
+            });
+            renderQueuePanel();
+            if (!inFlightJob) pumpQueue();
+            return;
+        }
+        var followBtn = e.target.closest('[data-followup]');
+        if (followBtn) {
+            var inpFollow = document.getElementById('advInput');
+            if (inpFollow) {
+                inpFollow.value = followBtn.getAttribute('data-followup');
+                autoResizeInput();
+                inpFollow.focus();
+            }
+            return;
+        }
         var copyBtn = e.target.closest('[data-msg-copy]');
         if (copyBtn) {
             var bot = copyBtn.closest('.adv-bubble-bot');
@@ -1417,17 +2010,20 @@
     var cfgBackendEl = document.getElementById('cfgBackend');
     if (cfgBackendEl) cfgBackendEl.addEventListener('change', function () {
         var b = this.value;
-        var modelEl = document.getElementById('cfgModel');
         var urlEl = document.getElementById('cfgBaseUrl');
         if (b === 'hermes_cli') {
-            if (modelEl.value === 'opencode/hy4-flash-free') modelEl.value = '';
-            if (urlEl.value === 'http://127.0.0.1:11434/v1') urlEl.value = '';
+            urlEl.value = '';
         } else if (b === 'opencode_cli') {
-            if (!modelEl.value) modelEl.value = 'opencode/hy4-flash-free';
             urlEl.value = '';
         } else if (b === 'openai_compat') {
             if (!urlEl.value) urlEl.value = 'http://127.0.0.1:11434/v1';
         }
+        loadProviderModels(b, false);
+    });
+
+    var cfgModelRefreshBtn = document.getElementById('cfgModelRefresh');
+    if (cfgModelRefreshBtn) cfgModelRefreshBtn.addEventListener('click', function () {
+        loadProviderModels(document.getElementById('cfgBackend').value, true);
     });
 
     var cfgSaveBtn = document.getElementById('cfgSaveBtn');
@@ -1450,6 +2046,7 @@
         }).then(function (d) {
             document.getElementById('cfgApiKey').value = '';
             applyConfigToForm(d.config);
+            loadProviderModels(d.config && d.config.backend, false);
             currentEffort = (d.config && d.config.reasoning_effort) || nextEffort;
             showReasoning = (d.config && d.config.show_reasoning !== undefined) ? !!d.config.show_reasoning : !!nextShow;
             try {
@@ -1474,7 +2071,6 @@
 
     var tgAdvToggleBtn = document.getElementById('tgAdvToggleBtn');
     if (tgAdvToggleBtn) tgAdvToggleBtn.addEventListener('click', function () {
-        var st = document.getElementById('tgAdvStatus');
         var btn = this;
         window.NautilusHTTP.fetchJson('/api/system/services/', {
             method: 'POST',
@@ -1482,13 +2078,130 @@
         }).then(function (d) {
             var s = (d.services || {}).telegram_advisor || {};
             tgRunning = !!s.running;
-            st.textContent = s.last_status || (tgRunning ? 'Активен' : 'Остановлен');
             btn.textContent = tgRunning ? 'Остановить' : 'Включить';
             btn.className = 'ds-btn ds-btn-sm ' + (tgRunning ? 'ds-btn-danger' : 'ds-btn-long');
-        }).catch(function (err) { st.textContent = err.message; });
+            refreshTelegramStatus();
+        }).catch(function (err) {
+            var box = document.getElementById('tgAdvInfo');
+            if (box) box.textContent = err.message;
+        });
     });
 
+    // Export current chat as Markdown
+    var exportBtn = document.getElementById('advExportBtn');
+    if (exportBtn) exportBtn.addEventListener('click', function () {
+        chatApi({ action: 'export_chat', chat_id: activeChatId }).then(function (d) {
+            if (d && d.error) throw new Error(d.error);
+            if (!d) throw new Error('Пустой ответ сервера');
+            var blob = new Blob([d.markdown || ''], { type: 'text/markdown;charset=utf-8' });
+            var url = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = 'nautilus-chat-' + activeChatId + '.md';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        }).catch(function (err) { alert(err.message); });
+    });
+
+    // Chat search
+    var searchTimer = null;
+    var searchEl = document.getElementById('advChatSearch');
+    if (searchEl) searchEl.addEventListener('input', function () {
+        var q = this.value.trim();
+        if (searchTimer) clearTimeout(searchTimer);
+        searchTimer = setTimeout(function () {
+            if (!q) { renderChatList(allChatsList); return; }
+            chatApi({ action: 'search_chats', q: q }).then(function (d) {
+                renderChatList(d.chats || [], true);
+            }).catch(function () { renderChatList(allChatsList); });
+        }, 250);
+    });
+
+    // File attachments
+    var attachInput = document.getElementById('advAttachInput');
+    if (attachInput) attachInput.addEventListener('change', function () {
+        var files = Array.prototype.slice.call(this.files || []);
+        this.value = '';
+        if (!files.length) return;
+        var slots = 4 - activeAttachments.length;
+        if (slots <= 0) { alert('Можно прикрепить не более 4 файлов.'); return; }
+        var total = activeAttachments.reduce(function (s, a) { return s + (a.text || '').length; }, 0);
+        var picked = [];
+        for (var i = 0; i < files.length && picked.length < slots; i++) {
+            var f = files[i];
+            if (!/\.(txt|md|vtt|json|csv)$/i.test(f.name)) {
+                alert('Поддерживаются файлы .txt, .md, .vtt, .json, .csv');
+                continue;
+            }
+            total += f.size;
+            if (total > 200 * 1024) { alert('Суммарный размер вложений не должен превышать 200 КБ.'); return; }
+            picked.push(f);
+        }
+        Promise.all(picked.map(function (f) {
+            return new Promise(function (resolve) {
+                var r = new FileReader();
+                r.onload = function () { resolve({ name: f.name, text: String(r.result || '') }); };
+                r.onerror = function () { resolve({ name: f.name, text: '' }); };
+                r.readAsText(f);
+            });
+        })).then(function (items) {
+            items.forEach(function (it) { if (activeAttachments.length < 4) activeAttachments.push(it); });
+            renderAttachChips();
+        });
+    });
+    var attachChips = document.getElementById('advAttachChips');
+    if (attachChips) attachChips.addEventListener('click', function (e) {
+        var rm = e.target.closest('[data-attach-remove]');
+        if (!rm) return;
+        activeAttachments.splice(Number(rm.getAttribute('data-attach-remove')), 1);
+        renderAttachChips();
+    });
+
+    // Per-chat settings and tags
+    var csSave = document.getElementById('advChatSettingsSave');
+    if (csSave) csSave.addEventListener('click', function () {
+        var st = document.getElementById('advChatSettingsStatus');
+        var settings = {
+            model: document.getElementById('advChatModel').value.trim(),
+            effort: document.getElementById('advChatEffort').value,
+            attach_context: document.getElementById('advChatAttachCtx').checked,
+            show_reasoning: document.getElementById('advChatShowReasoning').checked
+        };
+        chatApi({ action: 'set_chat_settings', chat_id: activeChatId, settings: settings }).then(function (d) {
+            if (!respOk(d)) throw new Error((d && d.error) || 'Ошибка');
+            chatSettingsMap[activeChatId] = settings;
+            if (st) st.textContent = 'Настройки чата сохранены.';
+        }).catch(function (err) { if (st) st.textContent = err.message; });
+    });
+    var ctSave = document.getElementById('advChatTagsSave');
+    if (ctSave) ctSave.addEventListener('click', function () {
+        var st = document.getElementById('advChatTagsStatus');
+        var tags = document.getElementById('advChatTags').value.split(',').map(function (t) { return t.trim(); }).filter(Boolean);
+        chatApi({ action: 'set_chat_tags', chat_id: activeChatId, tags: tags }).then(function (d) {
+            if (!respOk(d)) throw new Error((d && d.error) || 'Ошибка');
+            chatTagsMap[activeChatId] = tags;
+            if (st) st.textContent = 'Метки сохранены.';
+        }).catch(function (err) { if (st) st.textContent = err.message; });
+    });
+
+    // Восстанавливаем сохранённые настройки/метки всех чатов при загрузке страницы,
+    // иначе они применялись только после переключения чата.
+    (chatsList || []).forEach(function (ch) {
+        if (!ch || !ch.id) return;
+        if (ch.settings && typeof ch.settings === 'object') chatSettingsMap[ch.id] = ch.settings;
+        if (ch.tags && ch.tags.length) chatTagsMap[ch.id] = ch.tags;
+    });
+
+    applyChatSettingsToForm();
+    applyChatTagsToForm();
+    renderAttachChips();
+    augmentServerTurns();
+    refreshTelegramStatus();
+
     applyConfigToForm(cfg);
+    loadProviderModels(cfg.backend || 'quant_local', false);
     syncReasoningControls();
     renderQueuePanel();
     document.querySelectorAll('.adv-answer-md').forEach(function (el) {
