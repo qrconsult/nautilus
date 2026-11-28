@@ -18,8 +18,8 @@
         </div>
     </div>
 
-    <div class="ds-alert ds-alert-info small mb-3">
-        Данные: {{ data_as_of|default:"нет" }}
+    <div class="ds-alert ds-alert-info small mb-3" data-as-of="{{ data_as_of|default:'' }}">
+        Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span>
         {% if freshness_warning %}
         <span class="ds-badge ds-badge-warn ms-2">устарело</span>
         <span class="ms-1">{{ freshness_warning }}</span>
@@ -28,7 +28,7 @@
 
     {% if job_id %}
     <div class="ds-alert ds-alert-info small mb-3">
-        Обновление запущено: задача {{ job_id }}. Снимки обновятся фоновой задачей carry_scan.
+        Обновление запущено: задача {{ job_id|slice:":8" }}. Снимки обновятся фоновой задачей carry_scan.
     </div>
     {% endif %}
 
@@ -42,9 +42,9 @@
                 <div class="ds-kpi-meta">Кандидаты: {{ candidate_count }}; режим: {{ trade_mode }}</div>
             </div>
             <div class="ds-kpi">
-                <div class="ds-kpi-label">Модель капитала</div>
+                <div class="ds-kpi-label">Модель капитала (доля первой пары)</div>
                 <div class="ds-kpi-value">{{ rows.0.capital_split_pct|default:50|floatformat:1 }}%</div>
-                <div class="ds-kpi-meta">доля perp-ноги из CarryEngine; ребаланс 1 раз в месяц</div>
+                <div class="ds-kpi-meta">доля perp-ноги первой пары из CarryEngine; ребаланс 1 раз в месяц</div>
             </div>
             <div class="ds-kpi">
                 <div class="ds-kpi-label">Издержки и basis</div>
@@ -117,4 +117,25 @@
         </div>
     {% endif %}
 </div>
+{% endblock %}
+{% block extra_js %}
+<script>
+(function () {
+    // Показываем локальное время, не меняя ISO-строку в данных страницы.
+    var banner = document.querySelector('[data-as-of]');
+    var display = banner ? banner.querySelector('.js-as-of-display') : null;
+    if (!banner || !display) return;
+    var iso = banner.getAttribute('data-as-of');
+    if (!iso) return;
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return;
+    var dataAsOfDisplay = d.toLocaleString('ru-RU', {
+        timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit',
+        year: 'numeric', hour: '2-digit', minute: '2-digit'
+    });
+    display.textContent = dataAsOfDisplay;
+    var tz = banner.querySelector('.js-as-of-tz');
+    if (tz) tz.style.display = '';
+})();
+</script>
 {% endblock %}

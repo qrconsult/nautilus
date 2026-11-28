@@ -191,8 +191,7 @@ class MVPIntegrationTests(TestCase):
         self.assertEqual(row.payload_json['quotes_count'], 4)
         self.assertEqual(summary['quotes_count'], 4)
         self.assertEqual(summary['actionable'], 1)
-        cached = CrossExchangeArbitrageScanner.get_cached_scan()
-        self.assertEqual(cached['exchange_errors'], {'okx': 'HTTP 500'})
+        self.assertEqual(row.payload_json['exchange_errors'], {'okx': 'HTTP 500'})
 
     def test_arbitrage_page_marks_fallback_interval_and_exchange_errors(self):
         ArbScan.objects.create(

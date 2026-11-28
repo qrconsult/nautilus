@@ -169,7 +169,8 @@
                 </div>
             </div>
 
-            <div class="ds-card">
+            {% if request.user.is_staff %}
+            <div class="ds-card" id="job-progress">
                 <div class="ds-card-header"><span>Walk-forward для LIVE (OOS)</span></div>
                 <div class="ds-card-body d-flex flex-column gap-2">
                     <div class="small">Статус: <span id="studioWfStatus" class="ds-badge ds-badge-muted">не запускалась</span></div>
@@ -177,6 +178,7 @@
                     <a id="studioWfLink" class="ds-btn ds-btn-sm ds-btn-long" href="#" style="display:none;">Открыть исследование</a>
                 </div>
             </div>
+            {% endif %}
         </div>
     </div>
 </div>
@@ -335,6 +337,13 @@
     var wfLink = document.getElementById('studioWfLink');
     var wfMsg = document.getElementById('studioMsg');
     var wfTimer = null;
+    var wfFinished = false;
+    var wfPollStarted = 0;
+    var POLL_TIMEOUT_MS = 6 * 60 * 1000;
+
+    function stopWfPolling() {
+        if (wfTimer) { window.clearInterval(wfTimer); wfTimer = null; }
+    }
 
     function renderWfJob(job) {
         if (!job) return;
@@ -348,20 +357,31 @@
             wfProgress.textContent = (job.progress_pct || 0) + '%' + (job.error_text ? ' · ' + job.error_text : '');
         }
         if (job.status === 'DONE' || job.status === 'FAILED') {
-            if (wfTimer) { clearInterval(wfTimer); wfTimer = null; }
+            wfFinished = true;
+            stopWfPolling();
         }
     }
 
     function pollWfJob(jobId) {
-        if (wfTimer) { clearInterval(wfTimer); wfTimer = null; }
+        stopWfPolling();
+        wfFinished = false;
+        wfPollStarted = Date.now();
         var tick = function () {
+            if (wfFinished) { stopWfPolling(); return; }
+            if (Date.now() - wfPollStarted >= POLL_TIMEOUT_MS) {
+                stopWfPolling();
+                if (wfProgress) wfProgress.textContent = 'Опрос задачи остановлен по таймауту — обновите страницу.';
+                return;
+            }
             window.NautilusHTTP.fetchJson('/api/lab/jobs/?job_id=' + encodeURIComponent(jobId))
                 .then(function (d) { if (d && d.job) renderWfJob(d.job); })
                 .catch(function () {});
         };
-        wfTimer = setInterval(tick, 1800);
+        wfTimer = window.setInterval(tick, 1800);
         tick();
     }
+
+    if (isStaff) window.addEventListener('pagehide', stopWfPolling);
 
     if (wfBtn) wfBtn.addEventListener('click', function () {
         if (!current || !current.id) {
@@ -391,7 +411,7 @@
                 wfLink.href = '/research/?job_id=' + encodeURIComponent(d.job_id);
                 wfLink.style.display = '';
             }
-            if (d.job_id) pollWfJob(d.job_id);
+            if (d.job_id && !wfFinished) pollWfJob(d.job_id);
         }).catch(function (err) {
             wfBtn.disabled = false;
             if (wfMsg) wfMsg.textContent = err.message;

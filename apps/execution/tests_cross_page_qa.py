@@ -505,6 +505,42 @@ class CrossPageWiringQATests(TestCase):
         arb = self.client.get('/arbitrage/?account_id=1')
         self.assertContains(arb, 'нетто без вывода/перевода')
 
+    def test_non_staff_does_not_see_studio_job_card(self):
+        self.client.force_login(self.trader)
+        resp = self.client.get('/strategies/?account_id=1')
+        self.assertNotContains(resp, 'job-progress')
+
+        # The same card must remain available to staff: this is a visibility
+        # guard, not removal of the walk-forward status.
+        self.client.force_login(self.admin)
+        staff_resp = self.client.get('/strategies/?account_id=1')
+        self.assertContains(staff_resp, 'job-progress')
+
+    def test_lab_ui_display_hooks(self):
+        self.client.force_login(self.admin)
+        full_job_id = '12345678-1234-5678-1234-567812345678'
+        carry = self.client.get(
+            f'/carry/?account_id={self.acc_admin.id}&job_id={full_job_id}'
+        )
+        carry_html = carry.content.decode('utf-8', 'replace')
+        self.assertContains(carry, 'доля первой пары')
+        self.assertNotIn(full_job_id, carry_html)
+        self.assertIn(full_job_id[:8], carry_html)
+        # ISO stays in the DOM/API; only the visible label is localised.
+        self.assertIn('data-as-of=', carry_html)
+        self.assertIn('js-as-of-display', carry_html)
+
+        research = self.client.get(f'/research/?account_id={self.acc_admin.id}')
+        research_html = research.content.decode('utf-8', 'replace')
+        self.assertIn('data-as-of=', research_html)
+        self.assertIn('js-as-of-display', research_html)
+
+        studio = self.client.get('/strategies/?account_id=1')
+        studio_html = studio.content.decode('utf-8', 'replace')
+        for html in (studio_html, research_html):
+            self.assertIn('POLL_TIMEOUT_MS', html)
+            self.assertIn('pagehide', html)
+
 
 class LabPageFreshnessSourceTests(TestCase):
     """Подписи давности читают тот же аккаунтный источник, что и таблицы."""
