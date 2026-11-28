@@ -350,7 +350,8 @@ class CrossPageWiringQATests(TestCase):
                 'account_id': self.acc_admin_2.id,
             })
             self.assertEqual(c_resp.status_code, 302)
-            self.assertEqual(c_resp['Location'], f'/carry/?account_id={self.acc_admin_2.id}')
+            self.assertIn(f'account_id={self.acc_admin_2.id}', c_resp['Location'])
+            self.assertIn('job_id=', c_resp['Location'])
 
         # Research preserves account_id + cs_lookback + cs_top_k
         r_resp = self.client.post('/research/', {

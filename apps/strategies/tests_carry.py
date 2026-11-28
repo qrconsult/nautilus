@@ -7,9 +7,11 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
-from apps.market_data.models import DerivativesMetric, FundingHistory
+from apps.market_data.models import CarrySnapshot, DerivativesMetric, FundingHistory
 from apps.strategies.carry_execution import CarryEngine, CarryError
-from apps.strategies.models import CarryFundingPayment, CarryPosition, PathConfig
+from apps.strategies.carry_radar import CarryRadarService
+from apps.strategies.lab_jobs import LabJobManager
+from apps.strategies.models import CarryFundingPayment, CarryPosition, LabJob, PathConfig
 
 
 class CarryExecutionTests(TestCase):
@@ -525,4 +527,102 @@ class CarryLiveExecutionTests(TestCase):
         self.assertEqual(report['verified'], 0)
         self.assertEqual(len(report['skipped']), 1)
         self.assertEqual(pos.status, 'OPEN')
+
+
+class CarryRadarTests(TestCase):
+    """Carry Radar читает CarryEngine и не пишет снимки на GET."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='carry-radar-user', password='x')
+        self.client.force_login(self.user)
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Carry Radar Paper', exchange_id='bybit',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC',
+            quote_asset='USDT', min_notional=Decimal('5'),
+            max_leverage=10, is_active=True,
+        )
+        self.settings = SystemGlobalSettings.get_settings()
+        self.settings.carry_execution_enabled = False
+        self.settings.carry_min_net_apr_pct = Decimal('5')
+        self.settings.carry_max_positions = 2
+        self.settings.save()
+        PathConfig.ensure_defaults()
+
+        self.now = timezone.now().replace(second=0, microsecond=0)
+        for i in range(30):
+            FundingHistory.objects.create(
+                pair=self.pair,
+                timestamp=self.now - timedelta(days=10) + timedelta(hours=8 * i),
+                rate=Decimal('0.0002'), interval_hours=8, source='test',
+            )
+        self.metric = DerivativesMetric.objects.create(
+            pair=self.pair, timestamp=self.now, funding_rate=Decimal('0.0002'),
+            open_interest=Decimal('1000'), open_interest_usd=Decimal('100000'),
+            mark_price=Decimal('100.2'), spot_price=Decimal('100'),
+            next_funding_time=self.now + timedelta(hours=8),
+        )
+
+    def test_carry_page_does_not_write_snapshots_on_get_and_status_matches_engine(self):
+        before = CarrySnapshot.objects.count()
+        resp = self.client.get(f'/carry/?account_id={self.account.id}')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(any(r['display_status'] == 'CANDIDATE' for r in resp.context['rows']))
+        self.assertEqual(CarrySnapshot.objects.count(), before)
+        self.assertContains(resp, 'basis')
+
+    def test_radar_status_requires_engine_and_execution_preconditions(self):
+        self.settings.carry_execution_enabled = True
+        self.settings.save()
+
+        rows = CarryRadarService.rows(self.account, self.settings)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertTrue(row['is_actionable'])
+        self.assertEqual(row['display_status'], 'READY')
+        self.assertEqual(row['reasons'], [])
+        self.assertIn('basis_pct', row)
+        self.assertIn('price_age_minutes', row)
+        self.assertIn('capital_split_pct', row)
+
+        live_rows = CarryRadarService.rows(self.account, self.settings, trade_mode='LIVE')
+        self.assertEqual(live_rows[0]['display_status'], 'CANDIDATE')
+        self.assertTrue(any('live_ready' in reason for reason in live_rows[0]['reasons']))
+
+        self.settings.carry_max_positions = 0
+        self.settings.save()
+        limited = CarryRadarService.rows(self.account, self.settings)[0]
+        self.assertEqual(limited['display_status'], 'CANDIDATE')
+        self.assertTrue(any('Лимит carry-позиций' in reason for reason in limited['reasons']))
+
+    def test_carry_refresh_enqueues_scan_job_and_redirects_with_job_id(self):
+        resp = self.client.post(
+            f'/carry/?account_id={self.account.id}',
+            {'action': 'refresh_carry', 'account_id': self.account.id},
+        )
+
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn('job_id=', resp['Location'])
+        job = LabJob.objects.filter(kind='carry_scan').get()
+        self.assertEqual(job.account_id, self.account.id)
+        self.assertEqual(job.created_by_id, self.user.id)
+
+    def test_carry_scan_executor_refreshes_snapshots_and_reports_counts(self):
+        self.assertEqual(CarrySnapshot.objects.count(), 0)
+
+        job, reused = LabJobManager.enqueue_or_reuse(
+            kind='carry_scan', account=self.account, params={},
+            user_id=self.user.id, run_sync=True,
+        )
+
+        self.assertFalse(reused)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'DONE')
+        self.assertTrue(job.result_json['ok'])
+        self.assertEqual(job.result_json['rows'], 1)
+        self.assertEqual(job.result_json['actionable'], 1)
+        self.assertEqual(CarrySnapshot.objects.count(), 1)
 

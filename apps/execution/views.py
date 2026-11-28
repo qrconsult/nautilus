@@ -37,7 +37,11 @@ from apps.strategies.services import (
 )
 from apps.strategies.gate import ResearchGate
 from apps.strategies.orchestrator import Orchestrator
-from apps.strategies.carry import CarryAnalyzer
+# Keep CarryAnalyzer importable from views: cross-page QA tests patch its scan
+# to isolate page renders. The radar itself now reads CarryEngine via CarryRadarService.
+from apps.strategies.carry import CarryAnalyzer  # noqa: F401
+from apps.strategies.carry_radar import CarryRadarService
+from apps.strategies.lab_jobs import LabJobManager
 from apps.strategies.models import BacktestResult, CarryPosition, RadarSnapshot
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.resolver import (
@@ -661,27 +665,32 @@ def api_markets_view(request):
 
 @login_required
 def carry_radar_view(request):
-    """Carry Radar: net APR после комиссий и деления капитала spot/perp."""
+    """Carry Radar: статус возможностей из CarryEngine, обновление через LabJob."""
     accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
     account_id = safe_int(request.POST.get('account_id') or request.GET.get('account_id'))
     account = accounts.filter(id=account_id).first() if account_id is not None else accounts.first()
     if account is None:
         account = accounts.first()
 
-    if request.method == 'POST' and request.POST.get('action') == 'refresh_carry':
-        settings = SystemGlobalSettings.get_settings()
-        if account:
-            CarryAnalyzer.scan(account, min_net_apr_pct=float(settings.carry_min_net_apr_pct), save=True)
-        messages.info(request, "Carry Radar обновлён по последним данным.")
-        return redirect(f"/carry/?account_id={account.id}" if account else "/carry/")
-
     settings = SystemGlobalSettings.get_settings()
-    min_net = float(settings.carry_min_net_apr_pct)
-    results = []
-    if account:
-        results = CarryAnalyzer.scan(
-            account, min_net_apr_pct=min_net, save=True,
+
+    if request.method == 'POST' and request.POST.get('action') == 'refresh_carry':
+        if account is None:
+            return redirect('/carry/')
+        job, reused = LabJobManager.enqueue_or_reuse(
+            kind='carry_scan', account=account, params={},
+            user_id=request.user.id,
         )
+        suffix = ' (уже выполняется).' if reused else '.'
+        messages.info(
+            request,
+            f"Обновление Carry Radar поставлено в очередь: задача {str(job.id)[:8]}{suffix}",
+        )
+        return redirect(f"/carry/?account_id={account.id}&job_id={job.id}")
+
+    profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
+    trade_mode = profile.trading_mode
+    rows = CarryRadarService.rows(account, settings, trade_mode=trade_mode)
 
     data_as_of = _as_of_iso(
         CarrySnapshot.objects.order_by('-timestamp')
@@ -692,10 +701,13 @@ def carry_radar_view(request):
         'nav_active': 'carry',
         'accounts': accounts,
         'account': account,
-        'results': results,
-        'min_net_apr': min_net,
-        'actionable_count': sum(1 for r in results if r.get('is_actionable')),
+        'rows': rows,
+        'min_net_apr': float(settings.carry_min_net_apr_pct),
+        'actionable_count': sum(1 for r in rows if r['display_status'] == 'READY'),
+        'candidate_count': sum(1 for r in rows if r['display_status'] == 'CANDIDATE'),
         'settings': settings,
+        'trade_mode': trade_mode,
+        'job_id': str(request.GET.get('job_id') or ''),
         'data_as_of': data_as_of,
         'freshness_warning': _freshness_warning(data_as_of),
     }

@@ -40,7 +40,9 @@ class LabJobManagerTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, 'DONE')
         self.assertEqual(job.progress_pct, 100)
-        self.assertEqual(job.result_json, {'ok': True})
+        self.assertTrue(job.result_json['ok'])
+        self.assertIn('rows', job.result_json)
+        self.assertIn('actionable', job.result_json)
         self.assertIsNotNone(job.finished_at)
 
     def test_stale_active_job_is_failed_before_reuse(self):

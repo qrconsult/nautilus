@@ -26,24 +26,30 @@
         {% endif %}
     </div>
 
+    {% if job_id %}
+    <div class="ds-alert ds-alert-info small mb-3">
+        Обновление запущено: задача {{ job_id }}. Снимки обновятся фоновой задачей carry_scan.
+    </div>
+    {% endif %}
+
     {% if not account %}
         <div class="ds-alert ds-alert-warning">Нет биржевых аккаунтов. Подключите счёт в Сводке или Настройках.</div>
     {% else %}
         <div class="ds-kpi-grid" style="grid-template-columns:repeat(3, minmax(0, 1fr));">
             <div class="ds-kpi">
-                <div class="ds-kpi-label">Actionable возможностей</div>
+                <div class="ds-kpi-label">Готовы к входу</div>
                 <div class="ds-kpi-value {% if actionable_count %}text-long{% endif %}">{{ actionable_count }}</div>
-                <div class="ds-kpi-meta">Порог net APR: {{ min_net_apr|floatformat:2 }}%</div>
+                <div class="ds-kpi-meta">Кандидаты: {{ candidate_count }}; режим: {{ trade_mode }}</div>
             </div>
             <div class="ds-kpi">
                 <div class="ds-kpi-label">Модель капитала</div>
-                <div class="ds-kpi-value">50 / 50</div>
-                <div class="ds-kpi-meta">spot / perp; ребаланс 1 раз в месяц</div>
+                <div class="ds-kpi-value">{{ rows.0.capital_split_pct|default:50|floatformat:1 }}%</div>
+                <div class="ds-kpi-meta">доля perp-ноги из CarryEngine; ребаланс 1 раз в месяц</div>
             </div>
             <div class="ds-kpi">
-                <div class="ds-kpi-label">Издержки</div>
+                <div class="ds-kpi-label">Издержки и basis</div>
                 <div class="ds-kpi-value">0.14%</div>
-                <div class="ds-kpi-meta">round trip taker + slippage</div>
+                <div class="ds-kpi-meta">basis perp/spot, лимит {{ rows.0.basis_limit_pct|floatformat:2 }}%</div>
             </div>
         </div>
 
@@ -57,6 +63,9 @@
                     <button type="submit" class="ds-btn ds-btn-sm"><i class="bi bi-arrow-clockwise"></i> Обновить</button>
                 </form>
             </div>
+            <div class="ds-alert ds-alert-info small mb-3">
+                Порог net APR: {{ min_net_apr|floatformat:2 }}%. Источник порога: {{ rows.0.threshold_source|default:"SystemGlobalSettings" }}.
+            </div>
             <div class="table-responsive">
                 <table class="ds-table">
                     <thead>
@@ -65,38 +74,42 @@
                             <th class="text-end">Funding</th>
                             <th class="text-end">30d APR</th>
                             <th class="text-end">Net APR</th>
-                            <th class="text-end">Дней истории</th>
-                            <th class="text-end">Отриц. funding</th>
+                            <th class="text-end">Basis, %</th>
+                            <th class="text-end">Возраст цены, мин</th>
+                            <th class="text-end">Доля perp, %</th>
                             <th>Статус</th>
-                            <th>Комментарий</th>
+                            <th>Причины</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% for r in results %}
+                        {% for r in rows %}
                         <tr>
                             <td class="fw-semibold">{{ r.pair }}</td>
-                            {% if r.error %}
-                                <td colspan="7" class="text-short">{{ r.error }}</td>
-                            {% else %}
-                                <td class="text-end">{{ r.funding_rate|floatformat:6 }}</td>
-                                <td class="text-end">{{ r.funding_30d_apr_pct|floatformat:2 }}%</td>
-                                <td class="text-end fw-semibold {% if r.net_apr_pct > 0 %}text-long{% else %}text-short{% endif %}">
-                                    {{ r.net_apr_pct|floatformat:2 }}%
-                                </td>
-                                <td class="text-end">{{ r.sample_days|floatformat:1 }}</td>
-                                <td class="text-end">{{ r.negative_funding_share_pct|floatformat:1 }}%</td>
-                                <td>
-                                    {% if r.is_actionable %}
-                                        <span class="ds-badge ds-badge-long">ACTIONABLE</span>
-                                    {% else %}
-                                        <span class="ds-badge ds-badge-muted">WAIT</span>
-                                    {% endif %}
-                                </td>
-                                <td class="text-muted-ds">{{ r.reason }}</td>
-                            {% endif %}
+                            <td class="text-end">{{ r.funding_rate|floatformat:6 }}</td>
+                            <td class="text-end">{{ r.funding_30d_apr_pct|floatformat:2 }}%</td>
+                            <td class="text-end fw-semibold {% if r.net_apr_pct > 0 %}text-long{% else %}text-short{% endif %}">
+                                {{ r.net_apr_pct|floatformat:2 }}%
+                            </td>
+                            <td class="text-end">{{ r.basis_pct|floatformat:4 }}</td>
+                            <td class="text-end">{{ r.price_age_minutes|floatformat:1 }}</td>
+                            <td class="text-end">{{ r.capital_split_pct|floatformat:2 }}</td>
+                            <td>
+                                {% if r.display_status == 'READY' %}
+                                    <span class="ds-badge ds-badge-long">READY</span>
+                                {% else %}
+                                    <span class="ds-badge ds-badge-warn">CANDIDATE</span>
+                                {% endif %}
+                            </td>
+                            <td class="text-muted-ds">
+                                {% if r.reasons %}
+                                    {% for reason in r.reasons %}<div>{{ reason }}</div>{% endfor %}
+                                {% else %}
+                                    <span class="text-long">Ограничений нет</span>
+                                {% endif %}
+                            </td>
                         </tr>
                         {% empty %}
-                        <tr><td colspan="8" class="text-center text-muted-ds py-4">Нет активных пар. Добавьте пары в Терминале.</td></tr>
+                        <tr><td colspan="9" class="text-center text-muted-ds py-4">Нет активных пар. Добавьте пары в Терминале.</td></tr>
                         {% endfor %}
                     </tbody>
                 </table>

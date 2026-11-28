@@ -169,7 +169,27 @@ class LabJobManager:
 
     @classmethod
     def _execute(cls, job: LabJob) -> dict:
-        """Заглушка исполнителя: реальные расчёты подключаются в задачах 3/8/11."""
+        """Выполнить задачу по её типу."""
+        if job.kind == 'carry_scan':
+            return cls._execute_carry_scan(job)
         if not isinstance(job.params_json, dict):
             raise ValueError("Параметры задачи должны быть объектом.")
         return {'ok': True}
+
+    @classmethod
+    def _execute_carry_scan(cls, job: LabJob) -> dict:
+        """Обновить CarrySnapshots аккаунта и вернуть короткий отчёт."""
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.strategies.carry import CarryAnalyzer
+
+        settings = SystemGlobalSettings.get_settings()
+        results = CarryAnalyzer.scan(
+            job.account,
+            min_net_apr_pct=float(settings.carry_min_net_apr_pct),
+            save=True,
+        )
+        return {
+            'ok': True,
+            'rows': len(results),
+            'actionable': sum(1 for row in results if row.get('is_actionable')),
+        }
