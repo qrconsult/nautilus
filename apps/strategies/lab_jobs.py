@@ -174,9 +174,24 @@ class LabJobManager:
             return cls._execute_carry_scan(job)
         if job.kind == 'research_wf':
             return cls._execute_research_wf(job)
+        if job.kind == 'arb_scan':
+            return cls._execute_arb_scan(job)
         if not isinstance(job.params_json, dict):
             raise ValueError("Параметры задачи должны быть объектом.")
         return {'ok': True}
+
+    @staticmethod
+    def _arb_list_param(value, default, limit: int) -> list[str]:
+        """Нормализовать список бирж/тикеров из параметров задачи."""
+        if value is None:
+            items = list(default)
+        elif isinstance(value, str):
+            items = [part.strip() for part in value.split(',')]
+        elif isinstance(value, (list, tuple)):
+            items = [str(part).strip() for part in value]
+        else:
+            items = list(default)
+        return [item for item in items if item][:limit]
 
     @staticmethod
     def _int_param(params: dict, key: str, default: int, lo: int, hi: int) -> int:
@@ -278,4 +293,73 @@ class LabJobManager:
             'ok': True,
             'rows': len(results),
             'actionable': sum(1 for row in results if row.get('is_actionable')),
+        }
+
+    @classmethod
+    def _execute_arb_scan(cls, job: LabJob) -> dict:
+        """Один публичный скан арбитража с сохранением результата в ArbScan.
+
+        ``scan()`` остаётся чистым расчётом: пороги приходят из глобальных
+        настроек, а запись в БД делается только здесь — в исполнители фоновой
+        задачи. Так страница и API читают уже зафиксированный снимок.
+        """
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.strategies.arbitrage import (
+            DEFAULT_ARB_EXCHANGES,
+            DEFAULT_ARB_SYMBOLS,
+            CrossExchangeArbitrageScanner,
+        )
+        from apps.strategies.models import ArbScan
+
+        params = job.params_json if isinstance(job.params_json, dict) else {}
+        exchanges = cls._arb_list_param(params.get('exchanges'), DEFAULT_ARB_EXCHANGES, 8)
+        symbols = cls._arb_list_param(params.get('symbols'), DEFAULT_ARB_SYMBOLS, 15)
+        try:
+            notional = float(params.get('notional_usd') or 1000.0)
+        except (TypeError, ValueError):
+            notional = 1000.0
+
+        settings = SystemGlobalSettings.get_settings()
+        result = CrossExchangeArbitrageScanner.scan(
+            exchanges=exchanges,
+            symbols=symbols,
+            notional_usd=notional,
+            settings=settings,
+        )
+        if not isinstance(result, dict):
+            raise ValueError("Сканер арбитража вернул некорректный результат.")
+
+        payload = dict(result)
+        raw_errors = payload.get('exchange_errors')
+        errors = dict(raw_errors) if isinstance(raw_errors, dict) else {}
+        payload['exchange_errors'] = errors
+        try:
+            quotes_count = int(payload.get('quotes_count') or 0)
+        except (TypeError, ValueError):
+            quotes_count = 0
+
+        row = ArbScan.objects.create(
+            payload_json=payload,
+            quotes_count=max(0, quotes_count),
+            exchange_errors=errors,
+        )
+        prices = payload.get('price_opportunities') or []
+        funds = payload.get('funding_opportunities') or []
+        if not isinstance(prices, (list, tuple)):
+            prices = []
+        if not isinstance(funds, (list, tuple)):
+            funds = []
+        actionable = sum(
+            1 for item in (*prices, *funds)
+            if isinstance(item, dict) and item.get('actionable')
+        )
+        return {
+            'ok': True,
+            'scan_id': row.id,
+            'quotes_count': max(0, quotes_count),
+            'price_rows': len(prices),
+            'funding_rows': len(funds),
+            'actionable': actionable,
+            'exchange_errors': errors,
+            'scanned_at': payload.get('scanned_at'),
         }

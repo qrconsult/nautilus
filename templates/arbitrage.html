@@ -22,7 +22,26 @@
             {% endif %}
         </div>
         <div class="text-muted-ds mt-1">Ориентировочный нетто без вывода/перевода.</div>
+        {% if cached_scan %}
+        <div class="text-muted-ds mt-1">Пороги последнего скана: чистый спред ≥ {{ cached_scan.min_net_spread_pct|default:"0.15" }}%, прибыль ≥ ${{ cached_scan.min_profit_usd|default:"1.0" }}, комиссия {{ cached_scan.fee_round_trip_pct|default:"0.10" }}% туда-обратно.</div>
+        {% endif %}
     </div>
+
+    {% if exchange_errors %}
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span>Ошибки бирж</span>
+            <span class="ds-badge ds-badge-warn">{{ exchange_errors|length }}</span>
+        </div>
+        <div class="ds-card-body">
+            <ul class="small mb-0">
+                {% for exchange, message in exchange_errors.items %}
+                <li><strong>{{ exchange|upper }}</strong>: {{ message }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </div>
+    {% endif %}
 
     <div class="ds-card mb-3">
         <div class="ds-card-body">
@@ -50,7 +69,16 @@
         </div>
     </div>
 
-    <div id="arbStatus" class="small text-muted-ds mb-3">Нажмите «Сканировать биржи», чтобы получить живые котировки.</div>
+    <div id="arbStatus" class="small text-muted-ds mb-3"
+         data-job-id="{{ arb_job.id|default:'' }}"
+         data-job-status="{{ arb_job.status|default:'' }}">
+        {% if arb_job %}
+        Задача сканирования: {{ arb_job.status }} · {{ arb_job.stage|default:"queued" }} · {{ arb_job.progress_pct|default:0 }}%
+        {% if arb_job.error_text %}· {{ arb_job.error_text }}{% endif %}
+        {% else %}
+        Нажмите «Сканировать биржи», чтобы получить живые котировки.
+        {% endif %}
+    </div>
 
     <div class="row g-3">
         <div class="col-12">
@@ -67,7 +95,7 @@
                                 <th>Купить (Ask)</th>
                                 <th>Продать (Bid)</th>
                                 <th class="text-end">Валовой %</th>
-                                <th class="text-end">Чистый % (−0.10%)</th>
+                                <th class="text-end">Чистый % (с комиссией)</th>
                                 <th class="text-end">Профит $</th>
                                 <th>Статус</th>
                             </tr>
@@ -91,19 +119,61 @@
                         <thead>
                             <tr>
                                 <th>Тикер</th>
-                                <th>Long биржа (8h)</th>
-                                <th>Short биржа (8h)</th>
-                                <th class="text-end">Разница 8h</th>
-                                <th class="text-end">Net APR %</th>
+                                <th>Long биржа</th>
+                                <th>Short биржа</th>
+                                <th class="text-end">Разница за период</th>
+                                <th>Интервал фандинга</th>
+                                <th class="text-end">Оценка Net APR %</th>
                                 <th>Статус</th>
                             </tr>
                         </thead>
                         <tbody id="arbFundingBody">
-                            <tr><td colspan="6" class="text-center text-muted-ds py-4">Ожидает сканирования</td></tr>
+                            <tr><td colspan="7" class="text-center text-muted-ds py-4">Ожидает сканирования</td></tr>
                         </tbody>
                     </table>
                 </div>
+                <div class="ds-card-body small text-muted-ds">
+                    Если биржа не сообщает период, используется interval=8h (по умолчанию) и APR показан как оценка (≈), а не точное значение.
+                </div>
             </div>
+        </div>
+    </div>
+
+    <div class="ds-card mt-3">
+        <div class="ds-card-header">
+            <span>История сканов</span>
+            <div class="d-flex align-items-center gap-2">
+                <span class="ds-badge ds-badge-muted">{{ arb_scans|length }}</span>
+                <a class="btn btn-sm btn-outline-primary" href="/terminal/?account_id={{ account.id }}">Открыть в терминале</a>
+            </div>
+        </div>
+        <div class="table-responsive">
+            <table class="ds-table">
+                <thead>
+                    <tr>
+                        <th>Время</th>
+                        <th class="text-end">Котировок</th>
+                        <th class="text-end">Сигналов</th>
+                        <th class="text-end">Ошибок бирж</th>
+                        <th>Тикеры</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for scan in arb_scans %}
+                    <tr>
+                        <td>{{ scan.created_display }}{% if scan.scanned_at %} <span class="text-muted-ds">{{ scan.scanned_at }}</span>{% endif %}</td>
+                        <td class="text-end">{{ scan.quotes_count }}</td>
+                        <td class="text-end">{{ scan.actionable }}</td>
+                        <td class="text-end">{{ scan.errors_count }}</td>
+                        <td>{{ scan.symbols|default:"—" }}</td>
+                        <td><a class="btn btn-sm btn-outline-primary" href="/terminal/?account_id={{ account.id }}{% if scan.first_symbol %}&amp;symbol={{ scan.first_symbol|urlencode }}{% endif %}">Открыть в терминале</a></td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="6" class="text-center text-muted-ds py-4">Сканов пока нет — нажмите «Сканировать биржи».</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
         </div>
     </div>
 </div>
@@ -129,7 +199,9 @@
         var errs = Object.keys(data.exchange_errors || {});
         var prefix = fromCache && data.scanned_at ? ('Кэш (' + data.scanned_at + ') · ') : '';
         statusEl.textContent = prefix + 'Котировок получено: ' + (data.quotes_count || 0) +
-            (errs.length ? ' · Ошибки бирж: ' + errs.join(', ') : ' · Все выбранные биржи ответили');
+            (errs.length ? ' · Ошибки бирж: ' + errs.map(function (ex) {
+                return ex + ': ' + (data.exchange_errors[ex] || '');
+            }).join('; ') : ' · Все выбранные биржи ответили');
 
         var prices = data.price_opportunities || [];
         document.getElementById('arbPriceCount').textContent = prices.length;
@@ -148,15 +220,47 @@
         var funds = data.funding_opportunities || [];
         document.getElementById('arbFundingCount').textContent = funds.length;
         document.getElementById('arbFundingBody').innerHTML = funds.length ? funds.map(function (f) {
+            var fallback = f.interval_source === 'fallback_8h';
+            var intervalLabel = fallback
+                ? 'interval=8h (по умолчанию)'
+                : ('interval=' + (f.interval_hours || 8) + 'h');
+            var aprLabel = (fallback ? '≈' : '') + esc(f.net_apr_pct) + '%';
             return '<tr>' +
                 '<td class="fw-semibold">' + esc(f.symbol) + '</td>' +
-                '<td>' + esc(f.long_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.long_funding_pct) + '%</span></td>' +
-                '<td>' + esc(f.short_exchange.toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.short_funding_pct) + '%</span></td>' +
+                '<td>' + esc(String(f.long_exchange || '').toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.long_funding_pct) + '%</span></td>' +
+                '<td>' + esc(String(f.short_exchange || '').toUpperCase()) + ' <span class="text-muted-ds">' + esc(f.short_funding_pct) + '%</span></td>' +
                 '<td class="text-end">' + esc(f.funding_diff_pct) + '%</td>' +
-                '<td class="text-end fw-semibold ' + (f.net_apr_pct > 0 ? 'text-long' : 'text-short') + '">' + esc(f.net_apr_pct) + '%</td>' +
+                '<td><span class="text-muted-ds">' + esc(intervalLabel) + '</span></td>' +
+                '<td class="text-end fw-semibold ' + (f.net_apr_pct > 0 ? 'text-long' : 'text-short') + '"' +
+                    (fallback ? ' title="Оценка по интервалу по умолчанию"' : '') + '">' + aprLabel + '</td>' +
                 '<td><span class="ds-badge ' + (f.actionable ? 'ds-badge-long' : 'ds-badge-muted') + '">' + (f.actionable ? 'ACTIONABLE' : 'WAIT') + '</span></td>' +
             '</tr>';
-        }).join('') : '<tr><td colspan="6" class="text-center text-muted-ds py-3">Биржи не отдали funding rate по выбранным тикерам</td></tr>';
+        }).join('') : '<tr><td colspan="7" class="text-center text-muted-ds py-3">Биржи не отдали funding rate по выбранным тикерам</td></tr>';
+    }
+
+    var pollTimer = null;
+    var accountId = {{ account.id|default:0 }};
+
+    function pollJob(jobId) {
+        window.NautilusHTTP.fetchJson('/api/lab/jobs/?job_id=' + encodeURIComponent(jobId))
+            .then(function (data) {
+                if (!data || !data.ok || !data.job) return;
+                var job = data.job;
+                statusEl.textContent = 'Задача сканирования: ' + (job.status || '') +
+                    ' · ' + (job.stage || '') + ' · ' + (job.progress_pct || 0) + '%' +
+                    (job.error_text ? ' · ' + job.error_text : '');
+                if (job.status === 'DONE' || job.status === 'FAILED') {
+                    if (pollTimer) { window.clearInterval(pollTimer); pollTimer = null; }
+                    window.location.reload();
+                }
+            })
+            .catch(function () {});
+    }
+
+    function startPolling(jobId) {
+        if (pollTimer) window.clearInterval(pollTimer);
+        pollTimer = window.setInterval(function () { pollJob(jobId); }, 1800);
+        pollJob(jobId);
     }
 
     function runScan() {
@@ -165,25 +269,37 @@
         var symbols = (document.getElementById('arbSymbols').value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
         var notional = Number(document.getElementById('arbNotional').value || 1000);
         btn.disabled = true;
-        statusEl.textContent = 'Опрос публичных стаканов и фандинга на ' + ex.length + ' биржах…';
+        statusEl.textContent = 'Задача сканирования поставлена в очередь…';
 
         window.NautilusHTTP.fetchJson('/api/arbitrage/scan/', {
             method: 'POST',
-            body: { exchanges: ex, symbols: symbols, notional_usd: notional }
+            body: {
+                exchanges: ex, symbols: symbols, notional_usd: notional,
+                account_id: accountId
+            }
         })
         .then(function (data) {
+            if (data && data.job_id) {
+                startPolling(data.job_id);
+                return;
+            }
             renderScanData(data, false);
         })
         .catch(function (err) {
             statusEl.textContent = 'Ошибка: ' + err.message;
-        })
-        .finally(function () { btn.disabled = false; });
+            btn.disabled = false;
+        });
     }
 
     if (btn) btn.addEventListener('click', runScan);
     if (cachedScan && cachedScan.quotes_count) {
         renderScanData(cachedScan, true);
-    } else {
+    }
+    var initialJobId = statusEl.getAttribute('data-job-id') || '';
+    var initialStatus = statusEl.getAttribute('data-job-status') || '';
+    if (initialJobId && initialStatus !== 'DONE' && initialStatus !== 'FAILED') {
+        startPolling(initialJobId);
+    } else if (!(cachedScan && cachedScan.quotes_count)) {
         runScan();
     }
 })();

@@ -32,11 +32,7 @@ from apps.execution.views import _as_of_iso, _freshness_warning
 from apps.exchanges.models import ExchangeAccount
 from apps.market_data.models import Candle
 from apps.market_data.quality import closed_candle_cutoff
-from apps.strategies.arbitrage import (
-    DEFAULT_ARB_EXCHANGES,
-    DEFAULT_ARB_SYMBOLS,
-    CrossExchangeArbitrageScanner,
-)
+from apps.strategies.arbitrage import DEFAULT_ARB_EXCHANGES, DEFAULT_ARB_SYMBOLS
 from apps.strategies.studio import StrategyStudioService
 
 POPULAR_EXCHANGES = (
@@ -109,6 +105,8 @@ def api_terminal_exchange_switch(request):
 @login_required
 def arbitrage_view(request):
     from apps.exchanges.models import TradingPair
+    from apps.strategies.lab_jobs import LabJobManager
+    from apps.strategies.models import ArbScan, LabJob
 
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
     account_syms = list(
@@ -120,9 +118,20 @@ def arbitrage_view(request):
         *DEFAULT_ARB_SYMBOLS,
         *(s for s in account_syms if '/' in s and '-' not in s),
     ]))[:10]
-    cached_scan = CrossExchangeArbitrageScanner.get_cached_scan(max_age_sec=300)
+
+    # Источник данных для страницы — сохранённые снимки, а не процессный кэш.
+    latest = ArbScan.objects.order_by('-created_at').first()
+    cached_scan = None
+    exchange_errors: dict = {}
     data_as_of = None
-    if isinstance(cached_scan, dict) and cached_scan.get('scanned_at'):
+    if latest is not None:
+        cached_scan = dict(latest.payload_json or {})
+        exchange_errors = dict(latest.exchange_errors or {})
+        cached_scan.setdefault('exchange_errors', exchange_errors)
+        if latest.created_at is not None:
+            data_as_of = latest.created_at.isoformat()
+    if data_as_of is None and isinstance(cached_scan, dict) and cached_scan.get('scanned_at'):
+        # Совместимость со старыми записями, где было только время суток.
         raw = str(cached_scan['scanned_at'])
         try:
             clock = datetime.strptime(raw, '%H:%M:%S UTC').time()
@@ -131,13 +140,53 @@ def arbitrage_view(request):
             ).isoformat()
         except ValueError:
             data_as_of = _as_of_iso(raw)
+
+    scan_history = []
+    for row in ArbScan.objects.order_by('-created_at')[:10]:
+        payload = row.payload_json if isinstance(row.payload_json, dict) else {}
+        symbols = payload.get('symbols') or []
+        if not isinstance(symbols, (list, tuple)):
+            symbols = []
+        if not symbols:
+            symbols = [
+                item.get('symbol') for item in (payload.get('price_opportunities') or [])
+                if isinstance(item, dict) and item.get('symbol')
+            ]
+        prices = payload.get('price_opportunities') or []
+        funds = payload.get('funding_opportunities') or []
+        if not isinstance(prices, (list, tuple)):
+            prices = []
+        if not isinstance(funds, (list, tuple)):
+            funds = []
+        errors = row.exchange_errors if isinstance(row.exchange_errors, dict) else {}
+        scan_history.append({
+            'id': row.id,
+            'created_display': row.created_at.strftime('%Y-%m-%d %H:%M') if row.created_at else '',
+            'scanned_at': payload.get('scanned_at') or '',
+            'quotes_count': int(row.quotes_count or 0),
+            'symbols': ', '.join(str(s) for s in symbols),
+            'first_symbol': str(symbols[0]) if symbols else '',
+            'errors_count': len(errors),
+            'actionable': sum(
+                1 for item in (*prices, *funds)
+                if isinstance(item, dict) and item.get('actionable')
+            ),
+        })
+
+    job = LabJob.objects.filter(
+        kind='arb_scan', created_by_id=request.user.id, account=account,
+    ).order_by('-started_at').first()
     return render(request, 'arbitrage.html', {
         'nav_active': 'arbitrage',
         'accounts': accounts,
         'account': account,
         'default_exchanges': list(DEFAULT_ARB_EXCHANGES),
         'default_symbols': ', '.join(merged_syms),
+        'cached_scan': cached_scan,
         'cached_scan_json': json.dumps(cached_scan, ensure_ascii=False) if cached_scan else 'null',
+        'exchange_errors': exchange_errors,
+        'arb_scans': scan_history,
+        'arb_job': LabJobManager.serialize(job) if job is not None else None,
         'data_as_of': data_as_of,
         'freshness_warning': _freshness_warning(data_as_of),
     })
@@ -146,6 +195,8 @@ def arbitrage_view(request):
 @login_required
 @require_POST
 def api_arbitrage_scan(request):
+    from apps.strategies.lab_jobs import LabJobManager
+
     try:
         data = _parse_json_body(request)
     except (ValueError, RuntimeError) as exc:
@@ -176,12 +227,25 @@ def api_arbitrage_scan(request):
     except (TypeError, ValueError):
         notional = 1000.0
 
-    result = CrossExchangeArbitrageScanner.scan(
-        exchanges=exchanges[:8],
-        symbols=raw_symbols[:15],
-        notional_usd=notional,
+    _, account = _resolve_user_account(request.user, data.get('account_id'))
+    run_sync = bool(data.get('sync'))
+    job, reused = LabJobManager.enqueue_or_reuse(
+        kind='arb_scan',
+        account=account,
+        params={
+            'exchanges': exchanges[:8],
+            'symbols': raw_symbols[:15],
+            'notional_usd': notional,
+        },
+        user_id=request.user.id,
+        run_sync=run_sync,
     )
-    return JsonResponse({'ok': True, **result})
+    return JsonResponse({
+        'ok': True,
+        'reused': reused,
+        'job_id': str(job.id),
+        'job': LabJobManager.serialize(job),
+    }, status=200 if (reused or run_sync) else 202)
 
 
 # ---------------------------------------------------------------------------

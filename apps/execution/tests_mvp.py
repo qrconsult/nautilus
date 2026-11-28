@@ -1,6 +1,8 @@
 import json
 import tempfile
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -9,7 +11,9 @@ from django.test import TestCase
 from apps.accounts.models import UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.core.runtime_manager import RuntimeServiceManager
-from apps.strategies.models import LabJob
+from apps.strategies.arbitrage import CrossExchangeArbitrageScanner
+from apps.strategies.lab_jobs import LabJobManager
+from apps.strategies.models import ArbScan, LabJob
 from scripts.nautilus_mcp import handle_rpc
 
 
@@ -55,19 +59,133 @@ class MVPIntegrationTests(TestCase):
         with patch('apps.strategies.arbitrage._fetch_exchange_snapshot', side_effect=lambda ex, syms: mock_snaps[ex]):
             resp = self.client.post(
                 '/api/arbitrage/scan/',
-                data=json.dumps({'exchanges': ['bybit', 'binance'], 'symbols': ['BTC/USDT:USDT'], 'notional_usd': 1000}),
+                data=json.dumps({
+                    'exchanges': ['bybit', 'binance'], 'symbols': ['BTC/USDT:USDT'],
+                    'notional_usd': 1000, 'sync': True,
+                }),
                 content_type='application/json',
             )
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertTrue(data['ok'])
-        self.assertEqual(len(data['price_opportunities']), 1)
+        self.assertTrue(data['job_id'])
+        self.assertEqual(data['job']['status'], 'DONE')
+        self.assertEqual(data['job']['result']['price_rows'], 1)
+        self.assertEqual(
+            len(ArbScan.objects.get().payload_json['price_opportunities']), 1,
+        )
 
-        # Cached scan is immediately available on /arbitrage/
+        # Persisted scan is immediately available on /arbitrage/
         page_cached = self.client.get('/arbitrage/')
         self.assertEqual(page_cached.status_code, 200)
         self.assertContains(page_cached, 'BTC/USDT:USDT')
         self.assertContains(page_cached, 'renderScanData(cachedScan, true)')
+
+    def test_arbitrage_scan_enqueues_job_and_page_shows_last_scan(self):
+        account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit',
+        )
+        resp = self.client.post('/api/arbitrage/scan/', data=json.dumps({
+            'exchanges': ['binance'], 'symbols': ['BTC/USDT:USDT'],
+        }), content_type='application/json')
+        self.assertEqual(resp.status_code, 202)
+        payload = resp.json()
+        self.assertTrue(payload['job_id'])
+        job = LabJob.objects.get(id=payload['job_id'])
+        self.assertEqual(job.kind, 'arb_scan')
+        self.assertEqual(job.account_id, account.id)
+        self.assertEqual(job.created_by_id, self.user.id)
+
+        page = self.client.get('/arbitrage/?account_id=%s' % account.id)
+        self.assertContains(page, 'История сканов')
+        self.assertContains(page, 'Открыть в терминале')
+
+    def test_arb_scan_executor_passes_global_settings_to_scanner(self):
+        account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit',
+        )
+        job, reused = LabJobManager.enqueue_or_reuse(
+            kind='arb_scan', account=account, user_id=self.user.id,
+            params={'exchanges': ['binance'], 'symbols': ['BTC/USDT:USDT']},
+        )
+        self.assertFalse(reused)
+        settings = SimpleNamespace(
+            arb_min_net_spread_pct=Decimal('0.99'),
+            arb_min_profit_usd=Decimal('77'),
+            arb_fee_round_trip_pct=Decimal('0.33'),
+        )
+        payload = {
+            'exchanges': ['binance'], 'symbols': ['BTC/USDT:USDT'],
+            'quotes_count': 2, 'exchange_errors': {},
+            'price_opportunities': [], 'funding_opportunities': [],
+            'scanned_at': '12:00:00 UTC', 'created_at': '2026-11-28T12:00:00+00:00',
+        }
+        with patch(
+            'apps.accounts.models.SystemGlobalSettings.get_settings',
+            return_value=settings,
+        ), patch(
+            'apps.strategies.arbitrage.CrossExchangeArbitrageScanner.scan',
+            return_value=payload,
+        ) as mock_scan:
+            summary = LabJobManager._execute_arb_scan(job)
+
+        self.assertIs(mock_scan.call_args.kwargs['settings'], settings)
+        self.assertEqual(mock_scan.call_args.kwargs['exchanges'], ['binance'])
+        self.assertEqual(mock_scan.call_args.kwargs['symbols'], ['BTC/USDT:USDT'])
+        self.assertTrue(summary['ok'])
+
+    def test_arb_scan_executor_persists_scan_result(self):
+        account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit',
+        )
+        job, _ = LabJobManager.enqueue_or_reuse(
+            kind='arb_scan', account=account, user_id=self.user.id, params={},
+        )
+        payload = {
+            'exchanges': ['binance'], 'symbols': ['BTC/USDT:USDT'],
+            'quotes_count': 4,
+            'exchange_errors': {'okx': 'HTTP 500'},
+            'price_opportunities': [{'symbol': 'BTC/USDT:USDT', 'actionable': True}],
+            'funding_opportunities': [{
+                'symbol': 'BTC/USDT:USDT', 'actionable': False,
+                'interval_source': 'fallback_8h', 'interval_hours': 8,
+            }],
+            'scanned_at': '12:00:00 UTC', 'created_at': '2026-11-28T12:00:00+00:00',
+        }
+        with patch(
+            'apps.accounts.models.SystemGlobalSettings.get_settings',
+        ), patch(
+            'apps.strategies.arbitrage.CrossExchangeArbitrageScanner.scan',
+            return_value=payload,
+        ):
+            summary = LabJobManager._execute_arb_scan(job)
+
+        row = ArbScan.objects.get()
+        self.assertEqual(row.quotes_count, 4)
+        self.assertEqual(row.exchange_errors, {'okx': 'HTTP 500'})
+        self.assertEqual(row.payload_json['quotes_count'], 4)
+        self.assertEqual(summary['quotes_count'], 4)
+        self.assertEqual(summary['actionable'], 1)
+        cached = CrossExchangeArbitrageScanner.get_cached_scan()
+        self.assertEqual(cached['exchange_errors'], {'okx': 'HTTP 500'})
+
+    def test_arbitrage_page_marks_fallback_interval_and_exchange_errors(self):
+        ArbScan.objects.create(
+            quotes_count=2,
+            payload_json={
+                'scanned_at': '12:00:00 UTC',
+                'symbols': ['BTC/USDT:USDT'],
+                'funding_opportunities': [{
+                    'symbol': 'BTC/USDT:USDT', 'interval_source': 'fallback_8h',
+                    'interval_hours': 8, 'net_apr_pct': 11.25, 'actionable': True,
+                }],
+            },
+            exchange_errors={'okx': 'Timeout while fetching tickers'},
+        )
+        resp = self.client.get('/arbitrage/')
+        self.assertContains(resp, 'interval=8h (по умолчанию)')
+        self.assertContains(resp, 'Timeout while fetching tickers')
+        self.assertContains(resp, 'История сканов')
 
     def test_knowledge_page_and_rag_api(self):
         with tempfile.TemporaryDirectory() as tmp:
