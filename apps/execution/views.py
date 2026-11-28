@@ -19,6 +19,7 @@ from apps.accounts.services import (
     update_telegram_settings,
 )
 from apps.core.runtime_manager import RuntimeServiceManager
+from apps.core.scheduler_worker import read_launch
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
 from apps.market_data.quality import DataQualityChecker, fetch_latest_metrics_for_pairs
@@ -2116,6 +2117,23 @@ def signals_desk_view(request):
     scheduler_external = RuntimeServiceManager.external_scheduler_active()
     tz_label = _tz_short_label()
 
+    # Состояние внешнего воркера берём только из существующих API: PID-файл
+    # из manage.py и свежая heartbeat-метка. Никаких запусков/остановок здесь.
+    launch = read_launch()
+    hb_details = (heartbeat.details or {}) if heartbeat else {}
+    hb_pid = hb_details.get('pid')
+    hb_pid_valid = isinstance(hb_pid, int) and not isinstance(hb_pid, bool)
+    worker_active = bool(scheduler_external)
+    worker_managed = bool(
+        worker_active
+        and launch
+        and hb_details.get('source') == 'worker'
+        and hb_pid_valid
+        and hb_pid == launch.get('pid')
+    )
+    worker_pid = hb_pid if worker_managed else None
+    data_as_of_display = _fmt_signal_dt(heartbeat.last_seen) if heartbeat else None
+
     btc_div = None
     try:
         from apps.decision.models import DivergenceSnapshot
@@ -2150,6 +2168,10 @@ def signals_desk_view(request):
         'heartbeat': heartbeat,
         'scheduler_status': scheduler_status,
         'scheduler_external': scheduler_external,
+        'worker_active': worker_active,
+        'worker_managed': worker_managed,
+        'worker_pid': worker_pid,
+        'data_as_of_display': data_as_of_display,
         'radar_snapshot_age_minutes': (
             snap_meta['age_minutes'] if snap_meta['oldest_computed_at'] is not None else None
         ),

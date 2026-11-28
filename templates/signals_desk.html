@@ -212,20 +212,37 @@
             </a>
         {% endfor %}
         <div class="ms-auto d-flex flex-wrap align-items-center gap-2 small muted">
-            {% if scheduler_status.running or scheduler_external %}
-                <span class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин</span>
+            {% if worker_active and worker_managed %}
+                <span id="workerBadge" class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин · PID {{ worker_pid }}</span>
+                {% if request.user.is_staff %}
+                    <button type="button" id="btnWorkerToggle" class="ds-btn ds-btn-sm" data-worker-action="stop_worker">Выключить авто-сканер</button>
+                {% endif %}
+            {% elif worker_active %}
+                <span id="workerBadge" class="ds-badge ds-badge-info">внешний воркер</span>
+            {% elif scheduler_status.running %}
+                <span id="workerBadge" class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин</span>
             {% else %}
-                <span class="ds-badge ds-badge-warn">Авто-сканер на паузе</span>
-                <span class="small muted">Запустите воркер: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</span>
+                <span id="workerBadge" class="ds-badge ds-badge-warn">Авто-сканер на паузе</span>
+                {% if request.user.is_staff %}
+                    <button type="button" id="btnWorkerToggle" class="ds-btn ds-btn-sm" data-worker-action="start_worker">Включить авто-сканер</button>
+                {% endif %}
+                <span class="d-block w-100 text-muted" style="font-size:11px;">Запустите воркер: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</span>
+            {% endif %}
+            {% if request.user.is_staff %}
+                <button type="button" id="btnRefreshNow" class="ds-btn ds-btn-sm"><i class="bi bi-arrow-clockwise"></i> Обновить данные сейчас</button>
             {% endif %}
             {% if radar_snapshot_age_minutes is not None %}
                 <span class="ds-badge {% if radar_snapshots_stale %}ds-badge-warn{% else %}ds-badge-muted{% endif %}">
                     {% if radar_snapshots_stale %}<i class="bi bi-exclamation-triangle"></i> Снимки устарели: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% else %}Снимки: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% endif %}
                 </span>
             {% endif %}
+            {% if data_as_of_display %}
+                <span>Данные на {{ data_as_of_display }} {{ tz_label }}</span>
+            {% endif %}
             {% if heartbeat %}
                 <span><i class="bi bi-heart-pulse text-success"></i> Последний цикл: {{ heartbeat.last_seen|date:"d.m H:i" }} {{ tz_label }}</span>
             {% endif %}
+            <span id="workerStatus" class="d-block w-100 small text-muted" aria-live="polite"></span>
         </div>
     </div>
 
@@ -1543,6 +1560,191 @@
             pollLive(true);
         }
     }, 60000);
+
+    {% if request.user.is_staff %}
+    // --- 5. Разовый цикл и управление внешним воркером (только staff) ---
+    var refreshBtn = document.getElementById('btnRefreshNow');
+    var workerBtn = document.getElementById('btnWorkerToggle');
+    var workerBadge = document.getElementById('workerBadge');
+    var workerStatus = document.getElementById('workerStatus');
+    var refreshTimer = null;
+    var workerTimer = null;
+
+    function setWorkerStatus(text, isError) {
+        if (!workerStatus) return;
+        workerStatus.textContent = text || '';
+        workerStatus.className = 'd-block w-100 small ' + (isError ? 'text-short' : 'text-muted');
+    }
+
+    function describeCycle(result) {
+        if (!result || typeof result !== 'object') return '';
+        var parts = [];
+        if (result.updated !== undefined) parts.push('обновлено пар: ' + result.updated);
+        if (result.signals !== undefined) parts.push('сигналов: ' + result.signals);
+        if (result.carry_opened !== undefined) parts.push('открыто carry: ' + result.carry_opened);
+        return parts.join(' · ');
+    }
+
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', function () {
+            if (refreshBtn.disabled) return;
+            if (!window.NautilusHTTP) {
+                setWorkerStatus('Клиент API недоступен — обновите страницу.', true);
+                return;
+            }
+            refreshBtn.disabled = true;
+            setWorkerStatus('Разовый цикл планировщика поставлен в очередь…');
+            window.NautilusHTTP.fetchJson('/api/lab/jobs/', {
+                method: 'POST',
+                body: {
+                    action: 'enqueue',
+                    kind: 'scheduler_once',
+                    account_id: accountId,
+                    params: {}
+                }
+            }).then(function (data) {
+                var jobId = data && data.job_id;
+                if (!jobId) throw new Error('Задача не создана — попробуйте ещё раз.');
+                setWorkerStatus('Разовый цикл выполняется…');
+                var deadline = Date.now() + 360000;
+                if (refreshTimer) clearInterval(refreshTimer);
+                var tick = function () {
+                    if (Date.now() > deadline) {
+                        clearInterval(refreshTimer);
+                        refreshTimer = null;
+                        refreshBtn.disabled = false;
+                        setWorkerStatus('Разовый цикл не завершился за 6 минут — проверьте журнал задач.', true);
+                        return;
+                    }
+                    window.NautilusHTTP.fetchJson('/api/lab/jobs/?job_id=' + encodeURIComponent(jobId))
+                        .then(function (payload) {
+                            var job = payload && payload.job;
+                            if (!job || (job.status !== 'DONE' && job.status !== 'FAILED')) return;
+                            clearInterval(refreshTimer);
+                            refreshTimer = null;
+                            refreshBtn.disabled = false;
+                            if (job.status === 'FAILED') {
+                                setWorkerStatus('Разовый цикл завершился с ошибкой: ' + (job.error_text || 'без деталей'), true);
+                            } else {
+                                var summary = describeCycle(job.result);
+                                setWorkerStatus('Данные обновлены' + (summary ? ': ' + summary : '.'));
+                            }
+                        })
+                        .catch(function (err) {
+                            clearInterval(refreshTimer);
+                            refreshTimer = null;
+                            refreshBtn.disabled = false;
+                            setWorkerStatus(err.message, true);
+                        });
+                };
+                refreshTimer = setInterval(tick, 2000);
+                tick();
+            }).catch(function (err) {
+                refreshBtn.disabled = false;
+                setWorkerStatus(err.message, true);
+            });
+        });
+    }
+
+    function applyWorkerUi(active, managed) {
+        if (workerBtn) {
+            if (!active) {
+                workerBtn.style.display = '';
+                workerBtn.disabled = false;
+                workerBtn.setAttribute('data-worker-action', 'start_worker');
+                workerBtn.textContent = 'Включить авто-сканер';
+            } else if (managed) {
+                workerBtn.style.display = '';
+                workerBtn.disabled = false;
+                workerBtn.setAttribute('data-worker-action', 'stop_worker');
+                workerBtn.textContent = 'Выключить авто-сканер';
+            } else {
+                workerBtn.style.display = 'none';
+            }
+        }
+        if (workerBadge) {
+            if (active && !managed) {
+                workerBadge.className = 'ds-badge ds-badge-info';
+                workerBadge.textContent = 'внешний воркер';
+            } else {
+                workerBadge.className = active ? 'ds-badge ds-badge-long' : 'ds-badge ds-badge-warn';
+                workerBadge.textContent = active ? 'Авто-сканер активен' : 'Авто-сканер на паузе';
+            }
+        }
+    }
+
+    if (workerBtn) {
+        workerBtn.addEventListener('click', function () {
+            if (workerBtn.disabled) return;
+            if (!window.NautilusHTTP) {
+                setWorkerStatus('Клиент API недоступен — обновите страницу.', true);
+                return;
+            }
+            var action = workerBtn.getAttribute('data-worker-action') || 'start_worker';
+            var stopping = action === 'stop_worker';
+            workerBtn.disabled = true;
+            setWorkerStatus(stopping ? 'Остановка воркера…' : 'Запуск воркера…');
+            var deadline = Date.now() + 360000; // ожидание свежего heartbeat до 6 минут
+            window.NautilusHTTP.fetchJson('/api/system/services/?account_id=' + encodeURIComponent(accountId))
+                .then(function (initial) {
+                    var services = (initial && initial.services) || {};
+                    var baseline = (services.scheduler_heartbeat || {}).last_seen || null;
+                    return window.NautilusHTTP.fetchJson('/api/system/services/', {
+                        method: 'POST',
+                        body: { service: 'scheduler', action: action }
+                    }).then(function () { return baseline; });
+                })
+                .then(function (baseline) {
+                    setWorkerStatus(stopping
+                        ? 'Ожидание остановки воркера (до 6 мин)…'
+                        : 'Ожидание первого цикла воркера (до 6 мин)…');
+                    if (workerTimer) clearInterval(workerTimer);
+                    var tick = function () {
+                        if (Date.now() > deadline) {
+                            clearInterval(workerTimer);
+                            workerTimer = null;
+                            workerBtn.disabled = false;
+                            setWorkerStatus('Воркер не подтвердил состояние за 6 минут — проверьте журнал задач.', true);
+                            return;
+                        }
+                        window.NautilusHTTP.fetchJson('/api/system/services/?account_id=' + encodeURIComponent(accountId))
+                            .then(function (data) {
+                                var services = (data && data.services) || {};
+                                var hb = services.scheduler_heartbeat || {};
+                                var fresh = !!hb.last_seen && hb.last_seen !== baseline;
+                                var done = fresh && (stopping
+                                    ? hb.source === 'stopped' && hb.authoritative === false
+                                    : hb.authoritative === true && hb.source !== 'stopped');
+                                if (done) {
+                                    clearInterval(workerTimer);
+                                    workerTimer = null;
+                                    workerBtn.disabled = false;
+                                    applyWorkerUi(!stopping, !stopping);
+                                    setWorkerStatus(stopping
+                                        ? 'Авто-сканер выключен.'
+                                        : 'Авто-сканер включён, первый цикл зафиксирован.');
+                                } else {
+                                    var waited = Math.round((Date.now() - (deadline - 360000)) / 1000);
+                                    setWorkerStatus((stopping ? 'Ожидание остановки' : 'Ожидание первого цикла') + '… ' + waited + ' с / 360 с');
+                                }
+                            })
+                            .catch(function (err) {
+                                clearInterval(workerTimer);
+                                workerTimer = null;
+                                workerBtn.disabled = false;
+                                setWorkerStatus(err.message, true);
+                            });
+                    };
+                    workerTimer = setInterval(tick, 3000);
+                    tick();
+                })
+                .catch(function (err) {
+                    workerBtn.disabled = false;
+                    setWorkerStatus(err.message, true);
+                });
+        });
+    }
+    {% endif %}
 })();
 </script>
 {% endblock %}
