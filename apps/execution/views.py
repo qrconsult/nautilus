@@ -1896,18 +1896,6 @@ def signals_desk_view(request):
                 messages.error(request, f"Не удалось добавить позицию: {exc}")
             return _signals_redirect()
 
-        if action == 'recompute_archive_outcomes':
-            summary = SignalOutcomeEvaluator.evaluate_account(
-                account,
-                limit=100,
-                include_no_data=True,
-            )
-            messages.success(
-                request,
-                f"Пересчёт архива завершён: проверено {summary['checked']}, финализировано {summary['finalized']}.",
-            )
-            return _signals_redirect()
-
     # ---------- GET: сборка данных для Пульта Сигналов (без сетевых вызовов) ----------
     now = timezone.now()
     open_pair_ids = (

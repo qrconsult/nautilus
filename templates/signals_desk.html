@@ -1088,17 +1088,11 @@
                     Сюда автоматически уходят сигналы после окончания срока, пробоя стопа, достижения цели без входа или замены более свежим сетапом
                 </div>
             </div>
-            <form method="POST" class="m-0">
-                {% csrf_token %}
-                <input type="hidden" name="action" value="recompute_archive_outcomes">
-                <input type="hidden" name="account_id" value="{{ account.id|unlocalize }}">
-                <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
-                <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
-                <input type="hidden" name="side_filter" value="{{ side_filter }}">
-                <button type="submit" class="ds-btn ds-btn-sm" title="Проверить по свечам и фактическим сделкам, как отработали архивные сигналы">
-                    <i class="bi bi-calculator"></i> Пересчитать итоги архива
-                </button>
-            </form>
+            {% if request.user.is_staff %}
+                <span class="small muted">
+                    Полный пересчёт итогов архива — только командой <code class="mono">manage.py reevaluate_outcomes</code>.
+                </span>
+            {% endif %}
         </div>
         <div class="ds-card-body p-0">
             {% if archive_stats %}

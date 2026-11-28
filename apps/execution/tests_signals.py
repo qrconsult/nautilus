@@ -1261,7 +1261,8 @@ class SignalCoPilotTests(TestCase):
         self.assertContains(resp, "Цена не дошла до уровня")
         self.assertNotContains(resp, "Сигнал не сработал")
 
-    def test_recompute_archive_outcomes_post_evaluates_proposals(self):
+    def test_partial_http_recalculation_action_removed(self):
+        """POST action='recompute_archive_outcomes' больше не пересчитывает архив."""
         base_ts = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=10)
         prop = TradeProposal.objects.create(
             account=self.account,
@@ -1303,15 +1304,18 @@ class SignalCoPilotTests(TestCase):
         ])
 
         self.client.force_login(self.user)
-        resp = self.client.post("/signals/", {
-            "action": "recompute_archive_outcomes",
-            "account_id": self.account.id,
-        })
-        self.assertEqual(resp.status_code, 302)
-
+        resp = self.client.post(
+            "/signals/",
+            {
+                "action": "recompute_archive_outcomes",
+                "account_id": self.account.id,
+            },
+            follow=True,
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("Пересчёт архива завершён", resp.content.decode("utf-8", "ignore"))
         prop.refresh_from_db()
-        self.assertTrue(prop.outcome_is_final)
-        self.assertEqual(prop.outcome_status, "TP_HIT")
+        self.assertFalse(prop.outcome_is_final)
 
     def test_signals_accordion_filters_and_archive_outcome_markup(self):
         now = timezone.now()
@@ -1412,7 +1416,8 @@ class SignalCoPilotTests(TestCase):
         self.assertIn('sig-acc-body d-none', html)
         self.assertIn("Расчёт лота: допустимый убыток", html)
         self.assertIn('id="archiveSignalsBox"', html)
-        self.assertIn('value="recompute_archive_outcomes"', html)
+        self.assertNotIn('value="recompute_archive_outcomes"', html)
+        self.assertNotIn("Пересчитать итоги архива", html)
         self.assertIn("Самооценка (итог $ / R)", html)
         self.assertIn("Win Rate", html)
         self.assertIn("Profit Factor", html)
@@ -1420,7 +1425,19 @@ class SignalCoPilotTests(TestCase):
         self.assertIn("+2.90R", html)
         self.assertIn("Сигнал не сработал", html)
 
-    def test_signals_created_ts_ms_risk_asc_sort_and_recompute_preserves_radar_params(self):
+    def test_archive_recalculation_hint_is_staff_only(self):
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertNotIn("manage.py reevaluate_outcomes", resp.content.decode("utf-8"))
+
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        html = resp.content.decode("utf-8")
+        self.assertIn("manage.py reevaluate_outcomes", html)
+        self.assertNotIn('value="recompute_archive_outcomes"', html)
+
+    def test_signals_created_ts_ms_risk_asc_sort_and_redirect_preserves_radar_params(self):
         now = timezone.now()
         prop = TradeProposal.objects.create(
             account=self.account,
@@ -1446,12 +1463,14 @@ class SignalCoPilotTests(TestCase):
         self.assertIn('value="risk_asc"', html)
         self.assertIn('Риск $ ↑', html)
         self.assertIn("data-prop-id", html)
-        self.assertIn('<input type="hidden" name="radar_tf" value="1h">', html)
-        self.assertIn('<input type="hidden" name="radar_strategy" value="AUTO">', html)
-        self.assertIn('<input type="hidden" name="side_filter" value="LONG">', html)
+        self.assertIn(
+            f'href="?account_id={self.account.id}&radar_tf=1h&radar_strategy=AUTO&side_filter=LONG"',
+            html,
+        )
+        self.assertIn('class="ds-pill active"', html)
 
         post_resp = self.client.post("/signals/", {
-            "action": "recompute_archive_outcomes",
+            "action": "set_strategy_mode",
             "account_id": self.account.id,
             "radar_tf": "1h",
             "radar_strategy": "AUTO",
