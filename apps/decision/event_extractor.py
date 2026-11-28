@@ -69,6 +69,17 @@ HORIZON_ENUM = ('intraday', 'swing', 'macro')
 CLAIM_TYPE_ENUM = ('direction_call', 'target_level', 'risk_warning', 'macro_driver', 'onchain_flow')
 
 
+def _clamp_number(val: object, low: float, high: float, default: float) -> float:
+    """Приводит число от модели к диапазону вместо отказа от всего события."""
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if num != num:  # NaN
+        return default
+    return max(low, min(high, num))
+
+
 class ExtractedClaimPayload(BaseModel):
     """Pydantic-схема отдельного тезиса по активу внутри события."""
 
@@ -99,10 +110,31 @@ class ExtractedClaimPayload(BaseModel):
         up = str(val or 'NEUTRAL').strip().upper()
         return up if up in SENTIMENT_ENUM else 'NEUTRAL'
 
+    @field_validator('claim_type', mode='before')
+    @classmethod
+    def _clean_claim_type(cls, val: object) -> str:
+        # Модели регулярно отвечают своим словом вместо значения из списка.
+        # Раньше это рушило всё событие; теперь неизвестное сводим к
+        # 'direction_call', как и остальные мягкие поля.
+        low = str(val or '').strip().lower().replace(' ', '_').replace('-', '_')
+        return low if low in CLAIM_TYPE_ENUM else 'direction_call'
+
     @field_validator('quote', mode='before')
     @classmethod
     def _clean_quote(cls, val: object) -> str:
         return ' '.join(str(val or '').split())[:400]
+
+    @field_validator('horizon_hours', mode='before')
+    @classmethod
+    def _clean_horizon_hours(cls, val: object) -> int:
+        # Модель может назвать горизонт вроде «год» (8760 ч). Схема допускает
+        # до 2160 ч, и раньше такое значение выбрасывало всё событие.
+        return int(_clamp_number(val, 1, 2160, 72))
+
+    @field_validator('confidence', mode='before')
+    @classmethod
+    def _clean_confidence(cls, val: object) -> float:
+        return _clamp_number(val, 0.0, 1.0, 0.5)
 
 
 class ExtractedEventPayload(BaseModel):
@@ -131,6 +163,28 @@ class ExtractedEventPayload(BaseModel):
     def _clean_sentiment(cls, val: object) -> str:
         up = str(val or 'NEUTRAL').strip().upper()
         return up if up in SENTIMENT_ENUM else 'NEUTRAL'
+
+    @field_validator('sentiment_score', mode='before')
+    @classmethod
+    def _clean_sentiment_score(cls, val: object) -> float:
+        return _clamp_number(val, -1.0, 1.0, 0.0)
+
+    @field_validator('importance', mode='before')
+    @classmethod
+    def _clean_importance(cls, val: object) -> int:
+        return int(_clamp_number(val, 1, 5, 2))
+
+    @field_validator('topic', mode='before')
+    @classmethod
+    def _clean_topic(cls, val: object) -> str:
+        low = str(val or '').strip().lower().replace(' ', '_').replace('-', '_')
+        return low if low in TOPIC_ENUM else 'other'
+
+    @field_validator('horizon_tag', mode='before')
+    @classmethod
+    def _clean_horizon(cls, val: object) -> str:
+        low = str(val or '').strip().lower().replace(' ', '_').replace('-', '_')
+        return low if low in HORIZON_ENUM else 'swing'
 
     @field_validator('summary_ru', mode='before')
     @classmethod

@@ -14,9 +14,70 @@ from django.test import SimpleTestCase, TestCase
 from apps.decision.event_extractor import (
     CLI_LLM_BACKENDS,
     LLM_BACKENDS,
+    ExtractedClaimPayload,
+    ExtractedEventPayload,
     LLMExtractorClient,
     _parse_json_payload,
 )
+
+
+class TolerantSchemaTests(SimpleTestCase):
+    """Нестандартный ответ модели не должен выбрасывать всё событие.
+
+    Живой случай: модель вернула claim_type='price_target' и
+    horizon_hours=8760 — pydantic отклонил событие целиком, и оно ушло
+    в правила. Поля со списком допустимых значений и числа теперь
+    приводятся к ближайшему допустимому, а не отбрасываются.
+    """
+
+    def test_unknown_claim_type_falls_back(self):
+        claim = ExtractedClaimPayload(asset='BTC', claim_type='price_target')
+        self.assertEqual(claim.claim_type, 'direction_call')
+
+    def test_claim_type_with_spaces_and_dashes_is_normalized(self):
+        claim = ExtractedClaimPayload(asset='BTC', claim_type='Risk-Warning')
+        self.assertEqual(claim.claim_type, 'risk_warning')
+
+    def test_known_claim_type_is_preserved(self):
+        claim = ExtractedClaimPayload(asset='ETH', claim_type='onchain_flow')
+        self.assertEqual(claim.claim_type, 'onchain_flow')
+
+    def test_horizon_hours_are_clamped_instead_of_rejected(self):
+        # Год в часах: модель вправе так ответить, схема не должна падать.
+        self.assertEqual(ExtractedClaimPayload(asset='BTC', horizon_hours=8760).horizon_hours, 2160)
+        self.assertEqual(ExtractedClaimPayload(asset='BTC', horizon_hours=0).horizon_hours, 1)
+
+    def test_confidence_is_clamped(self):
+        self.assertEqual(ExtractedClaimPayload(asset='BTC', confidence=1.7).confidence, 1.0)
+        self.assertEqual(ExtractedClaimPayload(asset='BTC', confidence=-2).confidence, 0.0)
+
+    def test_unknown_topic_falls_back(self):
+        self.assertEqual(ExtractedEventPayload(topic='bitcoin_news').topic, 'other')
+
+    def test_unknown_horizon_tag_falls_back(self):
+        self.assertEqual(ExtractedEventPayload(horizon_tag='long term').horizon_tag, 'swing')
+
+    def test_event_numbers_are_clamped(self):
+        event = ExtractedEventPayload(importance=9, sentiment_score=-4)
+        self.assertEqual(event.importance, 5)
+        self.assertEqual(event.sentiment_score, -1.0)
+
+    def test_full_llm_answer_with_odd_values_is_accepted(self):
+        event = ExtractedEventPayload(
+            topic='macro',
+            sentiment='bullish',
+            importance='4',
+            horizon_tag='medium-term',
+            summary_ru='  Сжатый   пересказ  ',
+            claims=[{'asset': 'btc', 'claim_type': 'price target', 'horizon_hours': '8760'}],
+        )
+        self.assertEqual(event.topic, 'other')
+        self.assertEqual(event.sentiment, 'BULLISH')
+        self.assertEqual(event.importance, 4)
+        self.assertEqual(event.horizon_tag, 'swing')
+        self.assertEqual(event.claims[0].asset, 'BTC')
+        self.assertEqual(event.claims[0].claim_type, 'direction_call')
+        self.assertEqual(event.claims[0].horizon_hours, 2160)
 
 
 class CliBackendConfigTests(SimpleTestCase):
