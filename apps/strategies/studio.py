@@ -176,15 +176,39 @@ def _canonical_config_hash(cfg: dict) -> str:
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
+# Хэш описывает только рецепт стратегии. Идентификатор, название и флаги
+# состояния меняются независимо от торговой логики и в хэш не входят: иначе
+# активация стратегии делала бы ранее сохранённый результат бэктеста «устаревшим».
+_RECIPE_HASH_FIELDS = (
+    'timeframe',
+    'min_votes',
+    'stop_mode',
+    'stop_atr_mult',
+    'stop_pct',
+    'take_profit_r',
+    'trailing_step_r',
+    'rules',
+)
+
+
+def _recipe_hash_fields(cfg: dict) -> dict:
+    """Только поля торгового рецепта из уже sanitized-конфигурации."""
+    return {key: cfg[key] for key in _RECIPE_HASH_FIELDS if key in cfg}
+
+
 def config_hash(raw: dict) -> str:
-    """Стабильный хэш sanitized-конфигурации стратегии Studio."""
-    return _canonical_config_hash(_sanitize_core(raw))
+    """Стабильный хэш рецепта стратегии Studio.
+
+    Не зависит от ``id`` (в том числе сгенерированного), ``name`` и флагов
+    ``active``/``builtin``, поэтому чистая функция даже для сырого конфига без id.
+    """
+    return _canonical_config_hash(_recipe_hash_fields(_sanitize_core(raw)))
 
 
 def _sanitize_strategy(raw: dict) -> dict:
     """Sanitized-конфигурация с добавленным полем ``config_hash``."""
     cfg = _sanitize_core(raw)
-    cfg['config_hash'] = _canonical_config_hash(cfg)
+    cfg['config_hash'] = _canonical_config_hash(_recipe_hash_fields(cfg))
     return cfg
 
 
@@ -476,8 +500,6 @@ class StrategyStudioService:
         if not replaced:
             cfg['builtin'] = False
             items.append(cfg)
-        # Хэш связан с сохранённым состоянием, включая флаги builtin/active.
-        cfg['config_hash'] = config_hash(cfg)
         cls._save_all(items)
         RadarSnapshotService.invalidate(strategy_mode='STUDIO_ACTIVE')
         return cfg

@@ -82,6 +82,33 @@ class StrategyStudioTests(TestCase):
             self.assertEqual(StudioStrategy.objects.count(), 1)
             self.assertEqual(studio_file.read_text(encoding='utf-8'), original_text)
 
+    def test_config_hash_is_pure_for_idless_config(self):
+        raw = {
+            'name': 'Без ID',
+            'timeframe': '4h',
+            'min_votes': 2,
+            'rules': {'ema_trend': {'enabled': True, 'period': 50}},
+        }
+        self.assertNotIn('id', raw)
+        self.assertEqual(config_hash(raw), config_hash(dict(raw)))
+
+    def test_config_hash_ignores_state_flags(self):
+        base = self.make_cfg()
+        toggled = dict(base)
+        toggled['id'] = 'custom_other_id'
+        toggled['name'] = 'Другое название'
+        toggled['builtin'] = True
+        toggled['active'] = True
+        self.assertEqual(config_hash(base), config_hash(toggled))
+
+        saved = StrategyStudioService.save_strategy(base)
+        expected_hash = saved['config_hash']
+        StrategyStudioService.set_active(saved['id'])
+        row = StudioStrategy.objects.get(pk=saved['id'])
+        self.assertTrue(row.is_active)
+        self.assertEqual(row.config_hash, expected_hash)
+        self.assertEqual(row.version, 1)
+
     def test_config_hash_is_canonical_for_reordered_keys_and_changes_with_rules(self):
         base = self.make_cfg()
         reordered = {
