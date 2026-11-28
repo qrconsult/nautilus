@@ -614,16 +614,20 @@ class SchedulerWorkerControlTests(TestCase):
         terminate.assert_not_called()
         self.assertTrue(self.launch_file.exists())
 
-    def test_stop_marks_heartbeat_stopped(self):
+    def _prepare_running_worker(self, pid=4242):
         from apps.core.scheduler_worker import spawn_worker
 
         with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
              patch('apps.core.scheduler_worker.subprocess.Popen') as popen:
-            popen.return_value.pid = 4242
+            popen.return_value.pid = pid
             spawn_worker()
-        self._heartbeat(pid=4242)
-        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+        self._heartbeat(pid=pid)
+
+    def test_stop_marks_heartbeat_stopped(self):
+        self._prepare_running_worker()
+        with patch('apps.core.scheduler_worker.pid_alive', side_effect=[True, False]), \
              patch('apps.core.scheduler_worker.subprocess.run') as terminate:
+            terminate.return_value.returncode = 0
             resp = self._post('stop_worker')
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()['stopped'])
@@ -633,3 +637,31 @@ class SchedulerWorkerControlTests(TestCase):
         self.assertIsNone(hb.details['pid'])
         self.assertFalse(RuntimeServiceManager.external_scheduler_active())
         self.assertFalse(self.launch_file.exists())
+
+    def test_failed_termination_keeps_worker_active(self):
+        self._prepare_running_worker()
+        with patch('apps.core.scheduler_worker.pid_alive', side_effect=[True, True]), \
+             patch('apps.core.scheduler_worker.subprocess.run') as terminate:
+            terminate.return_value.returncode = 1
+            terminate.return_value.stderr = 'Access is denied'
+            resp = self._post('stop_worker')
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn('Не удалось завершить', resp.json()['error'])
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details['source'], 'worker')
+        self.assertEqual(hb.details['pid'], 4242)
+        self.assertTrue(RuntimeServiceManager.external_scheduler_active())
+        self.assertTrue(self.launch_file.exists())
+
+    def test_termination_os_error_returns_russian_conflict(self):
+        self._prepare_running_worker()
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+             patch('apps.core.scheduler_worker.subprocess.run',
+                   side_effect=OSError('taskkill unavailable')):
+            resp = self._post('stop_worker')
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn('Не удалось завершить процесс воркера', resp.json()['error'])
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details['source'], 'worker')
+        self.assertEqual(hb.details['pid'], 4242)
+        self.assertTrue(self.launch_file.exists())

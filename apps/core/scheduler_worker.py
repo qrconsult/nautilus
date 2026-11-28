@@ -133,13 +133,31 @@ def spawn_worker() -> dict:
 
 
 def _terminate_pid(pid: int) -> None:
+    """Завершить процесс и сообщить об ошибке, если это не удалось."""
     if os.name == 'nt':
-        subprocess.run(
-            ['taskkill', '/PID', str(pid), '/T', '/F'],
-            capture_output=True, text=True, check=False, timeout=15,
-        )
+        try:
+            result = subprocess.run(
+                ['taskkill', '/PID', str(pid), '/T', '/F'],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SchedulerWorkerError(
+                f'Не удалось завершить процесс воркера {pid}: {exc}'
+            ) from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or '').strip()
+            if not detail:
+                detail = f'код возврата {result.returncode}'
+            raise SchedulerWorkerError(
+                f'Не удалось завершить процесс воркера {pid}: {detail}'
+            )
     else:
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            raise SchedulerWorkerError(
+                f'Не удалось завершить процесс воркера {pid}: {exc}'
+            ) from exc
 
 
 def _mark_stopped() -> None:
@@ -172,6 +190,11 @@ def stop_worker() -> dict:
 
     if pid_alive(pid):
         _terminate_pid(pid)
+        if pid_alive(pid):
+            raise SchedulerWorkerError(
+                f'Процесс воркера {pid} всё ещё активен после попытки остановки; '
+                'состояние воркера не изменено.'
+            )
     _mark_stopped()
     try:
         LAUNCH_FILE.unlink()
