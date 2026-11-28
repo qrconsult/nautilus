@@ -1224,10 +1224,42 @@ class SignalCoPilotTests(TestCase):
         self.assertContains(resp, "Вход: лимит")
         self.assertContains(resp, "Вход: рынок")
 
-        # Legacy status labels must keep rendering alongside the new counters.
-        self.assertContains(resp, "Цена не дошла")
-        self.assertContains(resp, "В наблюдении")
-        self.assertContains(resp, "Нет свечей")
+        # Honest base status labels must render alongside the new counters.
+        self.assertContains(resp, "Сигнал не сработал")
+        self.assertContains(resp, "Ожидает входа")
+        self.assertContains(resp, "Нет данных для оценки")
+
+    def test_signals_page_failure_reason_overrides_honest_outcome_label(self):
+        now = timezone.now()
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="EXPIRED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=1),
+            decided_at=now - timedelta(hours=1),
+            outcome_status="NOT_FILLED",
+            outcome_mode="SIMULATED",
+            outcome_is_final=True,
+            outcome_failure_reason="PRICE_NOT_REACHED",
+            outcome_bars_checked=4,
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(resp.status_code, 200)
+
+        arch = resp.context["archived_proposals"][0]
+        self.assertEqual(arch["outcome_status"], "NOT_FILLED")
+        self.assertEqual(arch["outcome_label"], "Цена не дошла до уровня")
+        self.assertContains(resp, "Цена не дошла до уровня")
+        self.assertNotContains(resp, "Сигнал не сработал")
 
     def test_recompute_archive_outcomes_post_evaluates_proposals(self):
         base_ts = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=10)
@@ -1386,7 +1418,7 @@ class SignalCoPilotTests(TestCase):
         self.assertIn("Profit Factor", html)
         self.assertIn("+$58.00", html)
         self.assertIn("+2.90R", html)
-        self.assertIn("Цена не дошла", html)
+        self.assertIn("Сигнал не сработал", html)
 
     def test_signals_created_ts_ms_risk_asc_sort_and_recompute_preserves_radar_params(self):
         now = timezone.now()

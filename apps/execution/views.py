@@ -1022,9 +1022,9 @@ _OUTCOME_DISPLAY_MAP = {
     'SL_HIT': ('ds-badge-short', 'Стоп-лосс'),
     'TIME_EXIT_LOSS': ('ds-badge-short', 'Минус по горизонту'),
     'BREAKEVEN': ('ds-badge-muted', 'Безубыток'),
-    'NOT_FILLED': ('ds-badge-muted', 'Цена не дошла'),
-    'NO_DATA': ('ds-badge-warn', 'Нет свечей'),
-    'TRACKING': ('ds-badge-info', 'В наблюдении'),
+    'NOT_FILLED': ('ds-badge-muted', 'Сигнал не сработал'),
+    'NO_DATA': ('ds-badge-warn', 'Нет данных для оценки'),
+    'TRACKING': ('ds-badge-info', 'Ожидает входа'),
     'LIVE_POSITION': ('ds-badge-info', 'В работе (позиция)'),
 }
 
