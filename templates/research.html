@@ -136,6 +136,9 @@
                 {% if cs_ranking.available %}
                     <span class="small text-muted-ds ms-2">{{ cs_ranking.universe_size }} монет · 1d · на {{ cs_ranking.as_of|date:"d.m.Y" }}</span>
                 {% endif %}
+                {% if cs_ranking.stale %}
+                <span class="small ds-badge ds-badge-warn d-block mt-1">Кросс-секционный рейтинг старше 1 суток — обновите свечи перед принятием решения.</span>
+                {% endif %}
             </span>
             <form method="get" class="d-flex align-items-center gap-2">
                 {% if account %}<input type="hidden" name="account_id" value="{{ account.id }}">{% endif %}
@@ -203,11 +206,15 @@
                         <th>Дата</th>
                         <th>Пара</th>
                         <th>Стратегия</th>
+                        <th>Движок</th>
+                        <th>Давность</th>
                         <th>TF</th>
                         <th class="text-end">Сделок</th>
                         <th class="text-end">OOS Return</th>
                         <th class="text-end">Max DD</th>
                         <th class="text-end">DSR</th>
+                        <th>LIVE</th>
+                        <th>Реальный исход</th>
                         <th>Статус</th>
                     </tr>
                 </thead>
@@ -217,17 +224,27 @@
                         <td class="text-muted-ds">{{ r.created_at|date:"d.m H:i" }}</td>
                         <td class="fw-semibold">{{ r.pair.symbol }}</td>
                         <td>{{ r.strategy }}</td>
+                        <td class="small">{{ r.engine_version|default:"—" }}</td>
+                        <td class="small text-muted-ds">{% if r.age_days is not None %}{{ r.age_days|floatformat:1 }} дн.{% else %}—{% endif %}</td>
                         <td>{{ r.timeframe }}</td>
                         <td class="text-end">{{ r.oos_trades }}</td>
                         <td class="text-end {% if r.oos_net_return_pct > 0 %}text-long{% else %}text-short{% endif %}">{{ r.oos_net_return_pct|floatformat:2 }}%</td>
                         <td class="text-end">{{ r.oos_max_drawdown_pct|floatformat:2 }}%</td>
                         <td class="text-end">{{ r.deflated_sharpe|floatformat:2 }}</td>
                         <td>
+                            {% if r.approved_for_live %}<span class="ds-badge ds-badge-long">LIVE</span>{% else %}<span class="ds-badge ds-badge-short">—</span>{% endif %}
+                        </td>
+                        <td class="small">
+                            {% if r.real_outcome %}
+                                {{ r.real_outcome.wins }}/{{ r.real_outcome.count }}{% if r.real_outcome.win_rate_pct is not None %} · WR {{ r.real_outcome.win_rate_pct|floatformat:0 }}%{% endif %} · {{ r.real_outcome.total_pnl_usd|floatformat:2 }} $
+                            {% else %}—{% endif %}
+                        </td>
+                        <td>
                             <span class="ds-badge {% if r.status == 'PASSED' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ r.status }}</span>
                         </td>
                     </tr>
                     {% empty %}
-                    <tr><td colspan="9" class="text-center text-muted-ds py-4">Бэктесты ещё не запускались.</td></tr>
+                    <tr><td colspan="13" class="text-center text-muted-ds py-4">Бэктесты ещё не запускались.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>

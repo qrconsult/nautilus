@@ -783,16 +783,68 @@ def research_view(request):
     job_id = str(job.id) if job is not None else ''
     research_job = LabJobManager.serialize(job) if job is not None else None
 
-    results = BacktestResult.objects.select_related('pair').order_by('-created_at')[:50]
+    results_qs = BacktestResult.objects.select_related('pair').order_by('-created_at')[:50]
     if account:
-        results = BacktestResult.objects.filter(pair__exchange=account).select_related('pair').order_by('-created_at')[:50]
+        results_qs = BacktestResult.objects.filter(
+            pair__exchange=account,
+        ).select_related('pair').order_by('-created_at')[:50]
+
+    # Real outcomes are keyed by the strategy stored in each proposal's signal.
+    # Studio signals use the config id, with `studio_active` as a fallback alias.
+    proposals_qs = TradeProposal.objects.all()
+    if account:
+        proposals_qs = proposals_qs.filter(account=account)
+    outcome_summary = SignalOutcomeEvaluator.summarize(
+        proposals_qs.order_by('-created_at')[:500]
+    )
+    by_strategy = outcome_summary.get('by_strategy', {})
+
+    now = timezone.now()
+    results = []
+    for br in results_qs:
+        params = br.params if isinstance(br.params, dict) else {}
+        data_end = br.data_end
+        age_days = (
+            round((now - data_end).total_seconds() / 86400.0, 1)
+            if data_end is not None else None
+        )
+        studio_config_id = str(params.get('studio_config_id') or '').strip()
+        if br.strategy == 'studio_rules' or studio_config_id or params.get('config_hash'):
+            real_outcome = (
+                by_strategy.get(studio_config_id) or by_strategy.get('studio_active')
+            )
+        else:
+            real_outcome = by_strategy.get(br.strategy)
+        results.append({
+            'created_at': br.created_at,
+            'pair': br.pair,
+            'strategy': br.strategy,
+            'timeframe': br.timeframe,
+            'oos_trades': br.oos_trades,
+            'oos_net_return_pct': br.oos_net_return_pct,
+            'oos_max_drawdown_pct': br.oos_max_drawdown_pct,
+            'deflated_sharpe': br.deflated_sharpe,
+            'status': br.status,
+            'engine_version': br.engine_version,
+            'data_end': data_end,
+            'age_days': age_days,
+            'approved_for_live': br.approved_for_live,
+            'real_outcome': real_outcome,
+        })
+
     try:
         from apps.strategies.cross_sectional import CrossSectionalMomentumEngine
         cs_ranking = CrossSectionalMomentumEngine.get_live_ranking(
             lookback_bars=cs_lookback, top_k=cs_top_k, timeframe='1d',
         )
+        if not isinstance(cs_ranking, dict):
+            cs_ranking = {'available': False}
     except Exception:
         cs_ranking = {'available': False}
+    cs_ranking['as_of'] = cs_ranking.get('as_of')
+    cs_ranking['stale'] = bool(
+        _freshness_warning(_as_of_iso(cs_ranking['as_of']), now=now)
+    )
 
     data_as_of = _as_of_iso(
         BacktestResult.objects.order_by('-created_at')

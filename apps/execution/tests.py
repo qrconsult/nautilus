@@ -25,7 +25,7 @@ from apps.market_data.models import Candle, DerivativesMetric
 from apps.risk.models import RiskSettings
 from apps.risk.services import RiskManager
 from apps.strategies.lab_jobs import LabJobManager
-from apps.strategies.models import LabJob
+from apps.strategies.models import BacktestResult, LabJob
 from apps.strategies.studio import config_hash as studio_config_hash
 
 
@@ -1147,3 +1147,86 @@ class ResearchJobTests(ExecutionTestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, 'DONE')
         self.assertEqual(job.result_json['backtest_result_id'], 88)
+
+    def _backtest_result(self, **overrides):
+        defaults = dict(
+            pair=self.pair,
+            strategy='trend_breakout',
+            timeframe='1h',
+            engine_version='wf-v1',
+            status='PASSED',
+            approved_for_live=True,
+            data_end=timezone.now() - timedelta(days=2),
+            oos_net_return_pct=Decimal('1.5'),
+            oos_max_drawdown_pct=Decimal('3.0'),
+            oos_trades=5,
+            deflated_sharpe=Decimal('0.4'),
+        )
+        defaults.update(overrides)
+        return BacktestResult.objects.create(**defaults)
+
+    def _final_proposal(self, strategy, pnl=Decimal('10')):
+        return TradeProposal.objects.create(
+            account=self.account, pair=self.pair, mode='PAPER', side='LONG',
+            size_usd=Decimal('100'), entry_price=Decimal('100'),
+            stop_loss_price=Decimal('95'), take_profit_price=Decimal('110'),
+            expires_at=timezone.now() + timedelta(minutes=30),
+            signal={'strategy': strategy},
+            outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=pnl, outcome_r=1.0, outcome_mode='SIMULATED',
+        )
+
+    def test_research_history_shows_engine_version_and_outcome(self):
+        self._backtest_result()
+        resp = self.client.get('/research/?account_id=1')
+        self.assertContains(resp, 'Движок')
+        self.assertContains(resp, 'Реальный исход')
+        assert any('age_days' in row for row in resp.context['results'])
+        row = resp.context['results'][0]
+        self.assertEqual(row['engine_version'], 'wf-v1')
+        self.assertIsNotNone(row['data_end'])
+        self.assertIsNone(row['real_outcome'])
+
+    def test_research_history_links_studio_outcome_by_config_id(self):
+        self._backtest_result(
+            strategy='studio_rules',
+            params={'studio_config_id': 'preset_triple_st', 'config_hash': 'a1' * 32},
+        )
+        self._final_proposal('preset_triple_st')
+        resp = self.client.get(f'/research/?account_id={self.account.id}')
+        row = resp.context['results'][0]
+        self.assertIsNotNone(row['real_outcome'])
+        self.assertEqual(row['real_outcome']['strategy'], 'preset_triple_st')
+        self.assertEqual(row['real_outcome']['wins'], 1)
+
+    def test_research_history_studio_outcome_falls_back_to_alias(self):
+        self._backtest_result(
+            strategy='studio_rules',
+            params={'studio_config_id': 'missing_cfg', 'config_hash': 'b2' * 32},
+        )
+        self._final_proposal('studio_active', pnl=Decimal('-4'))
+        resp = self.client.get(f'/research/?account_id={self.account.id}')
+        row = resp.context['results'][0]
+        self.assertIsNotNone(row['real_outcome'])
+        self.assertEqual(row['real_outcome']['strategy'], 'studio_active')
+        self.assertEqual(row['real_outcome']['losses'], 1)
+
+    def test_research_history_cs_ranking_marks_stale_ranking(self):
+        stale_ts = timezone.now() - timedelta(days=3)
+        fake_ranking = {
+            'available': True,
+            'as_of': stale_ts,
+            'timeframe': '1d',
+            'lookback_bars': 14,
+            'top_k': 3,
+            'universe_size': 10,
+            'longs': [],
+            'shorts': [],
+        }
+        with patch(
+            'apps.strategies.cross_sectional.CrossSectionalMomentumEngine.get_live_ranking',
+            return_value=fake_ranking,
+        ):
+            resp = self.client.get(f'/research/?account_id={self.account.id}')
+        self.assertTrue(resp.context['cs_ranking']['stale'])
+        self.assertContains(resp, 'Кросс-секционный рейтинг старше 1 суток')
