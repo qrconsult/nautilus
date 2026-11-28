@@ -58,9 +58,12 @@ class EncryptionTests(TestCase):
 
 class SQLitePragmaTests(TestCase):
     def test_busy_timeout_is_configured(self):
+        from django.conf import settings
+
+        expected_ms = int(settings.DATABASES['default'].get('OPTIONS', {}).get('timeout', 5) * 1000)
         with connection.cursor() as cur:
             cur.execute('PRAGMA busy_timeout')
-            self.assertEqual(cur.fetchone()[0], 5000)
+            self.assertEqual(cur.fetchone()[0], expected_ms)
 
     def test_secret_key_fallback_produces_valid_fernet(self):
         from apps.core.crypto import decrypt_value, encrypt_value
