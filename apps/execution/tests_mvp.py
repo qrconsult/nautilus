@@ -317,6 +317,16 @@ class MVPIntegrationTests(TestCase):
         self.user.save(update_fields=['is_staff'])
         self.addCleanup(RuntimeServiceManager.stop_loop, 'fundamentals')
 
+        # `start_loop(interval_min=30)` mutates process-global manager state.
+        # `stop_loop` does not restore the configured interval, so without this
+        # cleanup later tests observe 30 instead of the default 60.
+        original_interval = RuntimeServiceManager._state['fundamentals']['interval_min']
+
+        def restore_interval():
+            RuntimeServiceManager._state['fundamentals']['interval_min'] = original_interval
+
+        self.addCleanup(restore_interval)
+
         st = self.client.get('/api/system/services/')
         self.assertEqual(st.status_code, 200)
         self.assertIn('fundamentals', st.json()['services'])
