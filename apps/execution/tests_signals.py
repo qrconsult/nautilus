@@ -827,6 +827,11 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "btnRefreshNow")
         self.assertContains(resp, "btnWorkerToggle")
+        self.assertFalse(resp.context["worker_active"])
+        self.assertNotRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnRefreshNow"[^>]*\bdisabled\b',
+        )
         self.assertTrue(resp.context["worker_managed"] in (True, False))
 
     def test_signals_page_hides_worker_buttons_for_non_staff(self):
@@ -858,6 +863,11 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.context["worker_pid"], 4321)
         self.assertIsNotNone(resp.context["data_as_of_display"])
         self.assertContains(resp, "Выключить авто-сканер")
+        # Spec §8.1: разовый цикл недоступен, пока работает внешний воркер.
+        self.assertRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnRefreshNow"[^>]*\bdisabled\b',
+        )
 
     def test_signals_page_shows_readonly_badge_for_external_worker(self):
         self.user.is_staff = True
@@ -878,6 +888,10 @@ class SignalCoPilotTests(TestCase):
         self.assertIsNone(resp.context["worker_pid"])
         self.assertContains(resp, "внешний воркер")
         self.assertNotIn(b'id="btnWorkerToggle"', resp.content)
+        self.assertRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnRefreshNow"[^>]*\bdisabled\b',
+        )
 
     @patch("apps.decision.telegram.TelegramNotifier.send_signal_alert", return_value=True)
     @patch("apps.execution.views.CryptoCollector")

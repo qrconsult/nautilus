@@ -229,7 +229,7 @@
                 <span class="d-block w-100 text-muted" style="font-size:11px;">Запустите воркер: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</span>
             {% endif %}
             {% if request.user.is_staff %}
-                <button type="button" id="btnRefreshNow" class="ds-btn ds-btn-sm"><i class="bi bi-arrow-clockwise"></i> Обновить данные сейчас</button>
+                <button type="button" id="btnRefreshNow" class="ds-btn ds-btn-sm"{% if worker_active %} disabled title="Разовый цикл недоступен, пока работает внешний воркер"{% endif %}><i class="bi bi-arrow-clockwise"></i> Обновить данные сейчас</button>
             {% endif %}
             {% if radar_snapshot_age_minutes is not None %}
                 <span class="ds-badge {% if radar_snapshots_stale %}ds-badge-warn{% else %}ds-badge-muted{% endif %}">
@@ -1563,12 +1563,13 @@
 
     {% if request.user.is_staff %}
     // --- 5. Разовый цикл и управление внешним воркером (только staff) ---
-    var refreshBtn = document.getElementById('btnRefreshNow');
+    var refreshNowBtn = document.getElementById('btnRefreshNow');
     var workerBtn = document.getElementById('btnWorkerToggle');
     var workerBadge = document.getElementById('workerBadge');
     var workerStatus = document.getElementById('workerStatus');
     var refreshTimer = null;
     var workerTimer = null;
+    var workerActive = !!(refreshNowBtn && refreshNowBtn.disabled);
 
     function setWorkerStatus(text, isError) {
         if (!workerStatus) return;
@@ -1585,14 +1586,14 @@
         return parts.join(' · ');
     }
 
-    if (refreshBtn) {
-        refreshBtn.addEventListener('click', function () {
-            if (refreshBtn.disabled) return;
+    if (refreshNowBtn) {
+        refreshNowBtn.addEventListener('click', function () {
+            if (refreshNowBtn.disabled) return;
             if (!window.NautilusHTTP) {
                 setWorkerStatus('Клиент API недоступен — обновите страницу.', true);
                 return;
             }
-            refreshBtn.disabled = true;
+            refreshNowBtn.disabled = true;
             setWorkerStatus('Разовый цикл планировщика поставлен в очередь…');
             window.NautilusHTTP.fetchJson('/api/lab/jobs/', {
                 method: 'POST',
@@ -1612,7 +1613,7 @@
                     if (Date.now() > deadline) {
                         clearInterval(refreshTimer);
                         refreshTimer = null;
-                        refreshBtn.disabled = false;
+                        refreshNowBtn.disabled = workerActive;
                         setWorkerStatus('Разовый цикл не завершился за 6 минут — проверьте журнал задач.', true);
                         return;
                     }
@@ -1622,7 +1623,7 @@
                             if (!job || (job.status !== 'DONE' && job.status !== 'FAILED')) return;
                             clearInterval(refreshTimer);
                             refreshTimer = null;
-                            refreshBtn.disabled = false;
+                            refreshNowBtn.disabled = workerActive;
                             if (job.status === 'FAILED') {
                                 setWorkerStatus('Разовый цикл завершился с ошибкой: ' + (job.error_text || 'без деталей'), true);
                             } else {
@@ -1633,20 +1634,24 @@
                         .catch(function (err) {
                             clearInterval(refreshTimer);
                             refreshTimer = null;
-                            refreshBtn.disabled = false;
+                            refreshNowBtn.disabled = workerActive;
                             setWorkerStatus(err.message, true);
                         });
                 };
                 refreshTimer = setInterval(tick, 2000);
                 tick();
             }).catch(function (err) {
-                refreshBtn.disabled = false;
+                refreshNowBtn.disabled = workerActive;
                 setWorkerStatus(err.message, true);
             });
         });
     }
 
     function applyWorkerUi(active, managed) {
+        workerActive = !!active;
+        if (refreshNowBtn) {
+            refreshNowBtn.disabled = workerActive;
+        }
         if (workerBtn) {
             if (!active) {
                 workerBtn.style.display = '';
