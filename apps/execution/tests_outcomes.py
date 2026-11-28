@@ -704,6 +704,23 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(res.outcome_status, "NOT_FILLED")
         self.assertEqual(res.outcome_failure_reason, "GAP")
 
+    def test_market_gap_raw_open_below_stop_is_not_filled(self):
+        # Сырое открытие 94.97 уже ниже стопа 95.0, но после slippage рыночный
+        # fill ~= 95.017 > stop, поэтому проверка только по fill была fail-open.
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0",
+            size_usd="1000.0", entry_type="MARKET",
+        )
+        self._seed_candles([
+            (t0, 94.97, 95.5, 94.9, 95.2),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertEqual(res.outcome_status, "NOT_FILLED")
+        self.assertEqual(res.outcome_failure_reason, "GAP")
+
     def test_legacy_classification_uses_adaptive_bars(self):
         prop = self._create_proposal(entry="100.0")
         bars = [

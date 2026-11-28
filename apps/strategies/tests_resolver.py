@@ -76,3 +76,57 @@ class StrategyResolverTests(TestCase):
             res_all = evaluate_active_strategy(self.pair, self.acc, self.gs, timeframe='4h', strategy_mode='ALL')
         self.assertEqual(res_all['action'], 'SHORT')
         self.assertEqual(res_all['strategy'], 'mean_reversion')
+
+    @patch('apps.strategies.studio.StrategyStudioService.get_active_strategy', return_value=None)
+    def test_builtin_signal_preserves_limit_entry_type(self, _mock):
+        self.gs.strategy_mode = 'TREND_BREAKOUT'
+        raw = {
+            'action': 'LONG',
+            'strategy': 'trend_breakout',
+            'timeframe': '4h',
+            'entry_price': 100.0,
+            'stop_loss': 95.0,
+            'take_profit': 110.0,
+            'entry_type': 'LIMIT',
+            'reason': 'limit entry',
+        }
+        with patch('apps.strategies.services.TrendBreakoutStrategy.analyze', return_value=raw):
+            res = evaluate_active_strategy(self.pair, self.acc, self.gs, timeframe='4h')
+
+        self.assertEqual(res['action'], 'LONG')
+        self.assertEqual(res['entry_type'], 'LIMIT')
+
+    @patch('apps.strategies.studio.StrategyStudioService.get_active_strategy', return_value=None)
+    def test_builtin_signal_defaults_entry_type_to_market(self, _mock):
+        self.gs.strategy_mode = 'TREND_BREAKOUT'
+        raw = {
+            'action': 'LONG',
+            'strategy': 'trend_breakout',
+            'timeframe': '4h',
+            'entry_price': 100.0,
+            'stop_loss': 95.0,
+            'take_profit': 110.0,
+            'reason': 'no explicit entry type',
+        }
+        with patch('apps.strategies.services.TrendBreakoutStrategy.analyze', return_value=raw):
+            res = evaluate_active_strategy(self.pair, self.acc, self.gs, timeframe='4h')
+
+        self.assertEqual(res['entry_type'], 'MARKET')
+
+    @patch('apps.strategies.studio.StrategyStudioService.get_active_strategy')
+    @patch('apps.strategies.studio.StrategyStudioService.evaluate_live')
+    def test_studio_signal_preserves_limit_entry_type(self, mock_eval, mock_active):
+        mock_active.return_value = {
+            'id': 'custom_1', 'name': 'My Ensemble', 'active': True,
+            'builtin': False, 'entry_type': 'LIMIT',
+        }
+        mock_eval.return_value = {
+            'action': 'LONG', 'reason': '2/2 rules', 'entry_price': 60000,
+            'stop_loss': 58500, 'entry_type': 'LIMIT',
+        }
+
+        res = evaluate_active_strategy(self.pair, self.acc, self.gs)
+
+        self.assertEqual(res['source'], 'studio')
+        self.assertEqual(res['action'], 'LONG')
+        self.assertEqual(res['entry_type'], 'LIMIT')

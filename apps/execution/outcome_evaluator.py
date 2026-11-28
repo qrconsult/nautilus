@@ -470,10 +470,13 @@ class SignalOutcomeEvaluator:
         is_market = entry_type == 'MARKET'
         market_fill = cls._market_fill(first_open, is_long) if is_market else None
 
-        gap_check_price = market_fill if is_market else first_open
-        gap_beyond_sl = (gap_check_price <= stop) if is_long else (gap_check_price >= stop)
+        # Для MARKET проверяем и сырое открытие, и fill со slippage: проверка
+        # только по fill fail-open, когда открытие уже за стопом, но slippage
+        # поднимает fill обратно выше стопа (например open=94.97 при stop=95).
+        gap_prices = (first_open, market_fill) if is_market else (first_open,)
+        gap_beyond_sl = any((p <= stop) for p in gap_prices) if is_long else any((p >= stop) for p in gap_prices)
         gap_beyond_tp = tp is not None and (
-            (gap_check_price >= tp) if is_long else (gap_check_price <= tp)
+            any((p >= tp) for p in gap_prices) if is_long else any((p <= tp) for p in gap_prices)
         )
         if gap_beyond_sl or gap_beyond_tp:
             cls._apply_result(
