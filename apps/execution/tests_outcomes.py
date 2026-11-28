@@ -867,24 +867,24 @@ class ReevaluateOutcomesCommandTests(TestCase):
 
     def _proposal(self, *, account=None, pair=None, outcome_mode='SIMULATED', entry_type='', **kwargs):
         created = kwargs.pop('created_at', self.t0)
-        status = kwargs.pop('status', 'EXPIRED')
-        prop = TradeProposal.objects.create(
-            account=account or self.account,
-            pair=pair or self.pair,
-            mode='MANUAL',
-            side='LONG',
-            size_usd=Decimal('1000.0'),
-            entry_price=Decimal('100.0'),
-            stop_loss_price=Decimal('95.0'),
-            take_profit_price=Decimal('110.0'),
-            status=status,
-            signal={'strategy': 'triple_supertrend', 'timeframe': '1h'},
-            expires_at=created + timedelta(hours=4),
-            decided_at=created + timedelta(hours=4),
-            outcome_mode=outcome_mode,
-            outcome_entry_type=entry_type,
-            **kwargs,
-        )
+        defaults = {
+            'account': account or self.account,
+            'pair': pair or self.pair,
+            'mode': 'MANUAL',
+            'side': 'LONG',
+            'size_usd': Decimal('1000.0'),
+            'entry_price': Decimal('100.0'),
+            'stop_loss_price': Decimal('95.0'),
+            'take_profit_price': Decimal('110.0'),
+            'status': 'EXPIRED',
+            'signal': {'strategy': 'triple_supertrend', 'timeframe': '1h'},
+            'expires_at': created + timedelta(hours=4),
+            'decided_at': created + timedelta(hours=4),
+            'outcome_mode': outcome_mode,
+            'outcome_entry_type': entry_type,
+        }
+        defaults.update(kwargs)
+        prop = TradeProposal.objects.create(**defaults)
         TradeProposal.objects.filter(pk=prop.pk).update(created_at=created)
         prop.refresh_from_db()
         return prop
@@ -1027,3 +1027,87 @@ class ReevaluateOutcomesCommandTests(TestCase):
             call_command(
                 'reevaluate_outcomes', '--account', '999999', '--backup', str(folder),
             )
+
+    def test_reevaluate_covers_more_than_one_batch_of_proposals(self):
+        folder = self._backup_dir()
+        count = 105
+        proposals = [
+            self._proposal(
+                size_usd='0.0',  # неверный риск -> NOT_FILLED без свечей
+                created_at=self.t0 + timedelta(minutes=i),
+            )
+            for i in range(count)
+        ]
+        ids = [prop.pk for prop in proposals]
+        oldest_ids = ids[:5]
+        newest_ids = ids[-5:]
+
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+
+        rows = list(
+            TradeProposal.objects.filter(pk__in=ids)
+            .values_list('pk', 'outcome_status', 'outcome_is_final')
+        )
+        self.assertEqual(len(rows), count)
+        self.assertTrue(all(status == 'NOT_FILLED' for _, status, _ in rows))
+        self.assertTrue(all(is_final for _, _, is_final in rows))
+
+        data = json.loads(sorted(folder.glob('*.json'))[0].read_text(encoding='utf-8'))
+        self.assertEqual(data['manifest']['count'], count)
+        backup_ids = {row['id'] for row in data['proposals']}
+        self.assertEqual(backup_ids, set(ids))
+        self.assertTrue(set(oldest_ids) <= backup_ids)
+        self.assertTrue(set(newest_ids) <= backup_ids)
+
+    def test_reevaluate_preserves_actual_and_confirmed_in_mixed_account(self):
+        folder = self._backup_dir()
+        sim = self._proposal(entry_type='MARKET')
+        self._seed(self._tp_bars())
+        old_evaluated = self.t0 + timedelta(hours=1)
+
+        # ACTUAL с не-CONFIRMED статусом: без восстановления evaluator переключил
+        # бы его в SIMULATED через _evaluate_simulated.
+        actual = self._proposal(
+            outcome_mode='ACTUAL', outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('98.5000'), outcome_evaluated_at=old_evaluated,
+            outcome_entry_type='LIMIT',
+        )
+
+        # CONFIRMED с ACTUAL-исходом без позиции: evaluator привязал бы позицию
+        # и перезаписал поля; исходный position_id === None.
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='MANUAL', side='LONG',
+            status='CLOSED', entry_price=Decimal('100.00'), current_price=Decimal('110.00'),
+            exit_price=Decimal('110.00'), realized_pnl=Decimal('98.5000'),
+            size=Decimal('10.0'), leverage=1,
+            stop_loss_price=Decimal('95.00'), initial_stop_price=Decimal('95.00'),
+            take_profit_price=Decimal('110.00'),
+        )
+        Position.objects.filter(pk=pos.pk).update(opened_at=self.t0 + timedelta(hours=2))
+        confirmed = self._proposal(
+            status='CONFIRMED', decided_at=self.t0 + timedelta(hours=2),
+            outcome_mode='ACTUAL', outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('98.5000'), outcome_evaluated_at=old_evaluated,
+        )
+
+        fields = (
+            'outcome_mode', 'outcome_status', 'outcome_pnl_usd',
+            'outcome_evaluated_at', 'outcome_entry_type',
+            'outcome_failure_reason', 'position_id',
+        )
+        preserved_ids = [actual.pk, confirmed.pk]
+
+        def snapshot():
+            return list(
+                TradeProposal.objects.filter(pk__in=preserved_ids)
+                .order_by('pk').values_list(*fields)
+            )
+
+        before = snapshot()
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+        self.assertEqual(snapshot(), before)
+
+        sim.refresh_from_db()
+        self.assertEqual(sim.outcome_status, 'TP_HIT')
+        data = json.loads(sorted(folder.glob('*.json'))[0].read_text(encoding='utf-8'))
+        self.assertEqual([row['id'] for row in data['proposals']], [sim.pk])

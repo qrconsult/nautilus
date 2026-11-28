@@ -35,6 +35,25 @@ OUTCOME_FIELDS = (
     'outcome_failure_reason',
 )
 
+# evaluator может привязать позицию к CONFIRMED-Proposal через extra_fields.
+PRESERVE_FIELDS = OUTCOME_FIELDS + ('position_id',)
+
+
+def _snapshot_rows(queryset) -> list[dict]:
+    """Снимает исходные значения полей, которые evaluator может перезаписать."""
+    return [
+        {'id': prop.pk, **{name: getattr(prop, name) for name in PRESERVE_FIELDS}}
+        for prop in queryset.iterator(chunk_size=BATCH_SIZE)
+    ]
+
+
+def _restore_rows(rows: list[dict]) -> None:
+    """Возвращает невыбранным Proposal исходные поля после принудительного пересчёта."""
+    for row in rows:
+        pk = row['id']
+        fields = {name: row[name] for name in PRESERVE_FIELDS}
+        TradeProposal.objects.filter(pk=pk).update(**fields)
+
 
 def _backup_row(proposal: TradeProposal) -> dict:
     """Сериализует outcome-поля Proposal; Decimal и datetime переводятся в строку."""
@@ -55,9 +74,10 @@ def _backup_row(proposal: TradeProposal) -> dict:
 
 class Command(BaseCommand):
     help = (
-        "Пересчитывает все симуляционные исходы порциями по 100 с замороженным now. "
+        "Пересчитывает все симуляционные исходы с замороженным now; лимит на аккаунт "
+        "не менее 100 и покрывает все его не-PENDING Proposal. "
         "Перед записью сохраняет JSON-бэкап затронутых Proposal. "
-        "ACTUAL/CONFIRMED-исходы не выбираются."
+        "ACTUAL/CONFIRMED-исходы не выбираются и восстанавливаются после пересчёта."
     )
 
     def add_arguments(self, parser):
@@ -93,6 +113,9 @@ class Command(BaseCommand):
 
         rows = [_backup_row(prop) for prop in qs.iterator(chunk_size=BATCH_SIZE)]
         account_ids = sorted({row['account_id'] for row in rows})
+        selected_by_account: dict[int, list[int]] = {}
+        for row in rows:
+            selected_by_account.setdefault(row['account_id'], []).append(row['id'])
 
         if options.get('dry_run'):
             self.stdout.write(
@@ -139,13 +162,33 @@ class Command(BaseCommand):
         finalized = 0
         for acc_id in account_ids:
             account = ExchangeAccount.objects.get(pk=acc_id)
-            summary = SignalOutcomeEvaluator.evaluate_account(
-                account,
-                limit=BATCH_SIZE,
-                force_all=True,
-                include_no_data=True,
-                now=frozen,
+
+            # ACTUAL/CONFIRMED не должны меняться, но evaluate_account работает
+            # со всем аккаунтом. Снимаем их состояние и возвращаем после вызова.
+            preserved = _snapshot_rows(
+                TradeProposal.objects.filter(account_id=acc_id)
+                .exclude(pk__in=selected_by_account[acc_id])
             )
+
+            # У evaluate_account нет offset: лимит должен покрывать все не-PENDING
+            # Proposal аккаунта, иначе oldest-строки не будут пересчитаны.
+            account_limit = max(
+                BATCH_SIZE,
+                TradeProposal.objects.filter(account_id=acc_id)
+                .exclude(status='PENDING')
+                .count(),
+            )
+            try:
+                summary = SignalOutcomeEvaluator.evaluate_account(
+                    account,
+                    limit=account_limit,
+                    force_all=True,
+                    include_no_data=True,
+                    now=frozen,
+                )
+            finally:
+                _restore_rows(preserved)
+
             checked += summary['checked']
             finalized += summary['finalized']
 
