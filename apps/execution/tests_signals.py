@@ -1146,6 +1146,89 @@ class SignalCoPilotTests(TestCase):
         self.assertTrue(arch_by_status["TP_HIT"]["outcome_mfe_mae_hint"])
         self.assertTrue(arch_by_status["TP_HIT"]["outcome_mode_label"])
 
+    def test_signals_page_explains_outcome_counters(self):
+        now = timezone.now()
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="EXPIRED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=1),
+            decided_at=now - timedelta(hours=1),
+            outcome_status="NOT_FILLED",
+            outcome_mode="SIMULATED",
+            outcome_is_final=True,
+            outcome_entry_type="LIMIT",
+            outcome_bars_checked=4,
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="EXPIRED",
+            signal={"strategy": "triple_supertrend", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=2),
+            decided_at=now - timedelta(hours=2),
+            outcome_status="TRACKING",
+            outcome_mode="SIMULATED",
+            outcome_entry_type="MARKET",
+        )
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="SHORT",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("102.00"),
+            take_profit_price=Decimal("94.00"),
+            status="REJECTED",
+            signal={"strategy": "trend_breakout", "timeframe": "1h"},
+            expires_at=now - timedelta(hours=3),
+            decided_at=now - timedelta(hours=3),
+            outcome_status="NO_DATA",
+            outcome_mode="SIMULATED",
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(resp.status_code, 200)
+
+        stats = resp.context["archive_stats"]
+        self.assertEqual(stats["total_archived"], 3)
+        self.assertEqual(stats["evaluated_count"], 0)
+        self.assertEqual(stats["tracking_count"], 1)
+        self.assertEqual(stats["not_filled_count"], 1)
+        self.assertEqual(stats["no_data_count"], 1)
+        self.assertIsNone(stats["win_rate_pct"])
+
+        hint = resp.context["outcome_label_hint"]
+        self.assertIn("Win Rate", hint)
+        self.assertIn("несостоявшиеся", hint)
+
+        self.assertContains(resp, "не состоялось: 1")
+        self.assertContains(resp, "ожидают входа: 1")
+        self.assertContains(resp, "нет данных: 1")
+        self.assertContains(resp, "Вход: рынок/лимит")
+        self.assertContains(resp, "Вход: лимит")
+        self.assertContains(resp, "Вход: рынок")
+
+        # Legacy status labels must keep rendering alongside the new counters.
+        self.assertContains(resp, "Цена не дошла")
+        self.assertContains(resp, "В наблюдении")
+        self.assertContains(resp, "Нет свечей")
+
     def test_recompute_archive_outcomes_post_evaluates_proposals(self):
         base_ts = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=10)
         prop = TradeProposal.objects.create(

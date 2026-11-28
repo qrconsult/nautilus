@@ -1106,7 +1106,7 @@
                     <div class="sig-kpi-cell">
                         <div class="small muted">Оценено / Всего</div>
                         <div class="fs-6 fw-bold text-white mono">{{ archive_stats.evaluated_count|default:0 }} / {{ archive_stats.total_archived|default:0 }}</div>
-                        <div class="muted" style="font-size:11px;">в работе {{ archive_stats.tracking_count|default:0 }} · не дошла {{ archive_stats.not_filled_count|default:0 }}</div>
+                        <div class="muted" style="font-size:11px;">не состоялось: {{ archive_stats.not_filled_count|default:0 }} · ожидают входа: {{ archive_stats.tracking_count|default:0 }} · нет данных: {{ archive_stats.no_data_count|default:0 }}</div>
                     </div>
                     <div class="sig-kpi-cell">
                         <div class="small muted">Win Rate</div>
@@ -1137,6 +1137,7 @@
                         <div class="muted" style="font-size:11px;">прибыль / убыток</div>
                     </div>
                 </div>
+                <div class="px-3 py-2 small muted">{{ outcome_label_hint }}</div>
                 {% if archive_stats.by_strategy %}
                     <div class="px-3 py-2 border-bottom border-secondary d-flex flex-wrap align-items-center gap-2">
                         <span class="small muted">По стратегиям:</span>
@@ -1166,6 +1167,7 @@
                                 <th>Пара</th>
                                 <th>Стратегия</th>
                                 <th>Вход / Стоп / Цель</th>
+                                <th>Вход: рынок/лимит</th>
                                 <th>Статус и причина ротации</th>
                                 <th>Самооценка (итог $ / R)</th>
                             </tr>
@@ -1190,6 +1192,9 @@
                                         <span>{{ arch.entry_fmt }}</span>
                                         <span class="muted">· SL {{ arch.stop_fmt }}</span>
                                         {% if arch.tp_fmt %}<span class="muted">· TP {{ arch.tp_fmt }}</span>{% endif %}
+                                    </td>
+                                    <td class="text-nowrap">
+                                        <span class="small muted">Вход: {{ arch.outcome_entry_type_label|default:'—' }}</span>
                                     </td>
                                     <td>
                                         <span class="ds-badge {{ arch.status_badge_cls }}">{{ arch.status_label }}</span>

@@ -1040,6 +1040,17 @@ _OUTCOME_FAILURE_LABELS = {
     'EXEC_ERROR': 'Ошибка исполнения',
 }
 
+_OUTCOME_ENTRY_TYPE_LABELS = {
+    'MARKET': 'рынок',
+    'LIMIT': 'лимит',
+}
+
+_OUTCOME_LABEL_HINT = (
+    'В Win Rate входят только сигналы с финальным исходом (прибыль, убыток или безубыток). '
+    'Ожидающие входа и несостоявшиеся сигналы, а также сигналы без данных для оценки, '
+    'не учитываются.'
+)
+
 
 def _format_outcome_fields(proposal: TradeProposal) -> dict:
     """Format persisted TradeProposal outcome metrics into UI-ready Russian labels and numeric flags."""
@@ -1988,6 +1999,9 @@ def signals_desk_view(request):
             'status_label': st_label,
             'archive_reason': arch_reason,
             'decided_display': decided_display,
+            'outcome_entry_type_label': _OUTCOME_ENTRY_TYPE_LABELS.get(
+                str(getattr(arch, 'outcome_entry_type', '') or '').strip().upper(), ''
+            ),
         })
     archive_stats = SignalOutcomeEvaluator.summarize([a['obj'] for a in archived_proposals])
 
@@ -2161,6 +2175,7 @@ def signals_desk_view(request):
         'pending_proposals': pending_proposals,
         'archived_proposals': archived_proposals,
         'archive_stats': archive_stats,
+        'outcome_label_hint': _OUTCOME_LABEL_HINT,
         'manual_positions': manual_positions,
         'closed_manual_positions': closed_manual_positions,
         'closed_manual_pnl': closed_manual_pnl.quantize(Decimal('0.01')),
