@@ -720,12 +720,21 @@ def research_view(request):
     cs_top_k = raw_tk if raw_tk in (3, 4, 5) else 3
 
     if request.method == 'POST' and request.POST.get('action') == 'run_backtest':
-        target_symbol = request.POST.get('symbol') or (pair.symbol if pair else '')
-        target_pair = pairs.filter(symbol=target_symbol).first()
-        job = None
-        if not target_pair:
-            messages.error(request, "Пара не найдена.")
-        elif account is None:
+        ALL_TIMEFRAMES = ('1h', '4h', '12h', '1d')
+        raw_symbol = str(request.POST.get('symbol') or '').strip()
+        raw_timeframe = str(request.POST.get('timeframe') or '').strip()
+        # «Все пары» / «Все таймфреймы» разворачиваются здесь: воркер по-прежнему
+        # получает ровно одну пару и один таймфрейм на задачу.
+        symbols = (
+            [p.symbol for p in pairs]
+            if raw_symbol == '__all__' else
+            [raw_symbol or (pair.symbol if pair else '')]
+        )
+        timeframes = ALL_TIMEFRAMES if raw_timeframe == '__all__' else [raw_timeframe or '1h']
+        jobs: list = []
+        reused_any = False
+        missing = []
+        if account is None:
             messages.error(request, "Нет биржевого аккаунта.")
         else:
             try:
@@ -734,34 +743,55 @@ def research_view(request):
                 raw_step = safe_int(request.POST.get('step_days') if request.POST.get('step_days') not in (None, '') else 30)
                 if raw_train is None or raw_test is None or raw_step is None:
                     raise ValueError("Параметры train_days, test_days и step_days должны быть целыми числами.")
-                params = {
-                    'symbol': target_symbol,
-                    'strategy': request.POST.get('strategy', 'moderate_trend'),
-                    'timeframe': request.POST.get('timeframe', '1h'),
-                    'train_days': max(14, min(365, raw_train)),
-                    'test_days': max(7, min(180, raw_test)),
-                    'step_days': max(7, min(180, raw_step)),
-                }
-                job, reused = LabJobManager.enqueue_or_reuse(
-                    kind='research_wf', account=account, pair=target_pair,
-                    params=params, user_id=request.user.id,
-                )
-                suffix = ' (уже выполняется).' if reused else '.'
-                messages.info(
-                    request,
-                    f"Walk-forward поставлен в очередь: задача {str(job.id)[:8]}{suffix} "
-                    "Результат появится здесь автоматически.",
-                )
+                for target_symbol in symbols:
+                    target_pair = pairs.filter(symbol=target_symbol).first()
+                    if target_pair is None:
+                        missing.append(target_symbol)
+                        continue
+                    for target_tf in timeframes:
+                        params = {
+                            'symbol': target_symbol,
+                            'strategy': request.POST.get('strategy', 'moderate_trend'),
+                            'timeframe': target_tf,
+                            'train_days': max(14, min(365, raw_train)),
+                            'test_days': max(7, min(180, raw_test)),
+                            'step_days': max(7, min(180, raw_step)),
+                        }
+                        job, reused = LabJobManager.enqueue_or_reuse(
+                            kind='research_wf', account=account, pair=target_pair,
+                            params=params, user_id=request.user.id,
+                        )
+                        jobs.append(job)
+                        reused_any = reused_any or reused
+                if missing:
+                    messages.error(request, "Пара не найдена: " + ", ".join(missing[:5]))
+                if jobs:
+                    suffix = ' (часть уже выполняется).' if reused_any else '.'
+                    if len(jobs) == 1:
+                        messages.info(
+                            request,
+                            f"Walk-forward поставлен в очередь: задача {str(jobs[0].id)[:8]}{suffix} "
+                            "Результат появится здесь автоматически.",
+                        )
+                    else:
+                        messages.info(
+                            request,
+                            f"Пакетный запуск: поставлено задач {len(jobs)} "
+                            f"({len(symbols)} пар × {len(timeframes)} таймфреймов){suffix} "
+                            "Результаты появятся в списке ниже.",
+                        )
             except Exception as e:
                 messages.error(request, f"Ошибка постановки задачи: {e}")
         if account is None:
             return redirect('/research/')
         query = (
-            f"account_id={account.id}&symbol={target_symbol}"
+            f"account_id={account.id}&symbol={raw_symbol or '__all__'}"
             f"&cs_lookback={cs_lookback}&cs_top_k={cs_top_k}"
         )
-        if job is not None:
-            query += f"&job_id={job.id}"
+        if jobs:
+            query += '&batch=' + ','.join(str(j.id) for j in jobs[:60])
+        if len(jobs) == 1:
+            query += f"&job_id={jobs[0].id}"
         return redirect(f"/research/?{query}")
 
     # Явный job_id переживает редирект и перезагрузку страницы; без него
@@ -790,9 +820,35 @@ def research_view(request):
     job_id = str(job.id) if job is not None else ''
     research_job = LabJobManager.serialize(job) if job is not None else None
 
+    # Список задач пакетного запуска переживает редирект через параметр batch.
+    batch_jobs = []
+    raw_batch = str(request.GET.get('batch') or '').strip()
+    if raw_batch and account is not None:
+        batch_ids = [x for x in raw_batch.split(',') if x][:60]
+        batch_qs = LabJob.objects.filter(
+            id__in=batch_ids, kind='research_wf', created_by_id=request.user.id,
+            account=account,
+        ).order_by('created_at')
+        batch_jobs = []
+        for j in batch_qs:
+            item = LabJobManager.serialize(j)
+            item['params'] = j.params_json or {}
+            batch_jobs.append(item)
+
+    filter_symbol = str(request.GET.get('filter_symbol') or '').strip()
+    filter_timeframe = str(request.GET.get('filter_timeframe') or '').strip()
+    if filter_symbol == '__all__':
+        filter_symbol = ''
+    if filter_timeframe == '__all__':
+        filter_timeframe = ''
+
     history_qs = BacktestResult.objects.select_related('pair')
     if account:
         history_qs = history_qs.filter(pair__exchange=account)
+    if filter_symbol:
+        history_qs = history_qs.filter(pair__symbol=filter_symbol)
+    if filter_timeframe:
+        history_qs = history_qs.filter(timeframe=filter_timeframe)
     results_qs = history_qs.order_by('-created_at')[:50]
 
     # Real outcomes are keyed by the strategy stored in each proposal's signal.
@@ -871,6 +927,10 @@ def research_view(request):
         'freshness_warning': _freshness_warning(data_as_of),
         'job_id': job_id,
         'research_job': research_job,
+        'batch_jobs': batch_jobs,
+        'filter_symbol': filter_symbol,
+        'filter_timeframe': filter_timeframe,
+        'all_timeframes': ('1h', '4h', '12h', '1d'),
         'settings': SystemGlobalSettings.get_settings(),
         'gate': ResearchGate.status_for_pair(
             pair,

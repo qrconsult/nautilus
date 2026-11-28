@@ -18,6 +18,15 @@
         </div>
     </div>
 
+    <div class="ds-card mb-3">
+        <div class="ds-card-body small" style="line-height:1.55;">
+            <div class="fw-semibold mb-2">Что делает эта страница</div>
+            <div>Здесь стратегия проверяется на истории <strong>до допуска к реальной торговле</strong>. Walk-forward делит историю на обучение (Train) и закрытый участок (OOS): хороший результат на обучении сам по себе не даёт допуска.</div>
+            <div class="mt-1">LIVE открывается только при положительном результате на OOS — смотрите карточку «Статус LIVE-допуска» справа. Запущенную задачу можно отслеживать в строке прогресса, а все прошлые запуски — в истории ниже.</div>
+            <div class="mt-1 text-muted-ds">Можно запустить одну пару и один таймфрейм либо выбрать «Все пары» / «Все таймфреймы» — тогда каждая комбинация станет отдельной задачей.</div>
+        </div>
+    </div>
+
     <div class="ds-alert ds-alert-info small mb-3" data-as-of="{{ data_as_of|default:'' }}">
         Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span>
         {% if freshness_warning %}
@@ -35,6 +44,19 @@
     </div>
     {% endif %}
 
+    {% if batch_jobs %}
+    <div class="ds-card mb-3">
+        <div class="ds-card-header"><span>Пакетный запуск · {{ batch_jobs|length }} задач</span></div>
+        <div class="ds-card-body d-flex flex-wrap gap-2" style="font-size:11.5px;">
+            {% for j in batch_jobs %}
+            <a class="ds-badge ds-badge-info" href="/research/?job_id={{ j.id }}&account_id={{ account.id }}" title="{{ j.params.symbol|default:'—' }} · {{ j.params.timeframe|default:'—' }}">
+                {{ j.params.symbol|default:'—' }} · {{ j.params.timeframe|default:'—' }} · {{ j.status }}
+            </a>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
     <div class="row g-3 mb-3">
         <div class="col-lg-5">
             <div class="ds-card">
@@ -49,8 +71,9 @@
                         <div>
                             <label class="small text-muted-ds mb-1 d-block">Пара</label>
                             <select name="symbol" class="ds-select">
+                                <option value="__all__" {% if request.GET.symbol == '__all__' %}selected{% endif %}>Все пары</option>
                                 {% for p in pairs %}
-                                    <option value="{{ p.symbol }}" {% if pair and p.symbol == pair.symbol %}selected{% endif %}>{{ p.symbol }}</option>
+                                    <option value="{{ p.symbol }}" {% if request.GET.symbol and request.GET.symbol != '__all__' and p.symbol == request.GET.symbol %}selected{% elif not request.GET.symbol and pair and p.symbol == pair.symbol %}selected{% endif %}>{{ p.symbol }}</option>
                                 {% endfor %}
                             </select>
                         </div>
@@ -85,10 +108,11 @@
                         <div>
                             <label class="small text-muted-ds mb-1 d-block">Timeframe</label>
                             <select name="timeframe" class="ds-select">
-                                <option value="1h">1h</option>
-                                <option value="4h" selected>4h</option>
-                                <option value="12h">12h</option>
-                                <option value="1d">1d</option>
+                                <option value="__all__" {% if request.GET.timeframe == '__all__' %}selected{% endif %}>Все таймфреймы</option>
+                                <option value="1h" {% if request.GET.timeframe == '1h' %}selected{% endif %}>1h</option>
+                                <option value="4h" {% if not request.GET.timeframe or request.GET.timeframe == '4h' %}selected{% endif %}>4h</option>
+                                <option value="12h" {% if request.GET.timeframe == '12h' %}selected{% endif %}>12h</option>
+                                <option value="1d" {% if request.GET.timeframe == '1d' %}selected{% endif %}>1d</option>
                             </select>
                         </div>
                         <button type="submit" class="ds-btn ds-btn-primary mt-1">
@@ -196,6 +220,33 @@
             {% endif %}
         </div>
     </div>
+
+    <form method="get" class="ds-card mb-3">
+        <div class="ds-card-body d-flex flex-wrap align-items-end gap-2">
+            {% if account %}<input type="hidden" name="account_id" value="{{ account.id }}">{% endif %}
+            {% if request.GET.symbol %}<input type="hidden" name="symbol" value="{{ request.GET.symbol }}">{% endif %}
+            {% if request.GET.timeframe %}<input type="hidden" name="timeframe" value="{{ request.GET.timeframe }}">{% endif %}
+            <div>
+                <label class="small text-muted-ds mb-1 d-block">Пара</label>
+                <select name="filter_symbol" class="ds-select" style="width:auto;">
+                    <option value="__all__">Все пары</option>
+                    {% for p in pairs %}
+                    <option value="{{ p.symbol }}" {% if filter_symbol == p.symbol %}selected{% endif %}>{{ p.symbol }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="small text-muted-ds mb-1 d-block">Таймфрейм</label>
+                <select name="filter_timeframe" class="ds-select" style="width:auto;">
+                    <option value="__all__" {% if not filter_timeframe %}selected{% endif %}>Все таймфреймы</option>
+                    {% for tf in all_timeframes %}
+                    <option value="{{ tf }}" {% if filter_timeframe == tf %}selected{% endif %}>{{ tf }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <button type="submit" class="ds-btn ds-btn-sm">Применить</button>
+        </div>
+    </form>
 
     <div class="ds-card">
         <div class="ds-card-header"><span>История walk-forward запусков</span></div>
