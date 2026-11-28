@@ -55,6 +55,7 @@ _OUTCOME_UPDATE_FIELDS = [
     'outcome_mae_r',
     'outcome_bars_checked',
     'outcome_evaluated_at',
+    'outcome_failure_reason',
 ]
 
 
@@ -411,7 +412,8 @@ class SignalOutcomeEvaluator:
             or (is_long and stop >= entry)
             or (not is_long and stop <= entry)
         )
-        if invalid_risk or cls._has_disqualifying_error(proposal.execution_error):
+        has_exec_error = cls._has_disqualifying_error(proposal.execution_error)
+        if invalid_risk or has_exec_error:
             cls._apply_result(
                 proposal,
                 status='NOT_FILLED',
@@ -421,6 +423,7 @@ class SignalOutcomeEvaluator:
                 pnl_pct=0.0,
                 r_val=0.0,
                 evaluated_at=eval_now,
+                failure_reason='INVALID_RISK' if invalid_risk else 'EXEC_ERROR',
             )
             return
 
@@ -461,10 +464,16 @@ class SignalOutcomeEvaluator:
                 )
             return
 
-        first_open = float(entry_bars[0][1][1])
-        gap_beyond_sl = (first_open <= stop) if is_long else (first_open >= stop)
+        first_bar = entry_bars[0][1]
+        first_open = float(first_bar[1])
+        entry_type = cls._classify_entry_type(proposal, entry_bars)
+        is_market = entry_type == 'MARKET'
+        market_fill = cls._market_fill(first_open, is_long) if is_market else None
+
+        gap_check_price = market_fill if is_market else first_open
+        gap_beyond_sl = (gap_check_price <= stop) if is_long else (gap_check_price >= stop)
         gap_beyond_tp = tp is not None and (
-            (first_open >= tp) if is_long else (first_open <= tp)
+            (gap_check_price >= tp) if is_long else (gap_check_price <= tp)
         )
         if gap_beyond_sl or gap_beyond_tp:
             cls._apply_result(
@@ -477,40 +486,41 @@ class SignalOutcomeEvaluator:
                 r_val=0.0,
                 bars_checked=1,
                 evaluated_at=eval_now,
+                failure_reason='GAP',
             )
             return
 
-        raw_fill, fill_pos = cls._find_entry_fill(entry_bars, entry, is_long)
-        if raw_fill is None or fill_pos is None:
-            if eval_now > expires_at:
+        if is_market:
+            # Slippage применяется один раз внутри _simulate_post_entry; та же цена
+            # передаётся как эффективный entry для риска, R, MFE/MAE и трейлинга.
+            raw_fill = first_open
+            fill_pos = entry_bars[0][0]
+            effective_entry = market_fill
+        else:
+            raw_fill, fill_pos = cls._find_entry_fill(entry_bars, entry, is_long)
+            if raw_fill is None or fill_pos is None:
+                reached_expiry = eval_now > expires_at
                 cls._apply_result(
                     proposal,
-                    status='NOT_FILLED',
+                    status='NOT_FILLED' if reached_expiry else 'TRACKING',
                     mode='SIMULATED',
-                    is_final=True,
-                    pnl_usd=0.0,
-                    pnl_pct=0.0,
-                    r_val=0.0,
+                    is_final=reached_expiry,
+                    pnl_usd=0.0 if reached_expiry else None,
+                    pnl_pct=0.0 if reached_expiry else None,
+                    r_val=0.0 if reached_expiry else None,
                     bars_checked=len(entry_bars),
                     evaluated_at=eval_now,
+                    failure_reason='PRICE_NOT_REACHED' if reached_expiry else '',
                 )
-            else:
-                cls._apply_result(
-                    proposal,
-                    status='TRACKING',
-                    mode='SIMULATED',
-                    is_final=False,
-                    bars_checked=len(entry_bars),
-                    evaluated_at=eval_now,
-                )
-            return
+                return
+            effective_entry = entry
 
         cls._simulate_post_entry(
             proposal=proposal,
             sim_bars=sim_bars,
             fill_pos=fill_pos,
             raw_fill=raw_fill,
-            entry=entry,
+            entry=effective_entry,
             stop=stop,
             tp=tp,
             size_usd=size_usd,
@@ -527,6 +537,43 @@ class SignalOutcomeEvaluator:
             return False
         low = error_text.lower()
         return any(marker in low for marker in _DISQUALIFYING_ERROR_MARKERS)
+
+    @classmethod
+    def _market_fill(cls, open_price: float, is_long: bool) -> float:
+        """Цена рыночного входа: открытие следующей свечи со slippage в сторону сделки."""
+        return open_price * (1.0 + cls.SLIPPAGE if is_long else 1.0 - cls.SLIPPAGE)
+
+    @classmethod
+    def _classify_entry_type(cls, proposal: TradeProposal, entry_bars: list) -> str:
+        """Тип входа: поле БД → signal → эвристика по первой entry-свече."""
+        explicit = str(getattr(proposal, 'outcome_entry_type', '') or '').strip().upper()
+        if explicit in ('MARKET', 'LIMIT'):
+            return explicit
+
+        sig = proposal.signal if isinstance(proposal.signal, dict) else {}
+        from_signal = str(sig.get('entry_type') or '').strip().upper()
+        if from_signal in ('MARKET', 'LIMIT'):
+            return from_signal
+
+        if not entry_bars:
+            return 'MARKET'
+
+        first = entry_bars[0]
+        is_indexed = (
+            isinstance(first, tuple)
+            and len(first) == 2
+            and isinstance(first[0], int)
+            and isinstance(first[1], tuple)
+        )
+        bar = first[1] if is_indexed else first
+        try:
+            open_price = float(bar[1])
+            entry_price = float(proposal.entry_price or 0)
+        except (TypeError, ValueError, IndexError):
+            return 'MARKET'
+        if entry_price > 0 and abs(open_price - entry_price) / entry_price <= MARKET_ENTRY_MAX_DEV:
+            return 'MARKET'
+        return 'LIMIT'
 
     @classmethod
     def _load_simulation_bars(
@@ -783,7 +830,9 @@ class SignalOutcomeEvaluator:
         mae_r: float | None = None,
         bars_checked: int = 0,
         extra_fields: list[str] | None = None,
+        failure_reason: str = '',
     ) -> None:
+        proposal.outcome_failure_reason = failure_reason
         proposal.outcome_status = status
         proposal.outcome_mode = mode
         proposal.outcome_is_final = is_final

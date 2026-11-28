@@ -53,6 +53,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
         execution_error: str = "",
         position=None,
         decided_at=None,
+        entry_type: str = "",
     ) -> TradeProposal:
         created = created_at or self.base_time
         sig = {"strategy": strategy, "timeframe": timeframe}
@@ -73,6 +74,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
             expires_at=created + timedelta(hours=expires_hours),
             decided_at=decided_at or (created + timedelta(hours=expires_hours)),
             position=position,
+            outcome_entry_type=entry_type,
         )
         TradeProposal.objects.filter(pk=prop.pk).update(created_at=created)
         prop.refresh_from_db()
@@ -185,7 +187,10 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(res_trail.outcome_status, "TRAILING_PROFIT")
         self.assertTrue(res_trail.outcome_is_final)
         self.assertGreater(res_trail.outcome_r, 3.5)
-        self.assertGreaterEqual(res_trail.outcome_mfe_r, 5.5)
+        # Рыночный вход: fill = 100 * (1 + SLIPPAGE) = 100.05, риск = 5.05.
+        effective_entry = 100.0 * (1 + SignalOutcomeEvaluator.SLIPPAGE)
+        expected_mfe = (127.5 - effective_entry) / (effective_entry - 95.0)
+        self.assertAlmostEqual(res_trail.outcome_mfe_r, round(expected_mfe, 4), places=3)
 
         # 2) Reaches +1.2R on bar 2 -> moves stop to BE (entry=100), reverses on bar 3 -> BREAKEVEN
         Candle.objects.all().delete()
@@ -657,6 +662,109 @@ class SignalOutcomeEvaluatorTests(TestCase):
         res_unlinked.refresh_from_db()
         self.assertIsNone(res_unlinked.position)
         self.assertEqual(res_unlinked.outcome_mode, "SIMULATED")
+
+    def test_market_entry_fills_at_next_bar_open(self):
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp=None,
+            size_usd="1000.0", timeframe="1h", strategy="triple_supertrend",
+            step_r=1.0, entry_type="MARKET",
+        )
+        # Цена не касается 100.0, но рыночный вход исполняется по открытию первой свечи.
+        self._seed_candles([
+            (t0, 100.2, 101.0, 100.1, 100.5),
+            (t0 + timedelta(hours=1), 100.5, 110.0, 100.0, 109.0),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertNotEqual(res.outcome_status, "NOT_FILLED")
+        effective_entry = 100.2 * (1 + SignalOutcomeEvaluator.SLIPPAGE)
+        expected_mfe = (110.0 - effective_entry) / (effective_entry - 95.0)
+        self.assertAlmostEqual(res.outcome_mfe_r, round(expected_mfe, 4), places=3)
+
+    def test_gap_through_stop_is_not_filled_with_gap_reason(self):
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0",
+            size_usd="1000.0", entry_type="MARKET",
+        )
+        self._seed_candles([
+            (t0, 90.0, 91.0, 89.0, 90.5),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertEqual(res.outcome_status, "NOT_FILLED")
+        self.assertEqual(res.outcome_failure_reason, "GAP")
+
+    def test_legacy_classification_uses_adaptive_bars(self):
+        prop = self._create_proposal(entry="100.0")
+        bars = [
+            (self.base_time, 100.1, 101.0, 99.5, 100.5, 1000.0),
+            (self.base_time + timedelta(hours=1), 100.5, 102.0, 100.0, 101.5, 1000.0),
+        ]
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, bars), "MARKET")
+
+    def test_legacy_classification_far_open_is_limit_and_db_field_wins(self):
+        prop = self._create_proposal(entry="100.0")
+        far_bars = [(self.base_time, 103.0, 105.0, 102.0, 104.0, 1000.0)]
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, far_bars), "LIMIT")
+
+        prop.signal = {"strategy": "triple_supertrend", "entry_type": "MARKET"}
+        prop.save(update_fields=["signal"])
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, far_bars), "MARKET")
+
+        prop.outcome_entry_type = "LIMIT"
+        prop.save(update_fields=["outcome_entry_type"])
+        close_bars = [(self.base_time, 100.0, 101.0, 99.5, 100.5, 1000.0)]
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, close_bars), "LIMIT")
+
+    def test_limit_miss_marks_price_not_reached(self):
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0",
+            size_usd="1000.0", entry_type="LIMIT", expires_hours=2,
+        )
+        self._seed_candles([
+            (t0, 103.0, 105.0, 102.0, 104.0),
+            (t0 + timedelta(hours=1), 104.0, 106.0, 103.0, 105.0),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertEqual(res.outcome_status, "NOT_FILLED")
+        self.assertEqual(res.outcome_failure_reason, "PRICE_NOT_REACHED")
+
+    def test_invalid_risk_and_execution_error_get_own_reasons(self):
+        t0 = self.base_time
+        prop_risk = self._create_proposal(size_usd="0.0")
+        res_risk = SignalOutcomeEvaluator.evaluate_proposal(prop_risk, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_risk.outcome_failure_reason, "INVALID_RISK")
+
+        prop_err = self._create_proposal(
+            execution_error="Цена уже прошла 75%+ пути к цели — вход с опозданием невыгоден",
+        )
+        res_err = SignalOutcomeEvaluator.evaluate_proposal(prop_err, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_err.outcome_failure_reason, "EXEC_ERROR")
+
+    def test_not_filled_label_depends_on_failure_reason(self):
+        from apps.execution.views import _format_outcome_fields
+
+        prop = self._create_proposal()
+        prop.outcome_status = "NOT_FILLED"
+        expected_parts = {
+            "GAP": "разрыв",
+            "PRICE_NOT_REACHED": "дошла до уровня",
+            "INVALID_RISK": "параметры риска",
+            "EXEC_ERROR": "исполнения",
+            "": "цена не дошла",
+        }
+        for reason, part in expected_parts.items():
+            with self.subTest(reason=reason):
+                prop.outcome_failure_reason = reason
+                label = _format_outcome_fields(prop)["outcome_label"].lower()
+                self.assertIn(part, label)
 
 
 class ProposalEntryStampingTests(TestCase):

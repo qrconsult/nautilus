@@ -1033,6 +1033,13 @@ _OUTCOME_MODE_LABELS = {
     'SIMULATED': 'Симуляция (свечи)',
 }
 
+_OUTCOME_FAILURE_LABELS = {
+    'GAP': 'Разрыв цены, вход отменён',
+    'PRICE_NOT_REACHED': 'Цена не дошла до уровня',
+    'INVALID_RISK': 'Некорректные параметры риска',
+    'EXEC_ERROR': 'Ошибка исполнения',
+}
+
 
 def _format_outcome_fields(proposal: TradeProposal) -> dict:
     """Format persisted TradeProposal outcome metrics into UI-ready Russian labels and numeric flags."""
@@ -1040,6 +1047,9 @@ def _format_outcome_fields(proposal: TradeProposal) -> dict:
     mode = str(getattr(proposal, 'outcome_mode', '') or '')
     default_label = 'Не оценивался' if proposal.status == 'FAILED' else 'Ожидает оценки'
     badge_cls, label = _OUTCOME_DISPLAY_MAP.get(st, ('ds-badge-muted', default_label))
+    failure_reason = str(getattr(proposal, 'outcome_failure_reason', '') or '')
+    if st == 'NOT_FILLED' and failure_reason in _OUTCOME_FAILURE_LABELS:
+        label = _OUTCOME_FAILURE_LABELS[failure_reason]
     mode_label = _OUTCOME_MODE_LABELS.get(mode, '')
 
     raw_pnl = getattr(proposal, 'outcome_pnl_usd', None)
