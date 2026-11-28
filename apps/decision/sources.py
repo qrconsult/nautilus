@@ -6,13 +6,14 @@ import ipaddress
 import json
 import logging
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -319,23 +320,325 @@ class KnowledgeSourcesService:
         return len(articles)
 
     @classmethod
-    def _existing_youtube_video_ids(cls, out_dir: Path) -> set[str]:
+    def _existing_youtube_video_ids(cls, out_dir: Path, source: dict | None = None) -> set[str]:
+        """ID уже скачанных видео.
+
+        Скрипт сохраняет субтитры в подпапку канала (`custom/clean_txt`), поэтому
+        поиск идёт рекурсивно: раньше проверялась только `<источник>/clean_txt`,
+        из-за чего повторные синхронизации качали уже скачанное заново.
+        """
         ids: set[str] = set()
-        clean_dir = out_dir / 'clean_txt'
-        if clean_dir.exists():
-            for p in clean_dir.glob('*.txt'):
+        if out_dir.exists():
+            for p in out_dir.rglob('*.txt'):
+                if p.name.endswith('.meta.json') or p.name == 'downloaded_archive.txt':
+                    continue
                 m = re.search(r'_\[([^\]]+)\]_', p.name)
                 if m:
                     ids.add(m.group(1))
         try:
             from apps.decision.models import TimelineEvent
-            for ext_key in TimelineEvent.objects.filter(
+            qs = TimelineEvent.objects.filter(
                 source_kind='youtube', external_key__startswith='yt:'
-            ).values_list('external_key', flat=True):
+            )
+            if source:
+                # В базе источник может быть записан как id, имя канала или имя папки.
+                folder_name = Path(
+                    source.get('folder') or f"youtube/{source.get('id')}"
+                ).name
+                qs = qs.filter(
+                    source_id__in={str(source.get('id') or ''), str(source.get('name') or ''), folder_name}
+                )
+            for ext_key in qs.values_list('external_key', flat=True):
                 ids.add(str(ext_key)[3:])
         except Exception:
             pass
         return ids
+
+    @classmethod
+    def _youtube_work_dir(cls, out_dir: Path) -> Path:
+        """Папка, куда скрипт пишет архив загрузок для источника по URL."""
+        return out_dir / 'custom'
+
+    @classmethod
+    def _ytdlp_cmd(cls) -> list[str]:
+        if shutil.which('yt-dlp'):
+            return ['yt-dlp']
+        if shutil.which('uvx'):
+            return ['uvx', 'yt-dlp']
+        return [sys.executable, '-m', 'yt_dlp']
+
+    @classmethod
+    def _youtube_source_dir(cls, source: dict) -> Path:
+        folder = source.get('folder') or f"youtube/{source['id']}"
+        return _memory_root() / folder
+
+    @classmethod
+    def _channel_publish_dates(cls, channel_id: str) -> dict[str, str]:
+        """Даты публикации последних видео канала из его RSS-ленты."""
+        if not channel_id:
+            return {}
+        url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode('utf-8', 'replace')
+        except Exception as exc:
+            logger.debug("RSS канала недоступен: %s", exc)
+            return {}
+        out: dict[str, str] = {}
+        for entry in re.findall(r'<entry>.*?</entry>', raw, re.S):
+            vid = re.search(r'<yt:videoId>([^<]+)</yt:videoId>', entry)
+            pub = re.search(r'<published>([^<]+)</published>', entry)
+            if vid and pub:
+                out[vid.group(1).strip()] = pub.group(1).strip()[:10]
+        return out
+
+    @classmethod
+    def _local_video_dates(cls, out_dir: Path) -> dict[str, str]:
+        """Даты публикации уже скачанных видео из их `*.meta.json`."""
+        out: dict[str, str] = {}
+        if not out_dir.exists():
+            return out
+        for meta_path in out_dir.rglob('*.meta.json'):
+            try:
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            vid = str(meta.get('video_id') or '').strip()
+            if not vid:
+                continue
+            iso = str(meta.get('published_at_iso') or '')
+            if len(iso) >= 10:
+                out[vid] = iso[:10]
+                continue
+            upload = str(meta.get('upload_date') or '')
+            if len(upload) == 8 and upload.isdigit():
+                out[vid] = f"{upload[:4]}-{upload[4:6]}-{upload[6:8]}"
+        return out
+
+    @classmethod
+    def preview_youtube_source(
+        cls,
+        source_id: str,
+        limit: int = 25,
+        days: int = 90,
+    ) -> dict:
+        """Список видео канала без скачивания: что именно будет загружено.
+
+        Возвращает id, название, дату (если отдаёт yt-dlp), длительность и
+        признак «уже скачано». Пользователь видит объём до старта загрузки.
+        """
+        sources = cls.list_sources()
+        src = next((s for s in sources if s.get('id') == source_id), None)
+        if not src:
+            raise ValueError(f"Источник '{source_id}' не найден.")
+        if src.get('kind') != 'youtube':
+            raise ValueError("Предпросмотр доступен только для YouTube-источников.")
+
+        eff_limit = max(1, min(int(limit or 25), 200))
+        eff_days = max(1, min(int(days or 90), 1825))
+        date_after = (
+            datetime.now(timezone.utc) - timedelta(days=eff_days)
+        ).strftime('%Y%m%d')
+
+        cmd = [
+            *cls._ytdlp_cmd(),
+            '--flat-playlist',
+            '--dump-json',
+            '--ignore-errors',
+            '--playlist-end', str(eff_limit),
+            '--dateafter', date_after,
+            str(src.get('url') or ''),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("YouTube не ответил за 2 минуты. Повторите позже.")
+        except FileNotFoundError:
+            raise RuntimeError(
+                "Не найден yt-dlp. Установите yt-dlp или uv, чтобы видеть список видео."
+            )
+
+        out_dir = cls._youtube_source_dir(src)
+        existing = cls._existing_youtube_video_ids(out_dir, src)
+        videos: list[dict] = []
+        channel_id = ''
+        for line in (proc.stdout or '').splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                meta = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            vid = str(meta.get('id') or '').strip()
+            if not vid:
+                continue
+            if not channel_id:
+                channel_id = str(meta.get('playlist_channel_id') or '').strip()
+            upload = str(meta.get('upload_date') or '')
+            date_str = (
+                f"{upload[:4]}-{upload[4:6]}-{upload[6:8]}"
+                if len(upload) == 8 and upload.isdigit() else ''
+            )
+            if not date_str:
+                ts = meta.get('timestamp')
+                if isinstance(ts, (int, float)):
+                    date_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime('%Y-%m-%d')
+            dur = meta.get('duration')
+            videos.append({
+                'video_id': vid,
+                'title': str(meta.get('title') or '').strip(),
+                'date': date_str,
+                'duration_sec': int(dur) if isinstance(dur, (int, float)) else None,
+                'url': f"https://www.youtube.com/watch?v={vid}",
+                'downloaded': vid in existing,
+            })
+
+        if not videos and (proc.stderr or '').strip():
+            err = str(proc.stderr).strip().splitlines()
+            raise RuntimeError(f"yt-dlp: {err[-1][:240] if err else 'пустой ответ'}")
+
+        # yt-dlp в режиме списка не отдаёт даты публикации. Берём их из RSS-ленты
+        # канала (последние 15 видео) и из уже скачанных метаданных.
+        missing_dates = [v for v in videos if not v['date']]
+        if missing_dates and channel_id:
+            published = cls._channel_publish_dates(channel_id)
+            for v in missing_dates:
+                v['date'] = published.get(v['video_id'], '')
+        still_missing = [v for v in videos if not v['date']]
+        if still_missing:
+            local_dates = cls._local_video_dates(out_dir)
+            for v in still_missing:
+                v['date'] = local_dates.get(v['video_id'], '')
+
+        new_count = sum(1 for v in videos if not v['downloaded'])
+        return {
+            'source': {'id': src['id'], 'name': src['name'], 'url': src.get('url', '')},
+            'limit': eff_limit,
+            'days': eff_days,
+            'videos': videos,
+            'total': len(videos),
+            'new_count': new_count,
+            'existing_count': len(videos) - new_count,
+        }
+
+    @classmethod
+    def list_youtube_files(cls, source_id: str) -> dict:
+        """Локально сохранённые субтитры источника с датами и размером."""
+        sources = cls.list_sources()
+        src = next((s for s in sources if s.get('id') == source_id), None)
+        if not src:
+            raise ValueError(f"Источник '{source_id}' не найден.")
+        out_dir = cls._youtube_source_dir(src)
+        rows: list[dict] = []
+        if out_dir.exists():
+            for meta_path in out_dir.rglob('*.meta.json'):
+                try:
+                    meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                except Exception:
+                    continue
+                txt_name = meta_path.name[: -len('.meta.json')] + '.txt'
+                txt_path = meta_path.with_name(txt_name)
+                vid = str(meta.get('video_id') or '').strip()
+                if not vid and not txt_path.exists():
+                    continue
+                size = txt_path.stat().st_size if txt_path.exists() else 0
+                rows.append({
+                    'video_id': vid,
+                    'title': str(meta.get('title') or '').strip() or txt_name,
+                    'date': str(meta.get('published_at_iso') or meta.get('upload_date') or '')[:10],
+                    'duration_sec': meta.get('duration_sec'),
+                    'size_bytes': size,
+                    'url': str(meta.get('url') or ''),
+                    'has_text': txt_path.exists(),
+                })
+        rows.sort(key=lambda r: (r['date'] or '', r['title']), reverse=True)
+        total_bytes = sum(r['size_bytes'] for r in rows)
+        return {
+            'source': {'id': src['id'], 'name': src['name']},
+            'files': rows,
+            'total': len(rows),
+            'total_bytes': total_bytes,
+        }
+
+    @classmethod
+    def delete_youtube_files(cls, source_id: str, video_ids: list[str]) -> dict:
+        """Удаляет файлы субтитров и метаданные выбранных видео.
+
+        События в базе и RAG-индекс не затрагиваются: удаляются только файлы
+        субтитров и записи в архиве загрузок, чтобы их можно было скачать заново.
+        """
+        sources = cls.list_sources()
+        src = next((s for s in sources if s.get('id') == source_id), None)
+        if not src:
+            raise ValueError(f"Источник '{source_id}' не найден.")
+        wanted = [str(v).strip() for v in (video_ids or []) if str(v).strip()]
+        if not wanted:
+            raise ValueError("Не выбрано ни одного видео для удаления.")
+
+        out_dir = cls._youtube_source_dir(src)
+        removed_files = 0
+        removed_ids: list[str] = []
+        missing: list[str] = []
+        if out_dir.exists():
+            # Имена файлов содержат ID в квадратных скобках. Через glob это не
+            # искать: `[...]` там означает класс символов, поэтому фильтруем
+            # обычным подстрочным сравнением.
+            candidates = [
+                p for p in out_dir.rglob('*')
+                if p.is_file() and (
+                    p.name.endswith('.txt')
+                    or p.name.endswith('.meta.json')
+                    or p.name.endswith('.vtt')
+                    or p.name.endswith('.info.json')
+                )
+            ]
+            for vid in wanted:
+                marker = f'_[{vid}]_'
+                hits = [p for p in candidates if marker in p.name]
+                if not hits:
+                    missing.append(vid)
+                    continue
+                for path in hits:
+                    try:
+                        path.unlink()
+                        removed_files += 1
+                    except OSError as exc:
+                        logger.warning("Не удалось удалить %s: %s", path, exc)
+                removed_ids.append(vid)
+
+        # Чистим архив загрузок, иначе yt-dlp посчитает видео уже скачанным.
+        removed_archive = 0
+        for archive in out_dir.rglob('downloaded_archive.txt') if out_dir.exists() else []:
+            try:
+                lines = archive.read_text(encoding='utf-8').splitlines()
+            except Exception:
+                continue
+            keep = [
+                ln for ln in lines
+                if ln.strip() and ln.split()[-1] not in removed_ids
+            ]
+            removed_archive += len(lines) - len(keep)
+            try:
+                archive.write_text('\n'.join(keep) + ('\n' if keep else ''), encoding='utf-8')
+            except Exception:
+                pass
+
+        return {
+            'removed_files': removed_files,
+            'removed_videos': len(removed_ids),
+            'removed_archive_lines': removed_archive,
+            'missing': missing,
+        }
 
     @classmethod
     def sync_youtube_source(
@@ -345,21 +648,30 @@ class KnowledgeSourcesService:
         days: int = 90,
         mode: str = 'incremental',
         progress_cb=None,
+        video_ids: list[str] | None = None,
     ) -> str:
         folder = source.get('folder') or f"youtube/{source['id']}"
         out_dir = _memory_root() / folder
         script_path = Path(settings.BASE_DIR) / 'scripts' / 'fetch_youtube_subs.py'
         is_backfill = (mode == 'backfill')
-        max_limit = 200 if is_backfill else 25
-        eff_limit = max(1, min(int(limit or (150 if is_backfill else 25)), max_limit))
-        eff_days = max(1, min(int(days or (730 if is_backfill else 90)), 1825))
+        picked = [str(v).strip() for v in (video_ids or []) if str(v).strip()]
+        if picked:
+            # Для выбранных видео не действуют лимит плейлиста и фильтр даты:
+            # пользователь уже подтвердил конкретный список.
+            eff_limit = len(picked)
+            eff_days = 0
+        else:
+            max_limit = 200 if is_backfill else 25
+            eff_limit = max(1, min(int(limit or (150 if is_backfill else 25)), max_limit))
+            eff_days = max(1, min(int(days or (730 if is_backfill else 90)), 1825))
         timeout_sec = 900 if is_backfill else 240
 
         if not is_backfill:
-            existing_ids = cls._existing_youtube_video_ids(out_dir)
+            existing_ids = cls._existing_youtube_video_ids(out_dir, source)
             if existing_ids:
-                archive_file = out_dir / 'downloaded_archive.txt'
-                archive_file.parent.mkdir(parents=True, exist_ok=True)
+                work_dir = cls._youtube_work_dir(out_dir)
+                work_dir.mkdir(parents=True, exist_ok=True)
+                archive_file = work_dir / 'downloaded_archive.txt'
                 existing_lines: set[str] = set()
                 if archive_file.exists():
                     try:
@@ -378,8 +690,6 @@ class KnowledgeSourcesService:
         cmd = [
             sys.executable,
             str(script_path),
-            '--url',
-            source['url'],
             '--out',
             str(out_dir),
             '--limit',
@@ -389,6 +699,12 @@ class KnowledgeSourcesService:
             '--channel',
             str(source.get('name') or ''),
         ]
+        if picked:
+            # Скачиваем только выбранные пользователем видео, а не весь канал.
+            for vid in picked:
+                cmd.extend(['--video-id', vid])
+        else:
+            cmd.extend(['--url', source['url']])
         if source.get('api_only'):
             cmd.append('--api-only')
 
@@ -436,7 +752,7 @@ class KnowledgeSourcesService:
         return (proc.stdout or 'OK').strip()[-240:]
 
     @classmethod
-    def sync_one(cls, source_id: str, limit: int = 15, mode: str = 'incremental', days: int = 90, progress_cb=None) -> dict:
+    def sync_one(cls, source_id: str, limit: int = 15, mode: str = 'incremental', days: int = 90, progress_cb=None, video_ids: list[str] | None = None) -> dict:
         sources = cls.list_sources()
         src = next((s for s in sources if s.get('id') == source_id), None)
         if not src:
@@ -446,7 +762,10 @@ class KnowledgeSourcesService:
             return {'id': src['id'], 'name': src['name'], 'count': cnt}
         if src['kind'] == 'youtube':
             yt_limit = limit if mode == 'backfill' else min(int(limit or 25), 25)
-            msg = cls.sync_youtube_source(src, limit=yt_limit, days=days, mode=mode, progress_cb=progress_cb)
+            msg = cls.sync_youtube_source(
+                src, limit=yt_limit, days=days, mode=mode,
+                progress_cb=progress_cb, video_ids=video_ids,
+            )
             return {'id': src['id'], 'name': src['name'], 'status': msg}
         raise ValueError(f"Неизвестный тип источника: {src['kind']}")
 

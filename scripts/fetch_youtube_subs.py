@@ -238,7 +238,7 @@ def convert_folder_vtt_to_txt(raw_dir: Path, txt_dir: Path, channel: str = '') -
 
 def download_target(
     base_cmd: list[str],
-    url: str,
+    urls: list[str],
     target_dir: Path,
     lang: str,
     date_after: str | None,
@@ -270,7 +270,7 @@ def download_target(
     if cookies_from_browser:
         cmd.extend(['--cookies-from-browser', cookies_from_browser])
 
-    cmd.append(url)
+    cmd.extend(urls)
     print(f"\n>>> Запуск: {' '.join(cmd)}\n", flush=True)
     proc = subprocess.run(cmd, check=False)
     return proc.returncode
@@ -285,7 +285,7 @@ def find_uvx_cmd() -> str:
 
 def fetch_via_transcript_api(
     base_cmd: list[str],
-    url: str,
+    urls: list[str],
     target_dir: Path,
     lang: str,
     date_after: str | None,
@@ -304,7 +304,7 @@ def fetch_via_transcript_api(
         '--skip-download',
         '--ignore-errors',
         '--playlist-end', str(limit or 20),
-        url,
+        *urls,
     ]
     proc = subprocess.run(
         cmd, capture_output=True, text=True,
@@ -407,6 +407,10 @@ def main() -> int:
     )
     parser.add_argument('--url', help="Произвольный URL канала/плейлиста/видео.")
     parser.add_argument(
+        '--video-id', action='append', default=[],
+        help="ID конкретного видео для загрузки (можно указывать несколько раз).",
+    )
+    parser.add_argument(
         '--out', default='data/subtitles',
         help="Папка сохранения (по умолчанию: data/subtitles).",
     )
@@ -437,17 +441,22 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.preset and not args.url:
-        parser.error("Укажите --preset (например education / all-2y) или --url.")
+    if not args.preset and not args.url and not args.video_id:
+        parser.error("Укажите --preset (например education / all-2y), --url или --video-id.")
 
     base_cmd = find_ytdlp_cmd()
     out_root = Path(args.out)
 
-    targets: list[tuple[str, str]] = []
+    targets: list[tuple[str, list[str]]] = []
     if args.preset:
-        targets.extend(PRESETS[args.preset])
-    if args.url:
-        targets.append(('custom', args.url))
+        targets.extend((name, [url]) for name, url in PRESETS[args.preset])
+    if args.video_id:
+        targets.append((
+            'custom',
+            [f"https://www.youtube.com/watch?v={vid}" for vid in args.video_id],
+        ))
+    elif args.url:
+        targets.append(('custom', [args.url]))
 
     days = args.days
     if days == 0 and args.preset == 'all-2y':
@@ -465,13 +474,13 @@ def main() -> int:
         except Exception:
             all_manifest = {}
 
-    for name, url in targets:
+    for name, urls in targets:
         target_dir = out_root / name
         records: list[dict] = []
         if not args.api_only:
             download_target(
                 base_cmd=base_cmd,
-                url=url,
+                urls=urls,
                 target_dir=target_dir,
                 lang=args.lang,
                 date_after=date_after,
@@ -487,7 +496,7 @@ def main() -> int:
         if not records:
             records = fetch_via_transcript_api(
                 base_cmd=base_cmd,
-                url=url,
+                urls=urls,
                 target_dir=target_dir,
                 lang=args.lang,
                 date_after=date_after,

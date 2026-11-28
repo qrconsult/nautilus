@@ -32,6 +32,9 @@ from apps.decision.vector_store import parse_doc_datetime
 logger = logging.getLogger(__name__)
 
 DIRECT_LLM_BACKENDS = ('openai_compat', 'google', 'anthropic')
+# CLI-провайдеры советника: ключ не нужен, запрос идёт через локальный CLI.
+CLI_LLM_BACKENDS = ('opencode_cli', 'hermes_cli')
+LLM_BACKENDS = DIRECT_LLM_BACKENDS + CLI_LLM_BACKENDS
 TOPIC_ENUM = (
     'macro_rates',
     'geopolitics',
@@ -477,6 +480,32 @@ def _strip_json_fences(raw: str) -> str:
     return txt
 
 
+def _parse_json_payload(raw: str) -> dict:
+    """Достать JSON-объект из ответа модели.
+
+    CLI-провайдеры иногда добавляют рассуждения вокруг JSON, поэтому сначала
+    пробуем разобрать ответ целиком, затем ищем первый корректный объект.
+    """
+    txt = _strip_json_fences(raw)
+    try:
+        parsed = json.loads(txt)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(txt):
+        if ch != '{':
+            continue
+        try:
+            obj, _ = decoder.raw_decode(txt[idx:])
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError('JSON-объект не найден в ответе модели')
+
+
 class LLMExtractorClient:
     """Адаптер прямых API LLM-провайдеров (openai_compat, google, anthropic) для структурной экстракции."""
 
@@ -516,19 +545,34 @@ class LLMExtractorClient:
         adv_backend = str(adv_cfg.get('backend') or 'quant_local').strip().lower()
 
         if env_backend:
-            if env_backend not in DIRECT_LLM_BACKENDS:
+            if env_backend not in LLM_BACKENDS:
                 return {'enabled': False, 'backend': 'rules', 'model': '', 'reason': f'unsupported_backend:{env_backend}'}
             backend = env_backend
         else:
             if adv_backend == 'quant_local' and not force_llm:
                 return {'enabled': False, 'backend': 'rules', 'model': '', 'reason': 'quant_local_policy'}
-            if adv_backend not in DIRECT_LLM_BACKENDS:
-                return {'enabled': False, 'backend': 'rules', 'model': '', 'reason': f'cli_or_local_excluded:{adv_backend}'}
+            if adv_backend not in LLM_BACKENDS:
+                return {'enabled': False, 'backend': 'rules', 'model': '', 'reason': f'unsupported_backend:{adv_backend}'}
             backend = adv_backend
 
         api_key = env_key or str(adv_cfg.get('api_key') or '').strip()
         base_url = env_base_url or str(adv_cfg.get('base_url') or '').strip()
         model = env_model or str(adv_cfg.get('model') or '').strip()
+
+        if backend in CLI_LLM_BACKENDS:
+            # CLI-провайдер советника: ключ и base_url не нужны, модель берётся
+            # из настроек Советника. Раньше такие бэкенды отбрасывались, и кнопка
+            # «Переразобрать LLM» сообщала «провайдер не настроен» при рабочем
+            # советнике на opencode.
+            return {
+                'enabled': True,
+                'backend': backend,
+                'model': model,
+                'api_key': '',
+                'base_url': '',
+                'reason': 'cli_configured',
+                'cli': True,
+            }
 
         if backend == 'google':
             api_key = api_key or str(os.getenv('GEMINI_API_KEY') or '').strip()
@@ -631,6 +675,28 @@ class LLMExtractorClient:
         return str(msg.content[0].text or '').strip()
 
     @classmethod
+    def _call_cli(cls, cfg: dict, user_prompt: str) -> str:
+        """Вызов CLI-провайдера советника (opencode/hermes) с тем же JSON-заданием.
+
+        Советник может быть настроен на CLI-бэкенд, где нет API-ключа. Раньше
+        такой конфиг считался «не настроенным», хотя советник работал.
+        """
+        from apps.decision import advisor
+
+        prompt = f"{cls._SYSTEM_PROMPT}\n\n{user_prompt}"
+        model = str(cfg.get('model') or '')
+        if cfg['backend'] == 'opencode_cli':
+            return advisor._call_opencode_cli(
+                prompt,
+                model=model,
+                instruction=(
+                    'Прочитай приложенный файл и верни ТОЛЬКО валидный JSON по схеме '
+                    'из него, без markdown, пояснений и рассуждений.'
+                ),
+            )
+        return advisor._call_hermes_cli(prompt, model=model)
+
+    @classmethod
     def extract(
         cls,
         title: str,
@@ -656,13 +722,15 @@ class LLMExtractorClient:
             'openai_compat': cls._call_openai_compat,
             'google': cls._call_google,
             'anthropic': cls._call_anthropic,
+            'opencode_cli': cls._call_cli,
+            'hermes_cli': cls._call_cli,
         }[cfg['backend']]
 
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
                 raw_out = caller(cfg, user_prompt)
-                parsed_json = json.loads(_strip_json_fences(raw_out))
+                parsed_json = _parse_json_payload(raw_out)
                 payload = ExtractedEventPayload.model_validate(parsed_json)
                 return payload, 'llm', str(cfg['model'])
             except urllib.error.HTTPError as exc:
@@ -814,11 +882,24 @@ class EventExtractionService:
         upgrade_to_llm: bool = False,
         batch_size: int = 30,
         progress_cb=None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        external_keys: list[str] | None = None,
+        source_ids: list[str] | None = None,
+        newest_first: bool = False,
     ) -> dict:
-        """Извлекает новые/обновлённые события из YouTube, RSS, GDELT и MacroSeriesPoint."""
+        """Извлекает новые/обновлённые события из YouTube, RSS, GDELT и MacroSeriesPoint.
+
+        since/until ограничивают период публикации, external_keys — конкретные
+        события, source_ids — конкретные источники, newest_first — порядок
+        «сначала свежие». batch_size остаётся лимитом LLM-вызовов: остальные
+        документы проходят по правилам.
+        """
         want_kinds = set(source_kinds or ('youtube', 'rss', 'geo', 'macro'))
         llm_cfg = LLMExtractorClient.resolve_runtime_config(force_llm=bool(use_llm))
         llm_active = llm_cfg['enabled'] if use_llm is None else (bool(use_llm) and llm_cfg['enabled'])
+        wanted_keys = {str(k) for k in (external_keys or []) if str(k).strip()} or None
+        wanted_sources = {str(s) for s in (source_ids or []) if str(s).strip()} or None
 
         created_or_updated = 0
         skipped = 0
@@ -829,12 +910,23 @@ class EventExtractionService:
         # 1. Global RSS & YouTube docs (strictly excluding private notes & uploaded files)
         if want_kinds & {'youtube', 'rss'}:
             docs = KnowledgeRAGService.list_documents(user=None)
-            eligible: list[tuple[dict, str, str, str]] = []
+            eligible: list[tuple[dict, str, str, str, datetime, str]] = []
             for doc in docs:
                 ext_key, kind, src_id = cls._doc_external_key(doc)
                 if not ext_key or kind not in want_kinds:
                     continue
-                eligible.append((doc, ext_key, kind, src_id))
+                if wanted_keys is not None and ext_key not in wanted_keys:
+                    continue
+                if wanted_sources is not None and src_id not in wanted_sources:
+                    continue
+                published_at, date_prec = cls._resolve_doc_published_at(doc)
+                if since is not None and published_at < since:
+                    continue
+                if until is not None and published_at > until:
+                    continue
+                eligible.append((doc, ext_key, kind, src_id, published_at, date_prec))
+            if newest_first:
+                eligible.sort(key=lambda item: item[4], reverse=True)
 
             existing_map = {
                 ev.external_key: (ev.content_hash, ev.extractor_mode)
@@ -845,7 +937,7 @@ class EventExtractionService:
 
             llm_budget = max(1, int(batch_size or 30))
             total_el = len(eligible)
-            for idx, (doc, ext_key, kind, src_id) in enumerate(eligible, start=1):
+            for idx, (doc, ext_key, kind, src_id, published_at, date_prec) in enumerate(eligible, start=1):
                 title = str(doc.get('title') or '').strip()
                 text = str(doc.get('text') or '').strip()
                 content_hash = hashlib.sha256(f"{title}\n{text}".encode('utf-8')).hexdigest()
@@ -856,7 +948,6 @@ class EventExtractionService:
                         skipped += 1
                         continue
 
-                published_at, date_prec = cls._resolve_doc_published_at(doc)
                 source_label = str(doc.get('source') or src_id)
                 is_macro = any(h in source_label.lower() for h in ('eia ', 'federal reserve', 'oilprice', 'fred'))
 
@@ -1076,17 +1167,38 @@ class EventExtractionService:
         }
 
     @classmethod
-    def reextract_llm(cls, batch_size: int = 30, progress_cb=None) -> dict:
-        """Явный запуск LLM-переразбора существующих событий (batch_size по умолчанию 30)."""
+    def reextract_llm(
+        cls,
+        batch_size: int = 30,
+        progress_cb=None,
+        source_kinds: tuple[str, ...] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        external_keys: list[str] | None = None,
+        source_ids: list[str] | None = None,
+        newest_first: bool = True,
+    ) -> dict:
+        """Явный запуск LLM-переразбора существующих событий.
+
+        Объём задаёт вызывающий: batch_size — сколько событий пройдёт через LLM,
+        since/until — период публикации, external_keys — конкретные события,
+        source_ids — конкретные источники.
+        """
         cfg = LLMExtractorClient.resolve_runtime_config(force_llm=True)
         if not cfg['enabled']:
             raise ValueError(
-                "LLM-провайдер не настроен. Выберите OpenAI-compat / Gemini / Anthropic и укажите ключ в настройках Советника."
+                "LLM-провайдер не настроен. В настройках Советника выберите "
+                "OpenAI-compat / Gemini / Anthropic / OpenCode CLI / Hermes CLI."
             )
         return cls.extract_pending(
-            source_kinds=('youtube', 'rss'),
+            source_kinds=source_kinds or ('youtube', 'rss'),
             use_llm=True,
             upgrade_to_llm=True,
             batch_size=batch_size,
             progress_cb=progress_cb,
+            since=since,
+            until=until,
+            external_keys=external_keys,
+            source_ids=source_ids,
+            newest_first=newest_first,
         )

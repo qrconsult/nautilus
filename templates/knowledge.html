@@ -159,8 +159,56 @@
 }
 .kn-details summary:hover { color: var(--text-primary); }
 .kn-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.kn-modal {
+    position: fixed; inset: 0; z-index: 1080; display: none;
+    align-items: center; justify-content: center; padding: 20px;
+    background: rgba(15, 23, 42, .55);
+}
+.kn-modal.open { display: flex; }
+.kn-modal-card {
+    width: min(780px, 100%); max-height: 88vh; display: flex; flex-direction: column;
+    background: var(--bg-panel, #11151e); border: 1px solid var(--border);
+    border-radius: var(--radius-lg, 12px); box-shadow: 0 24px 60px rgba(0,0,0,.55);
+    overflow: hidden; color: var(--text-primary);
+}
+.kn-modal-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+}
+.kn-modal-title { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+.kn-modal-body { padding: 14px 18px; overflow-y: auto; }
+.kn-modal-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 18px; border-top: 1px solid var(--border); background: var(--bg-elevated);
+}
+.kn-vid-row {
+    display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg-canvas);
+}
+.kn-vid-row + .kn-vid-row { margin-top: 6px; }
+.kn-vid-row.is-done { opacity: .55; }
+.kn-vid-meta { min-width: 0; flex: 1; }
+.kn-vid-title {
+    display: block; font-size: 12.5px; font-weight: 600; color: var(--text-primary);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kn-vid-sub { display: block; font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.kn-filter-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.kn-check { width: 15px; height: 15px; margin-top: 2px; flex-shrink: 0; }
+.kn-group-title {
+    font-size: 12px; font-weight: 600; margin: 14px 0 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.kn-group-title:first-child { margin-top: 0; }
 @media (max-width: 960px) {
     .kn-hero-grid, .kn-horizon-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+    .kn-modal { padding: 8px; align-items: flex-end; }
+    .kn-modal-card { max-height: 94vh; width: 100%; }
+    .kn-modal-head, .kn-modal-body, .kn-modal-foot { padding: 12px; }
+    .kn-modal-foot { flex-wrap: wrap; }
+    .kn-modal-foot > span:last-child { width: 100%; justify-content: flex-end; }
 }
 </style>
 {% endblock %}
@@ -896,6 +944,9 @@
                                         <span class="ms-1">{{ src.name }}</span>
                                     </div>
                                     <div class="d-flex gap-1" style="flex-shrink:0;">
+                                        {% if src.kind == 'youtube' %}
+                                        <button type="button" class="ds-btn ds-btn-sm" data-files-src="{{ src.id }}" title="Записи: что скачано">☰</button>
+                                        {% endif %}
                                         <button type="button" class="ds-btn ds-btn-sm" data-sync-src="{{ src.id }}" title="Обновить">↻</button>
                                         <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="{{ src.id }}" title="Удалить">×</button>
                                     </div>
@@ -923,6 +974,17 @@
     </div>
 </div>
 {% endwith %}
+
+<div id="knModal" class="kn-modal" aria-hidden="true">
+    <div class="kn-modal-card" role="dialog" aria-modal="true" aria-labelledby="knModalTitle">
+        <div class="kn-modal-head">
+            <div id="knModalTitle" class="kn-modal-title">—</div>
+            <button type="button" class="ds-btn ds-btn-sm" id="knModalClose" aria-label="Закрыть">×</button>
+        </div>
+        <div id="knModalBody" class="kn-modal-body"></div>
+        <div id="knModalFoot" class="kn-modal-foot"></div>
+    </div>
+</div>
 {% endblock %}
 
 {% block extra_js %}
@@ -1243,14 +1305,21 @@
 
     function renderSources(list) {
         if (!document.getElementById('sourcesList')) return;
+        sourcesCache = (list || []).map(function (s) {
+            return { id: s.id, kind: s.kind, name: s.name };
+        });
         document.getElementById('sourcesList').innerHTML = (list || []).map(function (src) {
             var cls = src.kind === 'youtube' ? 'ds-badge-short' : 'ds-badge-info';
             var del = '<button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-del-src="' + esc(src.id) + '" title="Удалить">×</button>';
+            var files = src.kind === 'youtube'
+                ? '<button type="button" class="ds-btn ds-btn-sm" data-files-src="' + esc(src.id) + '" title="Записи: что скачано">☰</button>'
+                : '';
             return '<div class="d-flex align-items-center justify-content-between gap-2 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:12px;">' +
                 '<div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
                 '<span class="ds-badge ' + cls + '">' + esc((src.kind || '').toUpperCase()) + '</span> ' +
                 '<span class="ms-1">' + esc(src.name) + '</span></div>' +
-                '<div class="d-flex gap-1"><button type="button" class="ds-btn ds-btn-sm" data-sync-src="' + esc(src.id) + '" title="Обновить">↻</button>' + del + '</div></div>';
+                '<div class="d-flex gap-1">' + files +
+                '<button type="button" class="ds-btn ds-btn-sm" data-sync-src="' + esc(src.id) + '" title="Обновить">↻</button>' + del + '</div></div>';
         }).join('');
     }
 
@@ -1386,7 +1455,8 @@
             var okCnt = (sum.synced || []).length;
             if (msgEl) {
                 msgEl.textContent = 'Готово: источников ' + okCnt + ' · событий ' + (ext.processed || 0) +
-                    (ext.llm_used ? ' (LLM: ' + ext.llm_used + ')' : '');
+                    (ext.llm_used ? ' (LLM: ' + ext.llm_used + ')' : '') +
+                    ((ext.errors || []).length ? ' · ошибок: ' + ext.errors.length : '');
             }
             runSearch();
             if (tlState.loaded) loadTimeline();
@@ -1422,9 +1492,19 @@
             }).catch(function (err) { if (st) st.textContent = err.message; });
             return;
         }
+        var filesBtn = e.target.closest('[data-files-src]');
+        if (filesBtn) {
+            openRecordsDialog(filesBtn.getAttribute('data-files-src'));
+            return;
+        }
         var syncBtn = e.target.closest('[data-sync-src]');
         if (syncBtn) {
             var sid = syncBtn.getAttribute('data-sync-src');
+            var srcObj = sourceById(sid);
+            if (srcObj && srcObj.kind === 'youtube') {
+                previewYoutube([sid], { limit: 25, days: 90, title: 'Что будет скачано: ' + srcObj.name });
+                return;
+            }
             setSourceSpinner(sid);
             if (st) st.textContent = 'Запуск фонового обновления источника…';
             window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
@@ -1442,6 +1522,462 @@
         }
     });
 
+    // ---------- Модальное окно и выбор объёма ----------
+    var knModal = document.getElementById('knModal');
+    var knModalTitle = document.getElementById('knModalTitle');
+    var knModalBody = document.getElementById('knModalBody');
+    var knModalFoot = document.getElementById('knModalFoot');
+    var knModalState = { onChange: null, onConfirm: null };
+
+    var sourcesCache = [
+        {% for src in sources %}{id: '{{ src.id|escapejs }}', kind: '{{ src.kind|escapejs }}', name: '{{ src.name|escapejs }}'}{% if not forloop.last %},{% endif %}{% endfor %}
+    ];
+
+    function sourceById(sid) {
+        for (var i = 0; i < sourcesCache.length; i++) {
+            if (sourcesCache[i].id === sid) return sourcesCache[i];
+        }
+        return null;
+    }
+
+    // В событиях YouTube-источник хранится либо как id (встроенные каналы),
+    // либо как имя канала (добавленные по URL). Приводим к тому же виду.
+    function docSourceId(src) {
+        if (!src) return '';
+        if (src.kind === 'youtube' && String(src.id).indexOf('yt_') !== 0) return src.name;
+        return src.id;
+    }
+
+    function openModal(title, bodyHtml, footHtml) {
+        if (!knModal) return;
+        knModalTitle.textContent = title;
+        knModalBody.innerHTML = bodyHtml || '';
+        knModalFoot.innerHTML = footHtml || '';
+        knModal.classList.add('open');
+        knModal.setAttribute('aria-hidden', 'false');
+    }
+
+    function closeModal() {
+        if (!knModal) return;
+        knModal.classList.remove('open');
+        knModal.setAttribute('aria-hidden', 'true');
+        knModalBody.innerHTML = '';
+        knModalFoot.innerHTML = '';
+        knModalState = { onChange: null, onConfirm: null };
+    }
+
+    if (knModal) {
+        document.getElementById('knModalClose').addEventListener('click', closeModal);
+        knModal.addEventListener('click', function (e) { if (e.target === knModal) closeModal(); });
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && knModal.classList.contains('open')) closeModal();
+        });
+        knModalBody.addEventListener('change', function (e) {
+            if (knModalState.onChange) knModalState.onChange(e);
+        });
+        knModalFoot.addEventListener('click', function (e) {
+            if (e.target.closest('[data-kn-cancel]')) { closeModal(); return; }
+            var ok = e.target.closest('[data-kn-confirm]');
+            if (ok && knModalState.onConfirm) knModalState.onConfirm();
+        });
+    }
+
+    function modalFootHtml(infoHtml, confirmLabel) {
+        return '<span class="small text-muted-ds">' + (infoHtml || '') + '</span>' +
+            '<span class="d-flex gap-2">' +
+            '<button type="button" class="ds-btn ds-btn-sm" data-kn-cancel>Отмена</button>' +
+            '<button type="button" class="ds-btn ds-btn-primary ds-btn-sm" data-kn-confirm>' +
+            esc(confirmLabel || 'Продолжить') + '</button></span>';
+    }
+
+    function fmtDuration(sec) {
+        if (!sec || isNaN(Number(sec))) return '';
+        var m = Math.round(Number(sec) / 60);
+        return m > 0 ? m + ' мин' : '';
+    }
+
+    function fmtBytes(n) {
+        n = Number(n || 0);
+        if (n < 1024) return n + ' Б';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
+        return (n / 1024 / 1024).toFixed(1) + ' МБ';
+    }
+
+    function collectYoutubePicks() {
+        var picks = {};
+        knModalBody.querySelectorAll('[data-yt-pick]').forEach(function (cb) {
+            if (!cb.checked) return;
+            var sid = cb.getAttribute('data-yt-pick');
+            (picks[sid] = picks[sid] || []).push(cb.value);
+        });
+        return picks;
+    }
+
+    function renderYoutubePreview(groups, opts) {
+        var html = '<div class="text-muted-ds small mb-2" style="margin-bottom:10px;">' +
+            'Дата известна для последних 15 видео канала и для уже скачанных — ' +
+            'остальные YouTube не сообщает. Такие видео помечены «дата неизвестна» и ' +
+            'доступны для выбора.</div>';
+        groups.forEach(function (g) {
+            if (g.error) {
+                html += '<div class="kn-group-title"><span>' + esc(g.name) + '</span></div>' +
+                    '<div class="text-short small">Не удалось получить список: ' + esc(g.error) + '</div>';
+                return;
+            }
+            var vids = (g.data && g.data.videos) || [];
+            var newCnt = vids.filter(function (v) { return !v.downloaded; }).length;
+            html += '<div class="kn-group-title"><span>' + esc(g.name) + '</span>' +
+                '<span class="text-muted-ds" style="font-weight:400;">' + vids.length + ' видео · новых ' + newCnt + '</span></div>';
+            if (!vids.length) {
+                html += '<div class="text-muted-ds small">За выбранный период видео не найдено.</div>';
+                return;
+            }
+            vids.forEach(function (v) {
+                html += '<label class="kn-vid-row ' + (v.downloaded ? 'is-done' : '') + '">' +
+                    '<input type="checkbox" class="kn-check" data-yt-pick="' + esc(g.sourceId) + '" value="' + esc(v.video_id) + '"' +
+                    (v.downloaded ? ' disabled' : ' checked') + '>' +
+                    '<span class="kn-vid-meta"><span class="kn-vid-title">' + esc(v.title || v.video_id) + '</span>' +
+                    '<span class="kn-vid-sub">' + esc(v.date || 'дата неизвестна') +
+                    (fmtDuration(v.duration_sec) ? ' · ' + fmtDuration(v.duration_sec) : '') +
+                    (v.downloaded ? ' · уже скачано' : '') + '</span></span></label>';
+            });
+        });
+        knModalBody.innerHTML = html;
+        knModalFoot.innerHTML = modalFootHtml('', opts.confirmLabel || 'Скачать отмеченные');
+
+        knModalState.onChange = function () {
+            var picks = collectYoutubePicks();
+            var n = 0;
+            Object.keys(picks).forEach(function (k) { n += picks[k].length; });
+            var info = knModalFoot.querySelector('.text-muted-ds');
+            if (info) info.textContent = 'Отмечено видео: ' + n;
+        };
+        knModalState.onConfirm = function () {
+            var picks = collectYoutubePicks();
+            var queue = [];
+            Object.keys(picks).forEach(function (sid) {
+                if (!picks[sid].length) return;
+                var src = sourceById(sid) || { name: sid };
+                queue.push({
+                    source_id: sid,
+                    name: src.name,
+                    video_ids: picks[sid],
+                    days: opts.days,
+                    limit: picks[sid].length
+                });
+            });
+            if (!queue.length) {
+                var info = knModalFoot.querySelector('.text-muted-ds');
+                if (info) info.textContent = 'Отметьте хотя бы одно видео.';
+                return;
+            }
+            closeModal();
+            runSyncQueue(queue, opts.label || 'Загрузка субтитров YouTube');
+        };
+        knModalState.onChange();
+    }
+
+    function previewYoutube(sourceIds, opts) {
+        opts = opts || {};
+        openModal(opts.title || 'Что будет скачано', '<div class="text-muted-ds small">Запрашиваю список видео у YouTube…</div>', '');
+        var jobs = sourceIds.map(function (sid) {
+            var src = sourceById(sid) || { name: sid };
+            var url = '/api/knowledge/youtube/preview/?source_id=' + encodeURIComponent(sid) +
+                '&limit=' + encodeURIComponent(opts.limit || 25) +
+                '&days=' + encodeURIComponent(opts.days || 90);
+            return window.NautilusHTTP.fetchJson(url)
+                .then(function (d) {
+                    return { sourceId: sid, name: (d.source && d.source.name) || src.name, data: d };
+                })
+                .catch(function (err) {
+                    return { sourceId: sid, name: src.name, error: err.message };
+                });
+        });
+        Promise.all(jobs).then(function (groups) {
+            renderYoutubePreview(groups, opts);
+        });
+    }
+
+    function runSyncQueue(queue, label) {
+        var st = document.getElementById('sourceSyncStatus');
+        var idx = 0;
+        function next() {
+            if (idx >= queue.length) {
+                if (st) st.textContent = label + ': готово.';
+                runSearch();
+                return;
+            }
+            var item = queue[idx++];
+            if (st) st.textContent = label + ': ' + (item.name || item.source_id) + ' (' + idx + ' из ' + queue.length + ')…';
+            window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
+                method: 'POST',
+                body: {
+                    action: 'sync_one',
+                    source_id: item.source_id,
+                    video_ids: item.video_ids,
+                    days: item.days,
+                    limit: item.limit
+                }
+            }).then(function (d) {
+                if (d.job) renderJobState(d.job);
+                if (d.job_id) pollJobOnce(d.job_id, next); else next();
+            }).catch(function (err) {
+                if (st) st.textContent = 'Ошибка источника ' + (item.name || item.source_id) + ': ' + err.message;
+                next();
+            });
+        }
+        next();
+    }
+
+    function pollJobOnce(jobId, done) {
+        var iv = setInterval(function () {
+            window.NautilusHTTP.fetchJson('/api/knowledge/jobs/?job_id=' + encodeURIComponent(jobId))
+                .then(function (d) {
+                    if (!d || !d.job) return;
+                    renderJobState(d.job);
+                    if (d.job.status === 'DONE' || d.job.status === 'FAILED') {
+                        clearInterval(iv);
+                        done(d.job);
+                    }
+                })
+                .catch(function () {});
+        }, 2000);
+    }
+
+    // ---------- Записи YouTube: список и удаление файлов ----------
+    function openRecordsDialog(sourceId) {
+        var src = sourceById(sourceId) || { name: sourceId };
+        openModal('Записи: ' + (src.name || sourceId),
+            '<div class="text-muted-ds small">Загружаю список сохранённых субтитров…</div>', '');
+        window.NautilusHTTP.fetchJson('/api/knowledge/youtube/files/?source_id=' + encodeURIComponent(sourceId))
+            .then(function (d) {
+                var files = d.files || [];
+                if (!files.length) {
+                    knModalBody.innerHTML = '<div class="text-muted-ds small">Сохранённых субтитров нет.</div>';
+                    knModalFoot.innerHTML = modalFootHtml('', 'Закрыть');
+                    knModalState.onConfirm = closeModal;
+                    return;
+                }
+                var html = '<div class="kn-filter-row mb-2">' +
+                    '<input id="knRecSearch" class="ds-input" placeholder="Поиск по названию" style="flex:1;min-width:160px;">' +
+                    '<label class="small d-flex align-items-center gap-1"><input type="checkbox" id="knRecAll" class="kn-check"> Выбрать все</label>' +
+                    '</div><div id="knRecList"></div>';
+                knModalBody.innerHTML = html;
+
+                function renderList(filter) {
+                    var q = (filter || '').toLowerCase();
+                    var rows = files.filter(function (f) {
+                        return !q || String(f.title || '').toLowerCase().indexOf(q) >= 0;
+                    });
+                    document.getElementById('knRecList').innerHTML = rows.map(function (f) {
+                        return '<label class="kn-vid-row">' +
+                            '<input type="checkbox" class="kn-check" data-rec-pick value="' + esc(f.video_id) + '">' +
+                            '<span class="kn-vid-meta"><span class="kn-vid-title">' + esc(f.title || f.video_id) + '</span>' +
+                            '<span class="kn-vid-sub">' + esc(f.date || 'дата неизвестна') +
+                            (f.size_bytes ? ' · ' + fmtBytes(f.size_bytes) : '') +
+                            (f.has_text ? '' : ' · файл текста отсутствует') + '</span></span></label>';
+                    }).join('') || '<div class="text-muted-ds small">Совпадений нет.</div>';
+                    updateInfo();
+                }
+
+                function picks() {
+                    var out = [];
+                    knModalBody.querySelectorAll('[data-rec-pick]').forEach(function (cb) {
+                        if (cb.checked) out.push(cb.value);
+                    });
+                    return out;
+                }
+
+                function updateInfo() {
+                    var n = picks().length;
+                    var info = knModalFoot.querySelector('.text-muted-ds');
+                    if (info) info.textContent = 'Всего файлов: ' + files.length + ' · отмечено: ' + n;
+                }
+
+                renderList('');
+                knModalFoot.innerHTML = modalFootHtml('', 'Удалить отмеченные');
+                updateInfo();
+
+                document.getElementById('knRecSearch').addEventListener('input', function (e) {
+                    renderList(e.target.value);
+                });
+                document.getElementById('knRecAll').addEventListener('change', function (e) {
+                    var on = e.target.checked;
+                    knModalBody.querySelectorAll('[data-rec-pick]').forEach(function (cb) { cb.checked = on; });
+                    updateInfo();
+                });
+                knModalState.onChange = updateInfo;
+                knModalState.onConfirm = function () {
+                    var ids = picks();
+                    if (!ids.length) {
+                        var info = knModalFoot.querySelector('.text-muted-ds');
+                        if (info) info.textContent = 'Отметьте записи для удаления.';
+                        return;
+                    }
+                    if (!window.confirm('Удалить файлы субтитров: ' + ids.length + '? События в базе останутся.')) return;
+                    window.NautilusHTTP.fetchJson('/api/knowledge/youtube/delete/', {
+                        method: 'POST',
+                        body: { source_id: sourceId, video_ids: ids }
+                    }).then(function (res) {
+                        closeModal();
+                        var st = document.getElementById('sourceSyncStatus');
+                        if (st) st.textContent = 'Удалено файлов: ' + (res.removed_files || 0) + ' (' + (res.removed_videos || 0) + ' видео).';
+                        runSearch();
+                    }).catch(function (err) {
+                        var info = knModalFoot.querySelector('.text-muted-ds');
+                        if (info) info.textContent = err.message;
+                    });
+                };
+            })
+            .catch(function (err) {
+                knModalBody.innerHTML = '<div class="text-short">' + esc(err.message) + '</div>';
+            });
+    }
+
+    // ---------- Переразбор событий через LLM ----------
+    function openReextractDialog() {
+        var srcOptions = ['<option value="">Все источники</option>'];
+        sourcesCache.forEach(function (s) {
+            if (s.kind !== 'youtube' && s.kind !== 'rss') return;
+            srcOptions.push('<option value="' + esc(docSourceId(s)) + '" data-kind="' + esc(s.kind) + '">' +
+                esc(s.name) + ' (' + esc(s.kind.toUpperCase()) + ')</option>');
+        });
+        var body = '' +
+            '<div class="d-flex flex-column gap-3">' +
+            '<div class="kn-filter-row">' +
+            '<label class="small d-flex align-items-center gap-1"><input type="radio" name="knRxMode" value="auto" checked> Авто: 50 последних событий</label>' +
+            '<label class="small d-flex align-items-center gap-1"><input type="radio" name="knRxMode" value="manual"> Выбрать вручную</label>' +
+            '</div>' +
+            '<div id="knRxManual" style="display:none;" class="d-flex flex-column gap-2">' +
+            '<div class="kn-filter-row">' +
+            '<select id="knRxSource" class="ds-select" style="min-width:190px;">' + srcOptions.join('') + '</select>' +
+            '<select id="knRxDays" class="ds-select">' +
+            '<option value="">Весь период</option>' +
+            '<option value="7">7 дней</option>' +
+            '<option value="30">30 дней</option>' +
+            '<option value="90">90 дней</option>' +
+            '<option value="365">1 год</option>' +
+            '<option value="730">2 года</option>' +
+            '</select>' +
+            '<input id="knRxQuery" class="ds-input" placeholder="Поиск по названию" style="flex:1;min-width:140px;">' +
+            '<button type="button" class="ds-btn ds-btn-sm" id="knRxLoad">Показать события</button>' +
+            '</div>' +
+            '<div class="kn-filter-row">' +
+            '<label class="small d-flex align-items-center gap-1"><input type="checkbox" id="knRxOnlyRules" class="kn-check" checked> Только ещё не разобранные LLM</label>' +
+            '<span class="small text-muted-ds" id="knRxHint"></span>' +
+            '</div>' +
+            '<div id="knRxList" style="max-height:340px;overflow-y:auto;"></div>' +
+            '</div></div>';
+        openModal('Переразбор событий через LLM', body, modalFootHtml('', 'Запустить переразбор'));
+
+        var infoEl = function () { return knModalFoot.querySelector('.text-muted-ds'); };
+
+        function setMode() {
+            var mode = (knModalBody.querySelector('input[name="knRxMode"]:checked') || {}).value || 'auto';
+            var manual = document.getElementById('knRxManual');
+            if (manual) manual.style.display = mode === 'manual' ? 'flex' : 'none';
+            if (mode === 'auto') {
+                if (infoEl()) infoEl().textContent = 'Будет разобрано до 50 самых свежих событий.';
+            } else {
+                if (infoEl()) infoEl().textContent = 'Загрузите список и отметьте события.';
+            }
+        }
+
+        function collectRxPicks() {
+            var out = [];
+            knModalBody.querySelectorAll('[data-rx-pick]').forEach(function (cb) {
+                if (cb.checked) out.push(cb.value);
+            });
+            return out;
+        }
+
+        function updateRxInfo() {
+            var n = collectRxPicks().length;
+            if (infoEl()) infoEl().textContent = 'Отмечено событий: ' + n;
+        }
+
+        function loadRxEvents() {
+            var srcSel = document.getElementById('knRxSource');
+            var sid = srcSel.value;
+            var kind = '';
+            if (sid) {
+                var opt = srcSel.options[srcSel.selectedIndex];
+                kind = opt ? (opt.getAttribute('data-kind') || '') : '';
+            }
+            var days = document.getElementById('knRxDays').value;
+            var q = document.getElementById('knRxQuery').value;
+            var onlyRules = document.getElementById('knRxOnlyRules').checked;
+            var params = ['limit=100'];
+            if (kind) params.push('kind=' + encodeURIComponent(kind));
+            if (sid) params.push('source_id=' + encodeURIComponent(sid));
+            if (days) params.push('days=' + encodeURIComponent(days));
+            if (q) params.push('q=' + encodeURIComponent(q));
+            if (onlyRules) params.push('mode=rules');
+            var hint = document.getElementById('knRxHint');
+            if (hint) hint.textContent = 'Загрузка…';
+            window.NautilusHTTP.fetchJson('/api/knowledge/events/?' + params.join('&'))
+                .then(function (d) {
+                    if (hint) hint.textContent = 'Найдено: ' + (d.total || 0);
+                    var events = d.events || [];
+                    if (!events.length) {
+                        document.getElementById('knRxList').innerHTML =
+                            '<div class="text-muted-ds small">Событий не найдено.</div>';
+                        updateRxInfo();
+                        return;
+                    }
+                    document.getElementById('knRxList').innerHTML = events.map(function (ev) {
+                        return '<label class="kn-vid-row">' +
+                            '<input type="checkbox" class="kn-check" data-rx-pick value="' + esc(ev.external_key) + '">' +
+                            '<span class="kn-vid-meta"><span class="kn-vid-title">' + esc(ev.title || ev.external_key) + '</span>' +
+                            '<span class="kn-vid-sub">' + esc(ev.source_kind || '') + ' · ' + esc(ev.source_id || '') +
+                            ' · ' + esc((ev.published_at || '').slice(0, 10)) +
+                            ' · ' + (ev.extractor_mode === 'llm' ? 'уже LLM' : 'правила') + '</span></span></label>';
+                    }).join('');
+                    updateRxInfo();
+                })
+                .catch(function (err) {
+                    if (hint) hint.textContent = err.message;
+                });
+        }
+
+        knModalState.onChange = function (e) {
+            if (!e || !e.target) return;
+            if (e.target.name === 'knRxMode') { setMode(); return; }
+            if (e.target.hasAttribute('data-rx-pick')) updateRxInfo();
+        };
+        document.getElementById('knRxLoad').addEventListener('click', loadRxEvents);
+        setMode();
+
+        knModalState.onConfirm = function () {
+            var mode = (knModalBody.querySelector('input[name="knRxMode"]:checked') || {}).value || 'auto';
+            var payload = { action: 'reextract_llm' };
+            if (mode === 'auto') {
+                payload.batch_size = 50;
+            } else {
+                var keys = collectRxPicks();
+                if (!keys.length) {
+                    if (infoEl()) infoEl().textContent = 'Отметьте события для переразбора.';
+                    return;
+                }
+                payload.event_keys = keys;
+                payload.batch_size = keys.length;
+                var srcSel = document.getElementById('knRxSource');
+                if (srcSel.value) payload.source_id = srcSel.value;
+            }
+            closeModal();
+            var st = document.getElementById('sourceSyncStatus');
+            if (st) st.textContent = 'Переразбор событий через LLM…';
+            window.NautilusHTTP.fetchJson('/api/knowledge/sources/', {
+                method: 'POST',
+                body: payload
+            }).then(function (d) {
+                if (d.reused && st) st.textContent = 'Подключено к уже выполняющейся задаче…';
+                if (d.job) renderJobState(d.job);
+                if (d.job_id) pollJob(d.job_id);
+            }).catch(function (err) { if (st) st.textContent = err.message; });
+        };
+    }
+
     function syncKind(action, label) {
         var st = document.getElementById('sourceSyncStatus');
         st.textContent = label + '…';
@@ -1457,14 +1993,28 @@
         .catch(function (err) { st.textContent = err.message; });
     }
 
+    function previewAllYoutube(opts) {
+        var ids = sourcesCache.filter(function (s) { return s.kind === 'youtube'; }).map(function (s) { return s.id; });
+        if (!ids.length) {
+            var st = document.getElementById('sourceSyncStatus');
+            if (st) st.textContent = 'Нет добавленных YouTube-источников.';
+            return;
+        }
+        previewYoutube(ids, opts);
+    }
+
     var syncRssBtn = document.getElementById('syncRssBtn');
     if (syncRssBtn) syncRssBtn.addEventListener('click', function () { syncKind('sync_rss', 'Загрузка RSS новостей'); });
     var syncYtBtn = document.getElementById('syncYtBtn');
-    if (syncYtBtn) syncYtBtn.addEventListener('click', function () { syncKind('sync_youtube', 'Загрузка субтитров YouTube'); });
+    if (syncYtBtn) syncYtBtn.addEventListener('click', function () {
+        previewAllYoutube({ limit: 25, days: 90, title: 'Что будет скачано: все YouTube', label: 'Загрузка субтитров YouTube' });
+    });
     var backfillYtBtn = document.getElementById('backfillYtBtn');
-    if (backfillYtBtn) backfillYtBtn.addEventListener('click', function () { syncKind('backfill_youtube', 'Глубокий архив YouTube (2 года)'); });
+    if (backfillYtBtn) backfillYtBtn.addEventListener('click', function () {
+        previewAllYoutube({ limit: 150, days: 730, title: 'Что будет скачано: архив за 2 года', label: 'Глубокий архив YouTube (2 года)' });
+    });
     var reextractLlmBtn = document.getElementById('reextractLlmBtn');
-    if (reextractLlmBtn) reextractLlmBtn.addEventListener('click', function () { syncKind('reextract_llm', 'Переразбор событий через LLM'); });
+    if (reextractLlmBtn) reextractLlmBtn.addEventListener('click', openReextractDialog);
 
     // Reconnect active job if page reloaded during sync
     if (document.getElementById('sourcesList')) {

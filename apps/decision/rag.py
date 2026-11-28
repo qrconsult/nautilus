@@ -294,6 +294,9 @@ class KnowledgeRAGService:
             if not folder.exists():
                 continue
             for path in sorted(folder.rglob('*.txt'), key=lambda p: p.name, reverse=True):
+                if path.name == 'downloaded_archive.txt' or 'raw_vtt' in path.parts:
+                    # Служебные файлы yt-dlp не являются субтитрами.
+                    continue
                 try:
                     raw = path.read_text(encoding='utf-8', errors='replace')
                 except Exception:

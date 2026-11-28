@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone as dt_timezone
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 
 import ccxt
@@ -702,7 +702,8 @@ def api_knowledge_sources(request):
             cfg = LLMExtractorClient.resolve_runtime_config(force_llm=True)
             if not cfg.get('enabled'):
                 return _error(
-                    "LLM-провайдер не настроен. Выберите OpenAI-compat / Gemini / Anthropic и укажите ключ в настройках Советника.",
+                    "LLM-провайдер не настроен. В настройках Советника выберите "
+                    "OpenAI-compat / Gemini / Anthropic / OpenCode CLI / Hermes CLI.",
                     400,
                 )
 
@@ -710,6 +711,16 @@ def api_knowledge_sources(request):
         days_arg = safe_int(data.get('days'))
         limit_arg = safe_int(data.get('limit'))
         batch_arg = safe_int(data.get('batch_size')) or 30
+
+        keys_raw = data.get('event_keys') or []
+        if isinstance(keys_raw, str):
+            keys_raw = [keys_raw]
+        event_keys = [str(k).strip() for k in keys_raw if str(k).strip()]
+
+        vids_raw = data.get('video_ids') or []
+        if isinstance(vids_raw, str):
+            vids_raw = [vids_raw]
+        video_ids = [str(v).strip() for v in vids_raw if str(v).strip()]
 
         job, reused = KnowledgeJobManager.enqueue_or_reuse(
             kind=job_kind,
@@ -719,6 +730,8 @@ def api_knowledge_sources(request):
             days=days_arg,
             limit=limit_arg,
             batch_size=batch_arg,
+            event_keys=event_keys or None,
+            video_ids=video_ids or None,
         )
         job_data = KnowledgeJobManager.serialize_job(job)
         status_code = 200 if (reused or run_sync) else 202
@@ -759,6 +772,134 @@ def api_knowledge_jobs(request):
         'jobs': KnowledgeJobManager.list_recent(limit=5),
         'extractor': LLMExtractorClient.status_summary(),
     })
+
+
+@login_required
+@require_GET
+def api_knowledge_events(request):
+    """Список событий для ручного выбора объёма LLM-переразбора."""
+    from django.db.models import Count
+
+    from apps.decision.models import TimelineEvent
+
+    kind = str(request.GET.get('kind') or '').strip().lower()
+    source_id = str(request.GET.get('source_id') or '').strip()
+    query = str(request.GET.get('q') or '').strip()
+    mode = str(request.GET.get('mode') or '').strip().lower()
+    days = safe_int(request.GET.get('days'))
+    limit = min(max(safe_int(request.GET.get('limit')) or 50, 1), 500)
+    offset = max(safe_int(request.GET.get('offset')) or 0, 0)
+
+    qs = TimelineEvent.objects.all()
+    if kind in ('youtube', 'rss'):
+        qs = qs.filter(source_kind=kind)
+    if source_id:
+        qs = qs.filter(source_id=source_id)
+    if query:
+        qs = qs.filter(title__icontains=query)
+    if mode in ('rules', 'llm'):
+        qs = qs.filter(extractor_mode=mode)
+    if days and days > 0:
+        qs = qs.filter(published_at__gte=timezone.now() - timedelta(days=days))
+
+    total = qs.count()
+    rows = list(qs.order_by('-published_at')[offset:offset + limit])
+
+    sources = list(
+        TimelineEvent.objects.filter(source_kind__in=('youtube', 'rss'))
+        .values('source_kind', 'source_id')
+        .annotate(count=Count('id'))
+        .order_by('-count')[:100]
+    )
+
+    events = [
+        {
+            'external_key': ev.external_key,
+            'title': ev.title,
+            'source_kind': ev.source_kind,
+            'source_id': ev.source_id,
+            'published_at': ev.published_at.isoformat() if ev.published_at else '',
+            'extractor_mode': ev.extractor_mode,
+            'importance': ev.importance,
+            'sentiment': ev.sentiment,
+            'url': ev.url,
+            'summary': (ev.summary or '')[:280],
+        }
+        for ev in rows
+    ]
+    return JsonResponse({
+        'ok': True,
+        'total': total,
+        'offset': offset,
+        'limit': limit,
+        'events': events,
+        'sources': [
+            {
+                'kind': s['source_kind'],
+                'source_id': s['source_id'],
+                'count': s['count'],
+            }
+            for s in sources
+        ],
+    })
+
+
+@login_required
+@require_GET
+def api_knowledge_youtube_preview(request):
+    """Что будет скачано с канала YouTube — список до старта загрузки."""
+    source_id = str(request.GET.get('source_id') or '').strip()
+    if not source_id:
+        return _error("Укажите source_id.", 400)
+    limit = safe_int(request.GET.get('limit')) or 25
+    days = safe_int(request.GET.get('days')) or 90
+    try:
+        payload = KnowledgeSourcesService.preview_youtube_source(
+            source_id, limit=limit, days=days,
+        )
+    except ValueError as exc:
+        return _error(exc, 404)
+    except RuntimeError as exc:
+        return _error(exc, 502)
+    return JsonResponse({'ok': True, **payload})
+
+
+@login_required
+@require_GET
+def api_knowledge_youtube_files(request):
+    """Локально сохранённые субтитры источника (для управления записями)."""
+    source_id = str(request.GET.get('source_id') or '').strip()
+    if not source_id:
+        return _error("Укажите source_id.", 400)
+    try:
+        payload = KnowledgeSourcesService.list_youtube_files(source_id)
+    except ValueError as exc:
+        return _error(exc, 404)
+    return JsonResponse({'ok': True, **payload})
+
+
+@login_required
+@require_POST
+def api_knowledge_youtube_delete(request):
+    """Удаление файлов субтитров выбранных видео (события в базе не трогаем)."""
+    if not request.user.is_staff:
+        return _error("Удаление субтитров доступно только администратору (staff).", 403)
+    try:
+        data = _parse_json_body(request)
+    except (ValueError, RuntimeError) as exc:
+        return _error(exc, 400)
+
+    source_id = str(data.get('source_id') or '').strip()
+    if not source_id:
+        return _error("Укажите source_id.", 400)
+    video_ids = data.get('video_ids') or []
+    if isinstance(video_ids, str):
+        video_ids = [video_ids]
+    try:
+        payload = KnowledgeSourcesService.delete_youtube_files(source_id, list(video_ids))
+    except ValueError as exc:
+        return _error(exc, 400)
+    return JsonResponse({'ok': True, **payload})
 
 
 @login_required

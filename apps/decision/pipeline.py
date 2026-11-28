@@ -19,6 +19,26 @@ from apps.decision.vector_store import index_rag_documents
 logger = logging.getLogger(__name__)
 
 
+def _humanize_llm_error(text: str) -> str:
+    """Переводит типовые ответы провайдера в понятное пользователю объяснение."""
+    raw = str(text or '')
+    low = raw.lower()
+    if 'free usage limit' in low or 'usage limit reached' in low:
+        return (
+            'исчерпан лимит бесплатной модели. Выберите другую модель в настройках '
+            'ИИ-советника или подключите платного провайдера.'
+        )
+    if ('insufficient' in low and 'balance' in low) or 'not enough' in low:
+        return 'на счёте провайдера недостаточно средств для этой модели.'
+    if 'unknown model' in low or 'not supported' in low or 'not configured' in low:
+        return 'выбранная модель недоступна у провайдера. Проверьте название модели в настройках советника.'
+    if 'timed out' in low or 'timeout' in low:
+        return 'провайдер не ответил вовремя. Попробуйте повторить позже.'
+    if 'unauthorized' in low or '401' in low or 'invalid api key' in low:
+        return 'провайдер отклонил ключ доступа. Проверьте ключ в настройках советника.'
+    return raw[:300]
+
+
 def run_knowledge_post_sync_pipeline(
     *,
     source_kinds: tuple[str, ...] | None = None,
@@ -28,6 +48,11 @@ def run_knowledge_post_sync_pipeline(
     include_wave2: bool = True,
     skip_rag_index: bool = False,
     progress_cb=None,
+    since=None,
+    until=None,
+    external_keys: list[str] | None = None,
+    source_ids: list[str] | None = None,
+    newest_first: bool = False,
 ) -> dict:
     """Единый идемпотентный хвостовой конвейер: RAG -> Extract -> Cluster -> Impact -> Wave 2."""
     rag_res: dict = {}
@@ -43,6 +68,11 @@ def run_knowledge_post_sync_pipeline(
         use_llm=use_llm,
         upgrade_to_llm=upgrade_to_llm,
         batch_size=batch_size,
+        since=since,
+        until=until,
+        external_keys=external_keys,
+        source_ids=source_ids,
+        newest_first=newest_first,
     )
 
     if progress_cb:
@@ -169,6 +199,8 @@ class KnowledgeJobManager:
         days: int | None = None,
         limit: int | None = None,
         batch_size: int = 30,
+        event_keys: list[str] | None = None,
+        video_ids: list[str] | None = None,
     ) -> tuple[KnowledgeSyncJob, bool]:
         cls.reap_stale()
         fresh_jobs = list(
@@ -191,14 +223,16 @@ class KnowledgeJobManager:
         )
 
         if sync:
-            cls._execute_job(job.id, days=days, limit=limit, batch_size=batch_size)
+            cls._execute_job(job.id, days=days, limit=limit, batch_size=batch_size,
+                             event_keys=event_keys, video_ids=video_ids)
             job.refresh_from_db()
             return job, False
 
         t = threading.Thread(
             target=cls._execute_job_safe,
             args=(job.id,),
-            kwargs={'days': days, 'limit': limit, 'batch_size': batch_size},
+            kwargs={'days': days, 'limit': limit, 'batch_size': batch_size,
+                    'event_keys': event_keys, 'video_ids': video_ids},
             name=f"nautilus-kn-{kind}-{str(job.id)[:8]}",
             daemon=True,
         )
@@ -220,6 +254,8 @@ class KnowledgeJobManager:
         days: int | None = None,
         limit: int | None = None,
         batch_size: int = 30,
+        event_keys: list[str] | None = None,
+        video_ids: list[str] | None = None,
     ) -> None:
         job = KnowledgeSyncJob.objects.filter(id=job_id).first()
         if job is None:
@@ -247,13 +283,35 @@ class KnowledgeJobManager:
                 _update('extracting_events', 25, 0, batch_size)
                 # Ensure config is valid
                 LLMExtractorClient.resolve_runtime_config(force_llm=True)
+                src_ids = [job.source_id] if job.source_id else None
+                since_dt = (
+                    timezone.now() - timedelta(days=int(days))
+                    if days and int(days) > 0 else None
+                )
                 pipe_res = run_knowledge_post_sync_pipeline(
                     source_kinds=('youtube', 'rss'),
                     use_llm=True,
                     upgrade_to_llm=True,
                     batch_size=batch_size,
                     progress_cb=_update,
+                    since=since_dt,
+                    external_keys=event_keys or None,
+                    source_ids=src_ids,
+                    newest_first=True,
                 )
+                # Если LLM не смог обработать ни одного события (например, исчерпан
+                # лимит модели), задача не должна выглядеть успешной.
+                ext_res = (pipe_res or {}).get('extraction') or {}
+                if not ext_res.get('llm_used') and ext_res.get('errors'):
+                    first_err = str(ext_res['errors'][0])
+                    # Ключ события в тексте ошибки не нужен пользователю.
+                    if ':' in first_err:
+                        head, _, tail = first_err.partition(':')
+                        if head.startswith(('yt', 'rss', 'geo', 'macro')):
+                            first_err = tail.strip() or first_err
+                    raise RuntimeError(
+                        'LLM-переразбор не выполнен: ' + _humanize_llm_error(first_err)
+                    )
             else:
                 if job.source_id:
                     is_yt = job.kind in ('youtube', 'youtube_backfill') or job.source_id.startswith('yt_')
@@ -270,6 +328,7 @@ class KnowledgeJobManager:
                             cnt,
                             limit or (150 if mode == 'backfill' else 25),
                         ),
+                        video_ids=video_ids,
                     )
                     sync_res = {'synced': [res_one], 'errors': []}
                 else:

@@ -365,6 +365,12 @@ _OPENCODE_CLI_ATTEMPT_TIMEOUT_SEC = 75
 _OPENCODE_CLI_MAX_ATTEMPTS = 2
 _OPENCODE_CLI_TOTAL_BUDGET_SEC = 160
 
+# Инструкция по умолчанию для советника; извлекатель событий передаёт свою.
+_OPENCODE_DEFAULT_INSTRUCTION = (
+    'Проанализируй приложенный файл с вопросом пользователя и живым контекстом '
+    'терминала Nautilus и ответь по делу на русском языке.'
+)
+
 # Признаки детерминированной ошибки: повторять бессмысленно, только ждать дважды.
 _FATAL_PROVIDER_MARKERS = (
     'model', 'not found', 'unknown', 'invalid', 'unauthorized', 'forbidden',
@@ -427,6 +433,7 @@ def _call_opencode_cli_once(
     model: str = '',
     request_id: str | None = None,
     timeout_sec: float = _OPENCODE_CLI_ATTEMPT_TIMEOUT_SEC,
+    instruction: str = '',
 ) -> str:
     """Одна попытка запуска OpenCode CLI с отменой и таймаутом.
 
@@ -446,7 +453,7 @@ def _call_opencode_cli_once(
         cmd = [oc_bin, 'run', '--auto', '--archived', '-f', tmp_path]
         if model:
             cmd.extend(['-m', model])
-        cmd.append('Проанализируй приложенный файл с вопросом пользователя и живым контекстом терминала Nautilus и ответь по делу на русском языке.')
+        cmd.append(instruction or _OPENCODE_DEFAULT_INSTRUCTION)
         proc = subprocess.Popen(
             cmd,
             cwd=str(settings.BASE_DIR),
@@ -505,7 +512,12 @@ def _call_opencode_cli_once(
             pass
 
 
-def _call_opencode_cli(prompt: str, model: str = '', request_id: str | None = None) -> str:
+def _call_opencode_cli(
+    prompt: str,
+    model: str = '',
+    request_id: str | None = None,
+    instruction: str = '',
+) -> str:
     """Запуск OpenCode CLI с одной повторной попыткой при таймауте или пустом ответе.
 
     Бесплатная очередь провайдера иногда «залипает»: тот же запрос либо отвечает
@@ -523,7 +535,7 @@ def _call_opencode_cli(prompt: str, model: str = '', request_id: str | None = No
         attempt_timeout = min(_OPENCODE_CLI_ATTEMPT_TIMEOUT_SEC, remaining)
         attempts = attempt
         try:
-            return _call_opencode_cli_once(prompt, model, request_id, attempt_timeout)
+            return _call_opencode_cli_once(prompt, model, request_id, attempt_timeout, instruction)
         except (AdvisorCancelledError, ProviderFatalError):
             raise
         except (subprocess.TimeoutExpired, ProviderRetryableError) as exc:

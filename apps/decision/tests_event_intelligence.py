@@ -115,10 +115,15 @@ class Wave1ExtractionClusteringImpactTests(TestCase):
                 self.assertFalse(cfg['enabled'])
                 self.assertEqual(cfg['reason'], 'quant_local_policy')
 
-        # 3. CLI backends are excluded even if set in NAUTILUS_LLM_EXTRACTOR_BACKEND
+        # 3. CLI-бэкенды советника (opencode/hermes) считаются настроенными:
+        #    ключ не нужен, запрос идёт через локальный CLI. Раньше такие
+        #    бэкенды отбрасывались, и кнопка «Переразобрать LLM» сообщала
+        #    «провайдер не настроен» при работающем советнике на opencode.
         with patch.dict(os.environ, {'NAUTILUS_LLM_EXTRACTOR_BACKEND': 'hermes_cli'}, clear=False):
             cfg_cli = LLMExtractorClient.resolve_runtime_config(force_llm=True)
-            self.assertFalse(cfg_cli['enabled'])
+            self.assertTrue(cfg_cli['enabled'])
+            self.assertEqual(cfg_cli['backend'], 'hermes_cli')
+            self.assertTrue(cfg_cli.get('cli'))
 
         # 4. Ticker grounding + Price Sanity Guard against nearest candle
         Candle.objects.create(
