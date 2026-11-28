@@ -37,7 +37,7 @@ class StudioAllPairsTests(TestCase):
 
     def test_check_all_returns_one_row_per_pair(self):
         # Возвращаем разные значения по парам, чтобы проверить отсутствие подмены.
-        def fake_live(cfg, pair, account, settings=None):
+        def fake_live(cfg, pair, account=None, settings=None):
             return {'action': 'LONG' if pair.symbol.startswith('BTC') else 'HOLD',
                     'symbol': pair.symbol}
 
@@ -46,7 +46,7 @@ class StudioAllPairsTests(TestCase):
                     'trades_count': 3}
 
         with patch(
-            'apps.execution.mvp_views.StrategyStudioService.evaluate_with_arbiter',
+            'apps.execution.mvp_views.StrategyStudioService.evaluate_live',
             side_effect=fake_live,
         ), patch(
             'apps.execution.mvp_views.StrategyStudioService.backtest',

@@ -1304,9 +1304,9 @@ def api_studio_run(request):
                    'net_return_pct': None, 'winrate_pct': None,
                    'trades_count': 0, 'error': ''}
             try:
-                live = StrategyStudioService.evaluate_with_arbiter(
-                    cfg, target, account, settings=settings,
-                )
+                # Сводка по десяткам пар не должна дёргать LLM-арбитра и
+                # внешние снимки на каждую пару: нужен только сигнал по правилам.
+                live = StrategyStudioService.evaluate_live(cfg, target)
                 bt = StrategyStudioService.backtest(cfg, target, limit=500)
             except (ValueError, TypeError) as exc:
                 row['error'] = str(exc)[:200]
