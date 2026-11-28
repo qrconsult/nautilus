@@ -1,0 +1,180 @@
+"""Управление отдельным процессом `manage.py run_scheduler` из веб-интерфейса.
+
+Запуск и остановка доступны только администраторам (проверка `is_staff`
+выполняется в `api_system_services`). Ни один чужой процесс не должен быть
+завершён: PID из файла запуска должен совпадать с PID в heartbeat воркера.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+from django.conf import settings
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+HEARTBEAT_NAME = 'market_data_scheduler'
+WORKER_SOURCE = 'worker'
+FRESH_LAUNCH_SEC = 60
+
+BASE_DIR = Path(settings.BASE_DIR)
+LAUNCH_FILE = BASE_DIR / 'memory' / 'scheduler_worker.json'
+LOG_FILE = BASE_DIR / 'logs' / 'scheduler_web_launch.log'
+
+
+class SchedulerWorkerError(RuntimeError):
+    """Конфликт состояния воркера: 409 для вызывающего API."""
+
+
+def read_launch() -> dict | None:
+    """Вернуть запись о последнем запуске через интерфейс, если она корректна."""
+    try:
+        payload = json.loads(LAUNCH_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    pid = payload.get('pid')
+    if (
+        not isinstance(pid, int) or isinstance(pid, bool)
+        or not isinstance(payload.get('started_at'), str)
+    ):
+        return None
+    return payload
+
+
+def _launch_age_seconds(started_at: str) -> float:
+    launched = parse_datetime(started_at)
+    if launched is None:
+        return float('inf')
+    if timezone.is_naive(launched):
+        launched = timezone.make_aware(launched)
+    return (timezone.now() - launched).total_seconds()
+
+
+def pid_alive(pid: int) -> bool:
+    """Проверить живость PID, не отправляя процессу сигнал завершения."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == 'nt':
+        try:
+            result = subprocess.run(
+                ['tasklist', '/FI', f'PID eq {pid}', '/NH', '/FO', 'CSV'],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        line = (result.stdout or '').strip().splitlines()
+        return bool(line) and line[0].split(',', 1)[0].strip('"') == str(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _detached_kwargs() -> dict:
+    """Отвязать дочерний процесс от веб-сервера средствами стандартной библиотеки."""
+    if os.name == 'nt':
+        flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        flags |= getattr(subprocess, 'DETACHED_PROCESS', 0)
+        return {'creationflags': flags}
+    return {'start_new_session': True}
+
+
+def _heartbeat_pid() -> int | None:
+    from apps.core.models import SystemHeartbeat
+
+    hb = SystemHeartbeat.objects.filter(name=HEARTBEAT_NAME).first()
+    pid = (hb.details or {}).get('pid') if hb else None
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+
+
+def spawn_worker() -> dict:
+    """Запустить отдельный воркер; вернуть ``pid``, ``started_at``, ``status``."""
+    from apps.core.runtime_manager import RuntimeServiceManager
+
+    launch = read_launch()
+    if launch and _launch_age_seconds(launch['started_at']) < FRESH_LAUNCH_SEC:
+        raise SchedulerWorkerError('already active')
+    if RuntimeServiceManager.external_scheduler_active():
+        raise SchedulerWorkerError('already active')
+    hb_pid = _heartbeat_pid()
+    if hb_pid is not None and pid_alive(hb_pid):
+        raise SchedulerWorkerError('already active')
+
+    LAUNCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    started_at = timezone.now().isoformat()
+    try:
+        with LOG_FILE.open('ab') as log_file:
+            process = subprocess.Popen(
+                [sys.executable, 'manage.py', 'run_scheduler'],
+                cwd=str(BASE_DIR),
+                env={**os.environ, 'NAUTILUS_SCHEDULER_SOURCE': WORKER_SOURCE},
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                **_detached_kwargs(),
+            )
+    except OSError as exc:
+        raise SchedulerWorkerError(f'Не удалось запустить воркер: {exc}') from exc
+    payload = {'pid': int(process.pid), 'started_at': started_at}
+    LAUNCH_FILE.write_text(json.dumps(payload), encoding='utf-8')
+    return {**payload, 'status': 'starting'}
+
+
+def _terminate_pid(pid: int) -> None:
+    if os.name == 'nt':
+        subprocess.run(
+            ['taskkill', '/PID', str(pid), '/T', '/F'],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+    else:
+        os.kill(pid, signal.SIGTERM)
+
+
+def _mark_stopped() -> None:
+    from apps.core.models import SystemHeartbeat
+
+    SystemHeartbeat.objects.update_or_create(
+        name=HEARTBEAT_NAME,
+        defaults={'last_seen': timezone.now(), 'details': {
+            'state': 'stopped', 'source': 'stopped', 'pid': None,
+        }},
+    )
+
+
+def stop_worker() -> dict:
+    """Остановить воркер, запущенный через интерфейс, и снять его heartbeat."""
+    from apps.core.models import SystemHeartbeat
+
+    launch = read_launch()
+    if launch is None:
+        raise SchedulerWorkerError(
+            'Нет записи о запуске воркера через интерфейс; остановка заблокирована.'
+        )
+    pid = launch['pid']
+    hb = SystemHeartbeat.objects.filter(name=HEARTBEAT_NAME).first()
+    details = (hb.details or {}) if hb else {}
+    if details.get('source') != WORKER_SOURCE or details.get('pid') != pid:
+        raise SchedulerWorkerError(
+            'Heartbeat воркера не совпадает с записью запуска; остановка заблокирована.'
+        )
+
+    if pid_alive(pid):
+        _terminate_pid(pid)
+    _mark_stopped()
+    try:
+        LAUNCH_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    return {'stopped': True, 'pid': pid}

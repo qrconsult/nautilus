@@ -538,3 +538,98 @@ class SchedulerOnceJobTests(TestCase):
         self.assertEqual(job.result_json['updated'], 0)
         self.assertEqual(job.result_json['signals'], 0)
         self.assertEqual(job.result_json['carry_opened'], 0)
+
+
+class SchedulerWorkerControlTests(TestCase):
+    """Управление внешним процессом run_scheduler доступно только staff."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='worker_admin', password='pw')
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        self.client.force_login(self.user)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.launch_file = root / 'scheduler_worker.json'
+        self.log_file = root / 'scheduler_web_launch.log'
+        for target, value in (
+            ('apps.core.scheduler_worker.LAUNCH_FILE', self.launch_file),
+            ('apps.core.scheduler_worker.LOG_FILE', self.log_file),
+        ):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _post(self, action):
+        return self.client.post(
+            '/api/system/services/', data=json.dumps({
+                'service': 'scheduler', 'action': action,
+            }), content_type='application/json',
+        )
+
+    def _heartbeat(self, pid, source='worker'):
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={'last_seen': timezone.now(), 'details': {
+                'source': source, 'pid': pid, 'state': 'ok',
+            }},
+        )
+
+    def test_second_spawn_is_rejected(self):
+        from apps.core.scheduler_worker import spawn_worker
+
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+             patch('apps.core.scheduler_worker.subprocess.Popen') as popen:
+            first = spawn_worker()
+            with self.assertRaises(RuntimeError):
+                spawn_worker()
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(first['status'], 'starting')
+        self.assertIsInstance(first['pid'], int)
+
+    def test_non_staff_cannot_control_worker(self):
+        self.user.is_staff = False
+        self.user.save(update_fields=['is_staff'])
+        for action in ('start_worker', 'stop_worker'):
+            with self.subTest(action=action):
+                self.assertEqual(self._post(action).status_code, 403)
+
+    def test_stop_foreign_worker_is_rejected(self):
+        self._heartbeat(pid=999)
+        resp = self._post('stop_worker')
+        self.assertEqual(resp.status_code, 409)
+        self.assertFalse(self.launch_file.exists())
+
+    def test_stop_requires_launch_and_heartbeat_pid_match(self):
+        self.launch_file.write_text(
+            json.dumps({'pid': 111, 'started_at': timezone.now().isoformat()}),
+            encoding='utf-8',
+        )
+        self._heartbeat(pid=999)
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+             patch('apps.core.scheduler_worker._terminate_pid') as terminate:
+            resp = self._post('stop_worker')
+        self.assertEqual(resp.status_code, 409)
+        terminate.assert_not_called()
+        self.assertTrue(self.launch_file.exists())
+
+    def test_stop_marks_heartbeat_stopped(self):
+        from apps.core.scheduler_worker import spawn_worker
+
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+             patch('apps.core.scheduler_worker.subprocess.Popen') as popen:
+            popen.return_value.pid = 4242
+            spawn_worker()
+        self._heartbeat(pid=4242)
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+             patch('apps.core.scheduler_worker.subprocess.run') as terminate:
+            resp = self._post('stop_worker')
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()['stopped'])
+        terminate.assert_called_once()
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details['source'], 'stopped')
+        self.assertIsNone(hb.details['pid'])
+        self.assertFalse(RuntimeServiceManager.external_scheduler_active())
+        self.assertFalse(self.launch_file.exists())

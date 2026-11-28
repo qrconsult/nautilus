@@ -905,6 +905,30 @@ def api_system_services(request):
     action = str(data.get('action') or '').strip().lower()
 
     try:
+        if service == 'scheduler' and action in ('start_worker', 'stop_worker'):
+            from apps.core.scheduler_worker import (
+                SchedulerWorkerError,
+                spawn_worker,
+                stop_worker,
+            )
+
+            try:
+                if action == 'start_worker':
+                    launched = spawn_worker()
+                    return JsonResponse({
+                        'ok': True,
+                        'pid': launched['pid'],
+                        'status': launched['status'],
+                    })
+                stopped = stop_worker()
+                return JsonResponse({
+                    'ok': True, 'stopped': True, 'pid': stopped['pid'],
+                })
+            except SchedulerWorkerError as exc:
+                message = str(exc)
+                if message == 'already active':
+                    message = 'Воркер уже запущен или запускается; повторный запуск заблокирован.'
+                return _error(message, 409)
         if service in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             if action == 'start':
                 if service == 'scheduler' and RuntimeServiceManager.external_scheduler_active():
