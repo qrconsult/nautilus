@@ -742,6 +742,9 @@ def api_knowledge_jobs(request):
     from apps.decision.pipeline import KnowledgeJobManager
 
     job_id = str(request.GET.get('job_id') or '').strip()
+    # Брошенные задачи (поток умер вместе с процессом) чистим и при опросе,
+    # иначе страница бесконечно показывает «выполняется 15%».
+    KnowledgeJobManager.reap_stale()
     if job_id:
         job = KnowledgeSyncJob.objects.filter(id=job_id).first()
         if job is None:

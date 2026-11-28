@@ -106,6 +106,32 @@ def _jobs_conflict(active: KnowledgeSyncJob, kind: str, source_id: str) -> bool:
 class KnowledgeJobManager:
     """Single-flight постановка фоновых задач синхронизации и переразбора знаний."""
 
+    STALE_AFTER_MINUTES = 30
+
+    @classmethod
+    def reap_stale(cls) -> int:
+        """Пометить брошенные задачи как FAILED и вернуть их количество.
+
+        Задача, чей поток умер вместе с процессом, остаётся в статусе RUNNING
+        навсегда: страница продолжает опрашивать её каждые пару секунд и
+        показывает «выполняется». Поэтому чистим не только при постановке
+        новой задачи, но и при каждом опросе статуса.
+        """
+        cutoff = timezone.now() - timedelta(minutes=cls.STALE_AFTER_MINUTES)
+        stale_ids = [
+            job.id
+            for job in KnowledgeSyncJob.objects.filter(status__in=('QUEUED', 'RUNNING'))
+            if (job.updated_at or job.started_at or cutoff) < cutoff
+        ]
+        if not stale_ids:
+            return 0
+        return KnowledgeSyncJob.objects.filter(id__in=stale_ids).update(
+            status='FAILED',
+            stage='stale',
+            error_text='Задача признана брошенной: нет прогресса более 30 минут.',
+            finished_at=timezone.now(),
+        )
+
     @classmethod
     def serialize_job(cls, job: KnowledgeSyncJob) -> dict:
         return {
@@ -144,24 +170,12 @@ class KnowledgeJobManager:
         limit: int | None = None,
         batch_size: int = 30,
     ) -> tuple[KnowledgeSyncJob, bool]:
-        active_jobs = list(
-            KnowledgeSyncJob.objects.filter(status__in=('QUEUED', 'RUNNING')).order_by('-started_at')
+        cls.reap_stale()
+        fresh_jobs = list(
+            KnowledgeSyncJob.objects.filter(
+                status__in=('QUEUED', 'RUNNING'),
+            ).order_by('-started_at')
         )
-        # Задачи, которые не двигались больше получаса, считаются брошенными:
-        # иначе single-flight навсегда блокирует кнопки «Все YouTube/новости».
-        stale_cutoff = timezone.now() - timedelta(minutes=30)
-        fresh_jobs: list[KnowledgeSyncJob] = []
-        for active in active_jobs:
-            last_seen = active.updated_at or active.started_at
-            if last_seen and last_seen < stale_cutoff:
-                KnowledgeSyncJob.objects.filter(id=active.id).update(
-                    status='FAILED',
-                    stage='stale',
-                    error_text='Задача признана брошенной: нет прогресса более 30 минут.',
-                    finished_at=timezone.now(),
-                )
-                continue
-            fresh_jobs.append(active)
 
         for active in fresh_jobs:
             if _jobs_conflict(active, kind, source_id):
@@ -261,7 +275,15 @@ class KnowledgeJobManager:
                 else:
                     if job.kind == 'rss':
                         _update('fetching_rss', 15, 0, 8)
-                        sync_res = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=limit or 15)
+                        sync_res = KnowledgeSourcesService.sync_all(
+                            kinds=('rss',),
+                            limit=limit or 15,
+                            # Прогресс во время долгой синхронизации: без него задача
+                            # выглядит брошенной и её снимет reaper.
+                            progress_cb=lambda _ln, cnt: _update(
+                                'fetching_rss', min(50, 15 + cnt * 4), cnt, 8,
+                            ),
+                        )
                     elif job.kind == 'youtube':
                         _update('fetching_youtube', 15, 0, 2)
                         sync_res = KnowledgeSourcesService.sync_all(
@@ -269,6 +291,9 @@ class KnowledgeJobManager:
                             limit=limit or 25,
                             days=days or 90,
                             mode='incremental',
+                            progress_cb=lambda _ln, cnt: _update(
+                                'fetching_youtube', min(50, 15 + cnt * 15), cnt, 2,
+                            ),
                         )
                     elif job.kind == 'youtube_backfill':
                         _update('fetching_youtube', 15, 0, 2)
@@ -277,16 +302,28 @@ class KnowledgeJobManager:
                             limit=limit or 150,
                             days=days or 730,
                             mode='backfill',
+                            progress_cb=lambda _ln, cnt: _update(
+                                'fetching_youtube', min(50, 15 + cnt * 15), cnt, 2,
+                            ),
                         )
                     else:  # all
                         _update('fetching_rss', 15, 0, 10)
-                        rss_res = KnowledgeSourcesService.sync_all(kinds=('rss',), limit=limit or 15)
+                        rss_res = KnowledgeSourcesService.sync_all(
+                            kinds=('rss',),
+                            limit=limit or 15,
+                            progress_cb=lambda _ln, cnt: _update(
+                                'fetching_rss', min(35, 15 + cnt * 2), cnt, 10,
+                            ),
+                        )
                         _update('fetching_youtube', 35, len(rss_res.get('synced') or []), 10)
                         yt_res = KnowledgeSourcesService.sync_all(
                             kinds=('youtube',),
                             limit=limit or 25,
                             days=days or 90,
                             mode='incremental',
+                            progress_cb=lambda _ln, cnt: _update(
+                                'fetching_youtube', min(50, 35 + cnt * 7), cnt, 10,
+                            ),
                         )
                         sync_res = {
                             'synced': [*(rss_res.get('synced') or []), *(yt_res.get('synced') or [])],
