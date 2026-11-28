@@ -35,6 +35,25 @@ DIRECT_LLM_BACKENDS = ('openai_compat', 'google', 'anthropic')
 # CLI-провайдеры советника: ключ не нужен, запрос идёт через локальный CLI.
 CLI_LLM_BACKENDS = ('opencode_cli', 'hermes_cli')
 LLM_BACKENDS = DIRECT_LLM_BACKENDS + CLI_LLM_BACKENDS
+
+# Признаки того, что сломан сам провайдер, а не конкретное событие. При таких
+# ошибках повторять вызов для каждого документа бессмысленно: задача остановится
+# и сообщит причину, вместо того чтобы часами молча откатываться на правила.
+_FATAL_LLM_MARKERS = (
+    'free usage limit',
+    'usage limit reached',
+    'quota',
+    'insufficient',
+    'not enough',
+    'balance',
+    'unauthorized',
+    'invalid api key',
+    'authentication',
+    'unknown model',
+    'not supported',
+    'not configured',
+    'model not found',
+)
 TOPIC_ENUM = (
     'macro_rates',
     'geopolitics',
@@ -480,6 +499,12 @@ def _strip_json_fences(raw: str) -> str:
     return txt
 
 
+def _is_fatal_llm_error(exc: BaseException | str) -> bool:
+    """True, если ошибка означает проблему провайдера, а не отдельного события."""
+    text = str(exc or '').lower()
+    return any(marker in text for marker in _FATAL_LLM_MARKERS)
+
+
 def _parse_json_payload(raw: str) -> dict:
     """Достать JSON-объект из ответа модели.
 
@@ -904,8 +929,12 @@ class EventExtractionService:
         created_or_updated = 0
         skipped = 0
         llm_used = 0
+        llm_attempts = 0
         rule_used = 0
         errors: list[str] = []
+        # Ошибка уровня провайдера (лимит, баланс, ключ, модель) не зависит от
+        # конкретного события: повторять её для каждого документа бессмысленно.
+        fatal_llm_error = ''
 
         # 1. Global RSS & YouTube docs (strictly excluding private notes & uploaded files)
         if want_kinds & {'youtube', 'rss'}:
@@ -944,7 +973,10 @@ class EventExtractionService:
                 prev = existing_map.get(ext_key)
 
                 if prev is not None and prev[0] == content_hash:
-                    if not (upgrade_to_llm and llm_active and prev[1] == 'rules' and llm_used < llm_budget):
+                    if not (
+                        upgrade_to_llm and llm_active and prev[1] == 'rules'
+                        and llm_attempts < llm_budget and not fatal_llm_error
+                    ):
                         skipped += 1
                         continue
 
@@ -955,7 +987,8 @@ class EventExtractionService:
                 model_name = ''
                 payload: ExtractedEventPayload | None = None
 
-                if llm_active and llm_used < llm_budget:
+                if llm_active and llm_attempts < llm_budget and not fatal_llm_error:
+                    llm_attempts += 1
                     try:
                         payload, mode, model_name = LLMExtractorClient.extract(
                             title=title,
@@ -969,6 +1002,11 @@ class EventExtractionService:
                         logger.warning("LLM extraction fallback to rules for %s: %s", ext_key, exc)
                         errors.append(f"{ext_key}: {str(exc)[:120]}")
                         payload = None
+                        if _is_fatal_llm_error(exc):
+                            fatal_llm_error = str(exc)
+                            logger.error(
+                                "LLM-провайдер недоступен, переразбор остановлен: %s", exc,
+                            )
 
                 if payload is None:
                     payload = RuleBasedExtractor.extract(
@@ -1005,6 +1043,10 @@ class EventExtractionService:
                         progress_cb(idx, total_el)
                     except Exception:
                         pass
+                # Провайдер недоступен — дальше идти нет смысла: остальные
+                # документы дадут ту же ошибку.
+                if fatal_llm_error:
+                    break
 
         # 2. GeopoliticalEvent import (always fast rule-level)
         if 'geo' in want_kinds:
@@ -1161,8 +1203,10 @@ class EventExtractionService:
             'processed': created_or_updated,
             'skipped': skipped,
             'llm_used': llm_used,
+            'llm_attempts': llm_attempts,
             'rule_used': rule_used,
             'extractor_status': LLMExtractorClient.status_summary(),
+            'fatal_llm_error': fatal_llm_error,
             'errors': errors[:10],
         }
 

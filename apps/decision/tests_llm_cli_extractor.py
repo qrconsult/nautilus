@@ -131,6 +131,69 @@ class LlmErrorMessageTests(SimpleTestCase):
         self.assertLessEqual(len(msg), 300)
 
 
+class FatalLlmErrorTests(TestCase):
+    """Сбой провайдера должен останавливать переразбор сразу, а не для каждого события."""
+
+    def test_fatal_markers_recognized(self):
+        from apps.decision.event_extractor import _is_fatal_llm_error
+
+        for text in (
+            'Error: Free usage limit reached.',
+            'quota exceeded',
+            'Insufficient balance',
+            'invalid api key',
+            "Model 'x' is not supported or not configured",
+        ):
+            self.assertTrue(_is_fatal_llm_error(text), text)
+
+    def test_transient_error_not_fatal(self):
+        from apps.decision.event_extractor import _is_fatal_llm_error
+
+        self.assertFalse(_is_fatal_llm_error('request timed out'))
+        self.assertFalse(_is_fatal_llm_error('JSON parse error'))
+
+    def test_extraction_stops_after_first_provider_error(self):
+        """Без остановки код пробовал бы LLM для каждого события (часы работы)."""
+        from apps.decision.event_extractor import EventExtractionService
+
+        docs = [
+            {
+                'id': f'file:youtube/A/2026112{i}_[v{i}]_T{i}.txt',
+                'source': 'youtube:A', 'source_id': 'youtube_A', 'video_id': f'v{i}',
+                'category': 'influencer', 'title': f'Video {i}',
+                'published_at': f'2026-11-2{i}T00:00:00+00:00',
+                'date_precision': 'exact', 'url': '', 'text': f'текст {i}',
+            }
+            for i in range(1, 6)
+        ]
+        calls = {'n': 0}
+
+        def boom(**kwargs):
+            calls['n'] += 1
+            raise RuntimeError('Error: Free usage limit reached.')
+
+        cfg = {'enabled': True, 'backend': 'opencode_cli', 'model': 'x', 'cli': True}
+        with patch(
+            'apps.decision.rag.KnowledgeRAGService.list_documents', return_value=docs,
+        ), patch.object(
+            LLMExtractorClient, 'resolve_runtime_config', return_value=cfg,
+        ), patch.object(
+            LLMExtractorClient, 'extract', side_effect=boom,
+        ):
+            res = EventExtractionService.extract_pending(
+                source_kinds=('youtube', 'rss'),
+                use_llm=True,
+                upgrade_to_llm=True,
+                batch_size=50,
+            )
+
+        # Одна попытка на всю задачу, а не пять.
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(res['llm_attempts'], 1)
+        self.assertEqual(res['llm_used'], 0)
+        self.assertIn('Free usage limit', res['fatal_llm_error'])
+
+
 class SelectionFilterTests(TestCase):
     """Фильтры объёма: конкретные события, источник и период публикации."""
 

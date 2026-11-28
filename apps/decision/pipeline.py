@@ -63,6 +63,22 @@ def run_knowledge_post_sync_pipeline(
 
     if progress_cb:
         progress_cb('extracting_events', 68, 0, 0)
+
+    _last_pct = {'value': 68}
+
+    def _extract_progress(done: int, total: int) -> None:
+        """Живой прогресс извлечения: 68% → 79% по мере обработки событий."""
+        if not progress_cb:
+            return
+        total = max(1, int(total or 1))
+        pct = 68 + int(11 * min(done, total) / total)
+        # Пишем в базу только при смене процента, чтобы не создавать лишних
+        # блокировок SQLite на каждом событии.
+        if pct == _last_pct['value']:
+            return
+        _last_pct['value'] = pct
+        progress_cb('extracting_events', pct, done, total)
+
     extract_res = EventExtractionService.extract_pending(
         source_kinds=source_kinds,
         use_llm=use_llm,
@@ -73,6 +89,7 @@ def run_knowledge_post_sync_pipeline(
         external_keys=external_keys,
         source_ids=source_ids,
         newest_first=newest_first,
+        progress_cb=_extract_progress,
     )
 
     if progress_cb:
@@ -303,7 +320,7 @@ class KnowledgeJobManager:
                 # лимит модели), задача не должна выглядеть успешной.
                 ext_res = (pipe_res or {}).get('extraction') or {}
                 if not ext_res.get('llm_used') and ext_res.get('errors'):
-                    first_err = str(ext_res['errors'][0])
+                    first_err = str(ext_res.get('fatal_llm_error') or ext_res['errors'][0])
                     # Ключ события в тексте ошибки не нужен пользователю.
                     if ':' in first_err:
                         head, _, tail = first_err.partition(':')
