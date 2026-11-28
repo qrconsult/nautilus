@@ -164,6 +164,21 @@ class StudioRulesEngineTests(TestCase):
         )
         self.assertEqual(quiet['trades'], [])
 
+    def test_simulate_without_take_profit_does_not_exit_at_entry(self):
+        # take_profit_r=0 => _compute_stop_tp() вернул tp=None: фантомного TP
+        # по цене входа быть не должно (иначе сделка режется на входе).
+        cfg = dict(self.cfg)
+        cfg['take_profit_r'] = 0.0
+        sim = BacktestEngine.simulate(
+            self._bars(rising=True), [], cfg, strategy='studio_rules',
+        )
+
+        self.assertGreaterEqual(len(sim['trades']), 1)
+        reasons = [t['reason'] for t in sim['trades']]
+        self.assertNotIn('take', reasons)
+        for trade in sim['trades']:
+            self.assertGreater(abs(trade['exit'] - trade['entry']), 0.01)
+
     def test_walk_forward_persists_studio_identity_in_params(self):
         price = 100.0
         for i in range(220):

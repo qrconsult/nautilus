@@ -1038,7 +1038,8 @@ class BacktestEngine:
                         signal = {
                             'side': side,
                             'stop_pct': abs(ref - stop) / ref if ref > 0 else 0.0,
-                            'tp_pct': abs(tp - ref) / ref if tp and ref > 0 else 0.0,
+                            # None = нет TP в рецепте; 0.0 дал бы фантомный TP по цене входа.
+                            'tp_pct': abs(tp - ref) / ref if tp and ref > 0 else None,
                             'step_r': float(params.get('trailing_step_r') or 0.0),
                         }
                 else:
@@ -1050,6 +1051,7 @@ class BacktestEngine:
                     raw_entry = bar.open
                     entry = raw_entry * (1.0 + cls.SLIPPAGE * signal['side'])
                     stop_pct = signal['stop_pct']
+                    tp_pct = signal['tp_pct']
                     risk_usd = max(0.0, cash) * risk_pct / 100.0
                     notional = risk_usd / stop_pct if stop_pct > 0 else 0.0
                     notional = min(notional, max(0.0, cash) * max_leverage,
@@ -1062,7 +1064,7 @@ class BacktestEngine:
                             'side': signal['side'], 'entry': entry, 'qty': qty,
                             'notional': notional, 'entry_fee': entry_fee,
                             'stop': entry * (1 - stop_pct) if signal['side'] == 1 else entry * (1 + stop_pct),
-                            'tp': entry * (1 + signal['tp_pct']) if signal['side'] == 1 else entry * (1 - signal['tp_pct']),
+                            'tp': (entry * (1 + tp_pct) if signal['side'] == 1 else entry * (1 - tp_pct)) if tp_pct else None,
                             'risk_dist': entry * stop_pct,
                             'step_r': signal.get('step_r'),
                             'entry_index': i, 'entry_time': bar.ts,
@@ -1079,14 +1081,14 @@ class BacktestEngine:
                     if bar.low <= position['stop']:
                         exit_price = min(bar.open, position['stop']) * (1.0 - cls.SLIPPAGE)
                         reason = 'stop'
-                    elif position['tp'] and bar.high >= position['tp']:
+                    elif position['tp'] is not None and bar.high >= position['tp']:
                         exit_price = position['tp'] * (1.0 - cls.SLIPPAGE)
                         reason = 'take'
                 else:
                     if bar.high >= position['stop']:
                         exit_price = max(bar.open, position['stop']) * (1.0 + cls.SLIPPAGE)
                         reason = 'stop'
-                    elif position['tp'] and bar.low <= position['tp']:
+                    elif position['tp'] is not None and bar.low <= position['tp']:
                         exit_price = position['tp'] * (1.0 + cls.SLIPPAGE)
                         reason = 'take'
 
