@@ -1,7 +1,13 @@
+import json
+import tempfile
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from io import StringIO
+from pathlib import Path
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase
 from django.utils import timezone
 
@@ -53,6 +59,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
         execution_error: str = "",
         position=None,
         decided_at=None,
+        entry_type: str = "",
     ) -> TradeProposal:
         created = created_at or self.base_time
         sig = {"strategy": strategy, "timeframe": timeframe}
@@ -73,6 +80,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
             expires_at=created + timedelta(hours=expires_hours),
             decided_at=decided_at or (created + timedelta(hours=expires_hours)),
             position=position,
+            outcome_entry_type=entry_type,
         )
         TradeProposal.objects.filter(pk=prop.pk).update(created_at=created)
         prop.refresh_from_db()
@@ -185,7 +193,10 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(res_trail.outcome_status, "TRAILING_PROFIT")
         self.assertTrue(res_trail.outcome_is_final)
         self.assertGreater(res_trail.outcome_r, 3.5)
-        self.assertGreaterEqual(res_trail.outcome_mfe_r, 5.5)
+        # Рыночный вход: fill = 100 * (1 + SLIPPAGE) = 100.05, риск = 5.05.
+        effective_entry = 100.0 * (1 + SignalOutcomeEvaluator.SLIPPAGE)
+        expected_mfe = (127.5 - effective_entry) / (effective_entry - 95.0)
+        self.assertAlmostEqual(res_trail.outcome_mfe_r, round(expected_mfe, 4), places=3)
 
         # 2) Reaches +1.2R on bar 2 -> moves stop to BE (entry=100), reverses on bar 3 -> BREAKEVEN
         Candle.objects.all().delete()
@@ -657,3 +668,463 @@ class SignalOutcomeEvaluatorTests(TestCase):
         res_unlinked.refresh_from_db()
         self.assertIsNone(res_unlinked.position)
         self.assertEqual(res_unlinked.outcome_mode, "SIMULATED")
+
+    def test_market_entry_fills_at_next_bar_open(self):
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp=None,
+            size_usd="1000.0", timeframe="1h", strategy="triple_supertrend",
+            step_r=1.0, entry_type="MARKET",
+        )
+        # Цена не касается 100.0, но рыночный вход исполняется по открытию первой свечи.
+        self._seed_candles([
+            (t0, 100.2, 101.0, 100.1, 100.5),
+            (t0 + timedelta(hours=1), 100.5, 110.0, 100.0, 109.0),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertNotEqual(res.outcome_status, "NOT_FILLED")
+        effective_entry = 100.2 * (1 + SignalOutcomeEvaluator.SLIPPAGE)
+        expected_mfe = (110.0 - effective_entry) / (effective_entry - 95.0)
+        self.assertAlmostEqual(res.outcome_mfe_r, round(expected_mfe, 4), places=3)
+
+    def test_gap_through_stop_is_not_filled_with_gap_reason(self):
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0",
+            size_usd="1000.0", entry_type="MARKET",
+        )
+        self._seed_candles([
+            (t0, 90.0, 91.0, 89.0, 90.5),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertEqual(res.outcome_status, "NOT_FILLED")
+        self.assertEqual(res.outcome_failure_reason, "GAP")
+
+    def test_market_gap_raw_open_below_stop_is_not_filled(self):
+        # Сырое открытие 94.97 уже ниже стопа 95.0, но после slippage рыночный
+        # fill ~= 95.017 > stop, поэтому проверка только по fill была fail-open.
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0",
+            size_usd="1000.0", entry_type="MARKET",
+        )
+        self._seed_candles([
+            (t0, 94.97, 95.5, 94.9, 95.2),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertEqual(res.outcome_status, "NOT_FILLED")
+        self.assertEqual(res.outcome_failure_reason, "GAP")
+
+    def test_legacy_classification_uses_adaptive_bars(self):
+        prop = self._create_proposal(entry="100.0")
+        bars = [
+            (self.base_time, 100.1, 101.0, 99.5, 100.5, 1000.0),
+            (self.base_time + timedelta(hours=1), 100.5, 102.0, 100.0, 101.5, 1000.0),
+        ]
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, bars), "MARKET")
+
+    def test_legacy_classification_far_open_is_limit_and_db_field_wins(self):
+        prop = self._create_proposal(entry="100.0")
+        far_bars = [(self.base_time, 103.0, 105.0, 102.0, 104.0, 1000.0)]
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, far_bars), "LIMIT")
+
+        prop.signal = {"strategy": "triple_supertrend", "entry_type": "MARKET"}
+        prop.save(update_fields=["signal"])
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, far_bars), "MARKET")
+
+        prop.outcome_entry_type = "LIMIT"
+        prop.save(update_fields=["outcome_entry_type"])
+        close_bars = [(self.base_time, 100.0, 101.0, 99.5, 100.5, 1000.0)]
+        self.assertEqual(SignalOutcomeEvaluator._classify_entry_type(prop, close_bars), "LIMIT")
+
+    def test_limit_miss_marks_price_not_reached(self):
+        t0 = self.base_time
+        prop = self._create_proposal(
+            side="LONG", entry="100.0", stop="95.0", tp="110.0",
+            size_usd="1000.0", entry_type="LIMIT", expires_hours=2,
+        )
+        self._seed_candles([
+            (t0, 103.0, 105.0, 102.0, 104.0),
+            (t0 + timedelta(hours=1), 104.0, 106.0, 103.0, 105.0),
+        ])
+        res = SignalOutcomeEvaluator.evaluate_proposal(prop, now=t0 + timedelta(hours=10))
+        res.refresh_from_db()
+
+        self.assertEqual(res.outcome_status, "NOT_FILLED")
+        self.assertEqual(res.outcome_failure_reason, "PRICE_NOT_REACHED")
+
+    def test_invalid_risk_and_execution_error_get_own_reasons(self):
+        t0 = self.base_time
+        prop_risk = self._create_proposal(size_usd="0.0")
+        res_risk = SignalOutcomeEvaluator.evaluate_proposal(prop_risk, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_risk.outcome_failure_reason, "INVALID_RISK")
+
+        prop_err = self._create_proposal(
+            execution_error="Цена уже прошла 75%+ пути к цели — вход с опозданием невыгоден",
+        )
+        res_err = SignalOutcomeEvaluator.evaluate_proposal(prop_err, now=t0 + timedelta(hours=10))
+        self.assertEqual(res_err.outcome_failure_reason, "EXEC_ERROR")
+
+    def test_not_filled_label_depends_on_failure_reason(self):
+        from apps.execution.views import _format_outcome_fields
+
+        prop = self._create_proposal()
+        prop.outcome_status = "NOT_FILLED"
+        expected_parts = {
+            "GAP": "разрыв",
+            "PRICE_NOT_REACHED": "дошла до уровня",
+            "INVALID_RISK": "параметры риска",
+            "EXEC_ERROR": "исполнения",
+            "": "сигнал не сработал",
+        }
+        for reason, part in expected_parts.items():
+            with self.subTest(reason=reason):
+                prop.outcome_failure_reason = reason
+                label = _format_outcome_fields(prop)["outcome_label"].lower()
+                self.assertIn(part, label)
+
+
+class ProposalEntryStampingTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="stamping_tester", password="secret")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Stamping",
+            exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+
+    def _make_signal(self, **extra) -> dict:
+        signal = {
+            "pair": self.pair.symbol,
+            "action": "LONG",
+            "strategy": "triple_supertrend",
+            "timeframe": "1h",
+            "entry_price": Decimal("100.0"),
+            "stop_loss": Decimal("95.0"),
+            "take_profit": Decimal("110.0"),
+            "reason": "Тестовый сигнал",
+        }
+        signal.update(extra)
+        return signal
+
+    def test_new_proposal_stamps_market_entry_type(self):
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        prop, _, _ = _create_manual_signal_proposal(self.account, self.pair, self._make_signal())
+        self.assertEqual(prop.outcome_entry_type, "MARKET")
+        self.assertEqual(prop.outcome_failure_reason, "")
+
+    def test_new_proposal_preserves_explicit_limit_entry_type(self):
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        prop, _, _ = _create_manual_signal_proposal(
+            self.account, self.pair, self._make_signal(entry_type="LIMIT"),
+        )
+        self.assertEqual(prop.outcome_entry_type, "LIMIT")
+
+    def test_model_defaults_leave_both_fields_blank(self):
+        prop = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.0"),
+            entry_price=Decimal("100.0"),
+            stop_loss_price=Decimal("95.0"),
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        self.assertEqual(prop.outcome_entry_type, "")
+        self.assertEqual(prop.outcome_failure_reason, "")
+
+
+class ReevaluateOutcomesCommandTests(TestCase):
+    """Проверки команды полного пересчёта: идемпотентность, бэкап, фильтры."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="reeval_tester", password="secret")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name="Reeval A", exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"), is_testnet=False, is_active=True,
+        )
+        self.other_account = ExchangeAccount.objects.create(
+            user=self.user, name="Reeval B", exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"), is_testnet=False, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT", base_asset="BTC",
+            quote_asset="USDT", min_notional=Decimal("5.0"), is_active=True,
+        )
+        self.other_pair = TradingPair.objects.create(
+            exchange=self.other_account, symbol="ETH/USDT:USDT", base_asset="ETH",
+            quote_asset="USDT", min_notional=Decimal("5.0"), is_active=True,
+        )
+        self.t0 = datetime(2026, 11, 1, 0, 0, tzinfo=dt_timezone.utc)
+
+    def _backup_dir(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def _proposal(self, *, account=None, pair=None, outcome_mode='SIMULATED', entry_type='', **kwargs):
+        created = kwargs.pop('created_at', self.t0)
+        defaults = {
+            'account': account or self.account,
+            'pair': pair or self.pair,
+            'mode': 'MANUAL',
+            'side': 'LONG',
+            'size_usd': Decimal('1000.0'),
+            'entry_price': Decimal('100.0'),
+            'stop_loss_price': Decimal('95.0'),
+            'take_profit_price': Decimal('110.0'),
+            'status': 'EXPIRED',
+            'signal': {'strategy': 'triple_supertrend', 'timeframe': '1h'},
+            'expires_at': created + timedelta(hours=4),
+            'decided_at': created + timedelta(hours=4),
+            'outcome_mode': outcome_mode,
+            'outcome_entry_type': entry_type,
+        }
+        defaults.update(kwargs)
+        prop = TradeProposal.objects.create(**defaults)
+        TradeProposal.objects.filter(pk=prop.pk).update(created_at=created)
+        prop.refresh_from_db()
+        return prop
+
+    def _seed(self, bars, pair=None, timeframe='1h'):
+        Candle.objects.bulk_create([
+            Candle(
+                pair=pair or self.pair,
+                timeframe=timeframe,
+                timestamp=ts,
+                open=Decimal(str(o)), high=Decimal(str(h)),
+                low=Decimal(str(l)), close=Decimal(str(c)),
+                volume=Decimal('1000.0'),
+            )
+            for ts, o, h, l, c in bars
+        ])
+
+    def _tp_bars(self):
+        """Рыночный вход по открытию первой свечи, затем TP на второй."""
+        return [
+            (self.t0, 100.2, 101.0, 100.1, 100.5),
+            (self.t0 + timedelta(hours=1), 100.5, 111.0, 100.0, 109.0),
+        ]
+
+    def test_reevaluate_is_idempotent_with_frozen_now(self):
+        folder = self._backup_dir()
+        sim = self._proposal(entry_type='MARKET')
+        self._seed(self._tp_bars())
+
+        # ACTUAL/CONFIRMED lives on another account and must not be touched at all.
+        pos = Position.objects.create(
+            account=self.other_account, pair=self.other_pair, mode='MANUAL', side='LONG',
+            status='CLOSED', entry_price=Decimal('100.00'), current_price=Decimal('110.00'),
+            exit_price=Decimal('110.00'), realized_pnl=Decimal('98.5000'),
+            size=Decimal('10.0'), leverage=1,
+            stop_loss_price=Decimal('95.00'), initial_stop_price=Decimal('95.00'),
+            take_profit_price=Decimal('110.00'), closed_at=self.t0 + timedelta(hours=2),
+        )
+        actual = self._proposal(
+            account=self.other_account, pair=self.other_pair, status='CONFIRMED',
+            outcome_mode='ACTUAL', outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('98.5000'), position=pos,
+        )
+
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+        before = list(
+            TradeProposal.objects.order_by('pk')
+            .values_list('outcome_status', 'outcome_pnl_usd')
+        )
+        files = sorted(folder.glob('*.json'))
+        self.assertEqual(len(files), 1, f"Ожидался один бэкап, найдены: {files}")
+        data = json.loads(files[0].read_text(encoding='utf-8'))
+        manifest_now = data['manifest']['now']
+        self.assertEqual(
+            datetime.fromisoformat(manifest_now),
+            TradeProposal.objects.get(pk=sim.pk).outcome_evaluated_at,
+        )
+        self.assertEqual([row['id'] for row in data['proposals']], [sim.pk])
+
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+        after = list(
+            TradeProposal.objects.order_by('pk')
+            .values_list('outcome_status', 'outcome_pnl_usd')
+        )
+
+        self.assertEqual(before, after)
+
+        sim.refresh_from_db()
+        self.assertEqual(sim.outcome_status, 'TP_HIT')
+        self.assertEqual(sim.outcome_mode, 'SIMULATED')
+        self.assertTrue(sim.outcome_is_final)
+        # У каждого прогона своя заморозка now, зафиксированная в его манифесте.
+        second_files = sorted(folder.glob('*.json'))
+        self.assertEqual(len(second_files), 2)
+        second_data = json.loads(second_files[-1].read_text(encoding='utf-8'))
+        self.assertEqual(sim.outcome_evaluated_at.isoformat(), second_data['manifest']['now'])
+
+        actual.refresh_from_db()
+        self.assertEqual(actual.outcome_mode, 'ACTUAL')
+        self.assertEqual(actual.outcome_pnl_usd, Decimal('98.5000'))
+
+    def test_reevaluate_account_filter_and_dry_run(self):
+        folder = self._backup_dir()
+        sim_a = self._proposal()
+        sim_b = self._proposal(account=self.other_account, pair=self.other_pair)
+        self._seed(self._tp_bars())
+        self._seed(self._tp_bars(), pair=self.other_pair)
+
+        out = StringIO()
+        call_command(
+            'reevaluate_outcomes', '--account', str(self.account.pk),
+            '--dry-run', '--backup', str(folder), stdout=out,
+        )
+        sim_a.refresh_from_db()
+        sim_b.refresh_from_db()
+        self.assertEqual(sim_a.outcome_status, '')
+        self.assertEqual(sim_b.outcome_status, '')
+        self.assertEqual(list(folder.glob('*.json')), [])
+        self.assertIn('DRY-RUN', out.getvalue())
+
+        call_command(
+            'reevaluate_outcomes', '--account', str(self.account.pk),
+            '--backup', str(folder), stdout=out,
+        )
+
+        sim_a.refresh_from_db()
+        sim_b.refresh_from_db()
+        self.assertEqual(sim_a.outcome_status, 'TP_HIT')
+        self.assertEqual(sim_b.outcome_status, '')
+        files = sorted(folder.glob('*.json'))
+        self.assertEqual(len(files), 1)
+        data = json.loads(files[0].read_text(encoding='utf-8'))
+        self.assertEqual(data['manifest']['filters']['account'], self.account.pk)
+        self.assertEqual([row['id'] for row in data['proposals']], [sim_a.pk])
+
+    def test_reevaluate_defaults_to_all_accounts_and_rejects_unknown_account(self):
+        folder = self._backup_dir()
+        sim_a = self._proposal()
+        sim_b = self._proposal(account=self.other_account, pair=self.other_pair)
+        self._seed(self._tp_bars())
+        self._seed(self._tp_bars(), pair=self.other_pair)
+
+        call_command('reevaluate_outcomes', '--backup', str(folder))
+
+        sim_a.refresh_from_db()
+        sim_b.refresh_from_db()
+        self.assertEqual(sim_a.outcome_status, 'TP_HIT')
+        self.assertEqual(sim_b.outcome_status, 'TP_HIT')
+        data = json.loads(sorted(folder.glob('*.json'))[0].read_text(encoding='utf-8'))
+        self.assertIsNone(data['manifest']['filters']['account'])
+        self.assertEqual(
+            {row['id'] for row in data['proposals']}, {sim_a.pk, sim_b.pk},
+        )
+        # Один замороженный now используется для всех аккаунтов.
+        manifest_now = data['manifest']['now']
+        self.assertEqual(sim_a.outcome_evaluated_at.isoformat(), manifest_now)
+        self.assertEqual(sim_b.outcome_evaluated_at.isoformat(), manifest_now)
+
+        with self.assertRaises(CommandError):
+            call_command(
+                'reevaluate_outcomes', '--account', '999999', '--backup', str(folder),
+            )
+
+    def test_reevaluate_covers_more_than_one_batch_of_proposals(self):
+        folder = self._backup_dir()
+        count = 105
+        proposals = [
+            self._proposal(
+                size_usd='0.0',  # неверный риск -> NOT_FILLED без свечей
+                created_at=self.t0 + timedelta(minutes=i),
+            )
+            for i in range(count)
+        ]
+        ids = [prop.pk for prop in proposals]
+        oldest_ids = ids[:5]
+        newest_ids = ids[-5:]
+
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+
+        rows = list(
+            TradeProposal.objects.filter(pk__in=ids)
+            .values_list('pk', 'outcome_status', 'outcome_is_final')
+        )
+        self.assertEqual(len(rows), count)
+        self.assertTrue(all(status == 'NOT_FILLED' for _, status, _ in rows))
+        self.assertTrue(all(is_final for _, _, is_final in rows))
+
+        data = json.loads(sorted(folder.glob('*.json'))[0].read_text(encoding='utf-8'))
+        self.assertEqual(data['manifest']['count'], count)
+        backup_ids = {row['id'] for row in data['proposals']}
+        self.assertEqual(backup_ids, set(ids))
+        self.assertTrue(set(oldest_ids) <= backup_ids)
+        self.assertTrue(set(newest_ids) <= backup_ids)
+
+    def test_reevaluate_preserves_actual_and_confirmed_in_mixed_account(self):
+        folder = self._backup_dir()
+        sim = self._proposal(entry_type='MARKET')
+        self._seed(self._tp_bars())
+        old_evaluated = self.t0 + timedelta(hours=1)
+
+        # ACTUAL с не-CONFIRMED статусом: без восстановления evaluator переключил
+        # бы его в SIMULATED через _evaluate_simulated.
+        actual = self._proposal(
+            outcome_mode='ACTUAL', outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('98.5000'), outcome_evaluated_at=old_evaluated,
+            outcome_entry_type='LIMIT',
+        )
+
+        # CONFIRMED с ACTUAL-исходом без позиции: evaluator привязал бы позицию
+        # и перезаписал поля; исходный position_id === None.
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='MANUAL', side='LONG',
+            status='CLOSED', entry_price=Decimal('100.00'), current_price=Decimal('110.00'),
+            exit_price=Decimal('110.00'), realized_pnl=Decimal('98.5000'),
+            size=Decimal('10.0'), leverage=1,
+            stop_loss_price=Decimal('95.00'), initial_stop_price=Decimal('95.00'),
+            take_profit_price=Decimal('110.00'),
+        )
+        Position.objects.filter(pk=pos.pk).update(opened_at=self.t0 + timedelta(hours=2))
+        confirmed = self._proposal(
+            status='CONFIRMED', decided_at=self.t0 + timedelta(hours=2),
+            outcome_mode='ACTUAL', outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('98.5000'), outcome_evaluated_at=old_evaluated,
+        )
+
+        fields = (
+            'outcome_mode', 'outcome_status', 'outcome_pnl_usd',
+            'outcome_evaluated_at', 'outcome_entry_type',
+            'outcome_failure_reason', 'position_id',
+        )
+        preserved_ids = [actual.pk, confirmed.pk]
+
+        def snapshot():
+            return list(
+                TradeProposal.objects.filter(pk__in=preserved_ids)
+                .order_by('pk').values_list(*fields)
+            )
+
+        before = snapshot()
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+        self.assertEqual(snapshot(), before)
+
+        sim.refresh_from_db()
+        self.assertEqual(sim.outcome_status, 'TP_HIT')
+        data = json.loads(sorted(folder.glob('*.json'))[0].read_text(encoding='utf-8'))
+        self.assertEqual([row['id'] for row in data['proposals']], [sim.pk])

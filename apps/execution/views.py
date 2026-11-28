@@ -1082,9 +1082,9 @@ _OUTCOME_DISPLAY_MAP = {
     'SL_HIT': ('ds-badge-short', 'Стоп-лосс'),
     'TIME_EXIT_LOSS': ('ds-badge-short', 'Минус по горизонту'),
     'BREAKEVEN': ('ds-badge-muted', 'Безубыток'),
-    'NOT_FILLED': ('ds-badge-muted', 'Цена не дошла'),
-    'NO_DATA': ('ds-badge-warn', 'Нет свечей'),
-    'TRACKING': ('ds-badge-info', 'В наблюдении'),
+    'NOT_FILLED': ('ds-badge-muted', 'Сигнал не сработал'),
+    'NO_DATA': ('ds-badge-warn', 'Нет данных для оценки'),
+    'TRACKING': ('ds-badge-info', 'Ожидает входа'),
     'LIVE_POSITION': ('ds-badge-info', 'В работе (позиция)'),
 }
 
@@ -1093,6 +1093,24 @@ _OUTCOME_MODE_LABELS = {
     'SIMULATED': 'Симуляция (свечи)',
 }
 
+_OUTCOME_FAILURE_LABELS = {
+    'GAP': 'Разрыв цены, вход отменён',
+    'PRICE_NOT_REACHED': 'Цена не дошла до уровня',
+    'INVALID_RISK': 'Некорректные параметры риска',
+    'EXEC_ERROR': 'Ошибка исполнения',
+}
+
+_OUTCOME_ENTRY_TYPE_LABELS = {
+    'MARKET': 'рынок',
+    'LIMIT': 'лимит',
+}
+
+_OUTCOME_LABEL_HINT = (
+    'В Win Rate входят только сигналы с финальным исходом (прибыль, убыток или безубыток). '
+    'Ожидающие входа и несостоявшиеся сигналы, а также сигналы без данных для оценки, '
+    'не учитываются.'
+)
+
 
 def _format_outcome_fields(proposal: TradeProposal) -> dict:
     """Format persisted TradeProposal outcome metrics into UI-ready Russian labels and numeric flags."""
@@ -1100,6 +1118,9 @@ def _format_outcome_fields(proposal: TradeProposal) -> dict:
     mode = str(getattr(proposal, 'outcome_mode', '') or '')
     default_label = 'Не оценивался' if proposal.status == 'FAILED' else 'Ожидает оценки'
     badge_cls, label = _OUTCOME_DISPLAY_MAP.get(st, ('ds-badge-muted', default_label))
+    failure_reason = str(getattr(proposal, 'outcome_failure_reason', '') or '')
+    if st == 'NOT_FILLED' and failure_reason in _OUTCOME_FAILURE_LABELS:
+        label = _OUTCOME_FAILURE_LABELS[failure_reason]
     mode_label = _OUTCOME_MODE_LABELS.get(mode, '')
 
     raw_pnl = getattr(proposal, 'outcome_pnl_usd', None)
@@ -1935,18 +1956,6 @@ def signals_desk_view(request):
                 messages.error(request, f"Не удалось добавить позицию: {exc}")
             return _signals_redirect()
 
-        if action == 'recompute_archive_outcomes':
-            summary = SignalOutcomeEvaluator.evaluate_account(
-                account,
-                limit=100,
-                include_no_data=True,
-            )
-            messages.success(
-                request,
-                f"Пересчёт архива завершён: проверено {summary['checked']}, финализировано {summary['finalized']}.",
-            )
-            return _signals_redirect()
-
     # ---------- GET: сборка данных для Пульта Сигналов (без сетевых вызовов) ----------
     now = timezone.now()
     open_pair_ids = (
@@ -2038,6 +2047,9 @@ def signals_desk_view(request):
             'status_label': st_label,
             'archive_reason': arch_reason,
             'decided_display': decided_display,
+            'outcome_entry_type_label': _OUTCOME_ENTRY_TYPE_LABELS.get(
+                str(getattr(arch, 'outcome_entry_type', '') or '').strip().upper(), ''
+            ),
         })
     archive_stats = SignalOutcomeEvaluator.summarize([a['obj'] for a in archived_proposals])
 
@@ -2211,6 +2223,7 @@ def signals_desk_view(request):
         'pending_proposals': pending_proposals,
         'archived_proposals': archived_proposals,
         'archive_stats': archive_stats,
+        'outcome_label_hint': _OUTCOME_LABEL_HINT,
         'manual_positions': manual_positions,
         'closed_manual_positions': closed_manual_positions,
         'closed_manual_pnl': closed_manual_pnl.quantize(Decimal('0.01')),

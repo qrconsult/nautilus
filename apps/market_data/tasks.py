@@ -169,6 +169,7 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
         stop_loss_price=stop,
         take_profit_price=Decimal(str(signal['take_profit'])) if signal.get('take_profit') else None,
         macro_regime=macro_regime_val,
+        outcome_entry_type=signal.get('entry_type') or 'MARKET',
         reason=str(signal.get('reason', '')),
         signal={
             'strategy': new_strategy,
@@ -442,6 +443,7 @@ def run_market_data_scheduler():
                             account=acc,
                             pair=pair,
                             mode=trade_mode,
+                            outcome_entry_type=signal.get('entry_type') or 'MARKET',
                             side=signal['action'],
                             size_usd=size_usd,
                             entry_price=Decimal(str(signal['entry_price'])),
