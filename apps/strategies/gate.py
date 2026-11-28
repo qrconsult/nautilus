@@ -37,7 +37,7 @@ class ResearchGate:
         'TRIPLE_SUPERTREND': 'triple_supertrend',
         'MODERATE_TREND': 'moderate_trend',
         'FUNDING_SQUEEZE': 'funding_squeeze',
-        'STUDIO_ACTIVE': 'studio_active',
+        'STUDIO_ACTIVE': 'studio_rules',
         'CARRY_ONLY': 'funding_squeeze',
     }
 
@@ -52,12 +52,6 @@ class ResearchGate:
         if not settings.require_research_approval:
             return GateDecision(True, "Research gate отключён администратором.")
 
-        if strategy == 'studio_active':
-            return GateDecision(
-                False,
-                "Пользовательская стратегия Strategy Studio не прошла walk-forward допуск wf-v1 для LIVE.",
-            )
-
         result = (
             BacktestResult.objects
             .filter(pair=pair, strategy=strategy)
@@ -65,6 +59,11 @@ class ResearchGate:
             .first()
         )
         if result is None:
+            if strategy == 'studio_rules':
+                return GateDecision(
+                    False,
+                    "Нет ни одного бэктеста Strategy Studio (studio_rules) для этой пары.",
+                )
             return GateDecision(False, "Нет ни одного бэктеста для этой пары.")
 
         return cls.evaluate_result(result, settings=settings, now=now)
@@ -83,6 +82,22 @@ class ResearchGate:
                 f"Бэктест сделан устаревшим движком {result.engine_version}; нужен {cls.ENGINE_VERSION}.",
                 result,
             )
+        if result.strategy == 'studio_rules':
+            # Рецепт мог измениться после бэктеста: LIVE разрешён только для
+            # того же самого набора правил, который проходил walk-forward.
+            from apps.strategies.studio import StrategyStudioService
+
+            active = StrategyStudioService.get_active_strategy()
+            active_hash = str((active or {}).get('config_hash') or '')
+            result_hash = str((result.params or {}).get('config_hash') or '')
+            if not active_hash or not result_hash or active_hash != result_hash:
+                return GateDecision(
+                    False,
+                    "Strategy Studio: конфигурация изменена после бэктеста "
+                    "(хэш активной конфигурации не совпадает с хэшом результата). "
+                    "Запустите walk-forward заново.",
+                    result,
+                )
         if result.status != 'PASSED' or not result.is_oos_positive:
             return GateDecision(False, f"Последний бэктест не прошёл OOS (статус {result.status}).", result)
         if result.oos_trades < settings.min_oos_trades:

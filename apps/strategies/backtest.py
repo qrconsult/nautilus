@@ -1,5 +1,6 @@
 import bisect
 import hashlib
+import json
 import logging
 import math
 import statistics
@@ -704,6 +705,20 @@ class BacktestEngine:
     )
 
     @classmethod
+    def _warmup_bars(cls, strategy: str, params: dict | None = None) -> int:
+        """Число бар прогрева: 220 при включённом EMA>=200, иначе 50."""
+        if strategy == 'studio_rules':
+            ema = ((params or {}).get('rules') or {}).get('ema_trend') or {}
+            try:
+                period = int(ema.get('period', 0) or 0)
+            except (TypeError, ValueError):
+                period = 0
+            if ema.get('enabled') and period >= 200:
+                return 220
+            return 50
+        return 220 if strategy in cls.EMA200_STRATEGIES else 50
+
+    @classmethod
     def _funding_rate_at(cls, funding: list[FundingPoint], funding_ts: list, bar_ts, timeframe: str) -> float:
         if not funding:
             return 0.0
@@ -946,6 +961,7 @@ class BacktestEngine:
         if not isinstance(strategy, str) or strategy not in (
             'funding_squeeze', 'moderate_trend', 'trend_breakout', 'wave_reversal',
             'ema_supertrend', 'triple_supertrend', 'mean_reversion', 'volatility_squeeze',
+            'studio_rules',
         ):
             raise ValueError(f"Неизвестная стратегия бэктеста: {strategy!r}")
 
@@ -1005,6 +1021,26 @@ class BacktestEngine:
                         bars, funding, funding_ts, i - 1, params, indicators, timeframe=timeframe,
                         oi=oi_points, oi_ts=oi_ts,
                     )
+                elif strategy == 'studio_rules':
+                    # Правила Studio считаются по закрытой свече i-1; вход —
+                    # по open текущей. Стоп/TP от _compute_stop_tp переводятся
+                    # в проценты, чтобы использовать общую машину сделок.
+                    from apps.strategies.studio import _compute_stop_tp, _score_bar
+
+                    action, _, _, _ = _score_bar(i - 1, bars, indicators, params)
+                    signal = None
+                    if action in ('LONG', 'SHORT'):
+                        side = 1 if action == 'LONG' else -1
+                        ref = bar.open
+                        stop, tp = _compute_stop_tp(
+                            action, ref, indicators['atr'][i - 1], params,
+                        )
+                        signal = {
+                            'side': side,
+                            'stop_pct': abs(ref - stop) / ref if ref > 0 else 0.0,
+                            'tp_pct': abs(tp - ref) / ref if tp and ref > 0 else 0.0,
+                            'step_r': float(params.get('trailing_step_r') or 0.0),
+                        }
                 else:
                     signal = cls._signal_funding(
                         bars, funding, i - 1, params, timeframe=timeframe,
@@ -1043,14 +1079,14 @@ class BacktestEngine:
                     if bar.low <= position['stop']:
                         exit_price = min(bar.open, position['stop']) * (1.0 - cls.SLIPPAGE)
                         reason = 'stop'
-                    elif bar.high >= position['tp']:
+                    elif position['tp'] and bar.high >= position['tp']:
                         exit_price = position['tp'] * (1.0 - cls.SLIPPAGE)
                         reason = 'take'
                 else:
                     if bar.high >= position['stop']:
                         exit_price = max(bar.open, position['stop']) * (1.0 + cls.SLIPPAGE)
                         reason = 'stop'
-                    elif bar.low <= position['tp']:
+                    elif position['tp'] and bar.low <= position['tp']:
                         exit_price = position['tp'] * (1.0 + cls.SLIPPAGE)
                         reason = 'take'
 
@@ -1158,6 +1194,7 @@ class BacktestEngine:
         if strategy not in (
             'funding_squeeze', 'moderate_trend', 'trend_breakout', 'wave_reversal',
             'ema_supertrend', 'triple_supertrend', 'mean_reversion', 'volatility_squeeze',
+            'studio_rules',
         ):
             raise ValueError(f"Неизвестная стратегия для сетки параметров: {strategy!r}")
         if strategy == 'wave_reversal':
@@ -1241,6 +1278,12 @@ class BacktestEngine:
                 for stop in (1.5, 2.0, 2.5)
                 for tp in (2.0, 3.0, 4.0)
             ]
+        if strategy == 'studio_rules':
+            # Один активный рецепт: никакого перебора параметров.
+            from apps.strategies.studio import StrategyStudioService
+
+            active = StrategyStudioService.get_active_strategy()
+            return [active] if active else []
         if has_oi:
             return [
                 {'high_threshold': high, 'low_threshold': low,
@@ -1266,6 +1309,12 @@ class BacktestEngine:
 
     @classmethod
     def _indicator_cache_key(cls, strategy: str, params: dict) -> tuple:
+        if strategy == 'studio_rules':
+            # Разные рецепты не должны делить кэш индикаторов.
+            return (
+                strategy,
+                str(params.get('config_hash') or json.dumps(params, sort_keys=True, default=str)),
+            )
         if strategy == 'moderate_trend':
             return (
                 strategy,
@@ -1312,6 +1361,10 @@ class BacktestEngine:
     @classmethod
     def _build_indicators(cls, bars: list[Bar], strategy: str, params: dict) -> dict:
         closes = [b.close for b in bars]
+        if strategy == 'studio_rules':
+            from apps.strategies.studio import _precompute_series
+
+            return _precompute_series(bars, params)
         if strategy in ('moderate_trend', 'trend_breakout'):
             ind = {
                 'ema_fast': _ema(closes, int(params.get('ema_fast', 20))),
@@ -1439,7 +1492,18 @@ class BacktestEngine:
     ) -> BacktestResult:
         bars, funding = cls.load_data(pair, timeframe)
         oi = cls.load_oi(pair)
-        min_train_bars = min_train_bars or (220 if strategy in cls.EMA200_STRATEGIES else 50)
+        if strategy == 'studio_rules' and not grid:
+            grid = cls._default_grid(strategy, has_oi=bool(oi))
+            if not grid:
+                return BacktestResult.objects.create(
+                    pair=pair, strategy=strategy, timeframe=timeframe,
+                    status='INSUFFICIENT',
+                    failure_reason='Нет активной конфигурации Strategy Studio для walk-forward.',
+                    is_oos_positive=False, approved_for_live=False,
+                )
+        min_train_bars = min_train_bars or cls._warmup_bars(
+            strategy, grid[0] if grid else None,
+        )
         min_bars = min_train_bars + min_test_bars
         if len(bars) < min_bars:
             return BacktestResult.objects.create(
@@ -1473,19 +1537,19 @@ class BacktestEngine:
             test_indices = [j for j, b in enumerate(bars) if train_end <= b.ts < test_end]
             if len(train_bars) >= min_train_bars and len(test_indices) >= min_test_bars:
                 first_test_idx, last_test_idx = test_indices[0], test_indices[-1]
-                # Warmup: индикаторы должны быть прогреты на истории до OOS,
-                # но входы разрешены только с first_test_idx.
-                warmup = 220 if strategy in cls.EMA200_STRATEGIES else 50
-                context_start = max(0, first_test_idx - warmup)
-                context_bars = bars[context_start:last_test_idx + 1]
-                trade_start_index = first_test_idx - context_start
-
                 best_params, evaluated = cls._optimize(
                     train_bars, funding, strategy, timeframe, grid,
                     initial_equity=initial_equity, risk_pct=risk_pct,
                     max_leverage=max_leverage, max_position_pct=max_position_pct,
                     oi=oi,
                 )
+                # Warmup: индикаторы должны быть прогреты на истории до OOS,
+                # но входы разрешены только с first_test_idx.
+                warmup = cls._warmup_bars(strategy, best_params)
+                context_start = max(0, first_test_idx - warmup)
+                context_bars = bars[context_start:last_test_idx + 1]
+                trade_start_index = first_test_idx - context_start
+
                 sim = cls.simulate(
                     context_bars, funding, best_params, strategy=strategy, timeframe=timeframe,
                     initial_equity=initial_equity, risk_pct=risk_pct,
@@ -1494,10 +1558,18 @@ class BacktestEngine:
                     oi=oi,
                 )
                 m = sim['metrics']
+                fold_params = {k: v for k, v in best_params.items() if k != '_trials'}
+                if strategy == 'studio_rules':
+                    from apps.strategies.studio import config_hash as studio_config_hash
+
+                    # Пересчитываем из рецепта, а не доверяем полю из запроса:
+                    # подменённый хэш не должен открывать LIVE.
+                    fold_params['config_hash'] = studio_config_hash(fold_params)
+                    fold_params['studio_config_id'] = str(fold_params.get('id') or '')
                 folds.append({
                     'train_start': train_start.isoformat(), 'train_end': train_end.isoformat(),
                     'test_start': train_end.isoformat(), 'test_end': test_end.isoformat(),
-                    'params': {k: v for k, v in best_params.items() if k != '_trials'},
+                    'params': fold_params,
                     'trials': evaluated,
                     'oos_net_return_pct': m.get('net_return_pct', 0),
                     'oos_max_drawdown_pct': m.get('max_drawdown_pct', 0),
