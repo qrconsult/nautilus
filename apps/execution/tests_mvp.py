@@ -7,9 +7,11 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.utils import timezone
 
 from apps.accounts.models import UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.strategies.arbitrage import CrossExchangeArbitrageScanner
 from apps.strategies.lab_jobs import LabJobManager
@@ -477,3 +479,62 @@ class GlobalAdminEndpointPermissionTests(TestCase):
                 '/api/system/services/', {'service': 'scheduler', 'action': 'stop'},
             )
         self.assertEqual(stopped.status_code, 200)
+
+
+class SchedulerOnceJobTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='sched_once_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Paper', exchange_id='bybit',
+        )
+
+    def _job(self):
+        return LabJob.objects.create(
+            kind='scheduler_once', account=self.account, params_hash='once',
+            params_json={}, status='QUEUED', stage='queued', created_by_id=self.user.id,
+        )
+
+    def test_executor_reads_counters_from_heartbeat(self):
+        def fake_run():
+            SystemHeartbeat.objects.update_or_create(
+                name='market_data_scheduler',
+                defaults={'last_seen': timezone.now(), 'details': {
+                    'pairs_updated': 7, 'signals_found': 2, 'carry_opened': 1,
+                }},
+            )
+            return 7
+
+        with patch(
+            'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
+            return_value=False,
+        ), patch('apps.market_data.tasks.run_market_data_scheduler', side_effect=fake_run):
+            result = LabJobManager._execute_scheduler_once(self._job())
+        self.assertEqual(
+            result, {'ok': True, 'updated': 7, 'signals': 2, 'carry_opened': 1},
+        )
+
+    def test_executor_refuses_when_external_worker_active(self):
+        with patch(
+            'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
+            return_value=True,
+        ), patch('apps.market_data.tasks.run_market_data_scheduler') as run_scheduler:
+            with self.assertRaises(RuntimeError):
+                LabJobManager._execute_scheduler_once(self._job())
+        run_scheduler.assert_not_called()
+
+    def test_enqueue_run_sync_dispatches_scheduler_once(self):
+        with patch(
+            'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
+            return_value=False,
+        ), patch('apps.market_data.tasks.run_market_data_scheduler', return_value=0):
+            job, reused = LabJobManager.enqueue_or_reuse(
+                kind='scheduler_once', account=self.account, params={},
+                user_id=self.user.id, run_sync=True,
+            )
+        job.refresh_from_db()
+        self.assertFalse(reused)
+        self.assertEqual(job.kind, 'scheduler_once')
+        self.assertEqual(job.status, 'DONE')
+        self.assertEqual(job.result_json['updated'], 0)
+        self.assertEqual(job.result_json['signals'], 0)
+        self.assertEqual(job.result_json['carry_opened'], 0)

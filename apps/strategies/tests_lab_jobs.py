@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -138,4 +139,32 @@ class LabJobsApiTests(TestCase):
     def test_get_malformed_job_id_is_not_found(self):
         response = self.client.get('/api/lab/jobs/', {'job_id': 'not-a-uuid'})
         self.assertEqual(response.status_code, 404)
+        self.assertFalse(json.loads(response.content)['ok'])
+
+    def _post_scheduler_once(self):
+        return self.client.post(
+            '/api/lab/jobs/',
+            data=json.dumps({
+                'action': 'enqueue',
+                'kind': 'scheduler_once',
+                'account_id': self.account.id,
+                'params': {},
+            }),
+            content_type='application/json',
+        )
+
+    def test_scheduler_once_rejected_while_external_worker_active(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        with patch(
+            'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
+            return_value=True,
+        ):
+            response = self._post_scheduler_once()
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(json.loads(response.content)['ok'])
+
+    def test_scheduler_once_is_staff_only(self):
+        response = self._post_scheduler_once()
+        self.assertEqual(response.status_code, 403)
         self.assertFalse(json.loads(response.content)['ok'])
