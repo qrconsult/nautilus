@@ -132,3 +132,8 @@ class LabJobsApiTests(TestCase):
         )
         response = self.client.get('/api/lab/jobs/', {'job_id': str(job.id)})
         self.assertEqual(response.status_code, 404)
+
+    def test_get_malformed_job_id_is_not_found(self):
+        response = self.client.get('/api/lab/jobs/', {'job_id': 'not-a-uuid'})
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(json.loads(response.content)['ok'])

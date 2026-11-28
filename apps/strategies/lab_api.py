@@ -1,6 +1,7 @@
 """Опрос очереди лабораторных задач и постановка задач в очередь."""
 
 import json
+import uuid
 
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
@@ -29,7 +30,11 @@ def api_lab_jobs(request):
     if request.method == 'GET':
         job_id = str(request.GET.get('job_id') or '').strip()
         if job_id:
-            job = LabJob.objects.filter(id=job_id).first()
+            try:
+                parsed_id = uuid.UUID(job_id)
+            except (ValueError, AttributeError, TypeError):
+                return _error("Задача не найдена.", 404)
+            job = LabJob.objects.filter(id=parsed_id).first()
             if job is None or job.created_by_id != request.user.id:
                 return _error("Задача не найдена.", 404)
             return JsonResponse({'ok': True, 'job': LabJobManager.serialize(job)})
