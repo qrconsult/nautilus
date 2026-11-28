@@ -1,8 +1,11 @@
 import json
+import os
 import tempfile
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import skipIf, skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -664,3 +667,92 @@ class SchedulerWorkerControlTests(TestCase):
         self.assertEqual(hb.details['source'], 'worker')
         self.assertEqual(hb.details['pid'], 4242)
         self.assertTrue(self.launch_file.exists())
+
+    @skipUnless(os.name == 'nt', 'проверка формата tasklist под Windows')
+    def test_tasklist_csv_pid_column_stops_live_worker(self):
+        from apps.core.scheduler_worker import _terminate_pid as real_terminate
+
+        self._prepare_running_worker(pid=4242)
+        csv_row = '"python.exe","4242","Console","1","12,345 K"\n'
+        state = {'terminated': False}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == 'tasklist':
+                if state['terminated']:
+                    return SimpleNamespace(stdout='', stderr='', returncode=0)
+                return SimpleNamespace(stdout=csv_row, stderr='', returncode=0)
+            state['terminated'] = True
+            return SimpleNamespace(stdout='', stderr='', returncode=0)
+
+        with patch('apps.core.scheduler_worker.subprocess.run', side_effect=fake_run), \
+             patch('apps.core.scheduler_worker._terminate_pid',
+                   wraps=real_terminate) as terminate:
+            resp = self._post('stop_worker')
+
+        terminate.assert_called_once_with(4242)
+        self.assertEqual(resp.status_code, 200)
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details['source'], 'stopped')
+        self.assertFalse(self.launch_file.exists())
+
+    @skipIf(os.name == 'nt', 'проверка os.kill под POSIX')
+    def test_posix_live_pid_stops_worker(self):
+        from apps.core.scheduler_worker import _terminate_pid as real_terminate
+
+        self._prepare_running_worker(pid=4242)
+        state = {'terminated': False}
+
+        def fake_kill(pid, sig=0):
+            if sig != 0:
+                state['terminated'] = True
+                return None
+            if state['terminated']:
+                raise ProcessLookupError
+            return None
+
+        with patch('apps.core.scheduler_worker.os.kill', side_effect=fake_kill), \
+             patch('apps.core.scheduler_worker._terminate_pid',
+                   wraps=real_terminate) as terminate:
+            resp = self._post('stop_worker')
+
+        terminate.assert_called_once_with(4242)
+        self.assertEqual(resp.status_code, 200)
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details['source'], 'stopped')
+
+    def test_stale_heartbeat_pid_is_not_terminated(self):
+        self.launch_file.write_text(
+            json.dumps({'pid': 4242, 'started_at': timezone.now().isoformat()}),
+            encoding='utf-8',
+        )
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={'last_seen': timezone.now() - timedelta(minutes=30), 'details': {
+                'source': 'worker', 'pid': 4242, 'state': 'ok',
+            }},
+        )
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True), \
+             patch('apps.core.scheduler_worker._terminate_pid') as terminate:
+            resp = self._post('stop_worker')
+        self.assertEqual(resp.status_code, 409)
+        terminate.assert_not_called()
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details['source'], 'worker')
+        self.assertEqual(hb.details['pid'], 4242)
+        self.assertTrue(self.launch_file.exists())
+
+    def test_stale_heartbeat_does_not_block_spawn(self):
+        from apps.core.scheduler_worker import spawn_worker
+
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={'last_seen': timezone.now() - timedelta(minutes=30), 'details': {
+                'source': 'worker', 'pid': 999999, 'state': 'ok',
+            }},
+        )
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True) as alive, \
+             patch('apps.core.scheduler_worker.subprocess.Popen') as popen:
+            result = spawn_worker()
+        alive.assert_not_called()
+        popen.assert_called_once()
+        self.assertEqual(result['status'], 'starting')

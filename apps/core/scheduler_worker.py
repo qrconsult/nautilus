@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import signal
@@ -21,6 +22,7 @@ from django.utils.dateparse import parse_datetime
 HEARTBEAT_NAME = 'market_data_scheduler'
 WORKER_SOURCE = 'worker'
 FRESH_LAUNCH_SEC = 60
+HEARTBEAT_MAX_AGE_MIN = 15
 
 BASE_DIR = Path(settings.BASE_DIR)
 LAUNCH_FILE = BASE_DIR / 'memory' / 'scheduler_worker.json'
@@ -69,8 +71,12 @@ def pid_alive(pid: int) -> bool:
             )
         except (OSError, subprocess.SubprocessError):
             return False
-        line = (result.stdout or '').strip().splitlines()
-        return bool(line) and line[0].split(',', 1)[0].strip('"') == str(pid)
+        lines = (result.stdout or '').strip().splitlines()
+        if not lines:
+            return False
+        # tasklist /FO CSV: '"image.exe","1424","Console","1",...' — PID — второй столбец.
+        row = next(csv.reader([lines[0]]), [])
+        return len(row) > 1 and row[1].strip() == str(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -91,11 +97,25 @@ def _detached_kwargs() -> dict:
     return {'start_new_session': True}
 
 
+def _heartbeat_age_minutes(hb) -> float:
+    if hb is None or hb.last_seen is None:
+        return float('inf')
+    return (timezone.now() - hb.last_seen).total_seconds() / 60.0
+
+
 def _heartbeat_pid() -> int | None:
+    """PID живого воркера из свежей heartbeat; чужие и устаревшие метки игнорируются."""
     from apps.core.models import SystemHeartbeat
 
     hb = SystemHeartbeat.objects.filter(name=HEARTBEAT_NAME).first()
-    pid = (hb.details or {}).get('pid') if hb else None
+    if hb is None:
+        return None
+    details = hb.details or {}
+    if details.get('source') not in (WORKER_SOURCE, 'docker'):
+        return None
+    if _heartbeat_age_minutes(hb) > HEARTBEAT_MAX_AGE_MIN:
+        return None
+    pid = details.get('pid')
     return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
@@ -186,6 +206,10 @@ def stop_worker() -> dict:
     if details.get('source') != WORKER_SOURCE or details.get('pid') != pid:
         raise SchedulerWorkerError(
             'Heartbeat воркера не совпадает с записью запуска; остановка заблокирована.'
+        )
+    if _heartbeat_age_minutes(hb) > HEARTBEAT_MAX_AGE_MIN:
+        raise SchedulerWorkerError(
+            'Heartbeat воркера устарел; остановка заблокирована, чтобы не задеть чужой процесс.'
         )
 
     if pid_alive(pid):
