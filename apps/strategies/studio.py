@@ -12,6 +12,7 @@ from django.conf import settings
 
 from apps.decision.arbiter import SignalArbiter
 from apps.exchanges.models import TradingPair
+from apps.market_data.bootstrap_pool import get_pair_market_snapshot
 from apps.market_data.indicators import _bollinger, _donchian
 from apps.market_data.models import Candle
 from apps.market_data.quality import closed_candle_cutoff
@@ -610,9 +611,10 @@ class StrategyStudioService:
         if action in ('LONG', 'SHORT'):
             stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg)
 
+        # Арбитр намеренно не вызывается здесь: resolver.py уже использует этот
+        # контур, а terminal_api.py применяет арбитр позже с полным контекстом.
+        # Превью Studio получает арбитр через evaluate_with_arbiter().
         arbiter = None
-        if cfg['rules']['rag_arbiter']['enabled']:
-            arbiter = SignalArbiter.evaluate({'action': action, 'pair': pair.symbol, 'metrics': {}})
 
         return {
             'action': action,
@@ -629,6 +631,63 @@ class StrategyStudioService:
             'rule_votes': details,
             'arbiter': arbiter,
         }
+
+    @classmethod
+    def evaluate_with_arbiter(
+        cls,
+        raw_cfg: dict,
+        pair: TradingPair,
+        account,
+        settings=None,
+    ) -> dict:
+        """Сигнал для превью Studio с арбитром, получившим реальный контекст.
+
+        `settings` сохранён в сигнатуре для единообразия с evaluate_active_strategy;
+        арбитр сам читает глобальные настройки, базу знаний и контекст источников.
+        """
+        cfg = _sanitize_strategy(raw_cfg)
+        live = cls.evaluate_live(cfg, pair)
+
+        try:
+            snapshot = get_pair_market_snapshot(pair)
+            funding_pct = snapshot.get('funding_pct')
+        except Exception:
+            funding_pct = None
+        funding_available = funding_pct is not None
+        if not funding_available:
+            note = 'Нет данных о фандинге по паре: арбитр использует значение 0.'
+            live['reason'] = ' '.join(
+                part for part in (str(live.get('reason') or '').strip(), note) if part
+            )
+            live['funding_note'] = note
+
+        signal = {
+            **live,
+            'pair': pair.symbol,
+            'strategy': cfg['id'],
+            'metrics': {'funding_rate_pct': float(funding_pct) if funding_available else 0.0},
+        }
+
+        try:
+            from apps.decision.fundamentals import FundamentalRegimeService
+
+            fundamental_snapshot = FundamentalRegimeService.get_snapshot()
+        except Exception:
+            fundamental_snapshot = None
+        try:
+            from apps.decision.influencer_context import InfluencerContextService
+
+            influencer_ctx = InfluencerContextService.get_recent_context(limit=10)
+        except Exception:
+            influencer_ctx = None
+
+        arbiter = SignalArbiter.evaluate(
+            signal,
+            account=account,
+            fundamental_snapshot=fundamental_snapshot,
+            influencer_ctx=influencer_ctx,
+        )
+        return {**live, 'arbiter': arbiter}
 
     @classmethod
     def backtest(cls, raw_cfg: dict, pair: TradingPair, limit: int = 500, fee_pct: float = 0.05) -> dict:

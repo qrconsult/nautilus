@@ -220,6 +220,38 @@ class MVPIntegrationTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn('running', resp.json()['services']['sync_history'])
 
+    def test_studio_run_preview_uses_arbiter_with_account(self):
+        cfg = {
+            'id': 'preview_test',
+            'name': 'Превью',
+            'timeframe': '4h',
+            'min_votes': 1,
+            'rules': {'ema_trend': {'enabled': True, 'period': 50}},
+        }
+        live = {'action': 'HOLD', 'symbol': 'BTC/USDT:USDT', 'arbiter': {'label': 'Проверка'}}
+        with patch(
+            'apps.execution.mvp_views.StrategyStudioService.evaluate_with_arbiter',
+            return_value=live,
+        ) as mock_eval, patch(
+            'apps.execution.mvp_views.StrategyStudioService.backtest',
+            return_value={'ok': True},
+        ):
+            resp = self.client.post(
+                '/api/studio/run/',
+                data=json.dumps({'strategy': cfg, 'symbol': 'BTC/USDT:USDT'}),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['live']['arbiter']['label'], 'Проверка')
+        args = mock_eval.call_args.args
+        self.assertEqual(args[0], cfg)
+        self.assertEqual(args[1].symbol, 'BTC/USDT:USDT')
+        self.assertEqual(args[2].user, self.user)
+        self.assertIsNotNone(mock_eval.call_args.kwargs['settings'])
+
 
 class GlobalAdminEndpointPermissionTests(TestCase):
     """Global controls must not be reachable by an ordinary authenticated user."""

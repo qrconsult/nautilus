@@ -991,8 +991,9 @@ def api_studio_run(request):
     cfg = data.get('strategy') or {}
     if not isinstance(cfg, dict):
         return _error("Параметр strategy должен быть JSON-объектом.", 400)
+    settings = SystemGlobalSettings.get_settings()
     try:
-        live = StrategyStudioService.evaluate_live(cfg, pair)
+        live = StrategyStudioService.evaluate_with_arbiter(cfg, pair, account, settings=settings)
         bt = StrategyStudioService.backtest(cfg, pair, limit=500)
     except (ValueError, TypeError) as exc:
         return _error(exc, 400)

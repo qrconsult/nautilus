@@ -43,6 +43,7 @@ class StrategyStudioTests(TestCase):
             ))
             price = c
         Candle.objects.bulk_create(objs)
+        self.cfg = self.make_cfg()
 
     def make_cfg(self, name='Ensemble X', **overrides):
         cfg = {
@@ -91,6 +92,36 @@ class StrategyStudioTests(TestCase):
         }
         self.assertNotIn('id', raw)
         self.assertEqual(config_hash(raw), config_hash(dict(raw)))
+
+    @patch('apps.strategies.studio.SignalArbiter.evaluate')
+    def test_preview_passes_strategy_and_funding_metrics(self, mock_eval):
+        StrategyStudioService.evaluate_with_arbiter(self.cfg, self.pair, self.account)
+        signal = mock_eval.call_args.args[0]
+        assert signal['strategy'] == self.cfg['id']
+        assert 'funding_rate_pct' in signal['metrics']
+        assert mock_eval.call_args.kwargs['account'] == self.account
+
+    @patch('apps.strategies.studio.SignalArbiter.evaluate')
+    def test_live_evaluation_does_not_call_arbiter(self, mock_eval):
+        cfg = {**self.cfg, 'rules': {**self.cfg['rules'], 'rag_arbiter': {'enabled': True}}}
+        live = StrategyStudioService.evaluate_live(cfg, self.pair)
+        mock_eval.assert_not_called()
+        self.assertIsNone(live['arbiter'])
+
+    @patch('apps.strategies.studio.SignalArbiter.evaluate')
+    @patch('apps.strategies.studio.get_pair_market_snapshot')
+    def test_preview_uses_real_funding_and_reports_absent_funding(self, mock_snapshot, mock_eval):
+        mock_snapshot.return_value = {'funding_pct': 0.07}
+        result = StrategyStudioService.evaluate_with_arbiter(self.cfg, self.pair, self.account)
+        signal = mock_eval.call_args.args[0]
+        self.assertEqual(signal['metrics']['funding_rate_pct'], 0.07)
+        self.assertNotIn('Нет данных', result.get('reason', ''))
+
+        mock_snapshot.return_value = {'funding_pct': None}
+        result = StrategyStudioService.evaluate_with_arbiter(self.cfg, self.pair, self.account)
+        signal = mock_eval.call_args.args[0]
+        self.assertEqual(signal['metrics']['funding_rate_pct'], 0.0)
+        self.assertIn('Нет данных', result.get('reason', ''))
 
     def test_config_hash_ignores_state_flags(self):
         base = self.make_cfg()
