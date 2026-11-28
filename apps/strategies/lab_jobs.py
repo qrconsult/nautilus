@@ -59,7 +59,7 @@ class LabJobManager:
         account,
         pair=None,
         params: dict,
-        user_id: int | None = None,
+        user_id: int,
         run_sync: bool = False,
     ) -> tuple[LabJob, bool]:
         """Вернуть активную задачу с теми же параметрами или поставить новую.
@@ -170,6 +170,8 @@ class LabJobManager:
     @classmethod
     def _execute(cls, job: LabJob) -> dict:
         """Выполнить задачу по её типу."""
+        if not isinstance(job.params_json, dict):
+            raise ValueError("Параметры задачи должны быть объектом.")
         if job.kind == 'carry_scan':
             return cls._execute_carry_scan(job)
         if job.kind == 'research_wf':
@@ -178,8 +180,6 @@ class LabJobManager:
             return cls._execute_arb_scan(job)
         if job.kind == 'scheduler_once':
             return cls._execute_scheduler_once(job)
-        if not isinstance(job.params_json, dict):
-            raise ValueError("Параметры задачи должны быть объектом.")
         return {'ok': True}
 
     @staticmethod

@@ -25,6 +25,20 @@ class LabJobManagerTests(TestCase):
             symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC', quote_asset='USDT',
         )
 
+    def test_enqueue_requires_user_id(self):
+        with self.assertRaises(TypeError):
+            LabJobManager.enqueue_or_reuse(kind='carry_scan', account=self.account, params={})
+
+    def test_execute_validates_params_before_dispatch(self):
+        job = LabJob.objects.create(
+            kind='carry_scan', account=self.account, status='QUEUED',
+            params_json='not-a-dict', created_by_id=self.user.id,
+        )
+        with patch('apps.strategies.carry.CarryAnalyzer.scan') as mock_scan:
+            with self.assertRaises(ValueError):
+                LabJobManager._execute(job)
+        mock_scan.assert_not_called()
+
     def test_enqueue_or_reuse_is_single_flight_and_rejects_foreign_account(self):
         job1, reused1 = LabJobManager.enqueue_or_reuse(kind='research_wf', account=self.account, params={'strategy': 'trend_breakout'}, user_id=self.user.id)
         job2, reused2 = LabJobManager.enqueue_or_reuse(kind='research_wf', account=self.account, params={'strategy': 'trend_breakout'}, user_id=self.user.id)

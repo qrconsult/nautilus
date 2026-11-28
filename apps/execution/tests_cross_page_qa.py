@@ -117,19 +117,18 @@ class CrossPageWiringQATests(TestCase):
             '/knowledge/', '/strategies/', '/carry/', '/arbitrage/',
             '/research/', '/agents/', '/profile/settings/',
         )
-        with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
-            for user in (self.admin, self.trader):
-                self.client.force_login(user)
-                acc_id = self.acc_admin.id if user.is_staff else self.acc_trader.id
-                for path in pages:
-                    resp = self.client.get(f"{path}?account_id={acc_id}")
-                    self.assertEqual(resp.status_code, 200, msg=f"{path} failed for {user.username}")
-                    html = resp.content.decode('utf-8', 'replace')
-                    self.assertNotIn("sk-secret-do-not-leak-999", html)
-                    self.assertNotIn("adm-key-secret", html)
-                    if path not in ('/', '/terminal/'):
-                        self.assertIn('id="globalAccountSwitcher"', html, msg=f"Missing switcher on {path}")
-                    self.assertIn(f'/profile/settings/?account_id={acc_id}', html, msg=f"Settings link missing account_id on {path}")
+        for user in (self.admin, self.trader):
+            self.client.force_login(user)
+            acc_id = self.acc_admin.id if user.is_staff else self.acc_trader.id
+            for path in pages:
+                resp = self.client.get(f"{path}?account_id={acc_id}")
+                self.assertEqual(resp.status_code, 200, msg=f"{path} failed for {user.username}")
+                html = resp.content.decode('utf-8', 'replace')
+                self.assertNotIn("sk-secret-do-not-leak-999", html)
+                self.assertNotIn("adm-key-secret", html)
+                if path not in ('/', '/terminal/'):
+                    self.assertIn('id="globalAccountSwitcher"', html, msg=f"Missing switcher on {path}")
+                self.assertIn(f'/profile/settings/?account_id={acc_id}', html, msg=f"Settings link missing account_id on {path}")
 
         # Onboarding page: uses fixed .mode-option selector and hides LIVE from non-staff
         self.client.force_login(self.trader)
@@ -229,13 +228,27 @@ class CrossPageWiringQATests(TestCase):
                 self.assertEqual(sig['strategy_label'], 'QA Custom RSI')
                 self.assertIsNotNone(sig.get('signal_at'))
 
-                # ResearchGate cleanly blocks STUDIO_ACTIVE for LIVE without misleading fallback
+                # ResearchGate binds a studio_rules result to the active recipe
+                # hash: a walk-forward of another recipe must not unlock LIVE.
+                from apps.strategies.studio import (
+                    StrategyStudioService, config_hash as recipe_hash,
+                )
+
+                active_cfg = StrategyStudioService.get_active_strategy()
+                self.assertIsNotNone(active_cfg)
+                self.assertEqual(recipe_hash(active_cfg), active_cfg['config_hash'])
+                BacktestResult.objects.create(
+                    pair=self.pair, strategy='studio_rules', status='PASSED',
+                    engine_version=ResearchGate.ENGINE_VERSION,
+                    params={'config_hash': 'stale-recipe-hash'},
+                )
                 gate = ResearchGate.evaluate(
                     self.pair, SystemGlobalSettings.get_settings(),
                     strategy=ResearchGate.strategy_for_mode('STUDIO_ACTIVE'),
                 )
                 self.assertFalse(gate.allowed)
-                self.assertIn('Strategy Studio', gate.reason)
+                self.assertIn('хэш', gate.reason.lower())
+                self.assertNotIn('Нет ни одного бэктеста', gate.reason)
 
                 # BacktestEngine rejects unknown strategies instead of silently running funding_squeeze
                 with self.assertRaises(ValueError):
@@ -248,7 +261,6 @@ class CrossPageWiringQATests(TestCase):
                     'scan_strategy': 'TRIPLE_SUPERTREND',
                 })
                 self.assertEqual(SystemGlobalSettings.get_settings().strategy_mode, 'TRIPLE_SUPERTREND')
-                from apps.strategies.studio import StrategyStudioService
                 self.assertEqual(StrategyStudioService.get_active_strategy()['id'], 'preset_triple_st')
 
     def test_signals_desk_radar_mtf_timestamp_and_materialize_proposals(self):
@@ -344,14 +356,13 @@ class CrossPageWiringQATests(TestCase):
         self.client.force_login(self.admin)
 
         # Carry PRG redirect preserves account_id
-        with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
-            c_resp = self.client.post('/carry/', {
-                'action': 'refresh_carry',
-                'account_id': self.acc_admin_2.id,
-            })
-            self.assertEqual(c_resp.status_code, 302)
-            self.assertIn(f'account_id={self.acc_admin_2.id}', c_resp['Location'])
-            self.assertIn('job_id=', c_resp['Location'])
+        c_resp = self.client.post('/carry/', {
+            'action': 'refresh_carry',
+            'account_id': self.acc_admin_2.id,
+        })
+        self.assertEqual(c_resp.status_code, 302)
+        self.assertIn(f'account_id={self.acc_admin_2.id}', c_resp['Location'])
+        self.assertIn('job_id=', c_resp['Location'])
 
         # Research preserves account_id + cs_lookback + cs_top_k
         r_resp = self.client.post('/research/', {
@@ -467,12 +478,11 @@ class CrossPageWiringQATests(TestCase):
 
     def test_lab_pages_expose_data_as_of(self):
         self.client.force_login(self.admin)
-        with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
-            for url in ('/strategies/', '/carry/', '/arbitrage/', '/research/'):
-                resp = self.client.get(url + '?account_id=1')
-                self.assertContains(resp, 'Данные:')
-                self.assertIn('data_as_of', resp.context)
-                self.assertIsInstance(resp.context['freshness_warning'], str)
+        for url in ('/strategies/', '/carry/', '/arbitrage/', '/research/'):
+            resp = self.client.get(url + '?account_id=1')
+            self.assertContains(resp, 'Данные:')
+            self.assertIn('data_as_of', resp.context)
+            self.assertIsInstance(resp.context['freshness_warning'], str)
 
     def test_lab_pages_honest_labels_and_stale_badge(self):
         self.client.force_login(self.admin)
@@ -483,9 +493,8 @@ class CrossPageWiringQATests(TestCase):
         BacktestResult.objects.create(pair=self.pair, strategy='moderate_trend')
         BacktestResult.objects.filter(pair=self.pair).update(created_at=old)
 
-        with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
-            carry = self.client.get(f'/carry/?account_id={self.acc_admin.id}')
-            research = self.client.get(f'/research/?account_id={self.acc_admin.id}')
+        carry = self.client.get(f'/carry/?account_id={self.acc_admin.id}')
+        research = self.client.get(f'/research/?account_id={self.acc_admin.id}')
         self.assertContains(carry, 'устарело')
         self.assertContains(research, 'устарело')
         self.assertTrue(carry.context['freshness_warning'])
@@ -586,3 +595,15 @@ class LabPageFreshnessSourceTests(TestCase):
         self.assertTrue(resp.context['freshness_warning'])
         self.assertContains(resp, 'устарело')
         self.assertNotIn(foreign.created_at.isoformat(), resp.content.decode('utf-8', 'replace'))
+
+    def test_age_days_never_negative_for_future_data_end(self):
+        BacktestResult.objects.create(
+            pair=self.pair_a, strategy='moderate_trend',
+            data_end=timezone.now() + timedelta(days=2),
+        )
+        self.client.force_login(self.user_a)
+        resp = self.client.get(f'/research/?account_id={self.acc_a.id}')
+        self.assertEqual(resp.status_code, 200)
+        results = resp.context['results']
+        self.assertTrue(results)
+        self.assertGreaterEqual(results[0]['age_days'], 0)

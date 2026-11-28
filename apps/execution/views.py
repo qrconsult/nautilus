@@ -811,7 +811,7 @@ def research_view(request):
         params = br.params if isinstance(br.params, dict) else {}
         data_end = br.data_end
         age_days = (
-            round((now - data_end).total_seconds() / 86400.0, 1)
+            max(0, round((now - data_end).total_seconds() / 86400.0, 1))
             if data_end is not None else None
         )
         studio_config_id = str(params.get('studio_config_id') or '').strip()
