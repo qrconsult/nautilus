@@ -131,6 +131,18 @@ class SystemGlobalSettings(models.Model):
         default=30,
         help_text="Максимальный возраст spot/perp-котировки для входа в carry, минуты",
     )
+    arb_min_net_spread_pct = models.DecimalField(
+        max_digits=6, decimal_places=3, default=0.15,
+        help_text="Минимальный чистый спред (%) для арбитраж-возможности",
+    )
+    arb_min_profit_usd = models.DecimalField(
+        max_digits=10, decimal_places=2, default=1.0,
+        help_text="Ожидаемая чистая прибыль на сделку в USD после всех издержек (ET-profit)",
+    )
+    arb_fee_round_trip_pct = models.DecimalField(
+        max_digits=6, decimal_places=3, default=0.10,
+        help_text="Комиссия туда-обратно (%) при оценке арбитраж-возможностей",
+    )
     rag_per_user = models.BooleanField(
         default=False,
         help_text="Разделять новые заметки базы знаний по пользователям; старые остаются общими.",

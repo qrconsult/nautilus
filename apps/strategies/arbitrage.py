@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Iterable
@@ -22,6 +21,50 @@ DEFAULT_ARB_SYMBOLS = (
     'DOGE/USDT:USDT',
 )
 DEFAULT_ROUND_TRIP_FEE_PCT = 0.10  # 0.05% taker buy + 0.05% taker sell
+DEFAULT_MIN_NET_SPREAD_PCT = 0.15
+DEFAULT_MIN_PROFIT_USD = 1.0
+FALLBACK_FUNDING_INTERVAL_HOURS = 8
+MIN_FUNDING_APR_PCT = 5.0
+FUNDING_HOLD_DAYS = 30.0
+
+# CCXT market metadata keys used by exchanges to describe the funding period.
+_INTERVAL_KEYS = (
+    'fundingIntervalHour',
+    'fundingIntervalHours',
+    'fundingRateInterval',
+    'fundingRateIntervalHours',
+    'fundingInterval',
+    'intervalHours',
+    'interval',
+)
+
+
+def _parse_interval_hours(value) -> int | None:
+    """Parse a funding interval such as 8, '4h' or '1' into whole hours."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        hours = int(value)
+    else:
+        text = str(value).strip().lower()
+        if text.endswith('h'):
+            text = text[:-1].strip()
+        if not text.isdigit():
+            return None
+        hours = int(text)
+    if 1 <= hours <= 24 * 31:
+        return hours
+    return None
+
+
+def _interval_from_mapping(mapping) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    for key in _INTERVAL_KEYS:
+        hours = _parse_interval_hours(mapping.get(key))
+        if hours:
+            return hours
+    return None
 
 
 def _make_public_client(exchange_id: str):
@@ -50,14 +93,31 @@ def _fetch_exchange_snapshot(exchange_id: str, symbols: list[str]) -> dict:
                 except Exception:
                     continue
 
-        funding_map = {}
+        market_intervals: dict[str, int] = {}
+        try:
+            markets = client.load_markets()
+            if isinstance(markets, dict):
+                for market_sym, market in markets.items():
+                    info = market.get('info') if isinstance(market, dict) else None
+                    hours = _interval_from_mapping(info) or _interval_from_mapping(market)
+                    if hours:
+                        market_intervals[market_sym] = hours
+        except Exception as exc:
+            logger.debug("Arbitrage markets unavailable for %s: %s", exchange_id, exc)
+
+        funding_map: dict = {}
+        funding_intervals: dict[str, int] = {}
         if getattr(client, 'has', {}).get('fetchFundingRates'):
             try:
                 raw_fr = client.fetch_funding_rates(symbols)
                 if isinstance(raw_fr, dict):
                     funding_map = raw_fr
-            except Exception:
-                funding_map = {}
+                    for sym, entry in raw_fr.items():
+                        hours = _interval_from_mapping(entry)
+                        if hours:
+                            funding_intervals[sym] = hours
+            except Exception as exc:
+                logger.debug("Arbitrage funding rates unavailable for %s: %s", exchange_id, exc)
 
         for sym in symbols:
             t = tickers.get(sym) if isinstance(tickers, dict) else None
@@ -79,11 +139,19 @@ def _fetch_exchange_snapshot(exchange_id: str, symbols: list[str]) -> dict:
                 except (TypeError, ValueError):
                     fr_rate = None
 
+            ticker_info = t.get('info') if isinstance(t.get('info'), dict) else None
+            interval_hours = (
+                funding_intervals.get(sym)
+                or market_intervals.get(sym)
+                or _interval_from_mapping(ticker_info)
+            )
+
             out['quotes'][sym] = {
                 'bid': float(bid),
                 'ask': float(ask),
                 'last': float(last) if last else float(bid),
                 'funding_rate': fr_rate,
+                'interval_hours': interval_hours,
             }
     except Exception as exc:
         out['error'] = str(exc)
@@ -94,16 +162,114 @@ def _fetch_exchange_snapshot(exchange_id: str, symbols: list[str]) -> dict:
 class CrossExchangeArbitrageScanner:
     """Computes public cross-exchange price spreads and funding-rate spreads."""
 
-    _cached_scan: dict | None = None
-    _cached_ts: float = 0.0
+    @staticmethod
+    def _setting(settings, name: str, default: float) -> float:
+        """Read a threshold from a settings model instance or a plain dict."""
+        if settings is None:
+            return float(default)
+        value = settings.get(name, default) if isinstance(settings, dict) else getattr(settings, name, default)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float(default)
+
+    @classmethod
+    def _thresholds(cls, settings, fee_round_trip_pct: float) -> tuple[float, float, float]:
+        min_spread = max(0.0, cls._setting(settings, 'arb_min_net_spread_pct', DEFAULT_MIN_NET_SPREAD_PCT))
+        min_profit = max(0.0, cls._setting(settings, 'arb_min_profit_usd', DEFAULT_MIN_PROFIT_USD))
+        fee_pct = max(0.0, cls._setting(settings, 'arb_fee_round_trip_pct', fee_round_trip_pct))
+        return min_spread, min_profit, fee_pct
+
+    @staticmethod
+    def _funding_interval(long_q: dict, short_q: dict) -> tuple[int, str]:
+        """Prefer exchange-reported interval; otherwise mark an explicit 8h fallback."""
+        for quote in (short_q, long_q):
+            hours = _parse_interval_hours(quote.get('interval_hours'))
+            if hours:
+                return hours, 'exchange'
+        return FALLBACK_FUNDING_INTERVAL_HOURS, 'fallback_8h'
+
+    @classmethod
+    def _funding_rows(
+        cls,
+        snapshots: dict,
+        sym_list: list[str],
+        ex_list: Iterable[str] | None = None,
+        fee_pct: float = DEFAULT_ROUND_TRIP_FEE_PCT,
+        notional: float = 1000.0,
+        min_profit_usd: float = DEFAULT_MIN_PROFIT_USD,
+        min_apr_pct: float = MIN_FUNDING_APR_PCT,
+    ) -> list[dict]:
+        """Build funding-spread rows; pure calculation, no network or DB access."""
+        ex_names = list(dict.fromkeys(ex_list if ex_list is not None else snapshots.keys()))
+        fee_pct = max(0.0, float(fee_pct))
+        notional = max(10.0, float(notional or 1000.0))
+        rows: list[dict] = []
+
+        for sym in sym_list:
+            fr_items = []
+            for ex in ex_names:
+                quote = (snapshots.get(ex) or {}).get(sym)
+                if quote and quote.get('funding_rate') is not None:
+                    fr_items.append((ex, quote))
+            if len(fr_items) < 2:
+                continue
+
+            ordered = sorted(fr_items, key=lambda item: float(item[1]['funding_rate']))
+            long_ex, long_q = ordered[0]
+            short_ex, short_q = ordered[-1]
+            if long_ex == short_ex:
+                continue
+
+            diff_pct = (float(short_q['funding_rate']) - float(long_q['funding_rate'])) * 100.0
+            interval_hours, interval_source = cls._funding_interval(long_q, short_q)
+            gross_apr_pct = diff_pct * (24.0 / interval_hours) * 365.0
+            # Round-trip entry/exit fees amortised over a 30-day hold (~12 round trips/year).
+            net_apr_pct = gross_apr_pct - (fee_pct * (365.0 / FUNDING_HOLD_DAYS))
+            est_profit_usd = notional * (net_apr_pct / 100.0) * (FUNDING_HOLD_DAYS / 365.0)
+            rows.append({
+                'symbol': sym,
+                'long_exchange': long_ex,
+                'long_funding_pct': round(float(long_q['funding_rate']) * 100.0, 5),
+                'short_exchange': short_ex,
+                'short_funding_pct': round(float(short_q['funding_rate']) * 100.0, 5),
+                'funding_diff_pct': round(diff_pct, 5),
+                'interval_hours': interval_hours,
+                'interval_source': interval_source,
+                'gross_apr_pct': round(gross_apr_pct, 2),
+                'net_apr_pct': round(net_apr_pct, 2),
+                'est_profit_usd': round(est_profit_usd, 2),
+                'actionable': net_apr_pct >= min_apr_pct and est_profit_usd >= min_profit_usd,
+            })
+
+        rows.sort(key=lambda row: row['net_apr_pct'], reverse=True)
+        return rows
 
     @classmethod
     def get_cached_scan(cls, max_age_sec: int = 300) -> dict | None:
-        if cls._cached_scan is None:
+        """Return the latest persisted scan within its freshness window.
+
+        Kept for the existing arbitrage page contract; the data now comes from
+        ArbScan instead of a process-local class attribute.
+        """
+        try:
+            from apps.strategies.models import ArbScan
+
+            row = ArbScan.objects.order_by('-created_at').first()
+            if row is None or row.created_at is None:
+                return None
+            created_at = row.created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            now = datetime.now(created_at.tzinfo)
+            if (now - created_at).total_seconds() > max(1, int(max_age_sec)):
+                return None
+            payload = dict(row.payload_json or {})
+            payload.setdefault('exchange_errors', dict(row.exchange_errors or {}))
+            return payload
+        except Exception as exc:
+            logger.debug("Persisted arbitrage scan unavailable: %s", exc)
             return None
-        if (time.monotonic() - cls._cached_ts) > max(1, int(max_age_sec)):
-            return None
-        return dict(cls._cached_scan)
 
     @classmethod
     def scan(
@@ -112,11 +278,17 @@ class CrossExchangeArbitrageScanner:
         symbols: Iterable[str] = DEFAULT_ARB_SYMBOLS,
         notional_usd: float = 1000.0,
         fee_round_trip_pct: float = DEFAULT_ROUND_TRIP_FEE_PCT,
+        settings=None,
     ) -> dict:
+        """Pure calculation: fetch quotes, compute opportunities, return payload.
+
+        Persistence is the caller's responsibility (see ArbScan); this method
+        never writes to the database so it can be used in read-only contexts.
+        """
         ex_list = [str(e).strip().lower() for e in exchanges if str(e).strip()]
         sym_list = [str(s).strip().upper() for s in symbols if str(s).strip()]
         notional = max(10.0, float(notional_usd or 1000.0))
-        fee_pct = max(0.0, float(fee_round_trip_pct))
+        min_spread_pct, min_profit_usd, fee_pct = cls._thresholds(settings, fee_round_trip_pct)
 
         snapshots: dict[str, dict] = {}
         exchange_errors: dict[str, str] = {}
@@ -135,8 +307,6 @@ class CrossExchangeArbitrageScanner:
                         exchange_errors[ex] = snap['error']
 
         price_opportunities = []
-        funding_opportunities = []
-
         for sym in sym_list:
             per_ex = []
             for ex in ex_list:
@@ -162,46 +332,29 @@ class CrossExchangeArbitrageScanner:
                     'gross_spread_pct': round(gross_pct, 4),
                     'net_spread_pct': round(net_pct, 4),
                     'est_profit_usd': round(est_profit, 2),
-                    'actionable': net_pct > 0,
+                    'actionable': net_pct >= min_spread_pct and est_profit >= min_profit_usd,
                 })
 
-            # Funding arbitrage (Long lowest funding, Short highest funding)
-            fr_items = [(ex, q) for ex, q in per_ex if q.get('funding_rate') is not None]
-            if len(fr_items) >= 2:
-                long_ex, long_q = min(fr_items, key=lambda item: item[1]['funding_rate'])
-                short_ex, short_q = max(fr_items, key=lambda item: item[1]['funding_rate'])
-                if long_ex != short_ex:
-                    diff_8h_pct = (short_q['funding_rate'] - long_q['funding_rate']) * 100.0
-                    gross_apr_pct = diff_8h_pct * 3.0 * 365.0
-                    # Amortize round-trip entry/exit fees over a 30-day hold
-                    net_apr_pct = gross_apr_pct - (fee_pct * 12.0)
-                    funding_opportunities.append({
-                        'symbol': sym,
-                        'long_exchange': long_ex,
-                        'long_funding_pct': round(long_q['funding_rate'] * 100.0, 5),
-                        'short_exchange': short_ex,
-                        'short_funding_pct': round(short_q['funding_rate'] * 100.0, 5),
-                        'funding_diff_pct': round(diff_8h_pct, 5),
-                        'gross_apr_pct': round(gross_apr_pct, 2),
-                        'net_apr_pct': round(net_apr_pct, 2),
-                        'actionable': net_apr_pct >= 5.0,
-                    })
-
         price_opportunities.sort(key=lambda r: r['net_spread_pct'], reverse=True)
-        funding_opportunities.sort(key=lambda r: r['net_apr_pct'], reverse=True)
+        funding_opportunities = cls._funding_rows(
+            snapshots, sym_list, ex_list,
+            fee_pct=fee_pct,
+            notional=notional,
+            min_profit_usd=min_profit_usd,
+        )
 
-        result = {
+        now = datetime.now(timezone.utc)
+        return {
             'exchanges': ex_list,
             'symbols': sym_list,
             'notional_usd': notional,
-            'fee_round_trip_pct': fee_pct,
+            'fee_round_trip_pct': round(fee_pct, 4),
+            'min_net_spread_pct': round(min_spread_pct, 4),
+            'min_profit_usd': round(min_profit_usd, 2),
             'price_opportunities': price_opportunities,
             'funding_opportunities': funding_opportunities,
             'exchange_errors': exchange_errors,
             'quotes_count': sum(len(v) for v in snapshots.values()),
-            'scanned_at': datetime.now(timezone.utc).strftime('%H:%M:%S UTC'),
+            'scanned_at': now.strftime('%H:%M:%S UTC'),
+            'created_at': now.isoformat(),
         }
-        if result['quotes_count'] > 0:
-            cls._cached_scan = dict(result)
-            cls._cached_ts = time.monotonic()
-        return result

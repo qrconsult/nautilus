@@ -426,3 +426,25 @@ class StudioStrategy(models.Model):
 
     def __str__(self):
         return f"{self.id} [{self.config_hash[:8]}] v{self.version}"
+
+
+class ArbScan(models.Model):
+    """Persisted result of a public cross-exchange arbitrage scan.
+
+    The scanner itself stays a pure calculation; every completed scan is stored
+    here so the UI can show a real timestamp and per-exchange errors instead of
+    relying on an in-process cache that disappears on restart.
+    """
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    quotes_count = models.PositiveIntegerField(default=0)
+    payload_json = models.JSONField(default=dict, blank=True)
+    exchange_errors = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        verbose_name = 'Скан арбитража'
+        verbose_name_plural = 'Сканы арбитража'
+        ordering = ('-created_at',)
+
+    def __str__(self):
+        return f"ArbScan {self.created_at:%Y-%m-%d %H:%M} ({self.quotes_count} котировок)"
