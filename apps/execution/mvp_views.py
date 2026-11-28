@@ -963,6 +963,42 @@ def api_studio_strategies(request):
                 'strategy_mode': target_mode,
                 'strategies': StrategyStudioService.list_strategies(),
             })
+        if action == 'walk_forward':
+            from apps.exchanges.models import TradingPair
+            from apps.strategies.lab_jobs import LabJobManager
+            from apps.strategies.studio import config_hash as studio_config_hash
+
+            symbol = str(data.get('symbol') or '').strip()
+            if not symbol:
+                return _error("Укажите символ для walk-forward.", 400)
+            strategy_id = str(data.get('id') or '').strip()
+            if not strategy_id:
+                strategy_id = str((StrategyStudioService.get_active_strategy() or {}).get('id') or '')
+            target = next(
+                (s for s in StrategyStudioService.list_strategies()
+                 if str(s.get('id') or '') == strategy_id),
+                None,
+            )
+            if target is None:
+                return _error("Стратегия Studio не найдена.", 404)
+            _, account = _resolve_user_account(request.user, data.get('account_id'))
+            pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first()
+            params = {
+                'symbol': symbol,
+                'strategy': 'studio_rules',
+                'config_id': strategy_id,
+                'config_hash': studio_config_hash(target),
+            }
+            job, reused = LabJobManager.enqueue_or_reuse(
+                kind='research_wf', account=account, pair=pair, params=params,
+                user_id=request.user.id,
+            )
+            return JsonResponse({
+                'ok': True,
+                'reused': reused,
+                'job_id': str(job.id),
+                'job': LabJobManager.serialize(job),
+            }, status=200 if reused else 202)
     except (ValueError, TypeError) as exc:
         return _error(exc, 400)
     return _error(f"Неизвестное действие: {action}", 400)

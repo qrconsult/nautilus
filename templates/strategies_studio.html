@@ -18,6 +18,11 @@
             <button type="button" id="studioRunBtn" class="ds-btn ds-btn-primary">
                 <i class="bi bi-play-fill"></i> Проверить (Сигнал + Бэктест)
             </button>
+            {% if request.user.is_staff %}
+            <button type="button" id="studioWfBtn" class="ds-btn ds-btn-long">
+                Прогнать walk-forward для LIVE
+            </button>
+            {% endif %}
         </div>
     </div>
 
@@ -161,6 +166,15 @@
                 <div class="ds-card-header"><span>Мгновенный бэктест (с комиссией 0.05%)</span></div>
                 <div class="ds-card-body" id="studioBtBox">
                     <div class="text-muted-ds small">Здесь появятся Winrate, Net Return %, Max DD % и последние сделки.</div>
+                </div>
+            </div>
+
+            <div class="ds-card">
+                <div class="ds-card-header"><span>Walk-forward для LIVE (OOS)</span></div>
+                <div class="ds-card-body d-flex flex-column gap-2">
+                    <div class="small">Статус: <span id="studioWfStatus" class="ds-badge ds-badge-muted">не запускалась</span></div>
+                    <div id="studioWfProgress" class="small text-muted-ds"></div>
+                    <a id="studioWfLink" class="ds-btn ds-btn-sm ds-btn-long" href="#" style="display:none;">Открыть исследование</a>
                 </div>
             </div>
         </div>
@@ -313,6 +327,75 @@
             loadForm(d.strategy);
             msg.textContent = 'Стратегия активирована (глобальный режим: ' + (d.strategy_mode || 'STUDIO_ACTIVE') + ').';
         }).catch(function (err) { msg.textContent = err.message; });
+    });
+
+    var wfBtn = document.getElementById('studioWfBtn');
+    var wfStatus = document.getElementById('studioWfStatus');
+    var wfProgress = document.getElementById('studioWfProgress');
+    var wfLink = document.getElementById('studioWfLink');
+    var wfMsg = document.getElementById('studioMsg');
+    var wfTimer = null;
+
+    function renderWfJob(job) {
+        if (!job) return;
+        if (wfStatus) {
+            wfStatus.textContent = job.stage ? (job.status + ' · ' + job.stage) : job.status;
+            wfStatus.className = 'ds-badge ' + (
+                job.status === 'DONE' ? 'ds-badge-long' :
+                job.status === 'FAILED' ? 'ds-badge-short' : 'ds-badge-info');
+        }
+        if (wfProgress) {
+            wfProgress.textContent = (job.progress_pct || 0) + '%' + (job.error_text ? ' · ' + job.error_text : '');
+        }
+        if (job.status === 'DONE' || job.status === 'FAILED') {
+            if (wfTimer) { clearInterval(wfTimer); wfTimer = null; }
+        }
+    }
+
+    function pollWfJob(jobId) {
+        if (wfTimer) { clearInterval(wfTimer); wfTimer = null; }
+        var tick = function () {
+            window.NautilusHTTP.fetchJson('/api/lab/jobs/?job_id=' + encodeURIComponent(jobId))
+                .then(function (d) { if (d && d.job) renderWfJob(d.job); })
+                .catch(function () {});
+        };
+        wfTimer = setInterval(tick, 1800);
+        tick();
+    }
+
+    if (wfBtn) wfBtn.addEventListener('click', function () {
+        if (!current || !current.id) {
+            if (wfMsg) wfMsg.textContent = 'Сначала сохраните стратегию перед запуском walk-forward.';
+            return;
+        }
+        if (wfBtn.disabled) return;
+        wfBtn.disabled = true;
+        if (wfMsg) wfMsg.textContent = 'Walk-forward поставлен в очередь…';
+        window.NautilusHTTP.fetchJson('/api/studio/strategies/', {
+            method: 'POST',
+            body: {
+                action: 'walk_forward',
+                id: current.id,
+                symbol: document.getElementById('studioPair').value,
+                account_id: accountId
+            }
+        }).then(function (d) {
+            wfBtn.disabled = false;
+            if (wfMsg) {
+                wfMsg.textContent = d.reused
+                    ? 'Walk-forward уже выполняется — показываю текущую задачу.'
+                    : 'Walk-forward запущен в фоне.';
+            }
+            renderWfJob(d.job);
+            if (d.job_id && wfLink) {
+                wfLink.href = '/research/?job_id=' + encodeURIComponent(d.job_id);
+                wfLink.style.display = '';
+            }
+            if (d.job_id) pollWfJob(d.job_id);
+        }).catch(function (err) {
+            wfBtn.disabled = false;
+            if (wfMsg) wfMsg.textContent = err.message;
+        });
     });
 
     document.getElementById('studioRunBtn').addEventListener('click', function () {

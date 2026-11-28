@@ -9,6 +9,7 @@ from django.test import TestCase
 from apps.accounts.models import UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.core.runtime_manager import RuntimeServiceManager
+from apps.strategies.models import LabJob
 from scripts.nautilus_mcp import handle_rpc
 
 
@@ -251,6 +252,16 @@ class MVPIntegrationTests(TestCase):
         self.assertEqual(args[1].symbol, 'BTC/USDT:USDT')
         self.assertEqual(args[2].user, self.user)
         self.assertIsNotNone(mock_eval.call_args.kwargs['settings'])
+
+    def test_studio_walk_forward_button_enqueues_job(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        self.client.force_login(self.user)
+        resp = self.client.post('/api/studio/strategies/', data=json.dumps({
+            'action': 'walk_forward', 'symbol': 'BTC/USDT:USDT', 'id': 'preset_triple_st',
+        }), content_type='application/json')
+        assert resp.json()['job_id']
+        assert LabJob.objects.filter(kind='research_wf').exists()
 
 
 class GlobalAdminEndpointPermissionTests(TestCase):
