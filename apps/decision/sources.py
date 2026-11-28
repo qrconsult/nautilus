@@ -106,6 +106,31 @@ def _sources_path() -> Path:
     return _memory_root() / 'knowledge' / 'sources.json'
 
 
+def _disabled_sources_path() -> Path:
+    return _memory_root() / 'knowledge' / 'disabled_sources.json'
+
+
+def _load_disabled_sources() -> set[str]:
+    path = _disabled_sources_path()
+    if not path.exists():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(data, list):
+            return {str(x) for x in data if x}
+    except (OSError, ValueError, TypeError):
+        pass
+    return set()
+
+
+def _save_disabled_sources(ids: set[str]) -> None:
+    path = _disabled_sources_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(sorted(ids), ensure_ascii=False, indent=2), encoding='utf-8'
+    )
+
+
 def _news_dir() -> Path:
     return _memory_root() / 'news'
 
@@ -198,21 +223,22 @@ def parse_rss_or_atom(xml_bytes: bytes, source_name: str, limit: int = 15) -> li
 class KnowledgeSourcesService:
     @classmethod
     def list_sources(cls) -> list[dict]:
+        disabled = _load_disabled_sources()
         path = _sources_path()
         if not path.exists():
-            return [dict(s) for s in DEFAULT_SOURCES]
+            return [dict(s) for s in DEFAULT_SOURCES if s['id'] not in disabled]
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
             if not isinstance(data, list):
-                return [dict(s) for s in DEFAULT_SOURCES]
+                data = []
             existing_ids = {s.get('id') for s in data if isinstance(s, dict)}
-            merged = list(data)
+            merged = [s for s in data if isinstance(s, dict) and s.get('id') not in disabled]
             for default_src in DEFAULT_SOURCES:
-                if default_src['id'] not in existing_ids:
+                if default_src['id'] not in existing_ids and default_src['id'] not in disabled:
                     merged.append(dict(default_src))
             return merged
         except Exception:
-            return [dict(s) for s in DEFAULT_SOURCES]
+            return [dict(s) for s in DEFAULT_SOURCES if s['id'] not in disabled]
 
     @classmethod
     def _save_sources(cls, sources: list[dict]) -> None:
@@ -250,10 +276,19 @@ class KnowledgeSourcesService:
 
     @classmethod
     def remove_source(cls, source_id: str) -> bool:
-        sources = cls.list_sources()
-        kept = [s for s in sources if s.get('id') != source_id]
-        if len(kept) == len(sources):
+        source_id = str(source_id or '').strip()
+        if not source_id:
             return False
+        known = {s.get('id') for s in cls.list_sources()}
+        all_known = known | {s['id'] for s in DEFAULT_SOURCES}
+        disabled = _load_disabled_sources()
+        if source_id not in all_known or source_id in disabled:
+            return False
+        # Встроенные источники при следующем чтении вернулись бы из DEFAULT_SOURCES —
+        # запоминаем их как скрытые, чтобы удаление было постоянным.
+        disabled.add(source_id)
+        _save_disabled_sources(disabled)
+        kept = [s for s in cls.list_sources() if s.get('id') != source_id]
         cls._save_sources(kept)
         return True
 
@@ -351,6 +386,8 @@ class KnowledgeSourcesService:
             str(eff_limit),
             '--days',
             str(eff_days),
+            '--channel',
+            str(source.get('name') or ''),
         ]
         if source.get('api_only'):
             cmd.append('--api-only')

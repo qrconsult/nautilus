@@ -42,6 +42,7 @@ ALL_TRACKED_SERIES: tuple[str, ...] = (
     'GPR_INDEX',
     'STABLECOIN_MCAP_USD',
     'CRYPTO_FNG',
+    'CMC_FNG',
 )
 
 MIN_ZSCORE_POINTS = 5
@@ -420,17 +421,24 @@ class FundamentalRegimeService:
     def _evaluate_crypto_liquidity(series_map: dict[str, list[_SeriesPoint]]) -> dict:
         stable_pts = series_map.get('STABLECOIN_MCAP_USD') or []
         fng_pts = series_map.get('CRYPTO_FNG') or []
+        cmc_pts = series_map.get('CMC_FNG') or []
 
         stable_mcap = round(stable_pts[-1].value, 2) if stable_pts else None
         stable_7d = _pct_change_over_days(stable_pts, 7)
         stable_30d = _pct_change_over_days(stable_pts, 30)
-        fear_greed = int(round(fng_pts[-1].value)) if fng_pts else None
+        alt_fear_greed = int(round(fng_pts[-1].value)) if fng_pts else None
+        cmc_fear_greed = int(round(cmc_pts[-1].value)) if cmc_pts else None
+        # CMC — основной индекс в интерфейсе; alternative.me остаётся запасным.
+        fear_greed = cmc_fear_greed if cmc_fear_greed is not None else alt_fear_greed
 
         return {
             'stablecoin_mcap_usd': stable_mcap,
             'stablecoin_7d_pct': stable_7d,
             'stablecoin_30d_pct': stable_30d,
             'fear_greed': fear_greed,
+            'fear_greed_source': 'coinmarketcap' if cmc_fear_greed is not None else 'alternative_me',
+            'cmc_fear_greed': cmc_fear_greed,
+            'alternative_fear_greed': alt_fear_greed,
         }
 
     @staticmethod
@@ -660,18 +668,20 @@ def describe_snapshot_human(snapshot: dict | None) -> dict:
     geo_code = str(((snap.get('geo_stress') or {}).get('level')) or 'UNKNOWN').upper()
     liq = snap.get('crypto_liquidity') or {}
     fng_val = liq.get('fear_greed')
+    fng_source = str(liq.get('fear_greed_source') or '').lower()
+    fng_prefix = 'CMC' if fng_source == 'coinmarketcap' else 'Alternative.me'
     if fng_val is None:
         fng_label = 'Нет данных'
-    elif fng_val <= 25:
-        fng_label = f'{fng_val}/100 (Экстремальный страх)'
-    elif fng_val <= 45:
-        fng_label = f'{fng_val}/100 (Осторожность)'
+    elif fng_val <= 20:
+        fng_label = f'{fng_prefix} {fng_val}/100 (Экстремальный страх)'
+    elif fng_val <= 40:
+        fng_label = f'{fng_prefix} {fng_val}/100 (Страх)'
     elif fng_val <= 60:
-        fng_label = f'{fng_val}/100 (Нейтрально)'
-    elif fng_val <= 75:
-        fng_label = f'{fng_val}/100 (Оптимизм)'
+        fng_label = f'{fng_prefix} {fng_val}/100 (Нейтрально)'
+    elif fng_val <= 80:
+        fng_label = f'{fng_prefix} {fng_val}/100 (Жадность)'
     else:
-        fng_label = f'{fng_val}/100 (Жадность)'
+        fng_label = f'{fng_prefix} {fng_val}/100 (Экстремальная жадность)'
     return {
         'regime_title': mr_title,
         'regime_desc': mr_desc,

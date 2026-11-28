@@ -258,6 +258,57 @@ class MVPIntegrationTests(TestCase):
                 self.assertEqual(sync_resp.json()['sync']['total_count'], 42)
                 self.assertEqual(sync_resp.json()['rag_index']['chunks_indexed'], 7)
 
+    def test_geo_events_put_russian_news_first(self):
+        from datetime import datetime, timezone
+
+        from apps.market_data.models import GeopoliticalEvent
+
+        now = datetime.now(timezone.utc)
+        GeopoliticalEvent.objects.create(
+            external_id='en-1',
+            source='gdelt',
+            event_date=now.date(),
+            published_at=now,
+            region='middle_east',
+            topic='armed_conflict',
+            title='Israeli strike kills two near Gaza',
+            severity=5,
+        )
+        GeopoliticalEvent.objects.create(
+            external_id='ru-1',
+            source='gdelt',
+            event_date=now.date(),
+            published_at=now,
+            region='middle_east',
+            topic='oil_energy',
+            title='В Ормузском проливе горят два танкера',
+            severity=2,
+        )
+        GeopoliticalEvent.objects.create(
+            external_id='uk-1',
+            source='gdelt',
+            event_date=now.date(),
+            published_at=now,
+            region='eastern_europe',
+            topic='armed_conflict',
+            title='Зеленський дав військовим сигнал',
+            severity=4,
+        )
+
+        resp = self.client.get('/api/knowledge/fundamentals/?symbol=BTC/USDT:USDT')
+        self.assertEqual(resp.status_code, 200)
+        events = resp.json()['geo_events']
+        self.assertTrue(events)
+        self.assertTrue(events[0]['is_russian'])
+        self.assertEqual(events[0]['title'], 'В Ормузском проливе горят два танкера')
+
+        by_title = {e['title']: e for e in events}
+        self.assertFalse(by_title['Зеленський дав військовим сигнал']['is_russian'])
+        self.assertFalse(by_title['Israeli strike kills two near Gaza']['is_russian'])
+        # Русские события стоят раньше англоязычных и украинских.
+        positions = [i for i, e in enumerate(events) if e['is_russian']]
+        self.assertEqual(positions, list(range(len(positions))))
+
     def test_agents_page_and_mcp_stdio_rpc(self):
         page = self.client.get('/agents/')
         self.assertEqual(page.status_code, 200)

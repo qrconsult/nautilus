@@ -406,5 +406,133 @@ class FundamentalIngestionTests(TestCase):
             res = FundamentalIngestionService.sync_gdelt_events(timespan='72h')
 
         self.assertEqual(res['count'], 1)
-        self.assertEqual(calls['n'], 4)  # 1 failed 429 + 3 successful topic calls
+        # 1 неудачный 429 + по одному успешному вызову на каждую тему (англ. и рус.).
+        self.assertEqual(calls['n'], 7)
         self.assertGreaterEqual(mock_sleep.call_count, 3)
+
+    def test_gdelt_has_russian_topic_variants(self):
+        """Новости для пользователя должны приходить и на русском."""
+        from apps.market_data.fundamentals_ingestion import GDELT_TOPIC_QUERIES
+
+        russian = [(topic, query) for topic, query in GDELT_TOPIC_QUERIES if 'sourcelang:russian' in query]
+        self.assertEqual(
+            {topic for topic, _ in russian},
+            {'oil_energy', 'armed_conflict', 'sanctions_trade'},
+        )
+        for _, query in russian:
+            self.assertTrue(
+                any('а' <= ch.lower() <= 'я' for ch in query),
+                f'русский запрос без кириллицы: {query}',
+            )
+
+    def test_gdelt_skips_failing_topic_without_losing_others(self):
+        """Одна недоступная тема не должна обнулять уже собранные новости."""
+        ok_payload = {
+            'articles': [
+                {
+                    'url': 'https://news.example/ru-ok',
+                    'title': 'Санкции ударили по поставкам нефти',
+                    'seendate': '20260402T103000Z',
+                    'domain': 'news.example',
+                    'sourcecountry': 'Russia',
+                    'tone': -5.0,
+                },
+            ],
+        }
+
+        def fake_get(*args, **kwargs):
+            params = kwargs.get('params') or {}
+            if 'sourcelang:russian' in str(params.get('query') or ''):
+                return _mock_response(status_code=429)
+            return _mock_response(json_data=ok_payload)
+
+        with patch('apps.market_data.fundamentals_ingestion.time.sleep'), \
+             patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_get):
+            res = FundamentalIngestionService.sync_gdelt_events(timespan='72h')
+
+        self.assertEqual(res['count'], 1)
+        self.assertEqual(GeopoliticalEvent.objects.filter(source='gdelt').count(), 1)
+        self.assertEqual(res['topics']['oil_energy'], 1)
+
+    def test_gdelt_network_error_does_not_abort_sync(self):
+        ok_payload = {'articles': [{
+            'url': 'https://news.example/net-ok',
+            'title': 'Pipeline disruption in the Gulf',
+            'seendate': '20260402T103000Z',
+            'domain': 'news.example',
+            'sourcecountry': 'Qatar',
+            'tone': -4.0,
+        }]}
+
+        def fake_get(*args, **kwargs):
+            params = kwargs.get('params') or {}
+            if 'нефть' in str(params.get('query') or ''):
+                raise requests.ConnectionError('network down')
+            return _mock_response(json_data=ok_payload)
+
+        with patch('apps.market_data.fundamentals_ingestion.time.sleep'), \
+             patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_get):
+            res = FundamentalIngestionService.sync_gdelt_events(timespan='72h')
+
+        self.assertEqual(res['count'], 1)
+        self.assertEqual(res['topics']['oil_energy'], 1)
+
+    def test_russian_headlines_get_region_and_severity(self):
+        from apps.market_data.fundamentals_ingestion import _estimate_severity
+
+        self.assertEqual(_classify_region('Ракетный удар по энергетике Украины'), 'eastern_europe')
+        self.assertEqual(_classify_region('Санкции против Ирана усиливаются'), 'middle_east')
+        self.assertEqual(_classify_region('Танкеры не могут пройти Ормузский пролив'), 'middle_east')
+        self.assertGreaterEqual(_estimate_severity('Ракетный удар по Киеву', 'armed_conflict'), 4)
+        self.assertGreaterEqual(_estimate_severity('Новые санкции против экспорта', 'sanctions_trade'), 2)
+
+    def test_looks_russian_title_rejects_other_cyrillic_languages(self):
+        from apps.market_data.fundamentals_ingestion import _looks_russian_title
+
+        self.assertTrue(_looks_russian_title('В Ормузском проливе горят два нефтяных танкера'))
+        self.assertTrue(_looks_russian_title('Объект в Подмосковье объявил о съезде'))
+        self.assertFalse(_looks_russian_title('Зеленський дав військовим сигнал щодо долі мосту'))
+        self.assertFalse(_looks_russian_title('От Черно до Средиземно море: новият обхват'))
+        self.assertFalse(_looks_russian_title('Влада Србије саопштила о одлуци'))
+        # Латиница не считается «нерусской кириллицей» — её отсекает сам GDELT-запрос.
+        self.assertTrue(_looks_russian_title('OPEC oil supply'))
+
+    def test_gdelt_russian_query_drops_non_russian_cyrillic(self):
+        """По sourcelang:russian GDELT подмешивает украинские заголовки."""
+        ru_payload = {
+            'articles': [
+                {
+                    'url': 'https://news.example/ua',
+                    'title': 'Українські військові повідомили про обстріл',
+                    'seendate': '20260402T103000Z',
+                    'domain': 'news.example',
+                    'sourcecountry': 'Ukraine',
+                    'tone': -5.0,
+                },
+                {
+                    'url': 'https://news.example/ru',
+                    'title': 'Минобороны сообщило об ударе по складам',
+                    'seendate': '20260402T103000Z',
+                    'domain': 'news.example',
+                    'sourcecountry': 'Russia',
+                    'tone': -5.0,
+                },
+            ],
+        }
+
+        def fake_get(*args, **kwargs):
+            params = kwargs.get('params') or {}
+            if 'sourcelang:russian' in str(params.get('query') or ''):
+                return _mock_response(json_data=ru_payload)
+            return _mock_response(json_data={'articles': []})
+
+        with patch('apps.market_data.fundamentals_ingestion.time.sleep'), \
+             patch('apps.market_data.fundamentals_ingestion.requests.get', side_effect=fake_get):
+            FundamentalIngestionService.sync_gdelt_events(timespan='72h')
+
+        titles = list(
+            GeopoliticalEvent.objects.filter(source='gdelt').values_list('title', flat=True)
+        )
+        self.assertTrue(titles)
+        self.assertFalse(any('Українські' in t for t in titles))
+        self.assertTrue(any('Минобороны' in t for t in titles))

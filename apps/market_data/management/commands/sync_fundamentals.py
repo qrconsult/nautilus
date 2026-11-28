@@ -21,7 +21,7 @@ class Command(BaseCommand):
             '--only',
             type=str,
             default='',
-            help="Список коннекторов через запятую: fred,gpr,defillama,fng,gdelt,acled,rss",
+            help="Список коннекторов через запятую: fred,gpr,defillama,fng,cmc_fng,gdelt,acled,rss",
         )
         parser.add_argument(
             '--reindex-rag',

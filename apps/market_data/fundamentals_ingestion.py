@@ -40,6 +40,15 @@ FRED_CSV_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id={code}'
 DEFAULT_GPR_INDEX_URL = 'https://www.matteoiacoviello.com/gpr_files/data_gpr_daily_recent.dta'
 DEFILLAMA_STABLECOINS_URL = 'https://stablecoins.llama.fi/stablecoincharts/all'
 FNG_URL = 'https://api.alternative.me/fng/'
+CMC_FNG_CHART_URL = 'https://api.coinmarketcap.com/data-api/v3/fear-greed/chart'
+# CMC отдаёт 403 на не-браузерный User-Agent
+CMC_HTTP_HEADERS = {
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    ),
+    'Accept': 'application/json, text/plain, */*',
+}
 GDELT_DOC_URL = 'https://api.gdeltproject.org/api/v2/doc/doc'
 ACLED_API_URL = 'https://api.acleddata.com/acled/read'
 
@@ -54,47 +63,119 @@ GDELT_TOPIC_QUERIES: tuple[tuple[str, str], ...] = (
     ('oil_energy', '(oil OR crude OR OPEC OR Hormuz OR pipeline) (supply OR disruption OR blockade OR shock)'),
     ('armed_conflict', '(war OR airstrike OR missile OR military OR invasion) (escalation OR attack OR strike)'),
     ('sanctions_trade', '(sanctions OR tariff OR embargo OR "export controls") (trade OR energy OR finance)'),
+    # Русскоязычные дубли тех же тем: пользователь читает новости на русском,
+    # а англоязычные заголовки GDELT в интерфейсе раздражали.
+    ('oil_energy', '(нефть OR ОПЕК OR газ OR трубопровод) (поставки OR санкции OR перебои) sourcelang:russian'),
+    ('armed_conflict', '(война OR ракета OR конфликт OR эскалация) (удар OR атака OR фронт) sourcelang:russian'),
+    ('sanctions_trade', '(санкции OR тариф OR эмбарго OR ограничения) (торговля OR энергетика OR финансы) sourcelang:russian'),
 )
 
 REGION_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('middle_east', (
         'iran', 'israel', 'gaza', 'lebanon', 'syria', 'iraq', 'yemen', 'houthi',
         'hormuz', 'red sea', 'saudi', 'uae', 'qatar', 'opec', 'middle east',
+        'иран', 'израил', 'палестин', 'сектор газа', 'ливан', 'сири', 'ирак',
+        'йемен', 'хусит', 'саудовск', 'оаэ', 'катар', 'ближний восток', 'ормуз',
     )),
     ('eastern_europe', (
         'ukraine', 'russia', 'belarus', 'black sea', 'crimea', 'donbas', 'kyiv', 'moscow',
+        'украин', 'росси', 'беларус', 'черное море', 'крым', 'донбасс', 'киев', 'москв',
     )),
     ('asia_pacific', (
         'china', 'taiwan', 'south china sea', 'north korea', 'japan', 'india', 'pakistan', 'asia',
+        'китай', 'тайван', 'северная коре', 'япони', 'инди', 'пакистан', 'ази',
     )),
     ('north_america', (
         'united states', 'u.s.', 'us', 'washington', 'federal reserve', 'canada', 'mexico',
+        'сша', 'соединенные штаты', 'вашингтон', 'канад', 'мексик',
     )),
     ('europe', (
         'europe', 'european union', 'eu', 'germany', 'france', 'uk', 'britain', 'nato',
+        'европ', 'евросоюз', 'германи', 'франци', 'британи', 'нато',
     )),
     ('latin_america', (
         'venezuela', 'brazil', 'argentina', 'colombia', 'latin america',
+        'венесуэл', 'бразили', 'аргентин', 'колумби',
     )),
     ('africa', (
         'sudan', 'libya', 'nigeria', 'somalia', 'sahel', 'africa',
+        'судан', 'ливи', 'нигери', 'сомали', 'африк',
     )),
 )
 
 HIGH_SEVERITY_KEYWORDS = (
     'war', 'missile', 'airstrike', 'nuclear', 'blockade', 'invasion',
     'strait of hormuz', 'embargo', 'attack', 'strike', 'escalation',
+    'война', 'ракетн', 'ядерн', 'блокада', 'вторжение', 'эскалация', 'авиаудар',
 )
 MEDIUM_SEVERITY_KEYWORDS = (
     'sanctions', 'tariff', 'conflict', 'disruption', 'tension', 'crisis',
     'warning', 'threat', 'military', 'pipeline', 'opec',
+    'санкции', 'тариф', 'конфликт', 'перебои', 'напряженность', 'кризис',
+    'угроза', 'военн', 'трубопровод', 'опек',
 )
+
+_CYRILLIC_RE = re.compile(r'[а-яё]', re.IGNORECASE)
+# Буквы, которых нет в русском алфавите: по ним отсекаем украинские, белорусские,
+# сербские и македонские материалы, которые GDELT отдаёт по sourcelang:russian.
+_NON_RUSSIAN_CYRILLIC_RE = re.compile(r'[іїєґўјљњћџђѓќѕ]', re.IGNORECASE)
+# В русском «ъ» стоит только перед е/ё/ю/я (объект, съезд, объявление).
+# В болгарском «ъ» — гласная в любой позиции (български, съобщи, към).
+_BULGARIAN_HINT_RE = re.compile(r'ъ(?![еёюя])', re.IGNORECASE)
+# У болгарского алфавит как у русского, поэтому ловим характерные слова и
+# окончания, которых в русском не бывает («новият», «географски», «ските»).
+_BULGARIAN_MARKERS: tuple[str, ...] = (
+    'ът', 'българ', 'съобщи', 'новият', 'ските', 'ското', 'ския',
+    'географски', 'днес', 'към', 'първ', 'външн', 'министър',
+)
+
+
+def _region_keyword_pattern(keyword: str) -> str:
+    """Фрагмент regex для одного ключевого слова региона.
+
+    Русские слова склоняются, поэтому привязка к границе слова не находит формы
+    («Украины» не равно «украина»). Для кириллицы ищем основу как подстроку.
+    """
+    escaped = re.escape(keyword)
+    if _CYRILLIC_RE.search(keyword):
+        return escaped
+    return rf'(?<!\w){escaped}(?!\w)'
+
+
+def _is_russian_language_query(query: str) -> bool:
+    return 'sourcelang:russian' in (query or '')
+
+
+def _looks_russian_title(title: str) -> bool:
+    """Пропускает заголовок в русскоязычную выдачу.
+
+    Латиницу не трогаем (её отсекает сам запрос sourcelang:russian), но любой
+    кириллический заголовок обязан быть именно русским.
+    """
+    text = title or ''
+    if not _CYRILLIC_RE.search(text):
+        return True
+    return is_russian_text(text)
+
+
+def is_russian_text(text: str) -> bool:
+    """True, если кириллический текст написан по-русски, а не по-украински/болгарски."""
+    value = text or ''
+    if not _CYRILLIC_RE.search(value):
+        return False
+    if _NON_RUSSIAN_CYRILLIC_RE.search(value):
+        return False
+    if _BULGARIAN_HINT_RE.search(value):
+        return False
+    lowered = value.lower()
+    return not any(marker in lowered for marker in _BULGARIAN_MARKERS)
+
 
 REGION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (
         region,
         re.compile(
-            '|'.join(rf'(?<!\w){re.escape(kw)}(?!\w)' for kw in keywords),
+            '|'.join(_region_keyword_pattern(kw) for kw in keywords),
             re.IGNORECASE,
         ),
     )
@@ -546,6 +627,47 @@ class FundamentalIngestionService:
         return {'source': 'alternative_me', 'count': count}
 
     @classmethod
+    def sync_coinmarketcap_fear_greed(cls, backfill_days: int = 365) -> dict:
+        """ Индекс страха и жадности CoinMarketCap (публичный keyless chart API). """
+        days = max(1, min(int(backfill_days or 365), 1825))
+        end = int(time.time())
+        start = end - days * 86400
+        resp = requests.get(
+            CMC_FNG_CHART_URL,
+            params={'start': start, 'end': end},
+            headers=CMC_HTTP_HEADERS,
+            timeout=HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        items = ((payload.get('data') or {}).get('dataList')) or []
+
+        points: list[MacroSeriesPoint] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_ts = item.get('timestamp')
+            val = _parse_decimal(item.get('score'))
+            if raw_ts is None or val is None:
+                continue
+            try:
+                obs_date = datetime.fromtimestamp(int(float(raw_ts)), tz=timezone.utc).date()
+            except (ValueError, TypeError, OSError):
+                continue
+            points.append(
+                MacroSeriesPoint(
+                    series_code='CMC_FNG',
+                    source='coinmarketcap',
+                    observation_date=obs_date,
+                    published_at=_end_of_day_utc(obs_date),
+                    value=val,
+                )
+            )
+
+        count = _upsert_macro_points(points)
+        return {'source': 'coinmarketcap', 'count': count}
+
+    @classmethod
     def sync_gdelt_events(cls, timespan: str = '72h') -> dict:
         seen_ids: set[str] = set()
         upserted = 0
@@ -555,19 +677,28 @@ class FundamentalIngestionService:
             if idx > 0 and GDELT_MIN_INTERVAL_SEC > 0:
                 time.sleep(GDELT_MIN_INTERVAL_SEC)
             resp = None
+            last_error = None
             for attempt in range(GDELT_MAX_RETRIES + 1):
-                resp = requests.get(
-                    GDELT_DOC_URL,
-                    params={
-                        'query': query,
-                        'mode': 'ArtList',
-                        'maxrecords': 50,
-                        'format': 'json',
-                        'timespan': timespan,
-                    },
-                    headers=HTTP_HEADERS,
-                    timeout=HTTP_TIMEOUT,
-                )
+                try:
+                    resp = requests.get(
+                        GDELT_DOC_URL,
+                        params={
+                            'query': query,
+                            'mode': 'ArtList',
+                            'maxrecords': 50,
+                            'format': 'json',
+                            'timespan': timespan,
+                        },
+                        headers=HTTP_HEADERS,
+                        timeout=HTTP_TIMEOUT,
+                    )
+                except requests.RequestException as exc:
+                    last_error = exc
+                    resp = None
+                    if attempt < GDELT_MAX_RETRIES:
+                        time.sleep(GDELT_429_RETRY_SEC)
+                        continue
+                    break
                 if getattr(resp, 'status_code', None) == 429 and attempt < GDELT_MAX_RETRIES:
                     retry_hdr = (getattr(resp, 'headers', None) or {}).get('Retry-After')
                     try:
@@ -576,11 +707,21 @@ class FundamentalIngestionService:
                         wait_sec = GDELT_429_RETRY_SEC
                     time.sleep(wait_sec)
                     continue
-                resp.raise_for_status()
                 break
+            if resp is None or getattr(resp, 'status_code', None) != 200:
+                # Один недоступный запрос не должен обнулять уже собранные новости
+                # и валить весь синк: пропускаем тему и идём дальше.
+                logger.warning(
+                    "GDELT topic %s skipped: %s",
+                    topic,
+                    last_error or f'HTTP {getattr(resp, "status_code", "?")}',
+                )
+                per_topic[topic] = per_topic.get(topic, 0)
+                continue
             payload = resp.json() or {}
             articles = payload.get('articles') or []
             topic_count = 0
+            russian_query = _is_russian_language_query(query)
 
             for art in articles:
                 if not isinstance(art, dict):
@@ -588,6 +729,10 @@ class FundamentalIngestionService:
                 url = (art.get('url') or '').strip()
                 title = (art.get('title') or '').strip()
                 if not title and not url:
+                    continue
+                if russian_query and not _looks_russian_title(title):
+                    # GDELT по sourcelang:russian иногда отдаёт украинские и
+                    # белорусские материалы — пользователю нужны русские.
                     continue
                 ext_key = f"gdelt:{url or title}"
                 external_id = hashlib.sha256(ext_key.encode('utf-8')).hexdigest()[:40]
@@ -628,7 +773,7 @@ class FundamentalIngestionService:
                 upserted += 1
                 topic_count += 1
 
-            per_topic[topic] = topic_count
+            per_topic[topic] = per_topic.get(topic, 0) + topic_count
 
         return {'source': 'gdelt', 'count': upserted, 'topics': per_topic}
 
@@ -712,7 +857,7 @@ class FundamentalIngestionService:
         include_daily: bool = True,
         only: Iterable[str] | None = None,
     ) -> dict:
-        all_connectors = ('fred', 'gpr', 'defillama', 'fng', 'gdelt', 'acled', 'rss')
+        all_connectors = ('fred', 'gpr', 'defillama', 'fng', 'cmc_fng', 'gdelt', 'acled', 'rss')
         if only is not None:
             selected = [name.strip().lower() for name in only if name and name.strip()]
         elif include_daily:
@@ -725,6 +870,7 @@ class FundamentalIngestionService:
             'gpr': lambda: cls.sync_gpr_index(backfill_days=backfill_days),
             'defillama': lambda: cls.sync_defillama_stablecoins(backfill_days=backfill_days),
             'fng': lambda: cls.sync_fear_and_greed(backfill_days=backfill_days),
+            'cmc_fng': lambda: cls.sync_coinmarketcap_fear_greed(backfill_days=backfill_days),
             'gdelt': lambda: cls.sync_gdelt_events(),
             'acled': lambda: cls.sync_acled_events(),
             'rss': lambda: KnowledgeSourcesService.sync_all(kinds=('rss',)),

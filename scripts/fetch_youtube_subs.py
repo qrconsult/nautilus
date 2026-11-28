@@ -291,6 +291,7 @@ def fetch_via_transcript_api(
     date_after: str | None,
     limit: int | None,
     sleep_sec: float,
+    channel: str = '',
 ) -> list[dict]:
     """Резервный путь, когда yt-dlp не смог скачать субтитры (HTTP 429).
 
@@ -382,7 +383,7 @@ def fetch_via_transcript_api(
             video_id=video['id'],
             title=video['title'],
             upload_date=video['date'],
-            channel=url,
+            channel=channel or url,
             url=f"https://www.youtube.com/watch?v={video['id']}",
         )
         records.append({
@@ -429,6 +430,10 @@ def main() -> int:
     parser.add_argument(
         '--api-only', action='store_true',
         help="Сразу выгружать субтитры через youtube-transcript-api, не пробуя yt-dlp.",
+    )
+    parser.add_argument(
+        '--channel', default='',
+        help="Имя канала/источника для метаданных (.meta.json).",
     )
     args = parser.parse_args()
 
@@ -477,6 +482,7 @@ def main() -> int:
             records = convert_folder_vtt_to_txt(
                 raw_dir=target_dir / 'raw_vtt',
                 txt_dir=target_dir / 'clean_txt',
+                channel=args.channel,
             )
         if not records:
             records = fetch_via_transcript_api(
@@ -487,6 +493,7 @@ def main() -> int:
                 date_after=date_after,
                 limit=limit or None,
                 sleep_sec=args.sleep,
+                channel=args.channel,
             )
         all_manifest[name] = records
         print(

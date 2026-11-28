@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import timedelta
 
 from django.db import close_old_connections
 from django.utils import timezone
@@ -146,7 +147,23 @@ class KnowledgeJobManager:
         active_jobs = list(
             KnowledgeSyncJob.objects.filter(status__in=('QUEUED', 'RUNNING')).order_by('-started_at')
         )
+        # Задачи, которые не двигались больше получаса, считаются брошенными:
+        # иначе single-flight навсегда блокирует кнопки «Все YouTube/новости».
+        stale_cutoff = timezone.now() - timedelta(minutes=30)
+        fresh_jobs: list[KnowledgeSyncJob] = []
         for active in active_jobs:
+            last_seen = active.updated_at or active.started_at
+            if last_seen and last_seen < stale_cutoff:
+                KnowledgeSyncJob.objects.filter(id=active.id).update(
+                    status='FAILED',
+                    stage='stale',
+                    error_text='Задача признана брошенной: нет прогресса более 30 минут.',
+                    finished_at=timezone.now(),
+                )
+                continue
+            fresh_jobs.append(active)
+
+        for active in fresh_jobs:
             if _jobs_conflict(active, kind, source_id):
                 return active, True
 
