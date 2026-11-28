@@ -11,6 +11,7 @@
         </div>
         <div class="d-flex flex-wrap gap-2 align-items-center">
             <select id="studioPair" class="ds-select" style="width:190px;">
+                <option value="__all__">Все пары</option>
                 {% for p in pairs %}
                 <option value="{{ p.symbol }}">{{ p.symbol }}</option>
                 {% endfor %}
@@ -493,6 +494,19 @@
             }
         }).then(function (d) {
             wfBtn.disabled = false;
+            if (d.all_pairs && d.jobs && d.jobs.length) {
+                if (wfMsg) wfMsg.textContent = 'Walk-forward: поставлено задач ' + d.jobs.length + '.';
+                if (wfProgress) {
+                    wfProgress.innerHTML = d.jobs.slice(0, 24).map(function (id, i) {
+                        return '<a class="ds-badge ds-badge-info me-1 mb-1" href="/research/?job_id=' + encodeURIComponent(id) + '">задача ' + (i + 1) + '</a>';
+                    }).join('') + (d.jobs.length > 24 ? ' …' : '');
+                }
+                if (wfLink) {
+                    wfLink.href = '/research/?job_id=' + encodeURIComponent(d.jobs[0]);
+                    wfLink.style.display = '';
+                }
+                return;
+            }
             if (wfMsg) {
                 wfMsg.textContent = d.reused
                     ? 'Walk-forward уже выполняется — показываю текущую задачу.'
@@ -524,6 +538,21 @@
             }
         }).then(function (d) {
             if (!d.ok) throw new Error(d.error || 'Ошибка');
+            if (d.all_pairs) {
+                var rows = (d.rows || []).slice().sort(function (a, b) {
+                    return (Number(b.net_return_pct) || 0) - (Number(a.net_return_pct) || 0);
+                });
+                var body = rows.map(function (r) {
+                    var cls = r.action === 'LONG' ? 'ds-badge-long' : (r.action === 'SHORT' ? 'ds-badge-short' : 'ds-badge-muted');
+                    var ret = r.net_return_pct === null || r.net_return_pct === undefined ? '—' : Number(r.net_return_pct).toFixed(2) + '%';
+                    var err = r.error ? '<div class="text-muted-ds" style="font-size:10px;">' + esc(r.error) + '</div>' : '';
+                    return '<tr><td class="fw-semibold">' + esc(r.symbol) + '</td><td><span class="ds-badge ' + cls + '">' + esc(r.action) + '</span></td><td class="text-end">' + esc(ret) + '</td><td class="text-end">' + esc(r.winrate_pct === null || r.winrate_pct === undefined ? '—' : Number(r.winrate_pct).toFixed(0) + '%') + '</td><td class="text-end">' + esc(r.trades_count || 0) + '</td>' + (err ? '<td>' + err + '</td>' : '') + '</tr>';
+                }).join('');
+                liveBox.innerHTML = '<div class="small fw-semibold mb-2">Сводка по ' + rows.length + ' парам</div>' +
+                    '<div class="table-responsive"><table class="ds-table mb-0"><thead><tr><th>Пара</th><th>Сигнал</th><th class="text-end">Return</th><th class="text-end">WR</th><th class="text-end">Сделок</th></tr></thead><tbody>' + body + '</tbody></table></div>';
+                btBox.innerHTML = '<div class="small text-muted-ds">Быстрая проверка на 500 свечах, без walk-forward/OOS. Для допуска к LIVE используйте «Прогнать walk-forward».</div>';
+                return;
+            }
             var l = d.live || {};
             var actCls = l.action === 'LONG' ? 'ds-badge-long' : (l.action === 'SHORT' ? 'ds-badge-short' : 'ds-badge-muted');
             var votesHtml = (l.rule_votes || []).map(function (v) {

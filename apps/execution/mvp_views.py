@@ -1227,13 +1227,37 @@ def api_studio_strategies(request):
             if target is None:
                 return _error("Стратегия Studio не найдена.", 404)
             _, account = _resolve_user_account(request.user, data.get('account_id'))
-            pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first()
-            params = {
-                'symbol': symbol,
+            base_params = {
                 'strategy': 'studio_rules',
                 'config_id': strategy_id,
                 'config_hash': studio_config_hash(target),
             }
+            if symbol == '__all__':
+                # Одна задача на пару: воркер walk-forward ожидает одну пару.
+                targets = list(_ensure_default_pairs(account).order_by('symbol')[:50])
+                job_ids: list[str] = []
+                reused_any = False
+                first_job = None
+                for target_pair in targets:
+                    params = dict(base_params, symbol=target_pair.symbol)
+                    job, reused = LabJobManager.enqueue_or_reuse(
+                        kind='research_wf', account=account, pair=target_pair,
+                        params=params, user_id=request.user.id,
+                    )
+                    job_ids.append(str(job.id))
+                    reused_any = reused_any or reused
+                    if first_job is None:
+                        first_job = job
+                return JsonResponse({
+                    'ok': True,
+                    'all_pairs': True,
+                    'reused': reused_any,
+                    'job_id': str(first_job.id) if first_job else '',
+                    'jobs': job_ids,
+                    'job': LabJobManager.serialize(first_job) if first_job else None,
+                })
+            pair = TradingPair.objects.filter(exchange=account, symbol=symbol).first()
+            params = dict(base_params, symbol=symbol)
             job, reused = LabJobManager.enqueue_or_reuse(
                 kind='research_wf', account=account, pair=pair, params=params,
                 user_id=request.user.id,
@@ -1266,13 +1290,38 @@ def api_studio_run(request):
         (pairs.filter(symbol=symbol).first() or all_pairs.filter(symbol=symbol).first())
         if symbol else (pairs.first() or all_pairs.first())
     )
-    if pair is None:
+    if pair is None and symbol != '__all__':
         return _error("Добавьте хотя бы одну пару в Терминале для проверки стратегии.", 400)
 
     cfg = data.get('strategy') or {}
     if not isinstance(cfg, dict):
         return _error("Параметр strategy должен быть JSON-объектом.", 400)
     settings = SystemGlobalSettings.get_settings()
+    if symbol == '__all__':
+        rows = []
+        for target in list(pairs.order_by('symbol')[:50]):
+            row = {'symbol': target.symbol, 'action': 'HOLD', 'reason': '',
+                   'net_return_pct': None, 'winrate_pct': None,
+                   'trades_count': 0, 'error': ''}
+            try:
+                live = StrategyStudioService.evaluate_with_arbiter(
+                    cfg, target, account, settings=settings,
+                )
+                bt = StrategyStudioService.backtest(cfg, target, limit=500)
+            except (ValueError, TypeError) as exc:
+                row['error'] = str(exc)[:200]
+            else:
+                row.update({
+                    'action': live.get('action') or 'HOLD',
+                    'reason': live.get('reason') or '',
+                    'net_return_pct': bt.get('net_return_pct'),
+                    'winrate_pct': bt.get('winrate_pct'),
+                    'trades_count': bt.get('trades_count') or 0,
+                    'error': bt.get('error') or '',
+                })
+            rows.append(row)
+        return JsonResponse({'ok': True, 'all_pairs': True, 'rows': rows})
+
     try:
         live = StrategyStudioService.evaluate_with_arbiter(cfg, pair, account, settings=settings)
         bt = StrategyStudioService.backtest(cfg, pair, limit=500)
