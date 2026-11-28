@@ -1230,3 +1230,15 @@ class ResearchJobTests(ExecutionTestCase):
             resp = self.client.get(f'/research/?account_id={self.account.id}')
         self.assertTrue(resp.context['cs_ranking']['stale'])
         self.assertContains(resp, 'Кросс-секционный рейтинг старше 1 суток')
+
+    def test_research_history_downgrades_stale_live_badge(self):
+        self._backtest_result(data_end=timezone.now() - timedelta(days=3))
+        resp = self.client.get(f'/research/?account_id={self.account.id}')
+        self.assertContains(resp, 'LIVE · устарело')
+        self.assertNotContains(resp, '<span class="ds-badge ds-badge-long">LIVE</span>')
+
+    def test_research_history_keeps_fresh_live_badge(self):
+        self._backtest_result(data_end=timezone.now() - timedelta(hours=2))
+        resp = self.client.get(f'/research/?account_id={self.account.id}')
+        self.assertContains(resp, '<span class="ds-badge ds-badge-long">LIVE</span>')
+        self.assertNotContains(resp, 'LIVE · устарело')

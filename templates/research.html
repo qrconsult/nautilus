@@ -232,7 +232,7 @@
                         <td class="text-end">{{ r.oos_max_drawdown_pct|floatformat:2 }}%</td>
                         <td class="text-end">{{ r.deflated_sharpe|floatformat:2 }}</td>
                         <td>
-                            {% if r.approved_for_live %}<span class="ds-badge ds-badge-long">LIVE</span>{% else %}<span class="ds-badge ds-badge-short">—</span>{% endif %}
+                            {% if r.approved_for_live %}{% if r.age_days is not None and r.age_days > 1 %}<span class="ds-badge ds-badge-warn" title="Одобрение LIVE от {{ r.age_days|floatformat:1 }} суток назад">LIVE · устарело</span>{% else %}<span class="ds-badge ds-badge-long">LIVE</span>{% endif %}{% else %}<span class="ds-badge ds-badge-short">—</span>{% endif %}
                         </td>
                         <td class="small">
                             {% if r.real_outcome %}
