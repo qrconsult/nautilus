@@ -400,3 +400,29 @@ class LabJob(models.Model):
 
     def __str__(self):
         return f"[{self.status}] {self.kind} ({self.progress_pct}%)"
+
+
+class StudioStrategy(models.Model):
+    """Глобальная конфигурация Strategy Studio (без привязки к пользователю).
+
+    Хранит каноническую sanitized-конфигурацию и её SHA-256 хэш. Хэш используется
+    как стабильный идентификатор рецепта: research-gate сравнивает его с хэшом
+    результата walk-forward, чтобы не пускать в LIVE устаревший бэктест.
+    """
+
+    id = models.CharField(max_length=80, primary_key=True, verbose_name='ID конфигурации')
+    config = models.JSONField(default=dict, verbose_name='Конфигурация')
+    config_hash = models.CharField(max_length=64, db_index=True, verbose_name='Хэш конфигурации')
+    builtin = models.BooleanField(default=False, verbose_name='Встроенная')
+    is_active = models.BooleanField(default=False, verbose_name='Активная')
+    version = models.PositiveIntegerField(default=1, verbose_name='Версия')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Стратегия Studio'
+        verbose_name_plural = 'Стратегии Studio'
+        ordering = ('-is_active', 'created_at', 'id')
+
+    def __str__(self):
+        return f"{self.id} [{self.config_hash[:8]}] v{self.version}"

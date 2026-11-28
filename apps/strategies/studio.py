@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import uuid
@@ -169,7 +170,25 @@ def _studio_path() -> Path:
     return Path(settings.BASE_DIR) / 'memory' / 'strategies' / 'studio.json'
 
 
+def _canonical_config_hash(cfg: dict) -> str:
+    """SHA-256 канонического JSON словаря конфигурации."""
+    canonical = json.dumps(cfg, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def config_hash(raw: dict) -> str:
+    """Стабильный хэш sanitized-конфигурации стратегии Studio."""
+    return _canonical_config_hash(_sanitize_core(raw))
+
+
 def _sanitize_strategy(raw: dict) -> dict:
+    """Sanitized-конфигурация с добавленным полем ``config_hash``."""
+    cfg = _sanitize_core(raw)
+    cfg['config_hash'] = _canonical_config_hash(cfg)
+    return cfg
+
+
+def _sanitize_core(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("Конфигурация стратегии должна быть JSON-объектом.")
     name = str(raw.get('name') or '').strip()
@@ -359,25 +378,73 @@ def _compute_stop_tp(side: str, entry: float, atr_val: float | None, cfg: dict) 
 
 class StrategyStudioService:
     @classmethod
-    def list_strategies(cls) -> list[dict]:
-        defaults = [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+    def _db_items(cls) -> list[dict]:
+        from apps.strategies.models import StudioStrategy
+
+        return [dict(row.config) for row in StudioStrategy.objects.all()]
+
+    @classmethod
+    def _ensure_imported(cls) -> None:
+        """Однократный импорт studio.json в пустую таблицу. Файл только читается."""
+        from apps.strategies.models import StudioStrategy
+
+        if StudioStrategy.objects.exists():
+            return
         path = _studio_path()
-        if not path.exists():
-            return defaults
-        try:
-            data = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(data, list) or not data:
-                return defaults
-            existing_ids = {str(item.get('id') or '') for item in data if isinstance(item, dict)}
-            merged = list(data)
-            for d in defaults:
-                if d['id'] not in existing_ids:
-                    d_copy = json.loads(json.dumps(d))
-                    d_copy['active'] = False
-                    merged.append(d_copy)
-            return merged
-        except Exception:
-            return defaults
+        items: list[dict] = []
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(data, list):
+                    items = [item for item in data if isinstance(item, dict)]
+            except Exception:
+                items = []
+        if not items:
+            items = [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+        cls._upsert_many(items)
+
+    @classmethod
+    def _upsert_many(cls, items: list[dict]) -> None:
+        """Полная синхронизация переданных конфигураций с таблицей StudioStrategy."""
+        from apps.strategies.models import StudioStrategy
+
+        keep_ids: set[str] = set()
+        for raw in items:
+            cfg = _sanitize_strategy(raw)
+            strategy_id = cfg['id']
+            keep_ids.add(strategy_id)
+            row = StudioStrategy.objects.filter(pk=strategy_id).first()
+            if row is None:
+                StudioStrategy.objects.create(
+                    id=strategy_id,
+                    config=cfg,
+                    config_hash=cfg['config_hash'],
+                    builtin=cfg['builtin'],
+                    is_active=cfg['active'],
+                    version=1,
+                )
+                continue
+            row.version = row.version + (0 if row.config_hash == cfg['config_hash'] else 1)
+            row.config = cfg
+            row.config_hash = cfg['config_hash']
+            row.builtin = cfg['builtin']
+            row.is_active = cfg['active']
+            row.save()
+        StudioStrategy.objects.exclude(pk__in=keep_ids).delete()
+
+    @classmethod
+    def list_strategies(cls) -> list[dict]:
+        cls._ensure_imported()
+        defaults = [json.loads(json.dumps(s)) for s in DEFAULT_STRATEGIES]
+        items = cls._db_items()
+        existing_ids = {str(item.get('id') or '') for item in items if isinstance(item, dict)}
+        merged = list(items)
+        for d in defaults:
+            if d['id'] not in existing_ids:
+                d_copy = json.loads(json.dumps(d))
+                d_copy['active'] = False
+                merged.append(_sanitize_strategy(d_copy))
+        return merged
 
     @classmethod
     def get_active_strategy(cls) -> dict | None:
@@ -389,9 +456,8 @@ class StrategyStudioService:
 
     @classmethod
     def _save_all(cls, items: list[dict]) -> None:
-        path = _studio_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding='utf-8')
+        """Единая точка записи; сохраняет конфигурации в БД, не трогая studio.json."""
+        cls._upsert_many(items)
 
     @classmethod
     def save_strategy(cls, raw: dict) -> dict:
@@ -410,6 +476,8 @@ class StrategyStudioService:
         if not replaced:
             cfg['builtin'] = False
             items.append(cfg)
+        # Хэш связан с сохранённым состоянием, включая флаги builtin/active.
+        cfg['config_hash'] = config_hash(cfg)
         cls._save_all(items)
         RadarSnapshotService.invalidate(strategy_mode='STUDIO_ACTIVE')
         return cfg

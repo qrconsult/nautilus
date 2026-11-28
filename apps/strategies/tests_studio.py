@@ -1,3 +1,4 @@
+import json
 import tempfile
 from datetime import timedelta
 from decimal import Decimal
@@ -10,7 +11,8 @@ from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle
-from apps.strategies.studio import DEFAULT_STRATEGIES, StrategyStudioService
+from apps.strategies.models import StudioStrategy
+from apps.strategies.studio import DEFAULT_STRATEGIES, StrategyStudioService, config_hash
 
 
 class StrategyStudioTests(TestCase):
@@ -41,6 +43,64 @@ class StrategyStudioTests(TestCase):
             ))
             price = c
         Candle.objects.bulk_create(objs)
+
+    def make_cfg(self, name='Ensemble X', **overrides):
+        cfg = {
+            'id': 'custom_test_ensemble',
+            'name': name,
+            'timeframe': '4h',
+            'min_votes': 2,
+            'rules': {
+                'ema_trend': {'enabled': True, 'period': 200},
+                'supertrend': {'enabled': True, 'period': 11, 'mult': 2.0},
+                'rag_arbiter': {'enabled': False},
+            },
+        }
+        cfg.update(overrides)
+        return cfg
+
+    def test_studio_json_is_imported_once_and_config_hash_is_stable(self):
+        saved = self.make_cfg(name='Ensemble X')
+        first = StrategyStudioService.save_strategy(saved)
+        second = StrategyStudioService.save_strategy(dict(saved))
+        assert first['config_hash'] == second['config_hash']
+        assert StudioStrategy.objects.filter(config_hash=first['config_hash']).count() == 1
+
+    def test_import_reads_studio_json_once_without_overwriting_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            studio_file = Path(tmp) / 'studio.json'
+            payload = [self.make_cfg(name='Импортированная')]
+            original_text = json.dumps(payload, ensure_ascii=False, indent=2)
+            studio_file.write_text(original_text, encoding='utf-8')
+            with patch('apps.strategies.studio._studio_path', return_value=studio_file):
+                first = StrategyStudioService.list_strategies()
+                imported = next(s for s in first if s['name'] == 'Импортированная')
+                second = StrategyStudioService.list_strategies()
+                again = next(s for s in second if s['id'] == imported['id'])
+
+            self.assertEqual(again['config_hash'], imported['config_hash'])
+            self.assertEqual(StudioStrategy.objects.count(), 1)
+            self.assertEqual(studio_file.read_text(encoding='utf-8'), original_text)
+
+    def test_config_hash_is_canonical_for_reordered_keys_and_changes_with_rules(self):
+        base = self.make_cfg()
+        reordered = {
+            'rules': {
+                'rag_arbiter': {'enabled': False},
+                'supertrend': {'enabled': True, 'period': 11, 'mult': 2.0},
+                'ema_trend': {'enabled': True, 'period': 200},
+            },
+            'min_votes': 2,
+            'timeframe': '4h',
+            'name': 'Ensemble X',
+            'id': 'custom_test_ensemble',
+        }
+        changed = self.make_cfg()
+        changed['rules']['ema_trend']['period'] = 50
+
+        self.assertEqual(config_hash(base), config_hash(reordered))
+        self.assertNotEqual(config_hash(base), config_hash(changed))
+        self.assertEqual(len(config_hash(base)), 64)
 
     def test_crud_live_evaluate_and_backtest(self):
         with tempfile.TemporaryDirectory() as tmp:
