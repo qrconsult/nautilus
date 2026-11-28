@@ -1,7 +1,13 @@
+import json
+import tempfile
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from io import StringIO
+from pathlib import Path
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase
 from django.utils import timezone
 
@@ -758,7 +764,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
             "PRICE_NOT_REACHED": "дошла до уровня",
             "INVALID_RISK": "параметры риска",
             "EXEC_ERROR": "исполнения",
-            "": "цена не дошла",
+            "": "сигнал не сработал",
         }
         for reason, part in expected_parts.items():
             with self.subTest(reason=reason):
@@ -829,3 +835,195 @@ class ProposalEntryStampingTests(TestCase):
         )
         self.assertEqual(prop.outcome_entry_type, "")
         self.assertEqual(prop.outcome_failure_reason, "")
+
+
+class ReevaluateOutcomesCommandTests(TestCase):
+    """Проверки команды полного пересчёта: идемпотентность, бэкап, фильтры."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="reeval_tester", password="secret")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name="Reeval A", exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"), is_testnet=False, is_active=True,
+        )
+        self.other_account = ExchangeAccount.objects.create(
+            user=self.user, name="Reeval B", exchange_id="bybit",
+            balance_usdt=Decimal("5000.00"), is_testnet=False, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT", base_asset="BTC",
+            quote_asset="USDT", min_notional=Decimal("5.0"), is_active=True,
+        )
+        self.other_pair = TradingPair.objects.create(
+            exchange=self.other_account, symbol="ETH/USDT:USDT", base_asset="ETH",
+            quote_asset="USDT", min_notional=Decimal("5.0"), is_active=True,
+        )
+        self.t0 = datetime(2026, 11, 1, 0, 0, tzinfo=dt_timezone.utc)
+
+    def _backup_dir(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def _proposal(self, *, account=None, pair=None, outcome_mode='SIMULATED', entry_type='', **kwargs):
+        created = kwargs.pop('created_at', self.t0)
+        status = kwargs.pop('status', 'EXPIRED')
+        prop = TradeProposal.objects.create(
+            account=account or self.account,
+            pair=pair or self.pair,
+            mode='MANUAL',
+            side='LONG',
+            size_usd=Decimal('1000.0'),
+            entry_price=Decimal('100.0'),
+            stop_loss_price=Decimal('95.0'),
+            take_profit_price=Decimal('110.0'),
+            status=status,
+            signal={'strategy': 'triple_supertrend', 'timeframe': '1h'},
+            expires_at=created + timedelta(hours=4),
+            decided_at=created + timedelta(hours=4),
+            outcome_mode=outcome_mode,
+            outcome_entry_type=entry_type,
+            **kwargs,
+        )
+        TradeProposal.objects.filter(pk=prop.pk).update(created_at=created)
+        prop.refresh_from_db()
+        return prop
+
+    def _seed(self, bars, pair=None, timeframe='1h'):
+        Candle.objects.bulk_create([
+            Candle(
+                pair=pair or self.pair,
+                timeframe=timeframe,
+                timestamp=ts,
+                open=Decimal(str(o)), high=Decimal(str(h)),
+                low=Decimal(str(l)), close=Decimal(str(c)),
+                volume=Decimal('1000.0'),
+            )
+            for ts, o, h, l, c in bars
+        ])
+
+    def _tp_bars(self):
+        """Рыночный вход по открытию первой свечи, затем TP на второй."""
+        return [
+            (self.t0, 100.2, 101.0, 100.1, 100.5),
+            (self.t0 + timedelta(hours=1), 100.5, 111.0, 100.0, 109.0),
+        ]
+
+    def test_reevaluate_is_idempotent_with_frozen_now(self):
+        folder = self._backup_dir()
+        sim = self._proposal(entry_type='MARKET')
+        self._seed(self._tp_bars())
+
+        # ACTUAL/CONFIRMED lives on another account and must not be touched at all.
+        pos = Position.objects.create(
+            account=self.other_account, pair=self.other_pair, mode='MANUAL', side='LONG',
+            status='CLOSED', entry_price=Decimal('100.00'), current_price=Decimal('110.00'),
+            exit_price=Decimal('110.00'), realized_pnl=Decimal('98.5000'),
+            size=Decimal('10.0'), leverage=1,
+            stop_loss_price=Decimal('95.00'), initial_stop_price=Decimal('95.00'),
+            take_profit_price=Decimal('110.00'), closed_at=self.t0 + timedelta(hours=2),
+        )
+        actual = self._proposal(
+            account=self.other_account, pair=self.other_pair, status='CONFIRMED',
+            outcome_mode='ACTUAL', outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('98.5000'), position=pos,
+        )
+
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+        before = list(
+            TradeProposal.objects.order_by('pk')
+            .values_list('outcome_status', 'outcome_pnl_usd')
+        )
+        files = sorted(folder.glob('*.json'))
+        self.assertEqual(len(files), 1, f"Ожидался один бэкап, найдены: {files}")
+        data = json.loads(files[0].read_text(encoding='utf-8'))
+        manifest_now = data['manifest']['now']
+        self.assertEqual(
+            datetime.fromisoformat(manifest_now),
+            TradeProposal.objects.get(pk=sim.pk).outcome_evaluated_at,
+        )
+        self.assertEqual([row['id'] for row in data['proposals']], [sim.pk])
+
+        call_command('reevaluate_outcomes', '--all', '--backup', str(folder))
+        after = list(
+            TradeProposal.objects.order_by('pk')
+            .values_list('outcome_status', 'outcome_pnl_usd')
+        )
+
+        self.assertEqual(before, after)
+
+        sim.refresh_from_db()
+        self.assertEqual(sim.outcome_status, 'TP_HIT')
+        self.assertEqual(sim.outcome_mode, 'SIMULATED')
+        self.assertTrue(sim.outcome_is_final)
+        # У каждого прогона своя заморозка now, зафиксированная в его манифесте.
+        second_files = sorted(folder.glob('*.json'))
+        self.assertEqual(len(second_files), 2)
+        second_data = json.loads(second_files[-1].read_text(encoding='utf-8'))
+        self.assertEqual(sim.outcome_evaluated_at.isoformat(), second_data['manifest']['now'])
+
+        actual.refresh_from_db()
+        self.assertEqual(actual.outcome_mode, 'ACTUAL')
+        self.assertEqual(actual.outcome_pnl_usd, Decimal('98.5000'))
+
+    def test_reevaluate_account_filter_and_dry_run(self):
+        folder = self._backup_dir()
+        sim_a = self._proposal()
+        sim_b = self._proposal(account=self.other_account, pair=self.other_pair)
+        self._seed(self._tp_bars())
+        self._seed(self._tp_bars(), pair=self.other_pair)
+
+        out = StringIO()
+        call_command(
+            'reevaluate_outcomes', '--account', str(self.account.pk),
+            '--dry-run', '--backup', str(folder), stdout=out,
+        )
+        sim_a.refresh_from_db()
+        sim_b.refresh_from_db()
+        self.assertEqual(sim_a.outcome_status, '')
+        self.assertEqual(sim_b.outcome_status, '')
+        self.assertEqual(list(folder.glob('*.json')), [])
+        self.assertIn('DRY-RUN', out.getvalue())
+
+        call_command(
+            'reevaluate_outcomes', '--account', str(self.account.pk),
+            '--backup', str(folder), stdout=out,
+        )
+
+        sim_a.refresh_from_db()
+        sim_b.refresh_from_db()
+        self.assertEqual(sim_a.outcome_status, 'TP_HIT')
+        self.assertEqual(sim_b.outcome_status, '')
+        files = sorted(folder.glob('*.json'))
+        self.assertEqual(len(files), 1)
+        data = json.loads(files[0].read_text(encoding='utf-8'))
+        self.assertEqual(data['manifest']['filters']['account'], self.account.pk)
+        self.assertEqual([row['id'] for row in data['proposals']], [sim_a.pk])
+
+    def test_reevaluate_defaults_to_all_accounts_and_rejects_unknown_account(self):
+        folder = self._backup_dir()
+        sim_a = self._proposal()
+        sim_b = self._proposal(account=self.other_account, pair=self.other_pair)
+        self._seed(self._tp_bars())
+        self._seed(self._tp_bars(), pair=self.other_pair)
+
+        call_command('reevaluate_outcomes', '--backup', str(folder))
+
+        sim_a.refresh_from_db()
+        sim_b.refresh_from_db()
+        self.assertEqual(sim_a.outcome_status, 'TP_HIT')
+        self.assertEqual(sim_b.outcome_status, 'TP_HIT')
+        data = json.loads(sorted(folder.glob('*.json'))[0].read_text(encoding='utf-8'))
+        self.assertIsNone(data['manifest']['filters']['account'])
+        self.assertEqual(
+            {row['id'] for row in data['proposals']}, {sim_a.pk, sim_b.pk},
+        )
+        # Один замороженный now используется для всех аккаунтов.
+        manifest_now = data['manifest']['now']
+        self.assertEqual(sim_a.outcome_evaluated_at.isoformat(), manifest_now)
+        self.assertEqual(sim_b.outcome_evaluated_at.isoformat(), manifest_now)
+
+        with self.assertRaises(CommandError):
+            call_command(
+                'reevaluate_outcomes', '--account', '999999', '--backup', str(folder),
+            )
