@@ -44,6 +44,7 @@ from apps.execution.mvp_views import (
     api_advisor_config,
 )
 from apps.market_data.views import api_candles_view
+from apps.strategies.lab_api import api_lab_jobs
 from apps.core.views import api_system_logs_view, health_check_view
 
 urlpatterns = [
@@ -83,6 +84,7 @@ urlpatterns = [
     path('strategies/', strategies_studio_view, name='strategies_studio'),
     path('api/studio/strategies/', api_studio_strategies, name='api_studio_strategies'),
     path('api/studio/run/', api_studio_run, name='api_studio_run'),
+    path('api/lab/jobs/', api_lab_jobs, name='api_lab_jobs'),
     path('advisor/', advisor_view, name='advisor'),
     path('api/advisor/ask/', api_advisor_ask, name='api_advisor_ask'),
     path('api/advisor/config/', api_advisor_config, name='api_advisor_config'),

@@ -1,3 +1,5 @@
+import uuid
+
 from django.db import models
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
@@ -349,3 +351,52 @@ class RadarSnapshot(models.Model):
 
     def __str__(self):
         return f"{self.account_id}:{self.pair_id} [{self.strategy_mode}] {self.action} ({self.timeframe})"
+
+
+class LabJob(models.Model):
+    """Асинхронная задача лаборатории: исследование, carry-скан или арбитраж-скан."""
+
+    KIND_CHOICES = [
+        ('research_wf', 'Исследование walk-forward'),
+        ('carry_scan', 'Скан carry'),
+        ('arb_scan', 'Скан арбитража'),
+    ]
+    STATUS_CHOICES = [
+        ('QUEUED', 'В очереди'),
+        ('RUNNING', 'Выполняется'),
+        ('DONE', 'Завершено'),
+        ('FAILED', 'Ошибка'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=24, choices=KIND_CHOICES, db_index=True)
+    account = models.ForeignKey(
+        ExchangeAccount, on_delete=models.CASCADE, related_name='lab_jobs',
+    )
+    pair = models.ForeignKey(
+        TradingPair, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='lab_jobs',
+    )
+    params_hash = models.CharField(max_length=64, db_index=True)
+    params_json = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default='QUEUED', db_index=True)
+    stage = models.CharField(max_length=64, blank=True, default='queued')
+    progress_pct = models.PositiveSmallIntegerField(default=0)
+    result_json = models.JSONField(default=dict, blank=True)
+    error_text = models.TextField(blank=True, default='')
+    created_by_id = models.IntegerField(null=True, blank=True)
+    started_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Задача лаборатории'
+        verbose_name_plural = 'Задачи лаборатории'
+        ordering = ('-started_at',)
+        indexes = [
+            models.Index(fields=['status', '-started_at']),
+            models.Index(fields=['kind', 'account', 'pair', 'params_hash', 'status']),
+        ]
+
+    def __str__(self):
+        return f"[{self.status}] {self.kind} ({self.progress_pct}%)"
