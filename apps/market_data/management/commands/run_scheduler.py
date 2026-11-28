@@ -90,7 +90,14 @@ class Command(BaseCommand):
         parser.add_argument('--once', action='store_true', help='выполнить один цикл и выйти')
 
     def handle(self, *args, **options):
+        launched_from_web = os.environ.get('NAUTILUS_SCHEDULER_SOURCE') == 'worker'
         os.environ.setdefault('NAUTILUS_SCHEDULER_SOURCE', 'worker')
+        if launched_from_web:
+            # Записать настоящий PID: на Windows загрузчик .venv/Scripts/python.exe
+            # порождает дочерний процесс, и PID из Popen не совпадает с heartbeat.
+            from apps.core.scheduler_worker import register_worker_pid
+
+            register_worker_pid()
         self.stdout.write(self.style.SUCCESS("Запуск квантового автопилота (APScheduler)..."))
 
         # Выполняем один прогон сразу при старте

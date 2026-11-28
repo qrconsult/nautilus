@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from django.conf import settings
@@ -119,6 +120,55 @@ def _heartbeat_pid() -> int | None:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
+def external_scheduler_alive() -> bool:
+    """Внешний планировщик активен и его процесс действительно существует.
+
+    Свежая heartbeat-метка сама по себе ничего не доказывает: после аварийного
+    завершения воркера она остаётся «свежей» до 15 минут, и повторный запуск
+    блокировался, хотя собирать данные было уже некому. Если PID в метке нет
+    (например, docker), доверяем метке.
+    """
+    from apps.core.models import SystemHeartbeat
+
+    hb = SystemHeartbeat.objects.filter(name=HEARTBEAT_NAME).first()
+    if hb is None:
+        return True
+    details = hb.details or {}
+    pid = details.get('pid')
+    if isinstance(pid, int) and not isinstance(pid, bool):
+        return pid_alive(pid)
+    return True
+
+
+def register_worker_pid(pid: int | None = None, timeout_sec: float = 5.0) -> int | None:
+    """Записать в файл запуска фактический PID воркера.
+
+    На Windows ``.venv/Scripts/python.exe`` — загрузчик, который запускает
+    настоящий интерпретатор дочерним процессом. PID из ``Popen`` принадлежит
+    загрузчику, а heartbeat пишет PID реального процесса, поэтому без этой
+    записи кнопка «Стоп» не может сопоставить их и отклоняет остановку.
+    """
+    worker_pid = int(pid or os.getpid())
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        launch = read_launch()
+        if launch is not None:
+            break
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+    if launch.get('pid') == worker_pid:
+        return worker_pid
+    payload = dict(launch)
+    payload['launcher_pid'] = payload.get('pid')
+    payload['pid'] = worker_pid
+    try:
+        LAUNCH_FILE.write_text(json.dumps(payload), encoding='utf-8')
+    except OSError:
+        return None
+    return worker_pid
+
+
 def spawn_worker() -> dict:
     """Запустить отдельный воркер; вернуть ``pid``, ``started_at``, ``status``."""
     from apps.core.runtime_manager import RuntimeServiceManager
@@ -126,7 +176,7 @@ def spawn_worker() -> dict:
     launch = read_launch()
     if launch and _launch_age_seconds(launch['started_at']) < FRESH_LAUNCH_SEC:
         raise SchedulerWorkerError('already active')
-    if RuntimeServiceManager.external_scheduler_active():
+    if RuntimeServiceManager.external_scheduler_active() and external_scheduler_alive():
         raise SchedulerWorkerError('already active')
     hb_pid = _heartbeat_pid()
     if hb_pid is not None and pid_alive(hb_pid):
