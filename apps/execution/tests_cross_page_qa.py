@@ -477,20 +477,15 @@ class CrossPageWiringQATests(TestCase):
     def test_lab_pages_honest_labels_and_stale_badge(self):
         self.client.force_login(self.admin)
         old = timezone.now() - timedelta(days=3)
-        CarrySnapshot.objects.create(
-            pair=self.pair, timestamp=old,
-            funding_rate=Decimal('0.0001'), gross_apr_pct=Decimal('1'),
-            net_apr_pct=Decimal('1'), fee_drag_pct=Decimal('0.1'),
-            funding_30d_apr_pct=Decimal('1'), negative_funding_share_pct=Decimal('0'),
-            capital_split_pct=Decimal('50'), sample_days=Decimal('30'),
-            is_actionable=False, note='',
-        )
+        # Carry reads live DerivativesMetric rows now; a stale metric must
+        # produce the badge (a CarrySnapshot is no longer the source).
+        DerivativesMetric.objects.filter(pair=self.pair).update(timestamp=old)
         BacktestResult.objects.create(pair=self.pair, strategy='moderate_trend')
         BacktestResult.objects.filter(pair=self.pair).update(created_at=old)
 
         with patch('apps.execution.views.CarryAnalyzer.scan', return_value=[]):
-            carry = self.client.get('/carry/?account_id=1')
-            research = self.client.get('/research/?account_id=1')
+            carry = self.client.get(f'/carry/?account_id={self.acc_admin.id}')
+            research = self.client.get(f'/research/?account_id={self.acc_admin.id}')
         self.assertContains(carry, 'устарело')
         self.assertContains(research, 'устарело')
         self.assertTrue(carry.context['freshness_warning'])
@@ -500,3 +495,94 @@ class CrossPageWiringQATests(TestCase):
         self.assertContains(studio, 'проверка на 500 свечах')
         arb = self.client.get('/arbitrage/?account_id=1')
         self.assertContains(arb, 'нетто без вывода/перевода')
+
+
+class LabPageFreshnessSourceTests(TestCase):
+    """Подписи давности читают тот же аккаунтный источник, что и таблицы."""
+
+    def setUp(self):
+        self.user_a = User.objects.create_user(username='fresh_a', password='pw')
+        self.user_b = User.objects.create_user(username='fresh_b', password='pw')
+        UserTradingProfile.objects.create(user=self.user_a, has_completed_onboarding=True)
+        UserTradingProfile.objects.create(user=self.user_b, has_completed_onboarding=True)
+        self.acc_a = ExchangeAccount.objects.create(
+            user=self.user_a, name='Fresh A', exchange_id='bybit',
+            balance_usdt=Decimal('1000.00'), is_active=True,
+        )
+        self.acc_b = ExchangeAccount.objects.create(
+            user=self.user_b, name='Fresh B', exchange_id='okx',
+            balance_usdt=Decimal('1000.00'), is_active=True,
+        )
+        self.pair_a = TradingPair.objects.create(
+            exchange=self.acc_a, symbol='BTC/USDT:USDT', base_asset='BTC',
+            quote_asset='USDT', is_active=True,
+        )
+        self.pair_b = TradingPair.objects.create(
+            exchange=self.acc_b, symbol='ETH/USDT:USDT', base_asset='ETH',
+            quote_asset='USDT', is_active=True,
+        )
+
+    @staticmethod
+    def _metric(pair, timestamp):
+        return DerivativesMetric.objects.create(
+            pair=pair, timestamp=timestamp,
+            mark_price=Decimal('101.00'), spot_price=Decimal('100.00'),
+            funding_rate=Decimal('0.0001'), open_interest=Decimal('1000'),
+        )
+
+    @staticmethod
+    def _snapshot(pair, timestamp):
+        return CarrySnapshot.objects.create(
+            pair=pair, timestamp=timestamp,
+            funding_rate=Decimal('0.0001'), gross_apr_pct=Decimal('1'),
+            net_apr_pct=Decimal('1'), fee_drag_pct=Decimal('0.1'),
+            funding_30d_apr_pct=Decimal('1'), negative_funding_share_pct=Decimal('0'),
+            capital_split_pct=Decimal('50'), sample_days=Decimal('30'),
+            is_actionable=False, note='',
+        )
+
+    def test_carry_as_of_uses_account_metrics_not_global_snapshots(self):
+        now = timezone.now()
+        own_ts = now - timedelta(minutes=2)
+        foreign_ts = now - timedelta(minutes=1)
+        self._metric(self.pair_a, own_ts)
+        self._metric(self.pair_b, foreign_ts)
+        # Both snapshots are misleading: the own one is ancient, while the
+        # foreign one is the global maximum but belongs to another account.
+        self._snapshot(self.pair_a, now - timedelta(days=10))
+        self._snapshot(self.pair_b, now)
+
+        self.client.force_login(self.user_a)
+        resp = self.client.get(f'/carry/?account_id={self.acc_a.id}')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['data_as_of'], own_ts.isoformat())
+        self.assertFalse(resp.context['freshness_warning'])
+        row = resp.context['rows'][0]
+        self.assertIsNotNone(row['price_age_minutes'])
+        self.assertLess(row['price_age_minutes'], 5)
+        html = resp.content.decode('utf-8', 'replace')
+        self.assertIn(own_ts.isoformat(), html)
+        self.assertNotIn(foreign_ts.isoformat(), html)
+
+    def test_carry_as_of_flags_stale_account_metric(self):
+        old = timezone.now() - timedelta(days=3)
+        self._metric(self.pair_a, old)
+        self.client.force_login(self.user_a)
+        resp = self.client.get(f'/carry/?account_id={self.acc_a.id}')
+        self.assertEqual(resp.context['data_as_of'], old.isoformat())
+        self.assertTrue(resp.context['freshness_warning'])
+        self.assertContains(resp, 'устарело')
+
+    def test_research_as_of_is_scoped_to_account_history(self):
+        old = timezone.now() - timedelta(days=3)
+        own = BacktestResult.objects.create(pair=self.pair_a, strategy='moderate_trend')
+        BacktestResult.objects.filter(id=own.id).update(created_at=old)
+        foreign = BacktestResult.objects.create(pair=self.pair_b, strategy='moderate_trend')
+
+        self.client.force_login(self.user_a)
+        resp = self.client.get(f'/research/?account_id={self.acc_a.id}')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['data_as_of'], old.isoformat())
+        self.assertTrue(resp.context['freshness_warning'])
+        self.assertContains(resp, 'устарело')
+        self.assertNotIn(foreign.created_at.isoformat(), resp.content.decode('utf-8', 'replace'))

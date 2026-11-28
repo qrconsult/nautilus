@@ -7,6 +7,7 @@ from django.conf import settings as django_settings
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
 from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -21,7 +22,7 @@ from apps.core.runtime_manager import RuntimeServiceManager
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
 from apps.market_data.quality import DataQualityChecker, fetch_latest_metrics_for_pairs
-from apps.market_data.models import CarrySnapshot, DerivativesMetric
+from apps.market_data.models import DerivativesMetric
 from apps.market_data.services import CryptoCollector
 from apps.execution.models import Position, Order, TradeProposal
 from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutcomeEvaluator
@@ -654,11 +655,16 @@ def carry_radar_view(request):
     trade_mode = profile.trading_mode
     rows = CarryRadarService.rows(account, settings, trade_mode=trade_mode)
 
-    data_as_of = _as_of_iso(
-        CarrySnapshot.objects.order_by('-timestamp')
-        .values_list('timestamp', flat=True)
-        .first()
-    )
+    # Rows are computed live from DerivativesMetric by CarryEngine, so the
+    # banner must use the freshest metric of this account's active pairs —
+    # not a global CarrySnapshot that may be stale or belong to another user.
+    if account is not None:
+        carry_metrics = DerivativesMetric.objects.filter(
+            pair__exchange=account, pair__is_active=True,
+        )
+    else:
+        carry_metrics = DerivativesMetric.objects.none()
+    data_as_of = _as_of_iso(carry_metrics.aggregate(Max('timestamp'))['timestamp__max'])
     context = {
         'nav_active': 'carry',
         'accounts': accounts,
@@ -783,11 +789,10 @@ def research_view(request):
     job_id = str(job.id) if job is not None else ''
     research_job = LabJobManager.serialize(job) if job is not None else None
 
-    results_qs = BacktestResult.objects.select_related('pair').order_by('-created_at')[:50]
+    history_qs = BacktestResult.objects.select_related('pair')
     if account:
-        results_qs = BacktestResult.objects.filter(
-            pair__exchange=account,
-        ).select_related('pair').order_by('-created_at')[:50]
+        history_qs = history_qs.filter(pair__exchange=account)
+    results_qs = history_qs.order_by('-created_at')[:50]
 
     # Real outcomes are keyed by the strategy stored in each proposal's signal.
     # Studio signals use the config id, with `studio_active` as a fallback alias.
@@ -846,10 +851,10 @@ def research_view(request):
         _freshness_warning(_as_of_iso(cs_ranking['as_of']), now=now)
     )
 
+    # Same account scope as the history table above: a foreign account's
+    # newer result must not make an old local history look fresh.
     data_as_of = _as_of_iso(
-        BacktestResult.objects.order_by('-created_at')
-        .values_list('created_at', flat=True)
-        .first()
+        history_qs.aggregate(Max('created_at'))['created_at__max']
     )
     context = {
         'nav_active': 'research',

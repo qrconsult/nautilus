@@ -48,6 +48,10 @@ class MVPIntegrationTests(TestCase):
         self.assertEqual(bad.status_code, 400)
 
     def test_arbitrage_page_and_api_scan(self):
+        # The synchronous debug path is staff-only; upgrade this user so the
+        # sync scan branch stays covered.
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
         page = self.client.get('/arbitrage/')
         self.assertEqual(page.status_code, 200)
         self.assertContains(page, 'Межбиржевой арбитраж')
@@ -80,6 +84,25 @@ class MVPIntegrationTests(TestCase):
         self.assertEqual(page_cached.status_code, 200)
         self.assertContains(page_cached, 'BTC/USDT:USDT')
         self.assertContains(page_cached, 'renderScanData(cachedScan, true)')
+
+    def test_arbitrage_sync_flag_is_ignored_for_non_staff(self):
+        self.assertFalse(self.user.is_staff)
+        with patch.object(
+            LabJobManager, 'enqueue_or_reuse',
+            wraps=LabJobManager.enqueue_or_reuse,
+        ) as enqueue:
+            resp = self.client.post(
+                '/api/arbitrage/scan/',
+                data=json.dumps({
+                    'exchanges': ['binance'], 'symbols': ['BTC/USDT:USDT'],
+                    'sync': True,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 202)
+        self.assertFalse(enqueue.call_args.kwargs['run_sync'])
+        job = LabJob.objects.get(id=resp.json()['job_id'])
+        self.assertNotEqual(job.status, 'DONE')
 
     def test_arbitrage_scan_enqueues_job_and_page_shows_last_scan(self):
         account = ExchangeAccount.objects.create(

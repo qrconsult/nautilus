@@ -228,7 +228,9 @@ def api_arbitrage_scan(request):
         notional = 1000.0
 
     _, account = _resolve_user_account(request.user, data.get('account_id'))
-    run_sync = bool(data.get('sync'))
+    # Sync scans block the HTTP worker for up to 8 exchanges x 7s timeouts;
+    # keep this debug shortcut available to staff only.
+    run_sync = bool(data.get('sync')) and request.user.is_staff
     job, reused = LabJobManager.enqueue_or_reuse(
         kind='arb_scan',
         account=account,
