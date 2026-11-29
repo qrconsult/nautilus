@@ -29,7 +29,20 @@ class ResearchGate:
     """
     ENGINE_VERSION = 'wf-v1'
 
+    # Все стратегии режима ALL: LIVE разрешён, только если каждая из них
+    # прошла свежий walk-forward. Набор соответствует шести стратегиям
+    # из resolver._builtin_strategies('ALL').
+    ALL_STRATEGIES = (
+        'trend_breakout',
+        'volatility_squeeze',
+        'mean_reversion',
+        'triple_supertrend',
+        'moderate_trend',
+        'funding_squeeze',
+    )
+
     STRATEGY_BY_MODE = {
+        'ALL': 'all',
         'AUTO': 'trend_breakout',
         'TREND_BREAKOUT': 'trend_breakout',
         'VOLATILITY_SQUEEZE': 'volatility_squeeze',
@@ -52,12 +65,10 @@ class ResearchGate:
         if not settings.require_research_approval:
             return GateDecision(True, "Research gate отключён администратором.")
 
-        result = (
-            BacktestResult.objects
-            .filter(pair=pair, strategy=strategy)
-            .order_by('-created_at')
-            .first()
-        )
+        if strategy == 'all':
+            return cls._evaluate_all(pair, settings=settings, now=now)
+
+        result = cls._latest_result(pair, strategy)
         if result is None:
             if strategy == 'studio_rules':
                 return GateDecision(
@@ -67,6 +78,38 @@ class ResearchGate:
             return GateDecision(False, "Нет ни одного бэктеста для этой пары.")
 
         return cls.evaluate_result(result, settings=settings, now=now)
+
+    @classmethod
+    def _latest_result(cls, pair, strategy: str):
+        return (
+            BacktestResult.objects
+            .filter(pair=pair, strategy=strategy)
+            .order_by('-created_at')
+            .first()
+        )
+
+    @classmethod
+    def _evaluate_all(cls, pair, settings: SystemGlobalSettings, now=None) -> GateDecision:
+        """ALL fail-closed: каждая из шести стратегий должна пройти гейт отдельно."""
+        failed = []
+        for strategy in cls.ALL_STRATEGIES:
+            result = cls._latest_result(pair, strategy)
+            if result is None:
+                failed.append(f"{strategy}: нет бэктеста для этой пары")
+                continue
+            decision = cls.evaluate_result(result, settings=settings, now=now)
+            if not decision.allowed:
+                failed.append(f"{strategy}: {decision.reason}")
+
+        if failed:
+            return GateDecision(
+                False,
+                "Режим ALL: LIVE заблокирован, не прошли гейт: " + "; ".join(failed) + ".",
+            )
+        return GateDecision(
+            True,
+            "Режим ALL: все стратегии прошли свежий walk-forward с положительным OOS.",
+        )
 
     @classmethod
     def evaluate_result(cls, result: BacktestResult,

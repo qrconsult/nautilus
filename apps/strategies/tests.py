@@ -271,6 +271,12 @@ class CarryAnalyzerTests(ResearchTestBase):
         self.assertTrue(self.pair.carry_snapshots.exists())
 
 
+ALL_MODE_STRATEGY_KEYS = (
+    'trend_breakout', 'volatility_squeeze', 'mean_reversion',
+    'triple_supertrend', 'moderate_trend', 'funding_squeeze',
+)
+
+
 class ResearchGateTests(ResearchTestBase):
     def _result(self, **kwargs):
         defaults = dict(
@@ -338,6 +344,75 @@ class ResearchGateTests(ResearchTestBase):
         BacktestResult.objects.all().delete()
         self._result(data_end=self.now - timedelta(days=365))
         self.assertFalse(ResearchGate.evaluate(self.pair, settings).allowed)
+
+    def _research_settings_for_all(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.require_research_approval = True
+        settings.min_oos_trades = 3
+        settings.max_oos_drawdown_pct = Decimal('25')
+        settings.min_deflated_sharpe = Decimal('0')
+        settings.research_max_age_days = 180
+        settings.save()
+        return settings
+
+    def _seed_all_results(self, overrides=None):
+        overrides = overrides or {}
+        for strategy in ALL_MODE_STRATEGY_KEYS:
+            params = {'strategy': strategy}
+            params.update(overrides.get(strategy, {}))
+            self._result(**params)
+
+    def test_all_gate_requires_every_strategy_passed(self):
+        settings = self._research_settings_for_all()
+        self._seed_all_results({
+            'trend_breakout': dict(
+                status='FAILED', oos_net_return_pct=Decimal('-1'),
+                is_oos_positive=False,
+            ),
+        })
+        decision = ResearchGate.evaluate(self.pair, settings, strategy='all')
+        self.assertFalse(decision.allowed)
+        self.assertIn('trend_breakout', decision.reason)
+
+    def test_all_gate_allows_when_every_strategy_passed(self):
+        settings = self._research_settings_for_all()
+        self._seed_all_results()
+        decision = ResearchGate.evaluate(self.pair, settings, strategy='all')
+        self.assertTrue(decision.allowed, decision.reason)
+
+    def test_all_gate_blocks_when_a_strategy_has_no_backtest(self):
+        settings = self._research_settings_for_all()
+        for strategy in ALL_MODE_STRATEGY_KEYS:
+            if strategy != 'triple_supertrend':
+                self._result(strategy=strategy)
+        decision = ResearchGate.evaluate(self.pair, settings, strategy='all')
+        self.assertFalse(decision.allowed)
+        self.assertIn('triple_supertrend', decision.reason)
+
+    def test_all_gate_blocks_stale_strategy(self):
+        settings = self._research_settings_for_all()
+        self._seed_all_results({
+            'mean_reversion': dict(data_end=self.now - timedelta(days=365)),
+        })
+        decision = ResearchGate.evaluate(self.pair, settings, strategy='all')
+        self.assertFalse(decision.allowed)
+        self.assertIn('mean_reversion', decision.reason)
+
+    def test_all_gate_status_for_pair_reports_blocking_strategy(self):
+        self._research_settings_for_all()
+        self._seed_all_results({
+            'volatility_squeeze': dict(
+                status='FAILED', oos_net_return_pct=Decimal('-2'),
+                is_oos_positive=False,
+            ),
+        })
+        status = ResearchGate.status_for_pair(self.pair, strategy='all')
+        self.assertFalse(status['allowed'])
+        self.assertIn('volatility_squeeze', status['live_blocked_reason'])
+
+    def test_strategy_for_mode_maps_all_to_aggregate_gate(self):
+        self.assertEqual(ResearchGate.strategy_for_mode('ALL'), 'all')
+        self.assertEqual(tuple(ResearchGate.ALL_STRATEGIES), ALL_MODE_STRATEGY_KEYS)
 
 
 class BacktestEngineTests(ResearchTestBase):
