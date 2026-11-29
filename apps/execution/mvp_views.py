@@ -1231,6 +1231,9 @@ def api_studio_strategies(request):
                 'strategy': 'studio_rules',
                 'config_id': strategy_id,
                 'config_hash': studio_config_hash(target),
+                # Без таймфрейма воркер молча берёт 1h и результат LIVE-допуска
+                # не соответствует рецепту стратегии.
+                'timeframe': str(target.get('timeframe') or '4h'),
             }
             if symbol == '__all__':
                 # Одна задача на пару: воркер walk-forward ожидает одну пару.

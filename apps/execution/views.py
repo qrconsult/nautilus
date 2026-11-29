@@ -1,6 +1,7 @@
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
+from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 import ccxt
 from django.conf import settings as django_settings
@@ -698,7 +699,14 @@ def research_view(request):
     ]
     pairs = pairs_qs.filter(id__in=clean_pair_ids) if clean_pair_ids else pairs_qs
     selected_symbol = request.POST.get('symbol') or request.GET.get('symbol')
-    if selected_symbol:
+    if selected_symbol == '__all__':
+        # После пакетного запуска форма показывает «Все пары», но карточка
+        # допуска и бэктест должны опираться на конкретную пару.
+        gate_symbol = str(request.GET.get('gate_symbol') or '').strip()
+        pair = pairs_qs.filter(symbol=gate_symbol).first() if gate_symbol else None
+        if pair is None:
+            pair = pairs.filter(is_active=True).first() or pairs.first()
+    elif selected_symbol:
         pair = pairs_qs.filter(symbol=selected_symbol).first()
     else:
         latest_bt = (
@@ -785,11 +793,16 @@ def research_view(request):
         if account is None:
             return redirect('/research/')
         query = (
-            f"account_id={account.id}&symbol={raw_symbol or '__all__'}"
+            f"account_id={account.id}&symbol={quote(raw_symbol or '__all__')}"
+            f"&timeframe={quote(raw_timeframe or '4h')}"
             f"&cs_lookback={cs_lookback}&cs_top_k={cs_top_k}"
         )
         if jobs:
             query += '&batch=' + ','.join(str(j.id) for j in jobs[:60])
+            if raw_symbol == '__all__':
+                first_symbol = str((jobs[0].params_json or {}).get('symbol') or '')
+                if first_symbol:
+                    query += '&gate_symbol=' + quote(first_symbol)
         if len(jobs) == 1:
             query += f"&job_id={jobs[0].id}"
         return redirect(f"/research/?{query}")
@@ -822,13 +835,16 @@ def research_view(request):
 
     # Список задач пакетного запуска переживает редирект через параметр batch.
     batch_jobs = []
+    batch_total = 0
     raw_batch = str(request.GET.get('batch') or '').strip()
     if raw_batch and account is not None:
-        batch_ids = [x for x in raw_batch.split(',') if x][:60]
+        all_batch_ids = [x for x in raw_batch.split(',') if x]
+        batch_total = len(all_batch_ids)
+        batch_ids = all_batch_ids[:60]
         batch_qs = LabJob.objects.filter(
             id__in=batch_ids, kind='research_wf', created_by_id=request.user.id,
             account=account,
-        ).order_by('created_at')
+        ).order_by('started_at')
         batch_jobs = []
         for j in batch_qs:
             item = LabJobManager.serialize(j)
@@ -928,6 +944,7 @@ def research_view(request):
         'job_id': job_id,
         'research_job': research_job,
         'batch_jobs': batch_jobs,
+        'batch_total': batch_total,
         'filter_symbol': filter_symbol,
         'filter_timeframe': filter_timeframe,
         'all_timeframes': ('1h', '4h', '12h', '1d'),

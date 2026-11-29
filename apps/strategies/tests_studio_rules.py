@@ -6,9 +6,12 @@ from django.test import SimpleTestCase
 
 from apps.strategies.backtest import Bar
 from apps.strategies.studio import (
+    _RECIPE_HASH_FIELDS,
+    _canonical_config_hash,
     _precompute_series,
     _sanitize_strategy,
     _score_bar,
+    config_hash,
 )
 
 NEW_KEYS = (
@@ -16,6 +19,33 @@ NEW_KEYS = (
     'stochastic', 'volume_spike', 'mfi', 'cci',
     'supertrend2', 'supertrend3', 'funding_oi',
 )
+
+
+class RecipeHashCompatibilityTests(SimpleTestCase):
+    def test_disabled_new_blocks_do_not_invalidate_old_recipes(self):
+        old = {
+            'name': 'x', 'timeframe': '4h',
+            'rules': {'ema_trend': {'enabled': True, 'period': 200}},
+        }
+        cfg = _sanitize_strategy(old)
+        legacy_fields = {k: cfg[k] for k in _RECIPE_HASH_FIELDS if k in cfg}
+        legacy_fields['rules'] = {
+            k: v for k, v in cfg['rules'].items() if k not in NEW_KEYS
+        }
+        self.assertEqual(
+            config_hash(old), _canonical_config_hash(legacy_fields),
+        )
+
+    def test_enabled_new_block_changes_recipe_hash(self):
+        old = {
+            'name': 'x', 'timeframe': '4h',
+            'rules': {'ema_trend': {'enabled': True, 'period': 200}},
+        }
+        changed = {
+            **old,
+            'rules': {**old['rules'], 'macd': {'enabled': True}},
+        }
+        self.assertNotEqual(config_hash(changed), config_hash(old))
 
 
 class HiddenKnobsTests(SimpleTestCase):

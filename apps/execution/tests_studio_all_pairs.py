@@ -67,11 +67,19 @@ class StudioAllPairsTests(TestCase):
         self.assertEqual(btc['action'], 'LONG')
         self.assertEqual(btc['net_return_pct'], 1.5)
 
-    def test_walk_forward_all_enqueues_one_job_per_pair(self):
+    def test_walk_forward_all_uses_strategy_timeframe(self):
+        from apps.strategies.studio import StrategyStudioService
+
+        saved = StrategyStudioService.save_strategy({
+            'name': 'Все пары 12h',
+            'timeframe': '12h',
+            'min_votes': 1,
+            'rules': {'ema_trend': {'enabled': True, 'period': 50}},
+        })
         resp = self.client.post('/api/studio/strategies/', data=json.dumps({
             'action': 'walk_forward',
             'symbol': '__all__',
-            'id': 'preset_triple_st',
+            'id': saved['id'],
             'account_id': self.account.id,
         }), content_type='application/json')
 
@@ -84,3 +92,4 @@ class StudioAllPairsTests(TestCase):
         self.assertEqual(
             {j.params_json['symbol'] for j in jobs}, set(self.symbols),
         )
+        self.assertEqual({j.params_json['timeframe'] for j in jobs}, {'12h'})

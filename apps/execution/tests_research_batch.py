@@ -50,6 +50,24 @@ class ResearchBatchTests(TestCase):
             {'1h', '4h', '12h', '1d'},
         )
 
+    def test_batch_redirect_keeps_gate_pair_and_selected_timeframe(self):
+        resp = self.client.post('/research/', {
+            'account_id': self.account.id,
+            'action': 'run_backtest',
+            'symbol': '__all__',
+            'timeframe': '__all__',
+        })
+        self.assertEqual(resp.status_code, 302)
+        location = resp['Location']
+        self.assertIn('timeframe=__all__', location)
+        self.assertIn('gate_symbol=', location)
+
+        page = self.client.get(location)
+        self.assertEqual(page.status_code, 200)
+        pair = page.context['pair']
+        self.assertIsNotNone(pair)
+        self.assertIn(pair.symbol, ('BTC/USDT:USDT', 'ETH/USDT:USDT'))
+
     def test_single_pair_with_all_timeframes_enqueues_four_jobs(self):
         resp = self.client.post('/research/', {
             'account_id': self.account.id,

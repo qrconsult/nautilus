@@ -195,8 +195,20 @@ _RECIPE_HASH_FIELDS = (
 
 
 def _recipe_hash_fields(cfg: dict) -> dict:
-    """Только поля торгового рецепта из уже sanitized-конфигурации."""
-    return {key: cfg[key] for key in _RECIPE_HASH_FIELDS if key in cfg}
+    """Только поля торгового рецепта из уже sanitized-конфигурации.
+
+    Новые блоки с настройками по умолчанию не меняют хэш: иначе все уже
+    сохранённые стратегии и поставленные задачи получили бы другой
+    `config_hash` и начали бы падать при сверке рецепта воркером.
+    """
+    fields = {key: cfg[key] for key in _RECIPE_HASH_FIELDS if key in cfg}
+    rules = dict(fields.get('rules') or {})
+    defaults = _sanitize_core({'name': 'default', 'rules': {}})['rules']
+    for key in NEW_RULE_KEYS:
+        if rules.get(key) == defaults.get(key):
+            rules.pop(key, None)
+    fields['rules'] = rules
+    return fields
 
 
 def config_hash(raw: dict) -> str:
@@ -207,6 +219,12 @@ def config_hash(raw: dict) -> str:
     """
     return _canonical_config_hash(_recipe_hash_fields(_sanitize_core(raw)))
 
+
+NEW_RULE_KEYS = (
+    'adx_filter', 'atr_volatility', 'ema_cross', 'macd',
+    'stochastic', 'volume_spike', 'mfi', 'cci',
+    'supertrend2', 'supertrend3', 'funding_oi',
+)
 
 # Диапазоны параметров блоков. Заимствованы из практики публичных
 # freqtrade-стратегий (NostalgiaForInfinity, freqtrade-strategies), но
