@@ -273,7 +273,7 @@
         }).join('');
     }
 
-    function val(id, fallback) {
+    function num(id, fallback) {
         var el = document.getElementById(id);
         if (!el || el.value === '') return fallback;
         var n = Number(el.value);
@@ -343,21 +343,21 @@
             rules: {
                 ema_trend: { enabled: document.getElementById('rEmaEn').checked, period: Number(document.getElementById('rEmaP').value || 200) },
                 supertrend: { enabled: document.getElementById('rStEn').checked, period: Number(document.getElementById('rStP').value || 11), mult: Number(document.getElementById('rStM').value || 2.0) },
-                rsi: { enabled: on('rRsiEn'), period: val('rRsiP', 14), oversold: val('rRsiOs', 35), overbought: val('rRsiOb', 65) },
-                wavetrend: { enabled: on('rWtEn'), n1: val('rWtN1', 10), n2: val('rWtN2', 21) },
-                donchian: { enabled: on('rDcEn'), period: val('rDcP', 20) },
-                bollinger: { enabled: on('rBbEn'), period: val('rBbP', 20), std_mult: val('rBbSigma', 2.0) },
-                adx_filter: { enabled: on('rAdxEn'), period: val('rAdxP', 14), min_strength: val('rAdxMin', 20) },
-                atr_volatility: { enabled: on('rAtrEn'), period: val('rAtrP', 14), min_pct: val('rAtrMin', 0.5), max_pct: val('rAtrMax', 8.0) },
-                ema_cross: { enabled: on('rEcEn'), fast: val('rEcFast', 12), slow: val('rEcSlow', 26) },
-                macd: { enabled: on('rMacdEn'), fast: val('rMacdF', 12), slow: val('rMacdS', 26), signal: val('rMacdSig', 9) },
-                stochastic: { enabled: on('rStochEn'), k_period: val('rStochK', 14), d_period: val('rStochD', 3), oversold: val('rStochOs', 20), overbought: val('rStochOb', 80) },
-                volume_spike: { enabled: on('rVolEn'), period: val('rVolP', 20), multiplier: val('rVolMult', 1.5) },
-                mfi: { enabled: on('rMfiEn'), period: val('rMfiP', 14), oversold: val('rMfiOs', 20), overbought: val('rMfiOb', 80) },
-                cci: { enabled: on('rCciEn'), period: val('rCciP', 20), threshold: val('rCciT', 100) },
-                supertrend2: { enabled: on('rSt2En'), period: val('rSt2P', 7), mult: val('rSt2M', 3.0) },
-                supertrend3: { enabled: on('rSt3En'), period: val('rSt3P', 21), mult: val('rSt3M', 1.5) },
-                funding_oi: { enabled: on('rFundEn'), high_threshold: val('rFundHi', 0.01), low_threshold: val('rFundLo', -0.01) },
+                rsi: { enabled: on('rRsiEn'), period: num('rRsiP', 14), oversold: num('rRsiOs', 35), overbought: num('rRsiOb', 65) },
+                wavetrend: { enabled: on('rWtEn'), n1: num('rWtN1', 10), n2: num('rWtN2', 21) },
+                donchian: { enabled: on('rDcEn'), period: num('rDcP', 20) },
+                bollinger: { enabled: on('rBbEn'), period: num('rBbP', 20), std_mult: num('rBbSigma', 2.0) },
+                adx_filter: { enabled: on('rAdxEn'), period: num('rAdxP', 14), min_strength: num('rAdxMin', 20) },
+                atr_volatility: { enabled: on('rAtrEn'), period: num('rAtrP', 14), min_pct: num('rAtrMin', 0.5), max_pct: num('rAtrMax', 8.0) },
+                ema_cross: { enabled: on('rEcEn'), fast: num('rEcFast', 12), slow: num('rEcSlow', 26) },
+                macd: { enabled: on('rMacdEn'), fast: num('rMacdF', 12), slow: num('rMacdS', 26), signal: num('rMacdSig', 9) },
+                stochastic: { enabled: on('rStochEn'), k_period: num('rStochK', 14), d_period: num('rStochD', 3), oversold: num('rStochOs', 20), overbought: num('rStochOb', 80) },
+                volume_spike: { enabled: on('rVolEn'), period: num('rVolP', 20), multiplier: num('rVolMult', 1.5) },
+                mfi: { enabled: on('rMfiEn'), period: num('rMfiP', 14), oversold: num('rMfiOs', 20), overbought: num('rMfiOb', 80) },
+                cci: { enabled: on('rCciEn'), period: num('rCciP', 20), threshold: num('rCciT', 100) },
+                supertrend2: { enabled: on('rSt2En'), period: num('rSt2P', 7), mult: num('rSt2M', 3.0) },
+                supertrend3: { enabled: on('rSt3En'), period: num('rSt3P', 21), mult: num('rSt3M', 1.5) },
+                funding_oi: { enabled: on('rFundEn'), high_threshold: num('rFundHi', 0.01), low_threshold: num('rFundLo', -0.01) },
                 rag_arbiter: { enabled: on('rRagEn') }
             }
         };
