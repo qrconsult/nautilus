@@ -323,6 +323,22 @@ def run_market_data_scheduler():
 
                 if signal.get('action') not in ['LONG', 'SHORT']:
                     continue
+
+                # Исследовательский фильтр применяется до создания карточки:
+                # иначе терминал показывает и считает сигналы по парам,
+                # которые ResearchGate не одобрил (LIVE-проверка сюда уже поздно).
+                signal_strategy = str(signal.get('strategy') or '').strip()
+                gate_strategy = (
+                    ResearchGate.strategy_for_mode(strategy_mode)
+                    if signal_strategy in ('', 'AUTO', 'ALL')
+                    else signal_strategy
+                )
+                gate = ResearchGate.evaluate(pair, global_settings, strategy=gate_strategy)
+                if not gate.allowed:
+                    logger.info(
+                        f"[SIGNALS] Пропущен сигнал {pair.symbol}: research gate — {gate.reason}"
+                    )
+                    continue
                 signals_found += 1
 
                 # ДЕДУПЛИКАЦИЯ: не смешиваем directional и carry на одной паре.

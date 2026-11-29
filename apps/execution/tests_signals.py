@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -196,9 +197,13 @@ class SignalCoPilotTests(TestCase):
         with self.assertRaises(ValueError):
             ExecutionEngine.close_manual_position(pos, exit_price=Decimal("102.00"))
 
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
     @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
     @patch("apps.market_data.tasks.CryptoCollector")
-    def test_scheduler_in_signals_mode_creates_manual_proposal_never_auto_opens(self, mock_collector_cls, mock_tg):
+    def test_scheduler_in_signals_mode_creates_manual_proposal_never_auto_opens(
+        self, mock_collector_cls, mock_tg, mock_gate,
+    ):
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
         gs = SystemGlobalSettings.get_settings()
         gs.execution_mode = "SIGNALS"
         gs.strategy_mode = "TRIPLE_SUPERTREND"
@@ -222,6 +227,31 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(prop.signal.get("strategy"), "triple_supertrend")
         self.assertEqual(prop.signal.get("step_r"), 1.0)
         mock_tg.assert_called_once()
+
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
+    @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_research_gate_blocks_signal_card_creation(
+        self, mock_collector_cls, mock_tg, mock_gate,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "SIGNALS"
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.save()
+
+        self._seed_4h_uptrend_with_fresh_flip()
+        metric = DerivativesMetric.objects.filter(pair=self.pair).first()
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = metric
+        mock_collector.fetch_and_save_candles.return_value = 0
+        mock_gate.return_value = SimpleNamespace(
+            allowed=False, reason="Нет ни одного бэктеста для этой пары.",
+        )
+
+        run_market_data_scheduler()
+
+        self.assertEqual(TradeProposal.objects.count(), 0)
+        mock_tg.assert_not_called()
 
     def test_signals_desk_view_full_manual_workflow(self):
         self.user.is_staff = True
