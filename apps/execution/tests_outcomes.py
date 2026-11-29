@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.management import call_command
@@ -848,16 +850,33 @@ class ProposalEntryStampingTests(TestCase):
         signal.update(extra)
         return signal
 
-    def test_new_proposal_stamps_market_entry_type(self):
+    @patch('apps.market_data.tasks.ResearchGate.evaluate')
+    def test_create_proposal_is_blocked_by_research_gate(self, mock_gate):
         from apps.market_data.tasks import _create_manual_signal_proposal
 
+        mock_gate.return_value = SimpleNamespace(
+            allowed=False, reason="Нет ни одного бэктеста для этой пары.",
+        )
+        result = _create_manual_signal_proposal(
+            self.account, self.pair, self._make_signal(),
+        )
+        self.assertEqual(result, (None, Decimal('0'), Decimal('0')))
+        self.assertEqual(TradeProposal.objects.count(), 0)
+
+    @patch('apps.market_data.tasks.ResearchGate.evaluate')
+    def test_new_proposal_stamps_market_entry_type(self, mock_gate):
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
         prop, _, _ = _create_manual_signal_proposal(self.account, self.pair, self._make_signal())
         self.assertEqual(prop.outcome_entry_type, "MARKET")
         self.assertEqual(prop.outcome_failure_reason, "")
 
-    def test_new_proposal_preserves_explicit_limit_entry_type(self):
+    @patch('apps.market_data.tasks.ResearchGate.evaluate')
+    def test_new_proposal_preserves_explicit_limit_entry_type(self, mock_gate):
         from apps.market_data.tasks import _create_manual_signal_proposal
 
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
         prop, _, _ = _create_manual_signal_proposal(
             self.account, self.pair, self._make_signal(entry_type="LIMIT"),
         )

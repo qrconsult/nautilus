@@ -114,8 +114,35 @@ def rotate_stale_proposals(
     return rotated
 
 
+def _signal_gate_strategy(signal: dict, global_settings) -> str:
+    """Ключ стратегии, под которым сохранён walk-forward для этого сигнала."""
+    strategy_mode = str(getattr(global_settings, 'strategy_mode', '') or '')
+    signal_strategy = str(signal.get('strategy') or '').strip()
+    # В STUDIO_ACTIVE резолвер кладёт в сигнал id конфигурации
+    # ("preset_triple_st"), а бэктесты и гейт работают с ключом
+    # "studio_rules". Неправильный ключ блокировал ВСЕ сигналы.
+    if strategy_mode == 'STUDIO_ACTIVE' or signal.get('source') == 'studio':
+        return 'studio_rules'
+    if signal_strategy in ('', 'AUTO', 'ALL'):
+        return ResearchGate.strategy_for_mode(strategy_mode)
+    return signal_strategy
+
+
 def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: dict | None = None):
     """Создаёт карточку ручного сигнала (без API-ключей) с риск-сайзингом, ротацией и дедупликацией."""
+    # Единая точка проверки для всех путей создания карточек: планировщик,
+    # ручной скан в терминале и материализация сигналов с радара.
+    global_settings = SystemGlobalSettings.get_settings()
+    gate = ResearchGate.evaluate(
+        pair, global_settings,
+        strategy=_signal_gate_strategy(signal, global_settings),
+    )
+    if not gate.allowed:
+        logger.info(
+            f"[SIGNALS] Карточка {pair.symbol} не создана: research gate — {gate.reason}"
+        )
+        return None, Decimal('0'), Decimal('0')
+
     now = timezone.now()
     rotate_stale_proposals(account, current_prices={pair.symbol: signal.get('entry_price')})
 
@@ -324,21 +351,8 @@ def run_market_data_scheduler():
                 if signal.get('action') not in ['LONG', 'SHORT']:
                     continue
 
-                # Исследовательский фильтр применяется до создания карточки:
-                # иначе терминал показывает и считает сигналы по парам,
-                # которые ResearchGate не одобрил (LIVE-проверка сюда уже поздно).
-                signal_strategy = str(signal.get('strategy') or '').strip()
-                gate_strategy = (
-                    ResearchGate.strategy_for_mode(strategy_mode)
-                    if signal_strategy in ('', 'AUTO', 'ALL')
-                    else signal_strategy
-                )
-                gate = ResearchGate.evaluate(pair, global_settings, strategy=gate_strategy)
-                if not gate.allowed:
-                    logger.info(
-                        f"[SIGNALS] Пропущен сигнал {pair.symbol}: research gate — {gate.reason}"
-                    )
-                    continue
+                # Проверка research-одобрения живёт в _create_manual_signal_proposal:
+                # она покрывает и планировщик, и ручной скан, и материализацию.
                 signals_found += 1
 
                 # ДЕДУПЛИКАЦИЯ: не смешиваем directional и carry на одной паре.

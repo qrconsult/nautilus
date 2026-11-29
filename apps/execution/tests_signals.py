@@ -230,6 +230,43 @@ class SignalCoPilotTests(TestCase):
 
     @patch("apps.market_data.tasks.ResearchGate.evaluate")
     @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.market_data.tasks.evaluate_active_strategy")
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_studio_active_signal_uses_studio_rules_gate(
+        self, mock_collector_cls, mock_eval_strategy, mock_tg, mock_gate,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "SIGNALS"
+        gs.strategy_mode = "STUDIO_ACTIVE"
+        gs.save()
+
+        metric = DerivativesMetric.objects.filter(pair=self.pair).first()
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = metric
+        mock_collector.fetch_and_save_candles.return_value = 0
+        mock_eval_strategy.return_value = {
+            'pair': self.pair.symbol,
+            'action': 'LONG',
+            'strategy': 'preset_triple_st',
+            'strategy_label': 'Triple SuperTrend',
+            'source': 'studio',
+            'timeframe': '4h',
+            'entry_price': 100.0,
+            'stop_loss': 95.0,
+            'take_profit': 110.0,
+            'stop_pct': 5.0,
+            'step_r': 1.0,
+            'reason': 'test studio signal',
+        }
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
+
+        run_market_data_scheduler()
+
+        self.assertEqual(mock_gate.call_args.kwargs.get('strategy'), 'studio_rules')
+        self.assertEqual(TradeProposal.objects.count(), 1)
+
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
+    @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
     @patch("apps.market_data.tasks.CryptoCollector")
     def test_research_gate_blocks_signal_card_creation(
         self, mock_collector_cls, mock_tg, mock_gate,
@@ -480,9 +517,13 @@ class SignalCoPilotTests(TestCase):
         self.assertIsNone(mr_sig["step_r"])
         self.assertEqual(mr_sig["trailing_ladder"], [])
 
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
     @patch("apps.execution.views.TelegramNotifier.send_signal_alert", return_value=True)
     @patch("apps.execution.views.CryptoCollector")
-    def test_signals_desk_scan_now_all_and_auto_wire_new_strategies(self, mock_collector_cls, mock_tg):
+    def test_signals_desk_scan_now_all_and_auto_wire_new_strategies(
+        self, mock_collector_cls, mock_tg, mock_gate,
+    ):
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
         self.client.force_login(self.user)
         self._seed_trend_breakout_4h()
         metric = DerivativesMetric.objects.filter(pair=self.pair).first()
@@ -739,8 +780,11 @@ class SignalCoPilotTests(TestCase):
         self.assertNotIn("Кол-во монет", html)
         self.assertNotIn("Лесенка переноса стопа (шаг", html)
 
-    def test_signal_rotation_archives_expired_sl_hit_and_superseded_and_live_endpoint(self):
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
+    def test_signal_rotation_archives_expired_sl_hit_and_superseded_and_live_endpoint(self, mock_gate):
         from apps.market_data.tasks import _create_manual_signal_proposal, rotate_stale_proposals
+
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
 
         link_pair = TradingPair.objects.create(
             exchange=self.account,
