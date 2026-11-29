@@ -12,13 +12,14 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
 
-from apps.accounts.models import UserTradingProfile
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.strategies.arbitrage import CrossExchangeArbitrageScanner
 from apps.strategies.lab_jobs import LabJobManager
 from apps.strategies.models import ArbScan, LabJob
+from apps.strategies.studio import StrategyStudioService
 from scripts.nautilus_mcp import handle_rpc
 
 
@@ -468,6 +469,60 @@ class MVPIntegrationTests(TestCase):
         }), content_type='application/json')
         assert resp.json()['job_id']
         assert LabJob.objects.filter(kind='research_wf').exists()
+
+
+class StudioBadgeTests(TestCase):
+    """The terminal badge must follow the global strategy mode, not preset.active."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='studio_badge_user', password='pw')
+        UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
+        self.client.force_login(self.user)
+        self.gs = SystemGlobalSettings.get_settings()
+
+    def _set_mode(self, mode):
+        self.gs.strategy_mode = mode
+        self.gs.save(update_fields=['strategy_mode'])
+        return self.client.get('/strategies/?account_id=1')
+
+    def test_studio_badge_matches_global_mode(self):
+        # AUTO never shows a lying badge and explains dynamic selection instead.
+        resp = self._set_mode('AUTO')
+        self.assertNotContains(resp, 'АКТИВНА В ТЕРМИНАЛЕ')
+        self.assertContains(resp, 'AUTO')
+        self.assertContains(resp, 'динамически')
+        self.assertEqual(json.loads(resp.context['effective_active_ids']), [])
+
+    def test_studio_badge_single_mode_marks_only_matching_preset(self):
+        resp = self._set_mode('TRIPLE_SUPERTREND')
+        self.assertContains(resp, 'АКТИВНА В ТЕРМИНАЛЕ')
+        self.assertEqual(resp.context['active_mode'], 'TRIPLE_SUPERTREND')
+        self.assertEqual(json.loads(resp.context['effective_active_ids']), ['preset_triple_st'])
+
+    def test_studio_badge_all_mode_uses_set_label(self):
+        resp = self._set_mode('ALL')
+        self.assertContains(resp, 'В НАБОРЕ ALL')
+        self.assertNotContains(resp, 'АКТИВНА В ТЕРМИНАЛЕ')
+        self.assertEqual(set(json.loads(resp.context['effective_active_ids'])), {
+            'preset_triple_st',
+            'preset_trend_breakout',
+            'preset_volatility_squeeze',
+            'preset_mean_reversion',
+            'preset_moderate_trend',
+        })
+
+    def test_studio_badge_studio_active_marks_custom_preset(self):
+        StrategyStudioService.save_strategy({
+            'id': 'custom_badge_test',
+            'name': 'Кастомный ансамбль',
+            'timeframe': '4h',
+            'min_votes': 2,
+            'rules': {'ema_trend': {'enabled': True, 'period': 50}},
+            'active': True,
+        })
+        resp = self._set_mode('STUDIO_ACTIVE')
+        self.assertContains(resp, 'АКТИВНА В ТЕРМИНАЛЕ')
+        self.assertEqual(json.loads(resp.context['effective_active_ids']), ['custom_badge_test'])
 
 
 class GlobalAdminEndpointPermissionTests(TestCase):

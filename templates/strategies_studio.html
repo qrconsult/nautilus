@@ -46,6 +46,9 @@
                     <button type="button" id="studioNewBtn" class="ds-btn ds-btn-sm">+ Новая</button>
                 </div>
                 <div class="ds-card-body d-flex flex-column gap-2" id="studioList"></div>
+                {% if active_mode_hint %}
+                <div class="ds-alert ds-alert-info small mx-3 mb-3" id="studioModeHint">{{ active_mode_hint }}</div>
+                {% endif %}
             </div>
         </div>
 
@@ -246,6 +249,8 @@
 (function () {
     var accountId = '{{ account.id|default:"" }}';
     var strategies = {{ strategies_json|safe }};
+    var effectiveActiveIds = {{ effective_active_ids|safe }};
+    var badgeLabel = {{ badge_label_json|safe }};
     var current = strategies[0] || null;
 
     function esc(v) {
@@ -269,7 +274,7 @@
                 '<div style="min-width:0;">' +
                 '<div class="small fw-semibold" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(s.name) + '</div>' +
                 '<div class="text-muted-ds" style="font-size:10.5px;">' + esc(s.timeframe) + ' · ≥' + esc(s.min_votes) + ' правил' +
-                (s.active ? ' · <span class="text-long fw-semibold">АКТИВНА В ТЕРМИНАЛЕ</span>' : '') + '</div></div>' + del + '</div>';
+                ((badgeLabel && effectiveActiveIds.indexOf(s.id) !== -1) ? ' · <span class="text-long fw-semibold">' + esc(badgeLabel) + '</span>' : '') + '</div></div>' + del + '</div>';
         }).join('');
     }
 

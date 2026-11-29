@@ -39,7 +39,11 @@ from apps.market_data.fundamentals_ingestion import is_russian_text as _is_russi
 from apps.market_data.models import Candle
 from apps.market_data.quality import closed_candle_cutoff
 from apps.strategies.arbitrage import DEFAULT_ARB_EXCHANGES, DEFAULT_ARB_SYMBOLS
-from apps.strategies.studio import StrategyStudioService
+from apps.strategies.studio import (
+    ALL_MODE_PRESET_IDS,
+    STRATEGY_MODE_TO_BUILTIN,
+    StrategyStudioService,
+)
 
 POPULAR_EXCHANGES = (
     'bybit', 'binance', 'okx', 'bitget', 'gateio',
@@ -1138,6 +1142,31 @@ def strategies_studio_view(request):
         pairs = all_p.filter(id__in=clean_ids) if clean_ids else all_p
     strategies = StrategyStudioService.list_strategies()
     global_settings = SystemGlobalSettings.get_settings()
+    # Бейдж в Studio должен отражать реальный режим терминала, а не флаг s.active:
+    # флаг может быть устаревшим (например, active=True при глобальном режиме AUTO).
+    mode = str(global_settings.strategy_mode or '').strip().upper()
+    badge_label = ''
+    active_mode_hint = ''
+    if mode == 'ALL':
+        effective_active_ids = [
+            s['id'] for s in strategies if s.get('id') in ALL_MODE_PRESET_IDS
+        ]
+        badge_label = 'В НАБОРЕ ALL' if effective_active_ids else ''
+    elif mode == 'STUDIO_ACTIVE':
+        effective_active_ids = [
+            s['id'] for s in strategies
+            if not s.get('builtin') and s.get('active')
+        ]
+        badge_label = 'АКТИВНА В ТЕРМИНАЛЕ' if effective_active_ids else ''
+    elif mode in ('AUTO', 'FUNDING_SQUEEZE', 'CARRY_ONLY'):
+        effective_active_ids = []
+        active_mode_hint = (
+            f'Режим {mode}: стратегии выбираются динамически по funding/ADX.'
+        )
+    else:
+        target_id = STRATEGY_MODE_TO_BUILTIN.get(mode)
+        effective_active_ids = [target_id] if target_id else []
+        badge_label = 'АКТИВНА В ТЕРМИНАЛЕ' if target_id else ''
     requested_symbol = str(request.GET.get('symbol') or '').strip()
     studio_pair = (
         pairs.filter(symbol=requested_symbol).first() if requested_symbol else pairs.first()
@@ -1162,6 +1191,10 @@ def strategies_studio_view(request):
         'pairs': pairs,
         'global_settings': global_settings,
         'strategies_json': json.dumps(strategies, ensure_ascii=False),
+        'effective_active_ids': json.dumps(effective_active_ids, ensure_ascii=False),
+        'active_mode': mode,
+        'active_mode_hint': active_mode_hint,
+        'badge_label_json': json.dumps(badge_label, ensure_ascii=False),
         'data_as_of': data_as_of,
         'freshness_warning': _freshness_warning(data_as_of),
     })
