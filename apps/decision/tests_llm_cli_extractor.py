@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import tag
 
 from apps.decision.event_extractor import (
     CLI_LLM_BACKENDS,
@@ -213,6 +214,7 @@ class FatalLlmErrorTests(TestCase):
         self.assertFalse(_is_fatal_llm_error('request timed out'))
         self.assertFalse(_is_fatal_llm_error('JSON parse error'))
 
+    @tag('network')
     def test_extraction_stops_after_first_provider_error(self):
         """Без остановки код пробовал бы LLM для каждого события (часы работы)."""
         from apps.decision.event_extractor import EventExtractionService

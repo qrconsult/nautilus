@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -200,3 +201,9 @@ REST_FRAMEWORK = {
 
 # Явный opt-in для смены режима единственным администратором.
 SINGLE_ADMIN_MODE = os.environ.get('NAUTILUS_SINGLE_ADMIN', '') == 'YES'
+
+# Тесты создают сотни пользователей; production PBKDF2 (1.5M итераций) стоит
+# ~1.8 с на каждого и занимает ~13 минут из 16-минутного прогона.
+# В тестовом процессе достаточно быстрого hasher'а — стойкость паролей там не проверяется.
+if 'test' in sys.argv or 'pytest' in sys.modules:
+    PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']

@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.test.utils import tag
 from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
@@ -259,6 +260,7 @@ class GhostPairCandleTests(TestCase):
             user=self.user, name='Binance', exchange_id='binance', balance_usdt=Decimal('1000'),
         )
 
+    @tag('network')
     def test_symbol_absent_from_catalog_is_skipped(self):
         from apps.market_data.models import Candle
 
@@ -284,6 +286,7 @@ class GhostPairCandleTests(TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(Candle.objects.count(), 0)
 
+    @tag('network')
     def test_unreachable_catalog_does_not_block_collection(self):
         from apps.market_data.models import Candle
 

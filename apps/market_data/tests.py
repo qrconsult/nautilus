@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import tag
 from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
@@ -324,6 +325,7 @@ class CollectorPublicFallbackAndBackfillTests(TestCase):
             balance_usdt=Decimal('1000'), is_testnet=True,
         )
 
+    @tag('network')
     def test_unlisted_symbol_uses_public_exchange_fallback_and_auto_backfills_funding(self):
         now_ms = int(timezone.now().timestamp() * 1000)
         bybit_ex = MagicMock()

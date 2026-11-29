@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
 from django.test import Client, TestCase
+from django.test.utils import tag
 from django.utils import timezone
 
 from apps.decision import advisor as advisor_module
@@ -457,6 +458,7 @@ class AdvisorExpandedContractTests(TestCase):
                 self.assertGreaterEqual(entry['usage']['latency_sec'], 0.0)
                 self.assertEqual(entry['attachments_summary'], '')
 
+    @tag('network')
     def test_provider_failure_sets_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -474,6 +476,7 @@ class AdvisorExpandedContractTests(TestCase):
         self.assertIsNone(entry['usage']['tokens_in'])
         self.assertEqual(entry['fallback_reason'], 'сбой провайдера')
 
+    @tag('network')
     def test_provider_timeout_is_reported_without_technical_dump(self):
         """Сырой TimeoutExpired содержит командную строку CLI — пользователю его не показываем."""
         long_cmd = ['C:\\Users\\user\\AppData\\Roaming\\npm\\opencode.CMD', 'run', '--auto', '-f', 'C:\\Temp\\x.md']
@@ -508,6 +511,7 @@ class AdvisorExpandedContractTests(TestCase):
         self.assertLessEqual(len(shortened), 160)
         self.assertTrue(shortened.startswith('OpenCode CLI:'))
 
+    @tag('network')
     def test_opencode_cli_retries_once_after_timeout(self):
         """Зависший первый вызов не должен сразу отдавать fallback: есть вторая попытка."""
         with patch('apps.decision.advisor._call_opencode_cli_once', side_effect=[
@@ -517,6 +521,7 @@ class AdvisorExpandedContractTests(TestCase):
         self.assertEqual(out, 'Ответ со второй попытки')
         self.assertEqual(once.call_count, 2)
 
+    @tag('network')
     def test_opencode_cli_retries_empty_answer(self):
         from apps.decision.advisor import ProviderEmptyAnswerError
 
@@ -548,6 +553,7 @@ class AdvisorExpandedContractTests(TestCase):
                 _call_opencode_cli('вопрос')
         self.assertEqual(once.call_count, 1)
 
+    @tag('network')
     def test_opencode_cli_stops_after_two_attempts_and_reports_attempts(self):
         from apps.decision.advisor import _describe_provider_error
 

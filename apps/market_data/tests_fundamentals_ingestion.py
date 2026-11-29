@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import requests
 from django.core.management import call_command
 from django.test import TestCase
+from django.test.utils import tag
 
 from apps.decision.sources import DEFAULT_SOURCES
 from apps.market_data.fundamentals_ingestion import (
@@ -223,6 +224,7 @@ class FundamentalIngestionTests(TestCase):
         self.assertEqual(res, {'skipped': True, 'count': 0})
         mock_get.assert_not_called()
 
+    @tag('network')
     def test_network_error_isolated_per_connector(self):
         fng_payload = {
             'data': [
@@ -271,6 +273,7 @@ class FundamentalIngestionTests(TestCase):
         mock_sync.assert_called_once_with(backfill_days=30, only=['acled'])
         self.assertIn('acled', out.getvalue())
 
+    @tag('network')
     def test_http_error_sanitizes_fred_and_acled_secrets_from_errors_and_logs(self):
         def fake_fred_get(url, *args, **kwargs):
             raise requests.HTTPError(
@@ -376,6 +379,7 @@ class FundamentalIngestionTests(TestCase):
             Decimal('162.500000'),
         )
 
+    @tag('network')
     def test_gdelt_retries_on_429_and_paces_topic_requests(self):
         resp_429 = MagicMock()
         resp_429.status_code = 429
@@ -425,6 +429,7 @@ class FundamentalIngestionTests(TestCase):
                 f'русский запрос без кириллицы: {query}',
             )
 
+    @tag('network')
     def test_gdelt_skips_failing_topic_without_losing_others(self):
         """Одна недоступная тема не должна обнулять уже собранные новости."""
         ok_payload = {
@@ -454,6 +459,7 @@ class FundamentalIngestionTests(TestCase):
         self.assertEqual(GeopoliticalEvent.objects.filter(source='gdelt').count(), 1)
         self.assertEqual(res['topics']['oil_energy'], 1)
 
+    @tag('network')
     def test_gdelt_network_error_does_not_abort_sync(self):
         ok_payload = {'articles': [{
             'url': 'https://news.example/net-ok',

@@ -178,4 +178,17 @@ docker compose logs -f web scheduler
 .\.venv\Scripts\python.exe manage.py test apps.core apps.market_data apps.strategies apps.execution apps.decision
 ```
 
+**Быстрый локальный цикл (рекомендуется):** тесты с реальными HTTP/CLI-вызовами помечены
+`@tag('network')` и исключаются — прогон занимает 2–4 минуты вместо ~16:
+
+```powershell
+.\scripts\run_tests_fast.ps1
+```
+
+Полный прогон со всеми сетевыми тестами остаётся прежним:
+
+```powershell
+.\.venv\Scripts\python.exe manage.py test
+```
+
 Дополнительная документация по модулям и операциям — в [`docs/README.md`](docs/README.md) и [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).
