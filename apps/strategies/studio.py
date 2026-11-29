@@ -552,6 +552,10 @@ def _precompute_series(
 
 
 def _score_bar(i: int, bars: list[Bar], series: dict, cfg: dict) -> tuple[str, int, int, list[dict]]:
+    # Бэктестер передаёт рецепт из очереди задач, где новых ключей может не быть.
+    if not isinstance(cfg, dict) or not str(cfg.get('name') or '').strip():
+        cfg = dict(cfg or {}, name='legacy')
+    cfg = _sanitize_core(cfg)
     rules = cfg['rules']
     close = bars[i].close
     long_votes = 0
