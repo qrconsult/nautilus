@@ -1100,14 +1100,24 @@
                     <div class="sig-kpi-cell">
                         <div class="small muted">Оценено / Всего</div>
                         <div class="fs-6 fw-bold text-white mono">{{ archive_stats.evaluated_count|default:0 }} / {{ archive_stats.total_archived|default:0 }}</div>
-                        <div class="muted" style="font-size:11px;">не состоялось: {{ archive_stats.not_filled_count|default:0 }} · ожидают входа: {{ archive_stats.tracking_count|default:0 }} · нет данных: {{ archive_stats.no_data_count|default:0 }}</div>
+                        <div class="muted" style="font-size:11px;">ожидают входа: {{ archive_stats.tracking_count|default:0 }} · нет данных: {{ archive_stats.no_data_count|default:0 }}</div>
+                    </div>
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Не состоялось</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ archive_stats.not_filled_count|default:0 }}</div>
+                        <div class="muted" style="font-size:11px;">цена не дошла до входа — не убыток</div>
+                    </div>
+                    <div class="sig-kpi-cell">
+                        <div class="small muted">Отклонено риском</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ archive_stats.rejected_risk_count|default:0 }}</div>
+                        <div class="muted" style="font-size:11px;">ошибки исполнения: {{ archive_stats.exec_error_count|default:0 }}</div>
                     </div>
                     <div class="sig-kpi-cell">
                         <div class="small muted">Win Rate</div>
                         <div class="fs-6 fw-bold mono {% if archive_stats.win_rate_pct is not None and archive_stats.win_rate_pct >= 50 %}good{% elif archive_stats.win_rate_pct is not None %}warn{% else %}muted{% endif %}">
                             {% if archive_stats.win_rate_pct is not None %}{{ archive_stats.win_rate_pct|floatformat:1 }}%{% else %}—{% endif %}
                         </div>
-                        <div class="muted mono" style="font-size:11px;">{{ archive_stats.wins_count|default:0 }}W / {{ archive_stats.losses_count|default:0 }}L / {{ archive_stats.breakeven_count|default:0 }}BE</div>
+                        <div class="muted mono" style="font-size:11px;">{{ archive_stats.wins_count|default:0 }}W / {{ archive_stats.losses_count|default:0 }}L / {{ archive_stats.breakeven_count|default:0 }}BE · только финальные исходы</div>
                     </div>
                     <div class="sig-kpi-cell">
                         <div class="small muted">Итог PnL ($)</div>

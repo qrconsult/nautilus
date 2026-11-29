@@ -513,6 +513,30 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(by_strat["trend_breakout"]["breakeven"], 1)
         self.assertEqual(by_strat["trend_breakout"]["win_rate_pct"], 100.0)
 
+    def test_summarize_separates_rejected_risk_and_execution_errors(self):
+        win = self._create_proposal(strategy="triple_supertrend")
+        win.outcome_status = "TP_HIT"
+        win.outcome_is_final = True
+        win.outcome_pnl_usd = Decimal("50.0000")
+        win.outcome_r = 1.0
+
+        rejected = self._create_proposal(strategy="mean_reversion")
+        rejected.outcome_status = "NOT_FILLED"
+        rejected.outcome_failure_reason = "INVALID_RISK"
+        rejected.outcome_pnl_usd = Decimal("0.0000")
+
+        failed = self._create_proposal(strategy="trend_breakout")
+        failed.outcome_status = "NOT_FILLED"
+        failed.outcome_failure_reason = "EXEC_ERROR"
+        failed.outcome_pnl_usd = Decimal("0.0000")
+
+        stats = SignalOutcomeEvaluator.summarize([win, rejected, failed])
+
+        self.assertEqual(stats["wins_count"], 1)
+        self.assertEqual(stats["losses_count"], 0)
+        self.assertEqual(stats["rejected_risk_count"], 1)
+        self.assertEqual(stats["exec_error_count"], 1)
+
     def test_gap_down_past_breakeven_stop_classifies_as_sl_hit_not_breakeven(self):
         t0 = self.base_time
         prop_win = self._create_proposal(

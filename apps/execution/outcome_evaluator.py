@@ -170,9 +170,16 @@ class SignalOutcomeEvaluator:
         tracking_count = 0
         not_filled_count = 0
         no_data_count = 0
+        rejected_risk_count = 0
+        exec_error_count = 0
         finalized: list[TradeProposal] = []
 
         for p in items:
+            reason = getattr(p, 'outcome_failure_reason', '') or ''
+            if reason == 'INVALID_RISK':
+                rejected_risk_count += 1
+            elif reason == 'EXEC_ERROR':
+                exec_error_count += 1
             st = p.outcome_status or ''
             if st in ('TRACKING', 'LIVE_POSITION'):
                 tracking_count += 1
@@ -214,6 +221,8 @@ class SignalOutcomeEvaluator:
             'tracking_count': tracking_count,
             'not_filled_count': not_filled_count,
             'no_data_count': no_data_count,
+            'rejected_risk_count': rejected_risk_count,
+            'exec_error_count': exec_error_count,
             'win_rate_pct': overall['win_rate_pct'],
             'avg_r': overall['avg_r'],
             'total_pnl_usd': overall['total_pnl_usd'],

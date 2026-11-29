@@ -1247,7 +1247,11 @@ class SignalCoPilotTests(TestCase):
         self.assertIn("Win Rate", hint)
         self.assertIn("несостоявшиеся", hint)
 
-        self.assertContains(resp, "не состоялось: 1")
+        self.assertEqual(stats["rejected_risk_count"], 0)
+        self.assertEqual(stats["exec_error_count"], 0)
+        self.assertContains(resp, "Не состоялось")
+        self.assertContains(resp, "цена не дошла до входа — не убыток")
+        self.assertContains(resp, "Отклонено риском")
         self.assertContains(resp, "ожидают входа: 1")
         self.assertContains(resp, "нет данных: 1")
         self.assertContains(resp, "Вход: рынок/лимит")
