@@ -209,6 +209,17 @@ class NewBlocksSeriesTests(SimpleTestCase):
             with self.subTest(key=key):
                 self.assertIn(key, series)
 
+    def test_precompute_accepts_legacy_config_without_new_rule_keys(self):
+        cfg = _sanitize_strategy({'name': 'legacy', 'rules': {}})
+        for key in NEW_KEYS:
+            cfg['rules'].pop(key)
+        bars = [Bar(
+            datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(hours=i),
+            100.0, 101.0, 99.0, 100.5, 1000.0,
+        ) for i in range(150)]
+        series = _precompute_series(bars, cfg)
+        self.assertIn('atr', series)
+
     def test_precompute_skips_disabled_blocks(self):
         cfg = _sanitize_strategy({'name': 'x', 'rules': {}})
         bars = [Bar(

@@ -458,6 +458,11 @@ def _macd_series(
 def _precompute_series(
     bars: list[Bar], cfg: dict, market_context: dict | None = None,
 ) -> dict:
+    # Старые рецепты в базе и очереди задач могут не содержать новых блоков:
+    # нормализуем конфигурацию, иначе индикаторная часть упадёт с KeyError.
+    if not isinstance(cfg, dict) or not str(cfg.get('name') or '').strip():
+        cfg = dict(cfg or {}, name='legacy')
+    cfg = _sanitize_core(cfg)
     closes = [b.close for b in bars]
     rules = cfg['rules']
     out = {'atr': _atr(bars, 14)}
