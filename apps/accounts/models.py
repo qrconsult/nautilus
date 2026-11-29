@@ -18,6 +18,7 @@ class SystemGlobalSettings(models.Model):
     ]
     STRATEGY_MODE_CHOICES = [
         ('AUTO', 'Авто — выбор стратегии по режиму рынка (ADX / Funding)'),
+        ('ALL', 'ALL — все 6 стратегий сразу'),
         ('TREND_BREAKOUT', 'Пробой канала по тренду (лидер 4h/12h/1d)'),
         ('VOLATILITY_SQUEEZE', 'Пробой сжатия волатильности (4h, трейлинг 1.0R)'),
         ('MEAN_REVERSION', 'Возврат к среднему во флэте (ADX < 24)'),

@@ -167,6 +167,9 @@ BUILTIN_TO_STRATEGY_MODE = {
 STRATEGY_MODE_TO_BUILTIN = {
     mode: pid for pid, mode in BUILTIN_TO_STRATEGY_MODE.items() if mode != 'STUDIO_ACTIVE'
 }
+# ALL объединяет 6 стратегий терминала, но в Studio это 5 встроенных пресетов:
+# funding_squeeze не имеет пресета, а preset_neuro_ensemble означает STUDIO_ACTIVE.
+ALL_MODE_PRESET_IDS = frozenset(STRATEGY_MODE_TO_BUILTIN.values())
 
 
 def _studio_path() -> Path:
@@ -904,6 +907,15 @@ class StrategyStudioService:
             changed = False
             for it in items:
                 want = (it.get('id') == target_builtin)
+                if bool(it.get('active')) != want:
+                    it['active'] = want
+                    changed = True
+            if changed:
+                cls._save_all(items)
+        elif mode == 'ALL':
+            changed = False
+            for it in items:
+                want = (it.get('id') in ALL_MODE_PRESET_IDS)
                 if bool(it.get('active')) != want:
                     it['active'] = want
                     changed = True

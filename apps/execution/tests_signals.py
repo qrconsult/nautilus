@@ -632,6 +632,43 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(page_all.status_code, 200)
         self.assertContains(page_all, "Статус радара (ALL)")
 
+    def test_set_strategy_mode_all_persists_and_syncs_studio(self):
+        from apps.strategies.studio import StrategyStudioService
+
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+
+        custom = StrategyStudioService.save_strategy({
+            "id": "preset_custom_all_check",
+            "name": "Кастомный ансамбль",
+            "timeframe": "4h",
+            "min_votes": 2,
+            "rules": {"ema_trend": {"enabled": True, "period": 50}},
+            "active": True,
+        })
+        self.assertTrue(custom["active"])
+
+        resp = self.client.post("/signals/", {
+            "action": "set_strategy_mode",
+            "account_id": self.account.id,
+            "scan_strategy": "ALL",
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("radar_strategy=ALL", resp["Location"])
+        self.assertEqual(SystemGlobalSettings.get_settings().strategy_mode, "ALL")
+
+        active_ids = {
+            s["id"] for s in StrategyStudioService.list_strategies() if s.get("active")
+        }
+        self.assertEqual(active_ids, {
+            "preset_triple_st",
+            "preset_trend_breakout",
+            "preset_volatility_squeeze",
+            "preset_mean_reversion",
+            "preset_moderate_trend",
+        })
+
     def test_signal_card_is_human_readable_with_tp_money_risk_and_exchange_qty(self):
         link_pair = TradingPair.objects.create(
             exchange=self.account,

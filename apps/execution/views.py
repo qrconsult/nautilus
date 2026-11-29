@@ -1563,9 +1563,6 @@ def signals_desk_view(request):
                 RadarSnapshotService.invalidate(account=account)
                 messages.success(request, f"Активная стратегия переключена на {chosen}.")
                 return _signals_redirect(r_strat=chosen)
-            if chosen == 'ALL':
-                messages.info(request, "Радар переключён на проверку всех 6 стратегий (ALL).")
-                return _signals_redirect(r_strat='ALL')
             messages.warning(request, "Неизвестная стратегия.")
             return _signals_redirect()
 

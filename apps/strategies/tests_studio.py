@@ -213,3 +213,36 @@ class StrategyStudioTests(TestCase):
                     'preset_neuro_ensemble',
                 ):
                     self.assertIn(expected_id, listed_ids)
+
+    def test_sync_from_global_mode_all_activates_five_presets_and_clears_others(self):
+        StrategyStudioService.set_active('preset_neuro_ensemble')
+        custom = StrategyStudioService.save_strategy({
+            'id': 'custom_all_mode',
+            'name': 'Кастомный ансамбль',
+            'timeframe': '4h',
+            'min_votes': 2,
+            'rules': {'ema_trend': {'enabled': True, 'period': 50}},
+            'active': True,
+        })
+        self.assertTrue(custom['active'])
+        self.assertTrue(next(
+            s['active'] for s in StrategyStudioService.list_strategies()
+            if s['id'] == 'preset_neuro_ensemble'
+        ))
+
+        StrategyStudioService.sync_from_global_mode('ALL')
+
+        active_ids = {
+            s['id'] for s in StrategyStudioService.list_strategies() if s.get('active')
+        }
+        self.assertEqual(active_ids, {
+            'preset_triple_st',
+            'preset_trend_breakout',
+            'preset_volatility_squeeze',
+            'preset_mean_reversion',
+            'preset_moderate_trend',
+        })
+
+        with patch('apps.strategies.studio.StrategyStudioService._save_all') as mock_save:
+            StrategyStudioService.sync_from_global_mode('ALL')
+            mock_save.assert_not_called()
