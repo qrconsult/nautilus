@@ -166,6 +166,7 @@ class SchedulerExecutionModeTests(TestCase):
             'reasons': [],
         }
 
+    @patch('apps.market_data.tasks.ResearchGate.evaluate')
     @patch('apps.market_data.tasks.TelegramNotifier.send_signal_alert')
     @patch('apps.market_data.tasks.Orchestrator.evaluate')
     @patch('apps.market_data.tasks.LLMSanityChecker.evaluate_signal')
@@ -174,8 +175,9 @@ class SchedulerExecutionModeTests(TestCase):
     @patch('apps.market_data.tasks.evaluate_active_strategy')
     @patch('apps.market_data.tasks.CryptoCollector')
     def test_hybrid_creates_proposal_without_order(
-        self, collector_cls, eval_strategy, trailing, sizing, llm, orchestrate, alert,
+        self, collector_cls, eval_strategy, trailing, sizing, llm, orchestrate, alert, gate,
     ):
+        gate.return_value = SimpleNamespace(allowed=True, reason='одобрено')
         collector = collector_cls.return_value
         collector.fetch_and_save_derivatives.return_value = SimpleNamespace(
             mark_price=Decimal('100'),
