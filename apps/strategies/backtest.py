@@ -1517,7 +1517,9 @@ class BacktestEngine:
                 ),
                 is_oos_positive=False, approved_for_live=False,
             )
-        if not funding:
+        # У спота нет фандинга по определению: пустая история не должна
+        # блокировать walk-forward. У деривативов требование остаётся.
+        if not funding and ':' in str(pair.symbol or ''):
             return BacktestResult.objects.create(
                 pair=pair, strategy=strategy, timeframe=timeframe,
                 status='INSUFFICIENT', failure_reason='Нет истории funding.',
