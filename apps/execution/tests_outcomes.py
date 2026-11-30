@@ -547,6 +547,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertAlmostEqual(stats["total_pnl_usd"], 99.0, places=2)
         # Profit factor = 150 / 51 = 2.94
         self.assertAlmostEqual(stats["profit_factor"], 2.94, places=2)
+        self.assertEqual(stats["profit_factor_label"], "2,94")
 
         by_strat = stats["by_strategy"]
         self.assertIn("triple_supertrend", by_strat)
@@ -561,6 +562,25 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(by_strat["trend_breakout"]["losses"], 0)
         self.assertEqual(by_strat["trend_breakout"]["breakeven"], 1)
         self.assertEqual(by_strat["trend_breakout"]["win_rate_pct"], 100.0)
+
+    def test_summarize_shows_tiny_profit_factor_as_less_than_one_percent(self):
+        """Профит-фактор 0,003 нельзя показывать как «0,00»: это не «нет убытков»."""
+        win = self._create_proposal(strategy="triple_supertrend")
+        win.outcome_status = "TP_HIT"
+        win.outcome_is_final = True
+        win.outcome_pnl_usd = Decimal("0.3000")
+        win.outcome_r = 0.01
+
+        loss = self._create_proposal(strategy="triple_supertrend")
+        loss.outcome_status = "SL_HIT"
+        loss.outcome_is_final = True
+        loss.outcome_pnl_usd = Decimal("-100.0000")
+        loss.outcome_r = -1.0
+
+        stats = SignalOutcomeEvaluator.summarize([win, loss])
+
+        self.assertEqual(stats["profit_factor"], 0.0)
+        self.assertEqual(stats["profit_factor_label"], "< 0,01")
 
     def test_summarize_separates_rejected_risk_and_execution_errors(self):
         win = self._create_proposal(strategy="triple_supertrend")

@@ -223,6 +223,7 @@ class SignalOutcomeEvaluator:
                 'avg_r': agg['avg_r'],
                 'total_pnl_usd': agg['total_pnl_usd'],
                 'profit_factor': agg['profit_factor'],
+                'profit_factor_label': agg['profit_factor_label'],
             }
 
         return {
@@ -241,6 +242,7 @@ class SignalOutcomeEvaluator:
             'avg_r': overall['avg_r'],
             'total_pnl_usd': overall['total_pnl_usd'],
             'profit_factor': overall['profit_factor'],
+            'profit_factor_label': overall['profit_factor_label'],
             'by_strategy': by_strategy,
         }
 
@@ -275,7 +277,8 @@ class SignalOutcomeEvaluator:
         decisive = wins + losses
         win_rate_pct = round(wins / decisive * 100.0, 1) if decisive > 0 else None
         avg_r = round(sum(r_values) / len(r_values), 2) if r_values else None
-        profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else None
+        raw_profit_factor = gross_profit / gross_loss if gross_loss > 0 else None
+        profit_factor = round(raw_profit_factor, 2) if raw_profit_factor is not None else None
 
         return {
             'evaluated_count': len(finalized),
@@ -286,6 +289,13 @@ class SignalOutcomeEvaluator:
             'avg_r': avg_r,
             'total_pnl_usd': round(total_pnl, 2),
             'profit_factor': profit_factor,
+            # «0,00» читается как «убытков нет», хотя это может быть 0,003.
+            # Подпись считается по неокруглённому значению.
+            'profit_factor_label': (
+                None if raw_profit_factor is None
+                else ('< 0,01' if 0 < raw_profit_factor < 0.01
+                      else f'{raw_profit_factor:.2f}'.replace('.', ','))
+            ),
         }
 
     @classmethod

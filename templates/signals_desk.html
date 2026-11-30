@@ -1183,7 +1183,7 @@
                     <div class="sig-kpi-cell">
                         <div class="small muted">Profit Factor</div>
                         <div class="fs-6 fw-bold mono {% if archive_stats.profit_factor is not None and archive_stats.profit_factor >= 1.2 %}good{% elif archive_stats.profit_factor is not None %}warn{% else %}muted{% endif %}">
-                            {% if archive_stats.profit_factor is not None %}{{ archive_stats.profit_factor|floatformat:2 }}{% else %}—{% endif %}
+                            {% if archive_stats.profit_factor is not None %}{{ archive_stats.profit_factor_label|default:archive_stats.profit_factor }}{% else %}-{% endif %}
                         </div>
                         <div class="muted" style="font-size:11px;">прибыль / убыток</div>
                     </div>
