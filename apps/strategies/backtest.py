@@ -439,6 +439,32 @@ def _metrics(curve: list[tuple[object, float]], trades: list[dict],
     }
 
 
+def _gross_split(trades: list[dict]) -> tuple[float, float]:
+    """Сумма выигрышей и сумма проигрышей в процентах от сделки.
+
+    Нужны, чтобы профит-фактор по пулу считался по сделкам, а не
+    усреднением готовых PF по парам.
+    """
+    win = sum(t['return_pct'] for t in trades if t['return_pct'] > 0)
+    loss = sum(t['return_pct'] for t in trades if t['return_pct'] < 0)
+    return round(win, 4), round(loss, 4)
+
+
+def _compact_folds(folds: list[dict]) -> list[dict]:
+    """Фолды без кривых капитала и списков сделок.
+
+    Массовый прогон на 800 связок писал бы ~450 МБ JSON, а `fold_results`
+    не читает ни одна страница и ни один гейт.
+    """
+    keep = (
+        'train_start', 'train_end', 'test_start', 'test_end', 'params',
+        'trials', 'oos_net_return_pct', 'oos_max_drawdown_pct', 'oos_sharpe',
+        'oos_trades', 'oos_deflated_sharpe', 'confidence',
+        'oos_gross_win_pct', 'oos_gross_loss_pct',
+    )
+    return [{k: fold[k] for k in keep if k in fold} for fold in folds]
+
+
 def _norm_cdf_inv(p: float) -> float:
     """Approximation of the normal inverse CDF (Acklam), enough for DSR."""
     if p <= 0:
@@ -1492,6 +1518,7 @@ class BacktestEngine:
         grid: list[dict] | None = None,
         min_train_bars: int | None = None,
         min_test_bars: int = 10,
+        store_curves: bool = True,
     ) -> BacktestResult:
         bars, funding = cls.load_data(pair, timeframe)
         oi = cls.load_oi(pair)
@@ -1563,6 +1590,7 @@ class BacktestEngine:
                     oi=oi,
                 )
                 m = sim['metrics']
+                gross_win, gross_loss = _gross_split(sim['trades'])
                 fold_params = {k: v for k, v in best_params.items() if k != '_trials'}
                 if strategy == 'studio_rules':
                     from apps.strategies.studio import config_hash as studio_config_hash
@@ -1581,6 +1609,8 @@ class BacktestEngine:
                     'oos_sharpe': m.get('sharpe', 0),
                     'oos_trades': m.get('trades', 0),
                     'oos_deflated_sharpe': m.get('deflated_sharpe', 0),
+                    'oos_gross_win_pct': gross_win,
+                    'oos_gross_loss_pct': gross_loss,
                     'confidence': 'OOS',
                     'oos_curve': [[ts.isoformat(), value] for ts, value in sim['curve']],
                     'oos_trade_list': [_trade_json(t) for t in sim['trades']],
@@ -1632,7 +1662,7 @@ class BacktestEngine:
             pair=pair, strategy=strategy, engine_version=cls.ENGINE_VERSION,
             timeframe=timeframe, data_start=data_start, data_end=data_end,
             folds=len(folds), params=folds[-1]['params'], metrics=metrics,
-            fold_results=folds, data_fingerprint=fingerprint,
+            fold_results=folds if store_curves else _compact_folds(folds), data_fingerprint=fingerprint,
             status=status,
             failure_reason='' if status == 'PASSED' else 'OOS net return не положительный.',
             oos_net_return_pct=metrics.get('net_return_pct', 0),
