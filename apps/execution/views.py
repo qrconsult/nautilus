@@ -1144,6 +1144,11 @@ def _format_outcome_fields(proposal: TradeProposal) -> dict:
 
     raw_pnl = getattr(proposal, 'outcome_pnl_usd', None)
     pnl_num = round(float(raw_pnl), 2) if raw_pnl is not None else None
+    if st == 'TRACKING' and pnl_num is not None:
+        # TRACKING покрывает два разных состояния: вход ещё не случился и
+        # вход случился, но сделка не закрыта по горизонту. Второе нельзя
+        # подписывать «Ожидает входа» — рядом уже стоит посчитанный PnL.
+        badge_cls, label = 'ds-badge-info', 'В симуляции'
     raw_r = getattr(proposal, 'outcome_r', None)
     r_val = float(raw_r) if raw_r is not None else None
 

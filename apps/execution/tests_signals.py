@@ -1402,6 +1402,67 @@ class SignalCoPilotTests(TestCase):
             1,
         )
 
+    def test_tracking_with_computed_pnl_is_labelled_as_in_simulation_not_waiting_for_entry(self):
+        """Вход уже был, идёт симуляция — подпись не должна говорить «Ожидает входа»."""
+        now = timezone.now()
+        filled = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="EXPIRED",
+            signal={"strategy": "preset_triple_st", "timeframe": "4h"},
+            expires_at=now - timedelta(hours=2),
+            decided_at=now - timedelta(hours=2),
+            outcome_status="TRACKING",
+            outcome_mode="SIMULATED",
+            outcome_entry_type="MARKET",
+            outcome_is_final=False,
+            outcome_pnl_usd=Decimal("-13.2000"),
+            outcome_r=-0.26,
+            outcome_mfe_r=0.22,
+            outcome_mae_r=-0.29,
+            outcome_bars_checked=7,
+        )
+        # Входа ещё не было: PnL не посчитан.
+        waiting_pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="ETH/USDT:USDT",
+            base_asset="ETH",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        waiting = TradeProposal.objects.create(
+            account=self.account,
+            pair=waiting_pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="EXPIRED",
+            signal={"strategy": "preset_triple_st", "timeframe": "4h"},
+            expires_at=now - timedelta(hours=2),
+            decided_at=now - timedelta(hours=2),
+            outcome_status="TRACKING",
+            outcome_mode="SIMULATED",
+            outcome_is_final=False,
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        by_id = {item["obj"].id: item for item in resp.context["archived_proposals"]}
+        self.assertEqual(by_id[filled.id]["outcome_label"], "В симуляции")
+        self.assertEqual(by_id[waiting.id]["outcome_label"], "Ожидает входа")
+
     def test_signals_page_explains_outcome_counters(self):
         now = timezone.now()
         TradeProposal.objects.create(
