@@ -503,3 +503,51 @@ class DerivativesFromSnapshotTests(TestCase):
 
         client.fetch_funding_rate.assert_called_once()
         self.assertEqual(metric.mark_price, Decimal('49000'))
+
+
+class CandleFetchSplitTests(TestCase):
+    """Сеть и запись разделены: поток не трогает базу."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='candle-user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Candles', exchange_id='bybit',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT',
+            base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+
+    def test_fetch_ohlcv_rows_does_not_touch_database(self):
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {'BTC/USDT:USDT': {'id': 'BTCUSDT'}}
+            client.load_markets.return_value = client.markets
+            client.fetch_ohlcv.return_value = [
+                [1700000000000, 1, 2, 0.5, 1.5, 100],
+            ]
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+
+        rows = collector.fetch_ohlcv_rows('BTC/USDT:USDT', '1h', 300)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['close'], Decimal('1.5'))
+        self.assertEqual(Candle.objects.filter(pair=self.pair).count(), 0)
+
+    def test_save_candles_writes_and_is_idempotent(self):
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            ccxt_mock.bybit.return_value = MagicMock()
+            collector = CryptoCollector('bybit')
+
+        rows = [{
+            'timestamp': datetime(2026, 1, 1, tzinfo=dt_timezone.utc),
+            'open': Decimal('1'), 'high': Decimal('2'),
+            'low': Decimal('0.5'), 'close': Decimal('1.5'), 'volume': Decimal('100'),
+        }]
+
+        self.assertEqual(collector.save_candles(self.pair, '1h', rows), 1)
+        self.assertEqual(Candle.objects.filter(pair=self.pair).count(), 1)
+        self.assertEqual(collector.save_candles(self.pair, '1h', rows), 0)
+        self.assertEqual(Candle.objects.filter(pair=self.pair).count(), 1)

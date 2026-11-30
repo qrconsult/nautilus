@@ -790,10 +790,10 @@ class CryptoCollector:
         )
         return result
 
-    def fetch_and_save_candles(self, symbol: str, timeframe='1h', limit=30, account: ExchangeAccount = None):
+    def fetch_ohlcv_rows(self, symbol: str, timeframe='1h', limit=30) -> list[dict]:
         """
-        Свечи привязываются к паре строго на указанной бирже (account),
-        чтобы не появлялись пары-дубликаты с exchange=None.
+        Только сетевой запрос свечей. В базу ничего не пишет, поэтому
+        безопасен для вызова из рабочих потоков.
         """
         try:
             ex_client, _ = self._public_exchange_for(symbol)
@@ -807,39 +807,49 @@ class CryptoCollector:
                 logger.warning(
                     f"[{self.exchange_id.upper()} {symbol}] нет в каталоге биржи — свечи не запрашиваем"
                 )
-                return 0
-            base = symbol.split('/')[0]
-            defaults = {
-                'base_asset': base,
-                'quote_asset': 'USDT',
-                'is_active': True,
-            }
-            if account is not None:
-                pair, _ = TradingPair.objects.get_or_create(symbol=symbol, exchange=account, defaults=defaults)
-            else:
-                pair, _ = TradingPair.objects.get_or_create(symbol=symbol, defaults=defaults)
+                return []
             ohlcv = ex_client.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-            rows: dict[datetime, dict] = {}
+            rows = []
             for item in ohlcv:
-                ts = datetime.fromtimestamp(item[0] / 1000, tz=dt_timezone.utc)
-                rows[ts] = {
+                rows.append({
+                    'timestamp': datetime.fromtimestamp(item[0] / 1000, tz=dt_timezone.utc),
                     'open': Decimal(str(item[1])),
                     'high': Decimal(str(item[2])),
                     'low': Decimal(str(item[3])),
                     'close': Decimal(str(item[4])),
                     'volume': Decimal(str(item[5])),
-                }
-            if not rows:
-                return 0
+                })
+            return rows
+        except Exception as e:
+            logger.error(f"Ошибка загрузки свечей для {symbol}: {e}")
+            return []
+
+    def save_candles(self, pair: TradingPair, timeframe: str, rows: list[dict]) -> int:
+        """
+        Запись свечей в базу. Вызывать только из главного потока: SQLite
+        не терпит параллельной записи.
+        """
+        if not rows:
+            return 0
+        # Одна свеча на таймстемп: биржа может отдать дубль в одной пачке.
+        deduped = {row['timestamp']: row for row in rows}
+        try:
             existing = {
                 c.timestamp: c
                 for c in Candle.objects.filter(
-                    pair=pair, timeframe=timeframe, timestamp__in=list(rows),
+                    pair=pair, timeframe=timeframe, timestamp__in=list(deduped),
                 )
             }
             to_create = []
             to_update = []
-            for ts, values in rows.items():
+            for ts, row in deduped.items():
+                values = {
+                    'open': row['open'],
+                    'high': row['high'],
+                    'low': row['low'],
+                    'close': row['close'],
+                    'volume': row['volume'],
+                }
                 candle = existing.get(ts)
                 if candle is None:
                     to_create.append(Candle(
@@ -863,6 +873,30 @@ class CryptoCollector:
                         batch_size=500,
                     )
             return len(to_create) + len(to_update)
+        except Exception as e:
+            logger.error(f"Ошибка записи свечей для {pair.symbol}: {e}")
+            return 0
+
+    def fetch_and_save_candles(self, symbol: str, timeframe='1h', limit=30, account: ExchangeAccount = None):
+        """
+        Свечи привязываются к паре строго на указанной бирже (account),
+        чтобы не появлялись пары-дубликаты с exchange=None.
+        """
+        try:
+            rows = self.fetch_ohlcv_rows(symbol, timeframe, limit)
+            if not rows:
+                return 0
+            base = symbol.split('/')[0]
+            defaults = {
+                'base_asset': base,
+                'quote_asset': 'USDT',
+                'is_active': True,
+            }
+            if account is not None:
+                pair, _ = TradingPair.objects.get_or_create(symbol=symbol, exchange=account, defaults=defaults)
+            else:
+                pair, _ = TradingPair.objects.get_or_create(symbol=symbol, defaults=defaults)
+            return self.save_candles(pair, timeframe, rows)
         except Exception as e:
             logger.error(f"Ошибка сбора свечей для {symbol}: {e}")
             return 0
