@@ -424,6 +424,7 @@ def dashboard_view(request):
                         mode=proposal.mode,
                         trailing_step_r=sig_meta.get('step_r'),
                         strategy_name=str(sig_meta.get('strategy') or ''),
+                        leverage=sig_meta.get('recommended_leverage') or 1,
                     )
                     proposal.position = pos
                     proposal.status = "CONFIRMED"
@@ -1881,6 +1882,7 @@ def signals_desk_view(request):
                         mode='MANUAL',
                         trailing_step_r=step_r,
                         strategy_name=strategy_name,
+                        leverage=sig_meta.get('recommended_leverage') or 1,
                     )
                     proposal.position = pos
                     proposal.status = 'CONFIRMED'

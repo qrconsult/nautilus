@@ -95,6 +95,7 @@ class ExecutionEngine:
         mode: str = 'PAPER',
         trailing_step_r: Decimal | float | None = None,
         strategy_name: str = '',
+        leverage: int = 1,
     ) -> Position:
         if mode not in ('PAPER', 'LIVE', 'MANUAL'):
             raise ValueError(f"Неизвестный режим исполнения: {mode}")
@@ -107,6 +108,8 @@ class ExecutionEngine:
         if take_profit_price is not None:
             take_profit_price = Decimal(str(take_profit_price))
         step_r_dec = Decimal(str(trailing_step_r)) if trailing_step_r not in (None, '') else None
+        risk_policy = RiskManager.get_active_policy()
+        safe_leverage = max(1, min(int(leverage or 1), int(getattr(risk_policy, 'max_leverage', 1) or 1)))
 
         min_notional = Decimal(str(pair.min_notional or 0))
         if size_usd < min_notional:
@@ -125,14 +128,17 @@ class ExecutionEngine:
             return cls._open_manual(
                 account, pair, side, size_usd, entry_price, stop_loss_price,
                 take_profit_price, trailing_step_r=step_r_dec, strategy_name=strategy_name,
+                leverage=safe_leverage,
             )
         if mode == 'PAPER':
             return cls._open_paper(
                 account, pair, side, size_usd, entry_price, stop_loss_price,
                 take_profit_price, trailing_step_r=step_r_dec, strategy_name=strategy_name,
+                leverage=safe_leverage,
             )
         pos = cls._open_live(
-            account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price
+            account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price,
+            leverage=safe_leverage,
         )
         if step_r_dec or strategy_name:
             pos.initial_stop_price = stop_loss_price
@@ -153,6 +159,7 @@ class ExecutionEngine:
         take_profit_price,
         trailing_step_r=None,
         strategy_name='',
+        leverage: int = 1,
     ) -> Position:
         """Открывает локальный трекинг ручной сделки (без API-запросов на биржу)."""
         size_base = size_usd / entry_price
@@ -167,7 +174,7 @@ class ExecutionEngine:
             entry_price=entry_price,
             current_price=entry_price,
             size=size_base,
-            leverage=1,
+            leverage=leverage,
             stop_loss_price=stop_loss_price,
             initial_stop_price=stop_loss_price,
             trailing_step_r=trailing_step_r,
@@ -224,6 +231,7 @@ class ExecutionEngine:
         take_profit_price,
         trailing_step_r=None,
         strategy_name='',
+        leverage: int = 1,
     ) -> Position:
         slip = cls.PAPER_SLIPPAGE_PCT
         fill_price = (
@@ -244,7 +252,7 @@ class ExecutionEngine:
             entry_price=fill_price,
             current_price=fill_price,
             size=size_base,
-            leverage=1,
+            leverage=leverage,
             stop_loss_price=stop_loss_price,
             initial_stop_price=stop_loss_price,
             trailing_step_r=trailing_step_r,
@@ -279,7 +287,7 @@ class ExecutionEngine:
         return position
 
     @classmethod
-    def _open_live(cls, account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price) -> Position:
+    def _open_live(cls, account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price, leverage: int = 1) -> Position:
         gateway = ExchangeGateway(account)
 
         amount = gateway.amount_to_precision(pair.symbol, size_usd / entry_price)
@@ -363,7 +371,7 @@ class ExecutionEngine:
                 entry_price=actual_entry,
                 current_price=actual_entry,
                 size=amount,
-                leverage=1,
+                leverage=leverage,
                 stop_loss_price=stop_loss_price,
                 take_profit_price=take_profit_price,
                 unrealized_pnl=-entry_fee,

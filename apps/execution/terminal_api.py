@@ -1041,6 +1041,7 @@ def _take_signal(data: dict, user, global_settings) -> JsonResponse:
                 mode=target_mode,
                 trailing_step_r=sig.get('step_r') or 1.0,
                 strategy_name=str(sig.get('strategy') or 'triple_supertrend'),
+                leverage=sig.get('recommended_leverage') or 1,
             )
         except Exception as exc:
             return _error(f"Не удалось открыть позицию: {exc}", 400)
