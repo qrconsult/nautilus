@@ -1161,9 +1161,18 @@ class SignalCoPilotTests(TestCase):
             signal={"strategy": "triple_supertrend", "timeframe": "4h", "step_r": 1.0},
             expires_at=now + timedelta(hours=4),
         )
+        # Второй сигнал — на другой паре: активная карточка на пару одна.
+        reduced_pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="ETH/USDT:USDT",
+            base_asset="ETH",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
         pending_reduced = TradeProposal.objects.create(
             account=self.account,
-            pair=self.pair,
+            pair=reduced_pair,
             mode="MANUAL",
             side="SHORT",
             size_usd=Decimal("500.00"),
@@ -1350,6 +1359,48 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(stats["total_pnl_usd"], 500.0)  # 10 × 100 − 50 × 10
         # Отображение остаётся ограниченным, чтобы страница не разрасталась.
         self.assertEqual(len(resp.context["archived_proposals"]), 50)
+
+    def test_database_rejects_second_pending_proposal_for_same_pair(self):
+        """Два процесса не могут создать две активные карточки на одну пару."""
+        from django.db import IntegrityError, transaction
+
+        now = timezone.now()
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("98.00"),
+            take_profit_price=Decimal("106.00"),
+            status="PENDING",
+            signal={"strategy": "triple_supertrend", "timeframe": "4h"},
+            expires_at=now + timedelta(hours=4),
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TradeProposal.objects.create(
+                    account=self.account,
+                    pair=self.pair,
+                    mode="MANUAL",
+                    side="LONG",
+                    size_usd=Decimal("1000.00"),
+                    entry_price=Decimal("100.00"),
+                    stop_loss_price=Decimal("98.00"),
+                    take_profit_price=Decimal("106.00"),
+                    status="PENDING",
+                    signal={"strategy": "triple_supertrend", "timeframe": "4h"},
+                    expires_at=now + timedelta(hours=4),
+                )
+
+        self.assertEqual(
+            TradeProposal.objects.filter(
+                account=self.account, pair=self.pair, status="PENDING",
+            ).count(),
+            1,
+        )
 
     def test_signals_page_explains_outcome_counters(self):
         now = timezone.now()

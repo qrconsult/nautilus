@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import Q
 from apps.exchanges.models import ExchangeAccount, TradingPair
 
 
@@ -210,6 +211,16 @@ class TradeProposal(models.Model):
             models.Index(fields=['account', 'status', '-created_at']),
             models.Index(fields=['status', 'expires_at']),
             models.Index(fields=['account', 'status', 'outcome_is_final']),
+        ]
+        constraints = [
+            # У пары может быть только одна активная карточка: два процесса,
+            # одновременно прошедшие проверку «уже есть?», иначе создавали
+            # дубль и удваивали статистику.
+            models.UniqueConstraint(
+                fields=['account', 'pair'],
+                condition=Q(status='PENDING'),
+                name='uniq_pending_proposal_per_pair',
+            ),
         ]
 
     def __str__(self):
