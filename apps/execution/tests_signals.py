@@ -721,14 +721,17 @@ class SignalCoPilotTests(TestCase):
             "futures_leverage_mode": "FIXED",
             "futures_leverage": "2",
             "research_top_pairs": "7",
+            "max_signal_cards_per_cycle": "30",
         })
         self.assertEqual(resp.status_code, 302)
         gs = SystemGlobalSettings.get_settings()
         self.assertEqual(gs.futures_leverage_mode, "FIXED")
         self.assertEqual(gs.futures_leverage, 2)
         self.assertEqual(gs.research_top_pairs, 7)
+        self.assertEqual(gs.max_signal_cards_per_cycle, 30)
         page = self.client.get(f"/signals/?account_id={self.account.id}")
         self.assertContains(page, "Плечо и ротация пар")
+        self.assertContains(page, "Карточек за цикл")
 
         self.user.is_staff = False
         self.user.save(update_fields=["is_staff"])

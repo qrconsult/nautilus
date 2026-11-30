@@ -390,11 +390,15 @@
                                 <label class="small muted">Пар в ротации</label>
                                 <input type="number" name="research_top_pairs" min="1" max="20" value="{{ global_settings.research_top_pairs }}" class="form-control form-control-sm">
                             </div>
+                            <div class="col-3">
+                                <label class="small muted">Карточек за цикл</label>
+                                <input type="number" name="max_signal_cards_per_cycle" min="0" max="200" value="{{ global_settings.max_signal_cards_per_cycle }}" class="form-control form-control-sm" title="Сколько карточек сигналов создавать за один цикл. Берутся самые сильные сетапы. 0 — без ограничения.">
+                            </div>
                             <div class="col-2">
                                 <button type="submit" class="btn btn-outline-light btn-sm w-100">ОК</button>
                             </div>
                         </div>
-                        <div class="small muted mt-2">AUTO: риск на сделку / ширина стопа, потолок — риск-менеджер. Спот всегда 1x.</div>
+                        <div class="small muted mt-2">AUTO: риск на сделку / ширина стопа, потолок — риск-менеджер. Спот всегда 1x. Карточек за цикл: 0 — без ограничения, иначе берутся самые сильные сетапы.</div>
                     </form>
                     {% endif %}
                     <form method="POST" class="d-grid">

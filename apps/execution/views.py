@@ -1591,17 +1591,22 @@ def signals_desk_view(request):
                 return _signals_redirect()
             leverage = safe_int(request.POST.get('futures_leverage'))
             top_pairs = safe_int(request.POST.get('research_top_pairs'))
+            cards_per_cycle = safe_int(request.POST.get('max_signal_cards_per_cycle'))
             global_settings.futures_leverage_mode = mode
             global_settings.futures_leverage = max(1, min(3, leverage if leverage is not None else 1))
             global_settings.research_top_pairs = max(1, min(20, top_pairs if top_pairs is not None else 5))
+            if cards_per_cycle is not None:
+                global_settings.max_signal_cards_per_cycle = max(0, min(200, cards_per_cycle))
             global_settings.save(update_fields=[
                 'futures_leverage_mode', 'futures_leverage', 'research_top_pairs',
+                'max_signal_cards_per_cycle',
             ])
             RadarSnapshotService.invalidate(account=account)
+            limit_label = global_settings.max_signal_cards_per_cycle or 'без ограничения'
             messages.success(
                 request,
                 f"Плечо: {mode} ({global_settings.futures_leverage}x), пар в ротации: "
-                f"{global_settings.research_top_pairs}.",
+                f"{global_settings.research_top_pairs}, карточек за цикл: {limit_label}.",
             )
             return _signals_redirect()
 
