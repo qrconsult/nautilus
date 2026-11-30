@@ -104,6 +104,30 @@ class SignalOutcomeEvaluatorTests(TestCase):
         ]
         Candle.objects.bulk_create(objs)
 
+    def test_evaluate_account_covers_every_non_final_proposal_not_just_newest_fifty(self):
+        """Оценка исходов доходит до старых записей, а не только до 50 свежих."""
+        props = [
+            self._create_proposal(created_at=self.base_time + timedelta(hours=i))
+            for i in range(60)
+        ]
+        TradeProposal.objects.filter(pk__in=[p.pk for p in props]).update(
+            outcome_status="TRACKING", outcome_is_final=False,
+        )
+
+        seen: list[int] = []
+        with patch.object(
+            SignalOutcomeEvaluator,
+            "evaluate_proposal",
+            side_effect=lambda prop, **kwargs: seen.append(prop.pk),
+        ):
+            summary = SignalOutcomeEvaluator.evaluate_account(
+                self.account, now=self.base_time + timedelta(hours=200),
+            )
+
+        self.assertEqual(len(seen), 60)
+        self.assertEqual(set(seen), {p.pk for p in props})
+        self.assertEqual(summary["checked"], 60)
+
     def test_long_and_short_tp_hit_deducts_fees_and_slippage(self):
         long_prop = self._create_proposal(
             side="LONG", entry="100.0", stop="95.0", tp="110.0", size_usd="1000.0",

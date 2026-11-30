@@ -1112,7 +1112,7 @@
     <div class="ds-card mb-4" id="archiveSignalsBox">
         <div class="ds-card-header flex-wrap gap-2">
             <div>
-                <span><i class="bi bi-clock-history text-secondary"></i> Архив и ротация сигналов ({{ archived_proposals|length }})</span>
+                <span><i class="bi bi-clock-history text-secondary"></i> Архив и ротация сигналов ({{ archive_stats.total_archived|default:0 }})</span>
                 <div class="small muted mt-1">
                     Сюда автоматически уходят сигналы после окончания срока, пробоя стопа, достижения цели без входа или замены более свежим сетапом
                 </div>
@@ -1198,7 +1198,7 @@
                     <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="loss">Убыточные</button>
                     <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="taken">Взятые</button>
                     <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="missed">Не вошёл / отмена</button>
-                    <span class="ms-auto small muted mono" id="archiveFilterCountBadge">Показано {{ archived_proposals|length }}</span>
+                    <span class="ms-auto small muted mono" id="archiveFilterCountBadge">Показано {{ archived_proposals|length }} из {{ archive_stats.total_archived|default:0 }}</span>
                 </div>
                 <div class="table-responsive sig-arch-scroll">
                     <table class="ds-table">

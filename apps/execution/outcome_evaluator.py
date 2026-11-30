@@ -123,12 +123,16 @@ class SignalOutcomeEvaluator:
         cls,
         account,
         *,
-        limit: int = 50,
+        limit: int | None = None,
         force_all: bool = False,
         include_no_data: bool = False,
         now: datetime | None = None,
     ) -> dict:
-        """Batch-evaluate non-final proposals for an account inside a shared candle cache."""
+        """Batch-evaluate non-final proposals for an account inside a shared candle cache.
+
+        По умолчанию оцениваются все незавершённые записи. Ограничение по
+        количеству оставляло бы старые сигналы без исхода навсегда.
+        """
         eval_now = _aware(now or timezone.now())
         qs = (
             TradeProposal.objects.filter(account=account)
@@ -142,7 +146,7 @@ class SignalOutcomeEvaluator:
             else:
                 qs = qs.filter(outcome_is_final=False)
 
-        proposals = list(qs[:limit])
+        proposals = list(qs if limit is None else qs[:limit])
         checked = 0
         finalized = 0
         statuses: dict[str, int] = {}

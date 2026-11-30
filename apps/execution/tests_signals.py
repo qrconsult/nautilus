@@ -1289,6 +1289,68 @@ class SignalCoPilotTests(TestCase):
         self.assertTrue(arch_by_status["TP_HIT"]["outcome_mfe_mae_hint"])
         self.assertTrue(arch_by_status["TP_HIT"]["outcome_mode_label"])
 
+    def test_archive_stats_cover_every_archived_signal_not_only_displayed_page(self):
+        """Сводка архива считается по всем записям, отображение остаётся ограниченным."""
+        now = timezone.now()
+        # Старые прибыльные сигналы: по сортировке они выходят за пределы
+        # первых 50 строк и раньше полностью выпадали из сводки.
+        for i in range(10):
+            TradeProposal.objects.create(
+                account=self.account,
+                pair=self.pair,
+                mode="MANUAL",
+                side="LONG",
+                size_usd=Decimal("1000.00"),
+                entry_price=Decimal("100.00"),
+                stop_loss_price=Decimal("98.00"),
+                take_profit_price=Decimal("106.00"),
+                status="EXPIRED",
+                signal={"strategy": "old_winner", "timeframe": "4h"},
+                expires_at=now - timedelta(days=10, hours=i),
+                decided_at=now - timedelta(days=10, hours=i),
+                outcome_status="TP_HIT",
+                outcome_mode="SIMULATED",
+                outcome_is_final=True,
+                outcome_pnl_usd=Decimal("100.0000"),
+                outcome_pnl_pct=10.0,
+                outcome_r=2.0,
+            )
+        # Свежие убыточные сигналы: именно они попадают в отображаемые 50 строк.
+        for i in range(50):
+            TradeProposal.objects.create(
+                account=self.account,
+                pair=self.pair,
+                mode="MANUAL",
+                side="SHORT",
+                size_usd=Decimal("1000.00"),
+                entry_price=Decimal("100.00"),
+                stop_loss_price=Decimal("102.00"),
+                take_profit_price=Decimal("94.00"),
+                status="EXPIRED",
+                signal={"strategy": "recent_loser", "timeframe": "4h"},
+                expires_at=now - timedelta(hours=i),
+                decided_at=now - timedelta(hours=i),
+                outcome_status="SL_HIT",
+                outcome_mode="SIMULATED",
+                outcome_is_final=True,
+                outcome_pnl_usd=Decimal("-10.0000"),
+                outcome_pnl_pct=-1.0,
+                outcome_r=-1.0,
+            )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        stats = resp.context["archive_stats"]
+        self.assertEqual(stats["total_archived"], 60)
+        self.assertEqual(stats["evaluated_count"], 60)
+        self.assertEqual(stats["wins_count"], 10)
+        self.assertEqual(stats["losses_count"], 50)
+        self.assertEqual(stats["total_pnl_usd"], 500.0)  # 10 × 100 − 50 × 10
+        # Отображение остаётся ограниченным, чтобы страница не разрасталась.
+        self.assertEqual(len(resp.context["archived_proposals"]), 50)
+
     def test_signals_page_explains_outcome_counters(self):
         now = timezone.now()
         TradeProposal.objects.create(

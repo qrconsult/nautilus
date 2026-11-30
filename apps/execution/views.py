@@ -2075,14 +2075,19 @@ def signals_desk_view(request):
             )
         )
 
-    archived_raw = list(
+    archived_qs = (
         TradeProposal.objects.filter(
             account=account, account__user=request.user,
             status__in=('EXPIRED', 'REJECTED', 'CONFIRMED', 'FAILED'),
         )
         .select_related('pair', 'position')
-        .order_by('-decided_at', '-created_at')[:50]
+        .order_by('-decided_at', '-created_at')
     )
+    # Сводка считается по всему архиву, а не по видимой странице: иначе
+    # старые исходы молча выпадают из PnL и статистике нельзя верить.
+    archived_all = list(archived_qs)
+    archive_stats = SignalOutcomeEvaluator.summarize(archived_all)
+    archived_raw = archived_all[:50]
     archived_proposals = []
     for arch in archived_raw:
         ann = _annotate_proposal(arch, account=account, risk_policy=risk_policy)
@@ -2107,7 +2112,6 @@ def signals_desk_view(request):
                 str(getattr(arch, 'outcome_entry_type', '') or '').strip().upper(), ''
             ),
         })
-    archive_stats = SignalOutcomeEvaluator.summarize([a['obj'] for a in archived_proposals])
 
     raw_open_manual = (
         Position.objects.filter(account=account, mode='MANUAL', status='OPEN')
