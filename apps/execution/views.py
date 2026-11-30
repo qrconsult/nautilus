@@ -2135,8 +2135,15 @@ def signals_desk_view(request):
         cp.entry_fmt = _fmt_price(cp.entry_price)
         cp.exit_fmt = _fmt_price(cp.current_price)
         cp.display_symbol = _display_symbol(cp.pair.symbol if cp.pair else '')[0]
+    # Итог по всем закрытым сделкам, а не по 15 показанным: иначе старые
+    # сделки молча выпадают и «Итого» перестаёт быть итогом.
     closed_manual_pnl = sum(
-        (Decimal(str(p.realized_pnl or 0)) for p in closed_manual_positions),
+        (
+            Decimal(str(pnl))
+            for pnl in Position.objects.filter(
+                account=account, mode='MANUAL', status='CLOSED',
+            ).values_list('realized_pnl', flat=True)
+        ),
         Decimal('0'),
     )
 

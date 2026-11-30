@@ -1463,6 +1463,48 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(by_id[filled.id]["outcome_label"], "В симуляции")
         self.assertEqual(by_id[waiting.id]["outcome_label"], "Ожидает входа")
 
+    def test_closed_manual_pnl_sums_every_closed_trade_not_only_displayed_15(self):
+        """Итог по закрытым сделкам считается по всем сделкам, список — по 15."""
+        now = timezone.now()
+        # 15 свежих сделок по −1 $ и одна старая на +100 $: она выпадает из
+        # отображаемого списка, но обязана попасть в итог.
+        for i in range(15):
+            Position.objects.create(
+                account=self.account,
+                pair=self.pair,
+                mode="MANUAL",
+                side="LONG",
+                size=Decimal("1000.00"),
+                entry_price=Decimal("100.00"),
+                current_price=Decimal("99.00"),
+                stop_loss_price=Decimal("95.00"),
+                status="CLOSED",
+                realized_pnl=Decimal("-1.00"),
+                opened_at=now - timedelta(hours=i),
+                closed_at=now - timedelta(hours=i),
+            )
+        Position.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size=Decimal("1000.00"),
+            entry_price=Decimal("100.00"),
+            current_price=Decimal("110.00"),
+            stop_loss_price=Decimal("95.00"),
+            status="CLOSED",
+            realized_pnl=Decimal("100.00"),
+            opened_at=now - timedelta(days=30),
+            closed_at=now - timedelta(days=30),
+        )
+
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(resp.context["closed_manual_positions"]), 15)
+        self.assertEqual(resp.context["closed_manual_pnl"], Decimal("85.00"))
+
     def test_signals_page_explains_outcome_counters(self):
         now = timezone.now()
         TradeProposal.objects.create(
