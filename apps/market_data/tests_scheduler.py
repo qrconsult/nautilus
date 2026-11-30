@@ -1,5 +1,7 @@
-import os
+﻿import os
+import time
 import threading
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,9 +16,13 @@ from apps.core.models import SystemHeartbeat
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.management.commands import run_scheduler as run_scheduler_cmd
 from apps.market_data.models import DerivativesMetric
-from apps.market_data.tasks import run_market_data_scheduler, scheduler_source
-from apps.execution.models import TradeProposal
-from apps.strategies.models import RadarSnapshot
+from apps.market_data.tasks import (
+    _pairs_that_must_stay,
+    run_market_data_scheduler,
+    scheduler_source,
+)
+from apps.execution.models import Position, TradeProposal
+from apps.strategies.models import CarryPosition, RadarSnapshot
 
 
 class SchedulerTasksTests(SimpleTestCase):
@@ -193,11 +199,11 @@ class SchedulerProcessIsolationTests(TestCase):
 
 
 class SchedulerSignalCardLimitTests(TestCase):
-    """За цикл создаётся не больше N карточек — только самые сильные сетапы.
+    """Р—Р° С†РёРєР» СЃРѕР·РґР°С‘С‚СЃСЏ РЅРµ Р±РѕР»СЊС€Рµ N РєР°СЂС‚РѕС‡РµРє вЂ” С‚РѕР»СЊРєРѕ СЃР°РјС‹Рµ СЃРёР»СЊРЅС‹Рµ СЃРµС‚Р°РїС‹.
 
-    Без лимита стратегия на 1000 пар даёт 500 карточек за цикл: это вход по
-    половине рынка. Статистика по такому потоку показывает средний результат
-    рынка, а не работу стратегии.
+    Р‘РµР· Р»РёРјРёС‚Р° СЃС‚СЂР°С‚РµРіРёСЏ РЅР° 1000 РїР°СЂ РґР°С‘С‚ 500 РєР°СЂС‚РѕС‡РµРє Р·Р° С†РёРєР»: СЌС‚Рѕ РІС…РѕРґ РїРѕ
+    РїРѕР»РѕРІРёРЅРµ СЂС‹РЅРєР°. РЎС‚Р°С‚РёСЃС‚РёРєР° РїРѕ С‚Р°РєРѕРјСѓ РїРѕС‚РѕРєСѓ РїРѕРєР°Р·С‹РІР°РµС‚ СЃСЂРµРґРЅРёР№ СЂРµР·СѓР»СЊС‚Р°С‚
+    СЂС‹РЅРєР°, Р° РЅРµ СЂР°Р±РѕС‚Сѓ СЃС‚СЂР°С‚РµРіРёРё.
     """
 
     SYMBOLS = ('AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT', 'DDD/USDT:USDT')
@@ -288,7 +294,7 @@ class SchedulerSignalCardLimitTests(TestCase):
     def test_zero_limit_means_no_limit(
         self, mock_eval, collector_cls, _eval_account, _trailing,
     ):
-        """0 = без ограничения: прежнее поведение сохраняется."""
+        """0 = Р±РµР· РѕРіСЂР°РЅРёС‡РµРЅРёСЏ: РїСЂРµР¶РЅРµРµ РїРѕРІРµРґРµРЅРёРµ СЃРѕС…СЂР°РЅСЏРµС‚СЃСЏ."""
         gs = SystemGlobalSettings.get_settings()
         gs.strategy_mode = 'STUDIO_ACTIVE'
         gs.execution_mode = 'SIGNALS'
@@ -319,7 +325,7 @@ class SchedulerSignalCardLimitTests(TestCase):
 
 
 class SchedulerBatchCollectionTests(TestCase):
-    """Снимок рынка, отбор по ликвидности и свечи в потоках."""
+    """РЎРЅРёРјРѕРє СЂС‹РЅРєР°, РѕС‚Р±РѕСЂ РїРѕ Р»РёРєРІРёРґРЅРѕСЃС‚Рё Рё СЃРІРµС‡Рё РІ РїРѕС‚РѕРєР°С…."""
 
     SYMBOLS = ('AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT')
 
@@ -374,12 +380,15 @@ class SchedulerBatchCollectionTests(TestCase):
         snapshot = {
             'AAA/USDT:USDT': {'turnover_24h': Decimal('100'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'BBB/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'CCC/USDT:USDT': {'turnover_24h': Decimal('500'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
         }
         self._prepare(collector_cls, snapshot, 2)
@@ -407,8 +416,38 @@ class SchedulerBatchCollectionTests(TestCase):
         hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
         self.assertEqual(hb.details.get('pairs_selected'), 3)
         self.assertEqual(hb.details.get('pairs_skipped'), 0)
-        # Пустой снимок — это деградация: цикл пошёл по одной паре, и это видно.
+        # РџСѓСЃС‚РѕР№ СЃРЅРёРјРѕРє вЂ” СЌС‚Рѕ РґРµРіСЂР°РґР°С†РёСЏ: С†РёРєР» РїРѕС€С‘Р» РїРѕ РѕРґРЅРѕР№ РїР°СЂРµ, Рё СЌС‚Рѕ РІРёРґРЅРѕ.
         self.assertFalse(hb.details.get('snapshot_ok'))
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_running_heartbeat_keeps_previous_snapshot_flag(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        """РџРѕРєР° С†РёРєР» РёРґС‘С‚, РїСЂРµРґСѓРїСЂРµР¶РґРµРЅРёРµ Рѕ СЃРЅРёРјРєРµ РЅРµ РґРѕР»Р¶РЅРѕ РїСЂРѕРїР°РґР°С‚СЊ."""
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={
+                'last_seen': timezone.now(),
+                'details': {'state': 'ok', 'snapshot_ok': False, 'snapshot_symbols': 0},
+            },
+        )
+        collector = self._prepare(collector_cls, {}, 2)
+        observed = {}
+
+        def snapshot():
+            hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+            observed.update(hb.details or {})
+            return {}
+
+        collector.fetch_market_snapshot.side_effect = snapshot
+
+        run_market_data_scheduler()
+
+        self.assertEqual(observed.get('state'), 'running')
+        self.assertIs(observed.get('snapshot_ok'), False)
 
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
     @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
@@ -417,18 +456,19 @@ class SchedulerBatchCollectionTests(TestCase):
     def test_pair_with_open_position_stays_in_cycle_despite_liquidity_cut(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):
-        """Пара с открытой позицией обязана попасть в цикл: иначе стоп не проверяется."""
-        from apps.execution.models import Position
-
+        """РџР°СЂР° СЃ РѕС‚РєСЂС‹С‚РѕР№ РїРѕР·РёС†РёРµР№ РѕР±СЏР·Р°РЅР° РїРѕРїР°СЃС‚СЊ РІ С†РёРєР»: РёРЅР°С‡Рµ СЃС‚РѕРї РЅРµ РїСЂРѕРІРµСЂСЏРµС‚СЃСЏ."""
         snapshot = {
             'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'CCC/USDT:USDT': {'turnover_24h': Decimal('10'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
         }
         collector = self._prepare(collector_cls, snapshot, 2)
@@ -452,16 +492,19 @@ class SchedulerBatchCollectionTests(TestCase):
     def test_zero_limit_selects_all_pairs(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):
-        """0 — это «все пары». Проверяем на непустом снимке, где лимит реально мог бы сработать."""
+        """0 вЂ” СЌС‚Рѕ В«РІСЃРµ РїР°СЂС‹В». РџСЂРѕРІРµСЂСЏРµРј РЅР° РЅРµРїСѓСЃС‚РѕРј СЃРЅРёРјРєРµ, РіРґРµ Р»РёРјРёС‚ СЂРµР°Р»СЊРЅРѕ РјРѕРі Р±С‹ СЃСЂР°Р±РѕС‚Р°С‚СЊ."""
         snapshot = {
             'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'CCC/USDT:USDT': {'turnover_24h': Decimal('700'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
         }
         self._prepare(collector_cls, snapshot, 0)
@@ -479,24 +522,27 @@ class SchedulerBatchCollectionTests(TestCase):
     def test_liquidity_cut_disabled_when_protection_unavailable(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):
-        """Если нельзя определить пары с позициями, отбор выключается целиком."""
+        """Р•СЃР»Рё РЅРµР»СЊР·СЏ РѕРїСЂРµРґРµР»РёС‚СЊ РїР°СЂС‹ СЃ РїРѕР·РёС†РёСЏРјРё, РѕС‚Р±РѕСЂ РІС‹РєР»СЋС‡Р°РµС‚СЃСЏ С†РµР»РёРєРѕРј."""
         snapshot = {
             'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'CCC/USDT:USDT': {'turnover_24h': Decimal('700'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
         }
         self._prepare(collector_cls, snapshot, 1)
 
-        with patch(
-            'apps.market_data.tasks.Position.objects.filter',
-            side_effect=RuntimeError('нет таблицы'),
-        ):
+        # РџР°С‚С‡РёРј СЃР°РјСѓ С„СѓРЅРєС†РёСЋ, Р° РЅРµ Position.objects.filter: РёРЅР°С‡Рµ С‚РµСЃС‚
+        # РїСЂРѕРІРµСЂСЏРµС‚ РЅРµ В«РѕС‚Р±РѕСЂ РІС‹РєР»СЋС‡РµРЅВ», Р° С‚Рѕ, С‡С‚Рѕ РѕР±С…РѕРґ РїР°СЂ РЅРµ С‚СЂРѕРіР°РµС‚
+        # Position РІРѕРІСЃРµ, вЂ” Рё РїСЂРѕС…РѕРґРёС‚ СЃР»СѓС‡Р°Р№РЅРѕ.
+        with patch('apps.market_data.tasks._pairs_that_must_stay', return_value=None):
             run_market_data_scheduler()
 
         hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
@@ -510,7 +556,7 @@ class SchedulerBatchCollectionTests(TestCase):
     def test_each_worker_thread_uses_its_own_exchange_client(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):
-        """Клиент CCXT не потокобезопасен: у каждого потока должен быть свой."""
+        """РљР»РёРµРЅС‚ CCXT РЅРµ РїРѕС‚РѕРєРѕР±РµР·РѕРїР°СЃРµРЅ: Сѓ РєР°Р¶РґРѕРіРѕ РїРѕС‚РѕРєР° РґРѕР»Р¶РµРЅ Р±С‹С‚СЊ СЃРІРѕР№."""
         gs = SystemGlobalSettings.get_settings()
         gs.strategy_mode = 'STUDIO_ACTIVE'
         gs.execution_mode = 'SIGNALS'
@@ -542,11 +588,11 @@ class SchedulerBatchCollectionTests(TestCase):
 
         run_market_data_scheduler()
 
-        self.assertGreater(len(used), 1, msg='свечи грузились в одном потоке')
+        self.assertGreater(len(used), 1, msg='СЃРІРµС‡Рё РіСЂСѓР·РёР»РёСЃСЊ РІ РѕРґРЅРѕРј РїРѕС‚РѕРєРµ')
         for name, client_ids in used.items():
             self.assertEqual(
                 len(client_ids), 1,
-                msg=f'поток {name} использовал {len(client_ids)} клиентов',
+                msg=f'РїРѕС‚РѕРє {name} РёСЃРїРѕР»СЊР·РѕРІР°Р» {len(client_ids)} РєР»РёРµРЅС‚РѕРІ',
             )
         self.assertEqual(len({next(iter(v)) for v in used.values()}), len(used))
 
@@ -557,13 +603,15 @@ class SchedulerBatchCollectionTests(TestCase):
     def test_pair_missing_from_snapshot_is_logged(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):
-        """Пара-призрак (нет в снимке) не должна исчезать молча."""
+        """РџР°СЂР°-РїСЂРёР·СЂР°Рє (РЅРµС‚ РІ СЃРЅРёРјРєРµ) РЅРµ РґРѕР»Р¶РЅР° РёСЃС‡РµР·Р°С‚СЊ РјРѕР»С‡Р°."""
         snapshot = {
             'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
             'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
                               'funding_rate': Decimal('0'), 'open_interest': None,
+                              'funding_known': True,
                               'open_interest_usd': None},
         }
         self._prepare(collector_cls, snapshot, 0)
@@ -589,7 +637,7 @@ class SchedulerBatchCollectionTests(TestCase):
         def flaky_rows(symbol, timeframe, limit):
             calls['n'] += 1
             if calls['n'] == 1:
-                raise RuntimeError('биржа не ответила')
+                raise RuntimeError('Р±РёСЂР¶Р° РЅРµ РѕС‚РІРµС‚РёР»Р°')
             return []
 
         collector.fetch_ohlcv_rows.side_effect = flaky_rows
@@ -630,3 +678,110 @@ class SchedulerBatchCollectionTests(TestCase):
         self.assertTrue(all(name.startswith('ThreadPoolExecutor') for name in fetch_threads))
         self.assertEqual(save_threads, {threading.main_thread().name})
 
+
+
+class ProtectedPairsTests(TestCase):
+    """РџР°СЂС‹, РєРѕС‚РѕСЂС‹Рµ РЅРµР»СЊР·СЏ С‚РµСЂСЏС‚СЊ РёР· С†РёРєР»Р° СЂР°РґРё РѕС‚Р±РѕСЂР° РїРѕ Р»РёРєРІРёРґРЅРѕСЃС‚Рё."""
+
+    SYMBOLS = ('AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT')
+
+    def setUp(self):
+        user = User.objects.create_user(username='protect-pairs', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=user, name='Protect', exchange_id='bybit',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+        )
+        self.pairs = {}
+        for symbol in self.SYMBOLS:
+            self.pairs[symbol] = TradingPair.objects.create(
+                exchange=self.account, symbol=symbol,
+                base_asset=symbol.split('/')[0], quote_asset='USDT',
+                min_notional=Decimal('5.0'), is_active=True,
+            )
+
+    def _proposal(self, symbol, expires_in_hours):
+        return TradeProposal.objects.create(
+            account=self.account, pair=self.pairs[symbol], mode='PAPER',
+            side='LONG', size_usd=Decimal('10'), entry_price=Decimal('1'),
+            stop_loss_price=Decimal('0.9'),
+            expires_at=timezone.now() + timedelta(hours=expires_in_hours),
+        )
+
+    def test_open_position_is_protected(self):
+        pair = self.pairs['AAA/USDT:USDT']
+        Position.objects.create(
+            account=self.account, pair=pair, side='LONG', status='OPEN',
+            size=Decimal('10'), entry_price=Decimal('1'),
+            stop_loss_price=Decimal('0.9'),
+        )
+
+        protected, truncated = _pairs_that_must_stay(self.account)
+
+        self.assertIn(pair.id, protected)
+        self.assertEqual(truncated, 0)
+
+    def test_open_carry_position_is_protected(self):
+        """РљСЌСЂСЂРё вЂ” РґРІРµ РЅРѕРіРё; Р±РµР· С†РµРЅС‹ РїР°СЂС‹ РµС‘ С‚РµРєСѓС‰СѓСЋ Р±Р°Р·Сѓ Рё PnL РЅРµ РїРѕСЃС‡РёС‚Р°С‚СЊ."""
+        pair = self.pairs['BBB/USDT:USDT']
+        CarryPosition.objects.create(
+            account=self.account, pair=pair, status='OPEN',
+            spot_symbol='BBB/USDT', perp_symbol='BBB/USDT:USDT',
+            spot_qty=Decimal('10'), perp_qty=Decimal('10'),
+            spot_entry_price=Decimal('1'), perp_entry_price=Decimal('1'),
+            spot_current_price=Decimal('1'), perp_current_price=Decimal('1'),
+            capital_usd=Decimal('20'),
+        )
+
+        protected, truncated = _pairs_that_must_stay(self.account)
+
+        self.assertIn(pair.id, protected)
+        self.assertEqual(truncated, 0)
+
+    def test_finished_cards_are_not_protected(self):
+        pair = self.pairs['AAA/USDT:USDT']
+        proposal = self._proposal('AAA/USDT:USDT', 2)
+        proposal.outcome_is_final = True
+        proposal.save(update_fields=['outcome_is_final'])
+
+        protected, truncated = _pairs_that_must_stay(self.account)
+
+        self.assertNotIn(pair.id, protected)
+        self.assertEqual(truncated, 0)
+
+    def test_truncation_keeps_cards_with_nearest_deadline(self):
+        """РЈСЃРµС‡РµРЅРёРµ РЅРµ РґРѕР»Р¶РЅРѕ РЅР°РІСЃРµРіРґР° РѕСЃС‚Р°РІР»СЏС‚СЊ РІ С†РёРєР»Рµ РѕРґРЅРё Рё С‚Рµ Р¶Рµ РєР°СЂС‚РѕС‡РєРё."""
+        self._proposal('AAA/USDT:USDT', 5)
+        self._proposal('BBB/USDT:USDT', 1)
+        self._proposal('CCC/USDT:USDT', 3)
+
+        protected, truncated = _pairs_that_must_stay(self.account, limit=2)
+
+        self.assertEqual(truncated, 1)
+        self.assertIn(self.pairs['BBB/USDT:USDT'].id, protected)
+        self.assertIn(self.pairs['CCC/USDT:USDT'].id, protected)
+        self.assertNotIn(self.pairs['AAA/USDT:USDT'].id, protected)
+
+    def test_query_failure_disables_selection(self):
+        """РћС€РёР±РєР° Р·Р°РїСЂРѕСЃР° вЂ” СЌС‚Рѕ В«РЅРµ РѕС‚Р±РёСЂР°Р№ РІРѕРІСЃРµВ», Р° РЅРµ В«Р·Р°С‰РёС‚С‹ РЅРµС‚В»."""
+        with patch(
+            'apps.market_data.tasks.TradeProposal.objects.filter',
+            side_effect=RuntimeError('РЅРµС‚ С‚Р°Р±Р»РёС†С‹'),
+        ):
+            result = _pairs_that_must_stay(self.account)
+
+        self.assertIsNone(result)
+
+class CandleThrottleTests(SimpleTestCase):
+    """РћРіСЂР°РЅРёС‡РёС‚РµР»СЊ С‡Р°СЃС‚РѕС‚С‹: РґРµСЃСЏС‚СЊ РїРѕС‚РѕРєРѕРІ РЅРµ РґРѕР»Р¶РЅС‹ РґР°РІР°С‚СЊ РґРµСЃСЏС‚СЊ С‡Р°СЃС‚РѕС‚."""
+
+    def test_throttle_spaces_sequential_requests(self):
+        from apps.market_data import tasks as tasks_module
+
+        tasks_module._candle_last_request[0] = 0.0
+        started = time.monotonic()
+        for _ in range(4):
+            tasks_module._throttle_candle_request()
+        elapsed = time.monotonic() - started
+
+        # Р§РµС‚С‹СЂРµ РІС‹Р·РѕРІР° вЂ” С‚СЂРё РёРЅС‚РµСЂРІР°Р»Р°. РџРµСЂРІС‹Р№ РЅРµ Р¶РґС‘С‚: Р»РёРјРёС‚ СѓР¶Рµ В«РґР°РІРЅРѕВ».
+        self.assertGreaterEqual(elapsed, 2.5 * tasks_module.CANDLE_MIN_INTERVAL)

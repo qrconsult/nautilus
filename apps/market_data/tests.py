@@ -419,6 +419,7 @@ class MarketSnapshotTests(TestCase):
             client.markets = {
                 'BTC/USDT:USDT': {'id': 'BTCUSDT', 'linear': True, 'swap': True},
                 'ETH/USDT:USDT': {'id': 'ETHUSDT', 'linear': True, 'swap': True},
+                'BTC/USDC:USDC': {'id': 'BTCUSDC', 'linear': True, 'swap': True},
             }
             client.load_markets.return_value = client.markets
             ccxt_mock.bybit.return_value = client
@@ -464,6 +465,20 @@ class MarketSnapshotTests(TestCase):
             int(snap['BTC/USDT:USDT']['next_funding_time'].timestamp() * 1000),
             1700000000000,
         )
+
+    def test_snapshot_marks_funding_unknown_when_fields_absent(self):
+        """USDC dated futures Bybit не отдают funding: признак должен быть False."""
+        collector, client = self._collector()
+        client.publicGetV5MarketTickers.return_value = {'result': {'list': [
+            {'symbol': 'BTCUSDT', 'lastPrice': '50000', 'turnover24h': '1000000000',
+             'fundingRate': '0.0001', 'nextFundingTime': '1700000000000'},
+            {'symbol': 'BTCUSDC', 'lastPrice': '50000', 'turnover24h': '1000000'},
+        ]}}
+
+        snap = collector.fetch_market_snapshot()
+
+        self.assertTrue(snap['BTC/USDT:USDT']['funding_known'])
+        self.assertFalse(snap['BTC/USDC:USDC']['funding_known'])
 
     def test_snapshot_ignores_spot_market_with_same_raw_id(self):
         """Спотовый BTCUSDT не должен подменять контракт BTCUSDT."""
@@ -523,6 +538,8 @@ class DerivativesFromSnapshotTests(TestCase):
             'funding_rate': Decimal('0.0001'),
             'open_interest': Decimal('1200'),
             'open_interest_usd': Decimal('60000000'),
+            'next_funding_time': None,
+            'funding_known': True,
         }
         metric = collector.fetch_and_save_derivatives(
             'BTC/USDT:USDT', self.account, snapshot_row=row,
@@ -556,6 +573,7 @@ class DerivativesFromSnapshotTests(TestCase):
             'open_interest': Decimal('1200'),
             'open_interest_usd': Decimal('60000000'),
             'next_funding_time': funding_at,
+            'funding_known': True,
         }
         metric = collector.fetch_and_save_derivatives(
             'BTC/USDT:USDT', self.account, snapshot_row=row,

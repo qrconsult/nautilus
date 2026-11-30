@@ -259,7 +259,7 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     return proposal, size_usd, qty
 
 
-def _pairs_that_must_stay(account, limit: int = 0) -> set[int] | None:
+def _pairs_that_must_stay(account, limit: int = 0) -> tuple[set[int], int] | None:
     """
     Пары, которые нельзя выкинуть из цикла ради ликвидности.
 
@@ -267,9 +267,10 @@ def _pairs_that_must_stay(account, limit: int = 0) -> set[int] | None:
     такой пары обязана обновляться каждый цикл: иначе трейлинг-стоп, проверка
     стопа и учёт PnL по открытой сделке молча перестают работать.
 
-    Возвращает None, если список определить не удалось. Это сигнал «не
-    отбирай пары вовсе»: ошибка запроса не должна включать отбор без защиты,
-    иначе возвращается ровно та ошибка, от которой эта функция и защищает.
+    Возвращает (пары, сколько карточек не поместилось) либо None, если список
+    определить не удалось. None — это сигнал «не отбирай пары вовсе»: ошибка
+    запроса не должна включать отбор без защиты, иначе возвращается ровно та
+    ошибка, от которой эта функция и защищает.
     """
     must_stay: set[int] = set()
     # Открытые позиции важнее всего: их цена нужна для стопа прямо сейчас.
@@ -290,8 +291,15 @@ def _pairs_that_must_stay(account, limit: int = 0) -> set[int] | None:
         logger.warning("Не удалось прочитать открытые кэрри-позиции: %s", exc)
         return None
     try:
-        proposals = set(
+        # Сортировка по сроку жизни карточки: усечение обязано задевать те,
+        # что истекают позже всех. Сортировка по id всегда оставляла бы в
+        # цикле одни и те же карточки, а остальные не получали бы ни цены,
+        # ни свечей — их исход так и записался бы как «истекла».
+        # list(), а не sorted(): sorted() отсортировал бы сами pair_id и стёр
+        # порядок из базы.
+        proposals = list(
             TradeProposal.objects.filter(account=account, outcome_is_final=False)
+            .order_by('expires_at', 'id')
             .values_list('pair_id', flat=True)
         )
     except Exception as exc:
@@ -300,15 +308,18 @@ def _pairs_that_must_stay(account, limit: int = 0) -> set[int] | None:
 
     # Карточки ограничены: если оценка исходов застряла, они копятся и тихо
     # съедают весь выигрыш от отбора по ликвидности.
-    extra = sorted(proposals - must_stay)
+    extra = [pid for pid in proposals if pid not in must_stay]
+    truncated = 0
     if limit and len(extra) > limit:
+        truncated = len(extra) - limit
         logger.warning(
-            "Незавершённых карточек %d, в цикл берутся первые %d",
-            len(extra), limit,
+            "Незавершённых карточек %d, в цикл берутся первые %d "
+            "(с ближайшим сроком), отложено %d",
+            len(extra), limit, truncated,
         )
         extra = extra[:limit]
     must_stay.update(extra)
-    return must_stay
+    return must_stay, truncated
 
 
 def run_market_data_scheduler():
@@ -336,18 +347,29 @@ def run_market_data_scheduler():
     carry_marked = 0
     pairs_selected = 0
     pairs_skipped = 0
+    protected_truncated = 0
     snapshot_ms = 0
     snapshot_ok = True
     snapshot_symbols = 0
 
+    # Признак «снимок недоступен» переносится в запись «идёт»: иначе он мигал
+    # бы каждый цикл (в начале цикла его ещё нет) и не был бы виден, если цикл
+    # упал посередине и остался в состоянии running.
+    previous_hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+    previous_details = (previous_hb.details if previous_hb else {}) or {}
+    running_details = {
+        'state': 'running', 'mode': strategy_mode, 'execution_mode': execution_mode,
+        'source': scheduler_source(),
+        'pid': os.getpid(),
+        'interval_min': 5,
+    }
+    if 'snapshot_ok' in previous_details:
+        running_details['snapshot_ok'] = previous_details['snapshot_ok']
+        running_details['snapshot_symbols'] = previous_details.get('snapshot_symbols', 0)
+
     SystemHeartbeat.objects.update_or_create(
         name='market_data_scheduler',
-        defaults={'last_seen': started, 'details': {
-            'state': 'running', 'mode': strategy_mode, 'execution_mode': execution_mode,
-            'source': scheduler_source(),
-            'pid': os.getpid(),
-            'interval_min': 5,
-        }},
+        defaults={'last_seen': started, 'details': running_details},
     )
 
     for acc in accounts:
@@ -409,8 +431,13 @@ def run_market_data_scheduler():
                 )
                 pairs = all_pairs
             else:
-                pairs.extend(p for p in all_pairs[liquidity_limit:] if p.id in protected)
-            dropped = [p for p in all_pairs[liquidity_limit:] if p not in pairs]
+                must_stay, truncated_here = protected
+                protected_truncated += truncated_here
+                pairs.extend(p for p in all_pairs[liquidity_limit:] if p.id in must_stay)
+            # Сравнение по id: у моделей Django __eq__ медленный, а список
+            # пар доходит до тысячи — сравнение объектов дало бы квадрат.
+            pair_ids = {p.id for p in pairs}
+            dropped = [p for p in all_pairs[liquidity_limit:] if p.id not in pair_ids]
             if dropped:
                 logger.info(
                     "[SIGNALS] вне отбора по ликвидности (%d пар): %s",
@@ -498,18 +525,19 @@ def run_market_data_scheduler():
         if candle_work:
             thread_clients = threading.local()
             closed_clients = []
+            # Загрузка каталога рынков (load_markets) у каждого нового клиента —
+            # это запрос к бирже. Создаём клиентов по очереди: иначе десять
+            # потоков дают залп из десяти запросов мимо ограничителя.
+            client_creation_lock = threading.Lock()
 
             def _client_for_thread():
                 client = getattr(thread_clients, 'client', None)
                 if client is None:
-                    try:
+                    # Ошибку не глотаем: общий клиент на несколько потоков —
+                    # это ровно та поломка, ради которой у потока свой.
+                    with client_creation_lock:
                         client = CryptoCollector(acc.exchange_id, acc)
-                        closed_clients.append(client)
-                    except Exception as exc:
-                        # Клиент не создался — работаем общим: часть свечей
-                        # загрузится, цикл не упадёт.
-                        logger.warning("Свой клиент для потока не создан: %s", exc)
-                        client = collector
+                    closed_clients.append(client)
                     thread_clients.client = client
                 return client
 
@@ -920,6 +948,7 @@ def run_market_data_scheduler():
                 'pairs_updated': total_updated,
                 'pairs_selected': pairs_selected,
                 'pairs_skipped': pairs_skipped,
+                'protected_truncated': protected_truncated,
                 'snapshot_ms': snapshot_ms,
                 'snapshot_ok': snapshot_ok,
                 'snapshot_symbols': snapshot_symbols,

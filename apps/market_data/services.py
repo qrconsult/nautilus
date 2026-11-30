@@ -145,14 +145,23 @@ class CryptoCollector:
                     symbol = id_to_symbol.get(str(row.get('symbol') or ''))
                     if not symbol:
                         continue
+                    funding_rate = to_decimal(row.get('fundingRate'))
+                    next_funding_time = to_datetime_ms(row.get('nextFundingTime'))
                     snapshot[symbol] = {
                         'price': to_decimal(row.get('lastPrice')),
                         'turnover_24h': to_decimal(row.get('turnover24h')),
-                        'funding_rate': to_decimal(row.get('fundingRate')),
+                        'funding_rate': funding_rate,
                         'open_interest': to_decimal(row.get('openInterest')),
                         'open_interest_usd': to_decimal(row.get('openInterestValue')),
-                        'next_funding_time': to_datetime_ms(row.get('nextFundingTime')),
-                        'funding_known': True,
+                        'next_funding_time': next_funding_time,
+                        # Признак считается по факту, а не ставится «на веру»:
+                        # в линейных тикерах Bybit у части инструментов (USDC
+                        # dated futures) этих полей нет, и безусловное True
+                        # вернуло бы тот же молчаливый ноль, что и на чужих
+                        # биржах, — только уже на Bybit.
+                        'funding_known': (
+                            funding_rate is not None and next_funding_time is not None
+                        ),
                     }
                 return snapshot
 
@@ -316,7 +325,7 @@ class CryptoCollector:
             if (
                 snapshot_row is not None
                 and derivative
-                and not snapshot_row.get('funding_known', True)
+                and snapshot_row.get('funding_known') is not True
             ):
                 # Снимок без funding (общий тикер любой биржи, кроме Bybit):
                 # идём сетевым путём, иначе funding и время расчёта молча
