@@ -215,6 +215,7 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
             'timeframe': new_tf,
             'signal_at': new_sig_at,
             'step_r': signal.get('step_r'),
+            'setup_strength': signal.get('setup_strength'),
             'stop_pct': signal.get('stop_pct'),
             'trailing_ladder': signal.get('trailing_ladder') or [],
             'metrics': signal.get('metrics') or {},
@@ -250,6 +251,7 @@ def run_market_data_scheduler():
     trades_opened = 0
     proposals_created = 0
     proposals_rotated = 0
+    proposals_skipped_by_limit = 0
     carry_opened = 0
     carry_marked = 0
 
@@ -277,6 +279,9 @@ def run_market_data_scheduler():
         current_prices = {}
         carry_prices = {}
         metric_by_pair = {}
+        # Кандидаты в карточки: за один цикл их может быть сотни, а создать
+        # нужно только самые сильные — иначе статистика размывается по рынку.
+        signal_candidates = []
 
         # 1. Сбор данных (публичный API — ключи не требуются)
         for pair in pairs:
@@ -380,21 +385,9 @@ def run_market_data_scheduler():
                     continue
 
                 if execution_mode == 'SIGNALS':
-                    proposal, size_usd, qty = _create_manual_signal_proposal(
-                        acc, pair, signal, influencer_ctx=influencer_ctx,
-                    )
-                    if proposal is not None:
-                        proposals_created += 1
-                        logger.warning(
-                            f"📡 [SIGNALS] Карточка сигнала #{proposal.id}: {signal['action']} {pair.symbol} "
-                            f"(объём ${size_usd}, стоп {signal['stop_loss']:.4f})"
-                        )
-                        TelegramNotifier.send_signal_alert(
-                            signal,
-                            size_usd=size_usd if size_usd > 0 else None,
-                            qty=qty if qty > 0 else None,
-                            influencer_ctx=influencer_ctx,
-                        )
+                    # Карточку создаём не сразу: за цикл сигналов может быть
+                    # несколько сотен. Отбор по силе сетапа — после обхода пар.
+                    signal_candidates.append((pair, signal))
                     continue
 
                 # Базовый вердикт LLM: для алерта и для LIVE-фильтра.
@@ -532,6 +525,47 @@ def run_market_data_scheduler():
             except Exception as pe:
                 logger.error(f"Ошибка сбора для {pair.symbol}: {pe}")
 
+        # 2b. Отбор карточек: из всех сигналов цикла создаём только самые
+        # сильные сетапы. Лимит 0 означает «без ограничения».
+        if execution_mode == 'SIGNALS' and signal_candidates:
+            card_limit = max(0, int(global_settings.max_signal_cards_per_cycle or 0))
+            ranked = sorted(
+                signal_candidates,
+                key=lambda item: float(item[1].get('setup_strength') or 0.0),
+                reverse=True,
+            )
+            if card_limit:
+                selected = ranked[:card_limit]
+                proposals_skipped_by_limit += len(ranked) - len(selected)
+            else:
+                selected = ranked
+            logger.info(
+                f"[SIGNALS] сигналов за цикл: {len(ranked)}, "
+                f"к созданию: {len(selected)} (лимит {card_limit or 'нет'})"
+            )
+            for pair, signal in selected:
+                try:
+                    proposal, size_usd, qty = _create_manual_signal_proposal(
+                        acc, pair, signal, influencer_ctx=influencer_ctx,
+                    )
+                except Exception as card_exc:
+                    logger.error(f"Ошибка создания карточки для {pair.symbol}: {card_exc}")
+                    continue
+                if proposal is not None:
+                    proposals_created += 1
+                    logger.warning(
+                        f"📡 [SIGNALS] Карточка сигнала #{proposal.id}: {signal['action']} {pair.symbol} "
+                        f"(объём ${size_usd}, стоп {signal['stop_loss']:.4f}, "
+                        f"сила {signal.get('setup_strength')})"
+                    )
+                    TelegramNotifier.send_signal_alert(
+                        signal,
+                        size_usd=size_usd if size_usd > 0 else None,
+                        qty=qty if qty > 0 else None,
+                        influencer_ctx=influencer_ctx,
+                    )
+        signal_candidates = []
+
         # 3b. CARRY: mark/accrue/close existing positions. Auto-open only in
         # YOLO mode; EXPERT is manual and HYBRID must propose, not execute.
         if carry_prices:
@@ -656,6 +690,7 @@ def run_market_data_scheduler():
                 'signals_found': signals_found, 'trades_opened': trades_opened,
                 'proposals_created': proposals_created,
                 'proposals_rotated': proposals_rotated,
+                'proposals_skipped_by_limit': proposals_skipped_by_limit,
                 'carry_opened': carry_opened, 'carry_marked': carry_marked,
                 'duration_sec': round((finished - started).total_seconds(), 2),
             },

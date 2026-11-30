@@ -158,6 +158,7 @@ def _evaluate_studio_strategy(
         'trailing_ladder': [],
         'long_votes': res.get('long_votes', 0),
         'short_votes': res.get('short_votes', 0),
+        'setup_strength': res.get('setup_strength', 0.0),
         'reason': str(res.get('reason') or ''),
         'metrics': res.get('metrics') or {},
         'rule_votes': res.get('rule_votes') or [],

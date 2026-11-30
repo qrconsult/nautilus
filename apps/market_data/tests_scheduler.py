@@ -14,6 +14,7 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.management.commands import run_scheduler as run_scheduler_cmd
 from apps.market_data.models import DerivativesMetric
 from apps.market_data.tasks import run_market_data_scheduler, scheduler_source
+from apps.execution.models import TradeProposal
 from apps.strategies.models import RadarSnapshot
 
 
@@ -186,4 +187,128 @@ class SchedulerProcessIsolationTests(TestCase):
         run_market_data_scheduler()
 
         mock_eval_account.assert_called_once_with(self.account)
+
+
+class SchedulerSignalCardLimitTests(TestCase):
+    """За цикл создаётся не больше N карточек — только самые сильные сетапы.
+
+    Без лимита стратегия на 1000 пар даёт 500 карточек за цикл: это вход по
+    половине рынка. Статистика по такому потоку показывает средний результат
+    рынка, а не работу стратегии.
+    """
+
+    SYMBOLS = ('AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT', 'DDD/USDT:USDT')
+    STRENGTH = {
+        'AAA/USDT:USDT': 3.0,
+        'BBB/USDT:USDT': 1.0,
+        'CCC/USDT:USDT': 2.5,
+        'DDD/USDT:USDT': 0.5,
+    }
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='sched-limit', password='pw')
+        profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
+        profile.has_completed_onboarding = True
+        profile.save(update_fields=['has_completed_onboarding'])
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Limit',
+            exchange_id='bybit',
+            balance_usdt=Decimal('1000'),
+            is_testnet=True,
+        )
+        for symbol in self.SYMBOLS:
+            TradingPair.objects.create(
+                exchange=self.account,
+                symbol=symbol,
+                base_asset=symbol.split('/')[0],
+                quote_asset='USDT',
+                min_notional=Decimal('5.0'),
+                is_active=True,
+            )
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    @patch('apps.market_data.tasks.evaluate_active_strategy')
+    def test_creates_only_strongest_cards_up_to_limit(
+        self, mock_eval, collector_cls, _eval_account, _trailing,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'STUDIO_ACTIVE'
+        gs.execution_mode = 'SIGNALS'
+        gs.max_signal_cards_per_cycle = 2
+        gs.save()
+
+        collector = collector_cls.return_value
+        collector.fetch_and_save_derivatives.return_value = None
+        collector.fetch_and_save_candles.return_value = 0
+
+        def fake_eval(pair, *args, **kwargs):
+            return {
+                'pair': pair.symbol,
+                'action': 'LONG',
+                'strategy': 'preset_triple_st',
+                'source': 'studio',
+                'timeframe': '4h',
+                'signal_at': '2026-11-30T00:00:00+00:00',
+                'entry_price': Decimal('100.00'),
+                'stop_loss': Decimal('98.00'),
+                'take_profit': None,
+                'setup_strength': self.STRENGTH[pair.symbol],
+                'reason': '',
+            }
+
+        mock_eval.side_effect = fake_eval
+
+        run_market_data_scheduler()
+
+        created = list(
+            TradeProposal.objects.filter(account=self.account).select_related('pair')
+        )
+        self.assertEqual(len(created), 2)
+        self.assertEqual(
+            sorted(p.pair.symbol for p in created),
+            ['AAA/USDT:USDT', 'CCC/USDT:USDT'],
+        )
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('signals_found'), 4)
+        self.assertEqual(hb.details.get('proposals_created'), 2)
+        self.assertEqual(hb.details.get('proposals_skipped_by_limit'), 2)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    @patch('apps.market_data.tasks.evaluate_active_strategy')
+    def test_zero_limit_means_no_limit(
+        self, mock_eval, collector_cls, _eval_account, _trailing,
+    ):
+        """0 = без ограничения: прежнее поведение сохраняется."""
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'STUDIO_ACTIVE'
+        gs.execution_mode = 'SIGNALS'
+        gs.max_signal_cards_per_cycle = 0
+        gs.save()
+
+        collector = collector_cls.return_value
+        collector.fetch_and_save_derivatives.return_value = None
+        collector.fetch_and_save_candles.return_value = 0
+
+        mock_eval.return_value = {
+            'action': 'LONG',
+            'strategy': 'preset_triple_st',
+            'source': 'studio',
+            'timeframe': '4h',
+            'signal_at': '2026-11-30T00:00:00+00:00',
+            'entry_price': Decimal('100.00'),
+            'stop_loss': Decimal('98.00'),
+            'take_profit': None,
+            'setup_strength': 1.0,
+            'reason': '',
+        }
+
+        run_market_data_scheduler()
+
+        self.assertEqual(TradeProposal.objects.filter(account=self.account).count(), 4)
 

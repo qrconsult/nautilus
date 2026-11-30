@@ -982,6 +982,15 @@ class StrategyStudioService:
         if action in ('LONG', 'SHORT'):
             stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg)
 
+        # Сила сетапа: насколько цена ушла от EMA-тренда в единицах ATR.
+        # Чем дальше, тем сильнее направленное движение — так планировщик
+        # выбирает, какие карточки создавать при лимите на цикл.
+        setup_strength = 0.0
+        atr_val = series['atr'][i] if series.get('atr') else None
+        ema_val = series['ema'][i] if series.get('ema') else None
+        if atr_val and atr_val > 0 and ema_val is not None:
+            setup_strength = round(abs(entry - ema_val) / atr_val, 4)
+
         # Арбитр намеренно не вызывается здесь: resolver.py уже использует этот
         # контур, а terminal_api.py применяет арбитр позже с полным контекстом.
         # Превью Studio получает арбитр через evaluate_with_arbiter().
@@ -999,6 +1008,7 @@ class StrategyStudioService:
             'long_votes': lv,
             'short_votes': sv,
             'min_votes': cfg['min_votes'],
+            'setup_strength': setup_strength,
             'rule_votes': details,
             'arbiter': arbiter,
         }

@@ -80,6 +80,13 @@ class SystemGlobalSettings(models.Model):
         default=5,
         help_text="Сколько лучших пар держать в работе при автоматической ротации",
     )
+    max_signal_cards_per_cycle = models.PositiveSmallIntegerField(
+        default=20,
+        help_text=(
+            "Сколько карточек сигналов создавать за один цикл планировщика "
+            "(берутся самые сильные сетапы). 0 — без ограничения."
+        ),
+    )
     futures_leverage_mode = models.CharField(
         max_length=8, default='AUTO',
         choices=(('FIXED', 'FIXED'), ('AUTO', 'AUTO')),
