@@ -83,6 +83,66 @@ class CryptoCollector:
             )
             return None
 
+    def fetch_market_snapshot(self) -> dict:
+        """
+        Один запрос за всем рынком: цена, оборот за 24 часа, фандинг и OI.
+
+        Возвращает словарь «унифицированный символ CCXT -> строка снимка».
+        При любой ошибке возвращает пустой словарь: цикл продолжает работать
+        прежним путём, по одной паре.
+        """
+        try:
+            ex = self.exchange
+            markets = ex.markets or ex.load_markets() or {}
+            id_to_symbol = {
+                str(market['id']): symbol
+                for symbol, market in markets.items()
+                if market.get('id')
+            }
+
+            def to_decimal(value):
+                if value is None or value == '':
+                    return None
+                try:
+                    return Decimal(str(value))
+                except (TypeError, ValueError, ArithmeticError):
+                    return None
+
+            if hasattr(ex, 'publicGetV5MarketTickers'):
+                response = ex.publicGetV5MarketTickers({'category': 'linear'})
+                rows = ((response or {}).get('result') or {}).get('list') or []
+                snapshot = {}
+                for row in rows:
+                    symbol = id_to_symbol.get(str(row.get('symbol') or ''))
+                    if not symbol:
+                        continue
+                    snapshot[symbol] = {
+                        'price': to_decimal(row.get('lastPrice')),
+                        'turnover_24h': to_decimal(row.get('turnover24h')),
+                        'funding_rate': to_decimal(row.get('fundingRate')),
+                        'open_interest': to_decimal(row.get('openInterest')),
+                        'open_interest_usd': to_decimal(row.get('openInterestValue')),
+                    }
+                return snapshot
+
+            if hasattr(ex, 'fetch_tickers'):
+                tickers = ex.fetch_tickers() or {}
+                return {
+                    symbol: {
+                        'price': to_decimal(ticker.get('last') or ticker.get('close')),
+                        'turnover_24h': to_decimal(ticker.get('quoteVolume')),
+                        'funding_rate': None,
+                        'open_interest': None,
+                        'open_interest_usd': None,
+                    }
+                    for symbol, ticker in tickers.items()
+                }
+
+            return {}
+        except Exception as e:
+            logger.warning(f"Снимок рынка недоступен для {self.exchange_id}: {e}")
+            return {}
+
     @classmethod
     def get_all_supported_exchanges(cls) -> list[str]:
         """

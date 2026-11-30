@@ -405,3 +405,43 @@ class EvaluationCachePerformanceTests(TestCase):
             self.assertEqual(q2, q1)
             self.assertEqual(len(bars_60), 60)
             self.assertGreaterEqual(len(bars_260), 200)
+
+
+class MarketSnapshotTests(TestCase):
+    """Один запрос отдаёт цену, оборот, фандинг и OI по всему рынку."""
+
+    def _collector(self):
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {
+                'BTC/USDT:USDT': {'id': 'BTCUSDT', 'linear': True, 'swap': True},
+                'ETH/USDT:USDT': {'id': 'ETHUSDT', 'linear': True, 'swap': True},
+            }
+            client.load_markets.return_value = client.markets
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+        return collector, client
+
+    def test_snapshot_maps_raw_symbols_to_unified(self):
+        collector, client = self._collector()
+        client.publicGetV5MarketTickers.return_value = {'result': {'list': [
+            {'symbol': 'BTCUSDT', 'lastPrice': '50000', 'turnover24h': '1000000000',
+             'fundingRate': '0.0001', 'openInterest': '1200', 'openInterestValue': '60000000'},
+            {'symbol': 'ETHUSDT', 'lastPrice': '3000', 'turnover24h': '500000000',
+             'fundingRate': '0.0002', 'openInterest': '900', 'openInterestValue': '2700000'},
+        ]}}
+
+        snap = collector.fetch_market_snapshot()
+
+        self.assertEqual(set(snap), {'BTC/USDT:USDT', 'ETH/USDT:USDT'})
+        btc = snap['BTC/USDT:USDT']
+        self.assertEqual(btc['price'], Decimal('50000'))
+        self.assertEqual(btc['turnover_24h'], Decimal('1000000000'))
+        self.assertEqual(btc['funding_rate'], Decimal('0.0001'))
+        self.assertEqual(btc['open_interest_usd'], Decimal('60000000'))
+
+    def test_snapshot_returns_empty_dict_on_error(self):
+        collector, client = self._collector()
+        client.publicGetV5MarketTickers.side_effect = RuntimeError('сеть недоступна')
+
+        self.assertEqual(collector.fetch_market_snapshot(), {})
