@@ -1137,7 +1137,7 @@
                     <div class="sig-kpi-cell">
                         <div class="small muted">Оценено / Всего</div>
                         <div class="fs-6 fw-bold text-white mono">{{ archive_stats.evaluated_count|default:0 }} / {{ archive_stats.total_archived|default:0 }}</div>
-                        <div class="muted" style="font-size:11px;">ожидают входа: {{ archive_stats.tracking_count|default:0 }} · нет данных: {{ archive_stats.no_data_count|default:0 }}</div>
+                        <div class="muted" style="font-size:11px;">ожидают входа: {{ archive_stats.tracking_count|default:0 }} · нет данных: {{ archive_stats.no_data_count|default:0 }}{% if archive_stats.duplicate_count %} · дубли: {{ archive_stats.duplicate_count }}{% endif %}</div>
                     </div>
                     <div class="sig-kpi-cell">
                         <div class="small muted">Не состоялось</div>

@@ -176,10 +176,16 @@ class SignalOutcomeEvaluator:
         no_data_count = 0
         rejected_risk_count = 0
         exec_error_count = 0
+        duplicate_count = 0
         finalized: list[TradeProposal] = []
 
         for p in items:
             reason = getattr(p, 'outcome_failure_reason', '') or ''
+            if reason == 'DUPLICATE':
+                # Дубль карточки — не сигнал: он не должен попадать ни в
+                # PnL, ни в винрейт, ни в «Не состоялось».
+                duplicate_count += 1
+                continue
             if reason == 'INVALID_RISK':
                 rejected_risk_count += 1
             elif reason == 'EXEC_ERROR':
@@ -230,6 +236,7 @@ class SignalOutcomeEvaluator:
             'no_data_count': no_data_count,
             'rejected_risk_count': rejected_risk_count,
             'exec_error_count': exec_error_count,
+            'duplicate_count': duplicate_count,
             'win_rate_pct': overall['win_rate_pct'],
             'avg_r': overall['avg_r'],
             'total_pnl_usd': overall['total_pnl_usd'],

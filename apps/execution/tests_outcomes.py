@@ -453,6 +453,29 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(summary3["checked"], 0)
         self.assertEqual(prop.outcome_pnl_usd, Decimal("98.5000"))
 
+    def test_summarize_counts_duplicate_cards_separately_and_keeps_them_out_of_pnl(self):
+        """Дубль карточки не должен попадать ни в PnL, ни в «Не состоялось»."""
+        p_real = self._create_proposal(strategy="preset_triple_st")
+        p_real.outcome_status = "SL_HIT"
+        p_real.outcome_is_final = True
+        p_real.outcome_pnl_usd = Decimal("-55.0000")
+        p_real.outcome_r = -1.0
+
+        p_dup = self._create_proposal(strategy="preset_triple_st")
+        p_dup.outcome_status = "NOT_FILLED"
+        p_dup.outcome_is_final = True
+        p_dup.outcome_failure_reason = "DUPLICATE"
+        p_dup.outcome_pnl_usd = None
+        p_dup.outcome_r = None
+
+        stats = SignalOutcomeEvaluator.summarize([p_real, p_dup])
+
+        self.assertEqual(stats["total_archived"], 2)
+        self.assertEqual(stats["duplicate_count"], 1)
+        self.assertEqual(stats["not_filled_count"], 0)
+        self.assertEqual(stats["evaluated_count"], 1)
+        self.assertAlmostEqual(stats["total_pnl_usd"], -55.0, places=2)
+
     def test_summarize_excludes_breakeven_tracking_not_filled_no_data_from_win_rate_and_kpis(self):
         p_win1 = self._create_proposal(strategy="triple_supertrend")
         p_win1.outcome_status = "TP_HIT"

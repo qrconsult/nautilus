@@ -1117,6 +1117,7 @@ _OUTCOME_FAILURE_LABELS = {
     'PRICE_NOT_REACHED': 'Цена не дошла до уровня',
     'INVALID_RISK': 'Некорректные параметры риска',
     'EXEC_ERROR': 'Ошибка исполнения',
+    'DUPLICATE': 'Дубль карточки',
 }
 
 _OUTCOME_ENTRY_TYPE_LABELS = {
