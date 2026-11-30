@@ -28,7 +28,8 @@ class SchedulerTasksTests(SimpleTestCase):
         with patch.dict(os.environ, {}, clear=False), \
              patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
-             patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss:
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss, \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
             os.environ.pop('NAUTILUS_SCHEDULER_SOURCE', None)
             call_command('run_scheduler', once=True, verbosity=0)
             self.assertEqual(os.environ.get('NAUTILUS_SCHEDULER_SOURCE'), 'worker')
@@ -46,7 +47,8 @@ class SchedulerTasksTests(SimpleTestCase):
              patch('apps.market_data.management.commands.run_scheduler.time.monotonic', side_effect=fake_monotonic), \
              patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=1) as sched, \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding', return_value=0) as funding, \
-             patch('apps.market_data.management.commands.run_scheduler.sync_rss', return_value={}) as rss:
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss', return_value={}) as rss, \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
             run_scheduler_cmd.run_full_cycle()
             now_box['t'] += 300.0
             run_scheduler_cmd.run_full_cycle()

@@ -449,3 +449,30 @@ class ArbScan(models.Model):
 
     def __str__(self):
         return f"ArbScan {self.created_at:%Y-%m-%d %H:%M} ({self.quotes_count} котировок)"
+
+
+class PairRanking(models.Model):
+    """Последняя оценка качества пары для автоматической ротации."""
+
+    account = models.ForeignKey(
+        'exchanges.ExchangeAccount', on_delete=models.CASCADE,
+        related_name='pair_rankings', null=True, blank=True,
+    )
+    pair = models.ForeignKey(
+        'exchanges.TradingPair', on_delete=models.CASCADE,
+        related_name='rankings',
+    )
+    score = models.FloatField(default=0.0)
+    oos_pct = models.FloatField(default=0.0)
+    dd_pct = models.FloatField(default=0.0)
+    dsr = models.FloatField(default=0.0)
+    selected = models.BooleanField(default=False, db_index=True)
+    computed_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        verbose_name = 'Рейтинг пары'
+        verbose_name_plural = 'Рейтинги пар'
+        ordering = ('-score',)
+
+    def __str__(self):
+        return f"{self.pair.symbol} score={self.score:.2f} selected={self.selected}"

@@ -76,6 +76,10 @@ class SystemGlobalSettings(models.Model):
         max_digits=5, decimal_places=2, default=20.0,
         help_text="Максимально допустимая OOS-просадка для допуска к LIVE, %"
     )
+    research_top_pairs = models.PositiveSmallIntegerField(
+        default=5,
+        help_text="Сколько лучших пар держать в работе при автоматической ротации",
+    )
     # Настройки Telegram-бота
     telegram_bot_token = EncryptedCharField(max_length=512, blank=True, help_text="Токен Telegram бота от @BotFather")
     telegram_chat_id = models.CharField(max_length=64, blank=True, help_text="Chat ID для отправки сигналов и кнопок одобрения")

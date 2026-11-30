@@ -10,8 +10,10 @@ logger = logging.getLogger(__name__)
 
 FUNDING_BACKFILL_INTERVAL_SEC = 3600.0
 RSS_SYNC_INTERVAL_SEC = 900.0
+PAIR_ROTATION_INTERVAL_SEC = 86400.0
 _LAST_FUNDING_BACKFILL_TS: float | None = None
 _LAST_RSS_SYNC_TS: float | None = None
+_LAST_ROTATION_TS: float | None = None
 
 
 def backfill_funding():
@@ -58,13 +60,39 @@ def sync_rss():
     return res
 
 
+def maybe_rotate_pairs(force: bool = False) -> int:
+    """Раз в сутки пересчитать рейтинг пар и обновить активный набор."""
+    global _LAST_ROTATION_TS
+    from apps.exchanges.models import ExchangeAccount
+    from apps.strategies.pair_rotation import PairRotationService
+
+    now_mono = time.monotonic()
+    if (
+        not force
+        and _LAST_ROTATION_TS is not None
+        and (now_mono - _LAST_ROTATION_TS) < PAIR_ROTATION_INTERVAL_SEC
+    ):
+        return 0
+
+    updated = 0
+    for account in ExchangeAccount.objects.filter(is_active=True):
+        try:
+            PairRotationService.rank(account)
+            updated += 1
+        except Exception as exc:
+            logger.warning("Pair rotation failed for %s: %s", account.name, exc)
+    _LAST_ROTATION_TS = now_mono
+    return updated
+
+
 def run_full_cycle(force_secondary: bool = False):
-    """Один цикл: данные (всегда), RSS (раз в 15 мин) и funding backfill (раз в 60 мин)."""
-    global _LAST_FUNDING_BACKFILL_TS, _LAST_RSS_SYNC_TS
+    """Один цикл: данные, RSS, funding и ротация пар по расписанию."""
+    global _LAST_FUNDING_BACKFILL_TS, _LAST_RSS_SYNC_TS, _LAST_ROTATION_TS
 
     if force_secondary:
         _LAST_FUNDING_BACKFILL_TS = None
         _LAST_RSS_SYNC_TS = None
+        _LAST_ROTATION_TS = None
 
     count = run_market_data_scheduler()
     now_mono = time.monotonic()
@@ -79,6 +107,8 @@ def run_full_cycle(force_secondary: bool = False):
     ):
         backfill_funding()
         _LAST_FUNDING_BACKFILL_TS = now_mono
+
+    maybe_rotate_pairs()
 
     return count
 
