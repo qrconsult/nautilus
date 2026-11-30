@@ -80,6 +80,15 @@ class SystemGlobalSettings(models.Model):
         default=5,
         help_text="Сколько лучших пар держать в работе при автоматической ротации",
     )
+    futures_leverage_mode = models.CharField(
+        max_length=8, default='AUTO',
+        choices=(('FIXED', 'FIXED'), ('AUTO', 'AUTO')),
+        help_text="FIXED — заданное плечо; AUTO — из риск-бюджета и ширины стопа",
+    )
+    futures_leverage = models.PositiveSmallIntegerField(
+        default=1,
+        help_text="Плечо для фьючерсов в режиме FIXED (1..3)",
+    )
     # Настройки Telegram-бота
     telegram_bot_token = EncryptedCharField(max_length=512, blank=True, help_text="Токен Telegram бота от @BotFather")
     telegram_chat_id = models.CharField(max_length=64, blank=True, help_text="Chat ID для отправки сигналов и кнопок одобрения")

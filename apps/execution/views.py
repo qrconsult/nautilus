@@ -1262,6 +1262,13 @@ def _annotate_proposal(
         else:
             leverage_hint = f"~{ratio:.1f}× к депозиту (маржа при {max_lev}× ≈ {_fmt_usd(margin_usd)})"
 
+    rec_leverage = sig.get('recommended_leverage') if isinstance(sig, dict) else None
+    if rec_leverage:
+        leverage_hint += f" · Плечо: {int(rec_leverage)}x"
+        reason = str(sig.get('leverage_reason') or '').strip()
+        if reason:
+            leverage_hint += f" ({reason})"
+
     created_local = timezone.localtime(proposal.created_at).strftime('%d.%m %H:%M') if proposal.created_at else ''
     expires_local = timezone.localtime(proposal.expires_at).strftime('%d.%m %H:%M') if proposal.expires_at else ''
     tz_label = _tz_short_label()

@@ -185,6 +185,13 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     qty = (size_usd / entry).quantize(Decimal('0.000001')) if entry > 0 and size_usd > 0 else Decimal('0')
     macro_regime_val = str(((arbiter.get('fundamental_regime') or {}).get('macro_regime')) or '')[:16]
 
+    from apps.execution.leverage import LeverageService
+
+    stop_pct = signal.get('stop_pct')
+    if stop_pct is None and entry > 0:
+        stop_pct = float(abs(entry - stop) / entry * Decimal('100'))
+    leverage_info = LeverageService.recommend(pair, stop_pct, settings=global_settings)
+
     ttl_hours = {'15m': 1, '1h': 1, '4h': 4, '12h': 12, '1d': 24}.get(new_tf, 1)
     proposal = TradeProposal.objects.create(
         account=account,
@@ -210,6 +217,8 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
             'influencer_summary': (influencer_ctx or {}).get('summary_line', ''),
             'influencer_bias': (influencer_ctx or {}).get('bias', ''),
             'arbiter': arbiter,
+            'recommended_leverage': leverage_info['leverage'],
+            'leverage_reason': leverage_info['reason'],
             'qty': str(qty),
         },
         expires_at=now + timedelta(hours=ttl_hours),
