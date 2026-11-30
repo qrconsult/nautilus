@@ -1119,8 +1119,16 @@
             </div>
             {% if request.user.is_staff %}
                 <span class="small muted">
-                    Полный пересчёт итогов архива — только командой <code class="mono">manage.py reevaluate_outcomes</code>.
+                    Полный пересчёт итогов архива — командой <code class="mono">manage.py reevaluate_outcomes</code>.
                 </span>
+                <form method="POST" class="d-inline">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="recompute_archive_outcomes">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                    <button type="submit" class="btn btn-outline-info btn-sm" onclick="return confirm('Пересчитать итоги архива по полной истории?');">
+                        Пересчитать архив
+                    </button>
+                </form>
             {% endif %}
         </div>
         <div class="ds-card-body p-0">

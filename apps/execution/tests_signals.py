@@ -1582,7 +1582,30 @@ class SignalCoPilotTests(TestCase):
         resp = self.client.get(f"/signals/?account_id={self.account.id}")
         html = resp.content.decode("utf-8")
         self.assertIn("manage.py reevaluate_outcomes", html)
-        self.assertNotIn('value="recompute_archive_outcomes"', html)
+        self.assertIn('value="recompute_archive_outcomes"', html)
+
+    @patch('apps.execution.views.call_command')
+    def test_staff_can_recompute_archive_outcomes(self, mock_command):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+
+        resp = self.client.post("/signals/", {
+            "action": "recompute_archive_outcomes",
+            "account_id": self.account.id,
+        })
+        self.assertEqual(resp.status_code, 302)
+        mock_command.assert_called_once()
+
+    @patch('apps.execution.views.call_command')
+    def test_non_staff_cannot_recompute_archive_outcomes(self, mock_command):
+        self.client.force_login(self.user)
+        resp = self.client.post("/signals/", {
+            "action": "recompute_archive_outcomes",
+            "account_id": self.account.id,
+        })
+        self.assertEqual(resp.status_code, 302)
+        mock_command.assert_not_called()
 
     def test_signals_created_ts_ms_risk_asc_sort_and_redirect_preserves_radar_params(self):
         now = timezone.now()

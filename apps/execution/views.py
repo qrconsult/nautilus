@@ -5,6 +5,7 @@ from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 import ccxt
 from django.conf import settings as django_settings
+from django.core.management import call_command
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
 from django.db import transaction
@@ -1596,6 +1597,14 @@ def signals_desk_view(request):
                 f"Плечо: {mode} ({global_settings.futures_leverage}x), пар в ротации: "
                 f"{global_settings.research_top_pairs}.",
             )
+            return _signals_redirect()
+
+        if action == 'recompute_archive_outcomes':
+            if not request.user.is_staff:
+                messages.error(request, "Полный пересчёт архива доступен только администратору.")
+                return _signals_redirect()
+            call_command('reevaluate_outcomes', '--all')
+            messages.success(request, "Итоги архива пересчитаны по полной истории.")
             return _signals_redirect()
 
         if action == 'save_telegram':
