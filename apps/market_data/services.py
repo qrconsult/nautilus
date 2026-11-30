@@ -255,9 +255,13 @@ class CryptoCollector:
                 continue
         return self.exchange, self.exchange_id
 
-    def fetch_and_save_derivatives(self, symbol: str, account: ExchangeAccount = None):
+    def fetch_and_save_derivatives(self, symbol: str, account: ExchangeAccount = None,
+                                   snapshot_row: dict = None):
         """
         Универсальный сбор Funding Rate, Open Interest и текущей цены для любой биржи.
+
+        Если передан snapshot_row из fetch_market_snapshot(), сетевые запросы
+        по этой паре не выполняются: значения берутся из общего снимка рынка.
         """
         try:
             base = symbol.split('/')[0]
@@ -277,9 +281,18 @@ class CryptoCollector:
             mark_price = Decimal('0.0')
             predicted_funding_rate = None
             next_funding_time = None
+            open_interest = Decimal('0.0')
+            open_interest_usd = Decimal('0.0')
+
+            # 0. Готовый снимок рынка: ни одного запроса по этой паре
+            if snapshot_row is not None:
+                funding_rate = snapshot_row.get('funding_rate') or Decimal('0.0')
+                mark_price = snapshot_row.get('price') or Decimal('0.0')
+                open_interest = snapshot_row.get('open_interest') or Decimal('0.0')
+                open_interest_usd = snapshot_row.get('open_interest_usd') or Decimal('0.0')
 
             # 1. Запрос Funding Rate (только для деривативов)
-            if derivative:
+            if snapshot_row is None and derivative:
                 try:
                     funding_info = ex_client.fetch_funding_rate(symbol)
                     funding_rate = Decimal(str(funding_info.get('fundingRate') or 0.0))
@@ -291,7 +304,7 @@ class CryptoCollector:
                     logger.debug(f"[{source_id}] Funding rate недоступен для {symbol}: {fe}")
 
             # 2. Если цена не пришла через Funding, берем из Ticker
-            if mark_price == Decimal('0.0'):
+            if snapshot_row is None and mark_price == Decimal('0.0'):
                 try:
                     ticker = ex_client.fetch_ticker(symbol)
                     mark_price = Decimal(str(ticker.get('last') or ticker.get('close') or 0.0))
@@ -305,9 +318,7 @@ class CryptoCollector:
                 spot_price = self.fetch_spot_price(symbol)
 
             # 3. Запрос Open Interest (OI) — только для деривативов
-            open_interest = Decimal('0.0')
-            open_interest_usd = Decimal('0.0')
-            if derivative:
+            if snapshot_row is None and derivative:
                 try:
                     oi_info = ex_client.fetch_open_interest(symbol)
                     open_interest = Decimal(str(oi_info.get('openInterestAmount') or 0.0))

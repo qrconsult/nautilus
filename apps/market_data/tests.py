@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase
@@ -445,3 +445,61 @@ class MarketSnapshotTests(TestCase):
         client.publicGetV5MarketTickers.side_effect = RuntimeError('сеть недоступна')
 
         self.assertEqual(collector.fetch_market_snapshot(), {})
+
+
+class DerivativesFromSnapshotTests(TestCase):
+    """Со снимком рынка метрика пишется без единого запроса по паре."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='snap-user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Snap', exchange_id='bybit',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+        )
+
+    def test_snapshot_row_skips_per_pair_requests(self):
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {'BTC/USDT:USDT': {'id': 'BTCUSDT'}}
+            client.load_markets.return_value = client.markets
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+
+        row = {
+            'price': Decimal('50000'),
+            'turnover_24h': Decimal('1000000000'),
+            'funding_rate': Decimal('0.0001'),
+            'open_interest': Decimal('1200'),
+            'open_interest_usd': Decimal('60000000'),
+        }
+        metric = collector.fetch_and_save_derivatives(
+            'BTC/USDT:USDT', self.account, snapshot_row=row,
+        )
+
+        client.fetch_funding_rate.assert_not_called()
+        # Спот-цена для BTC/ETH запрашивается отдельным spot-клиентом и остаётся
+        # прежним поведением; проверяем, что по самой паре тикер не запрашивался.
+        self.assertNotIn(call('BTC/USDT:USDT'), client.fetch_ticker.call_args_list)
+        client.fetch_open_interest.assert_not_called()
+        self.assertEqual(metric.mark_price, Decimal('50000'))
+        self.assertEqual(metric.funding_rate, Decimal('0.0001'))
+        self.assertEqual(metric.open_interest_usd, Decimal('60000000'))
+
+    def test_without_snapshot_row_keeps_network_path(self):
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {'BTC/USDT:USDT': {'id': 'BTCUSDT'}}
+            client.load_markets.return_value = client.markets
+            client.fetch_funding_rate.return_value = {
+                'fundingRate': 0.0003, 'markPrice': 49000,
+            }
+            client.fetch_open_interest.return_value = {
+                'openInterestAmount': 100, 'openInterestValue': 4900000,
+            }
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+
+        metric = collector.fetch_and_save_derivatives('BTC/USDT:USDT', self.account)
+
+        client.fetch_funding_rate.assert_called_once()
+        self.assertEqual(metric.mark_price, Decimal('49000'))
