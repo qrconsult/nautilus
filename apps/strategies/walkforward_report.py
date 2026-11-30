@@ -142,7 +142,7 @@ def render_markdown(rows: list[dict], meta: dict) -> str:
         f"- Дата: {meta.get('date', '—')}",
         f"- Код: `{meta.get('git_hash', '—')}`",
         f"- База: `{meta.get('database', '—')}`",
-        f"- Пар: **{meta.get('pairs', '—')}**, прогонов: **{len(rows)}**, "
+        f"- Пар: **{meta.get('pairs', '—')}**, прогонов: **{meta.get('runs', len(rows))}**, "
         f"участвуют в статистике: **{len(counted)}**",
         f"- Время прогона: {_num(meta.get('duration_sec'), 0)} с",
         '- Критерий: сделок ≥ '
