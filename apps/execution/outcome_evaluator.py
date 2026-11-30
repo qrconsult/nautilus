@@ -184,7 +184,10 @@ class SignalOutcomeEvaluator:
             if st in ('TRACKING', 'LIVE_POSITION'):
                 tracking_count += 1
             elif st == 'NOT_FILLED':
-                not_filled_count += 1
+                # Отклонённые риском и ошибки исполнения показываются в
+                # отдельных счётчиках и не дублируются в «Не состоялось».
+                if reason not in ('INVALID_RISK', 'EXEC_ERROR'):
+                    not_filled_count += 1
             elif st == 'NO_DATA':
                 no_data_count += 1
             elif p.outcome_is_final and st in FINAL_OUTCOME_STATUSES and p.outcome_pnl_usd is not None:

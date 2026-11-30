@@ -538,6 +538,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertEqual(stats["losses_count"], 0)
         self.assertEqual(stats["rejected_risk_count"], 1)
         self.assertEqual(stats["exec_error_count"], 1)
+        self.assertEqual(stats["not_filled_count"], 0)
 
     def test_gap_down_past_breakeven_stop_classifies_as_sl_hit_not_breakeven(self):
         t0 = self.base_time
