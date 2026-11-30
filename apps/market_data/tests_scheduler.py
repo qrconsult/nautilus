@@ -1,4 +1,5 @@
 import os
+import threading
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -129,11 +130,12 @@ class SchedulerProcessIsolationTests(TestCase):
             funding_rate=Decimal('0.0001'),
             open_interest=Decimal('1000000'),
         )
-        collector.fetch_and_save_candles.return_value = 0
+        collector.fetch_market_snapshot.return_value = {}
+        collector.fetch_ohlcv_rows.return_value = []
 
         run_market_data_scheduler()
 
-        fetched_tfs = [c.args[1] for c in collector.fetch_and_save_candles.call_args_list]
+        fetched_tfs = [c.args[1] for c in collector.fetch_ohlcv_rows.call_args_list]
         for tf in ('1h', '4h', '12h', '1d'):
             self.assertIn(tf, fetched_tfs)
 
@@ -182,7 +184,8 @@ class SchedulerProcessIsolationTests(TestCase):
             funding_rate=Decimal('0.0001'),
             open_interest=Decimal('1000000'),
         )
-        collector.fetch_and_save_candles.return_value = 0
+        collector.fetch_market_snapshot.return_value = {}
+        collector.fetch_ohlcv_rows.return_value = []
 
         run_market_data_scheduler()
 
@@ -242,7 +245,8 @@ class SchedulerSignalCardLimitTests(TestCase):
 
         collector = collector_cls.return_value
         collector.fetch_and_save_derivatives.return_value = None
-        collector.fetch_and_save_candles.return_value = 0
+        collector.fetch_market_snapshot.return_value = {}
+        collector.fetch_ohlcv_rows.return_value = []
 
         def fake_eval(pair, *args, **kwargs):
             return {
@@ -293,7 +297,8 @@ class SchedulerSignalCardLimitTests(TestCase):
 
         collector = collector_cls.return_value
         collector.fetch_and_save_derivatives.return_value = None
-        collector.fetch_and_save_candles.return_value = 0
+        collector.fetch_market_snapshot.return_value = {}
+        collector.fetch_ohlcv_rows.return_value = []
 
         mock_eval.return_value = {
             'action': 'LONG',
@@ -311,4 +316,123 @@ class SchedulerSignalCardLimitTests(TestCase):
         run_market_data_scheduler()
 
         self.assertEqual(TradeProposal.objects.filter(account=self.account).count(), 4)
+
+
+class SchedulerBatchCollectionTests(TestCase):
+    """Снимок рынка, отбор по ликвидности и свечи в потоках."""
+
+    SYMBOLS = ('AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT')
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='sched-batch', password='pw')
+        profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
+        profile.has_completed_onboarding = True
+        profile.save(update_fields=['has_completed_onboarding'])
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Batch',
+            exchange_id='bybit',
+            balance_usdt=Decimal('1000'),
+            is_testnet=True,
+        )
+        for symbol in self.SYMBOLS:
+            TradingPair.objects.create(
+                exchange=self.account,
+                symbol=symbol,
+                base_asset=symbol.split('/')[0],
+                quote_asset='USDT',
+                min_notional=Decimal('5.0'),
+                is_active=True,
+            )
+
+    def _prepare(self, collector_cls, snapshot, liquidity):
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'STUDIO_ACTIVE'
+        gs.execution_mode = 'SIGNALS'
+        gs.max_pairs_by_liquidity = liquidity
+        gs.save()
+
+        collector = collector_cls.return_value
+        collector.fetch_market_snapshot.return_value = snapshot
+        collector.fetch_and_save_derivatives.return_value = SimpleNamespace(
+            mark_price=Decimal('1'),
+            spot_price=None,
+            funding_rate=Decimal('0'),
+            open_interest=Decimal('0'),
+        )
+        collector.fetch_ohlcv_rows.return_value = []
+        collector.save_candles.return_value = 0
+        return collector
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_selects_most_liquid_pairs(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        snapshot = {
+            'AAA/USDT:USDT': {'turnover_24h': Decimal('100'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'BBB/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'CCC/USDT:USDT': {'turnover_24h': Decimal('500'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+        }
+        self._prepare(collector_cls, snapshot, 2)
+
+        run_market_data_scheduler()
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('pairs_selected'), 2)
+        self.assertEqual(hb.details.get('pairs_skipped'), 1)
+        self.assertIsNotNone(hb.details.get('snapshot_ms'))
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_empty_snapshot_falls_back_to_all_pairs(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        self._prepare(collector_cls, {}, 2)
+
+        run_market_data_scheduler()
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('pairs_selected'), 3)
+        self.assertEqual(hb.details.get('pairs_skipped'), 0)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_candles_fetched_in_workers_and_saved_on_main_thread(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        collector = self._prepare(collector_cls, {}, 0)
+
+        fetch_threads, save_threads = set(), set()
+
+        def fake_rows(symbol, timeframe, limit):
+            fetch_threads.add(threading.current_thread().name)
+            return [{'timestamp': timezone.now(), 'open': Decimal('1'),
+                     'high': Decimal('1'), 'low': Decimal('1'),
+                     'close': Decimal('1'), 'volume': Decimal('1')}]
+
+        def fake_save(pair, timeframe, rows):
+            save_threads.add(threading.current_thread().name)
+            return 0
+
+        collector.fetch_ohlcv_rows.side_effect = fake_rows
+        collector.save_candles.side_effect = fake_save
+
+        run_market_data_scheduler()
+
+        self.assertTrue(fetch_threads)
+        self.assertTrue(all(name.startswith('ThreadPoolExecutor') for name in fetch_threads))
+        self.assertEqual(save_threads, {threading.main_thread().name})
 

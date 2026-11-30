@@ -254,6 +254,9 @@ class SchedulerCarryIntegrationTests(TestCase):
 
     def _collector(self):
         return SimpleNamespace(
+            fetch_market_snapshot=lambda *args, **kwargs: {},
+            fetch_ohlcv_rows=lambda *args, **kwargs: [],
+            save_candles=lambda *args, **kwargs: 0,
             fetch_and_save_derivatives=lambda *args, **kwargs: SimpleNamespace(
                 mark_price=Decimal('100'), spot_price=Decimal('100'),
                 funding_rate=Decimal('0.0002'),

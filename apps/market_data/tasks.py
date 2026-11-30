@@ -1,5 +1,7 @@
 import logging
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
 
@@ -20,6 +22,11 @@ from apps.strategies.carry_execution import CarryEngine
 def scheduler_source() -> str:
     """Источник цикла: 'docker' для контейнера, 'in_app' для кнопок/потоков."""
     return os.getenv('NAUTILUS_SCHEDULER_SOURCE', 'in_app').strip() or 'in_app'
+
+
+# Потолок одновременных запросов свечей к бирже: ждём ответ, а не считаем,
+# поэтому потоки здесь работают. Запись в базу — только из главного потока.
+MAX_CANDLE_WORKERS = 10
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import CarryPosition
 from apps.strategies.orchestrator import Orchestrator
@@ -254,6 +261,9 @@ def run_market_data_scheduler():
     proposals_skipped_by_limit = 0
     carry_opened = 0
     carry_marked = 0
+    pairs_selected = 0
+    pairs_skipped = 0
+    snapshot_ms = 0
 
     SystemHeartbeat.objects.update_or_create(
         name='market_data_scheduler',
@@ -266,8 +276,8 @@ def run_market_data_scheduler():
     )
 
     for acc in accounts:
-        pairs = TradingPair.objects.filter(exchange=acc, is_active=True)
-        if not pairs.exists():
+        all_pairs = list(TradingPair.objects.filter(exchange=acc, is_active=True))
+        if not all_pairs:
             continue
 
         try:
@@ -276,38 +286,62 @@ def run_market_data_scheduler():
             logger.error(f"Не удалось инициализировать сборщик для {acc}: {e}")
             continue
 
+        # 1. Снимок рынка: один запрос отдаёт цену, оборот, фандинг и OI
+        # по всем инструментам сразу, вместо трёх запросов на каждую пару.
+        t_snapshot = time.perf_counter()
+        snapshot = collector.fetch_market_snapshot()
+        snapshot_ms += int((time.perf_counter() - t_snapshot) * 1000)
+
+        def _turnover(pair):
+            row = snapshot.get(pair.symbol) or {}
+            try:
+                return float(row.get('turnover_24h') or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        liquidity_limit = max(0, int(global_settings.max_pairs_by_liquidity or 0))
+        if snapshot and liquidity_limit and len(all_pairs) > liquidity_limit:
+            all_pairs.sort(key=_turnover, reverse=True)
+            pairs = all_pairs[:liquidity_limit]
+            missing = [p.symbol for p in all_pairs[liquidity_limit:] if p.symbol not in snapshot]
+            if missing:
+                logger.info(
+                    "[SIGNALS] вне отбора по ликвидности (%d пар): %s",
+                    len(missing), ', '.join(missing[:10]),
+                )
+        else:
+            # Пустой снимок — биржа недоступна или эндпоинт изменился.
+            # Отбирать «первые 150» по нулевому обороту нельзя: обходим все пары.
+            pairs = all_pairs
+        pairs_selected += len(pairs)
+        pairs_skipped += len(all_pairs) - len(pairs)
+
         current_prices = {}
         carry_prices = {}
         metric_by_pair = {}
+        candle_work = []
         # Кандидаты в карточки: за один цикл их может быть сотни, а создать
         # нужно только самые сильные — иначе статистика размывается по рынку.
         signal_candidates = []
 
-        # 1. Сбор данных (публичный API — ключи не требуются)
+        from apps.market_data.models import Candle
+        from apps.market_data.quality import closed_candle_cutoff, evaluation_cache
+
+        needed_tfs = list(required_candle_timeframes(strategy_mode))
+        if strategy_mode != 'CARRY_ONLY':
+            for tf_extra in ('1h', '4h', '12h', '1d'):
+                if tf_extra not in needed_tfs:
+                    needed_tfs.append(tf_extra)
+
+        # 2. Метрики — из готового снимка, без запросов по каждой паре.
+        # Здесь же решаем, какие свечи надо догрузить.
         for pair in pairs:
             try:
-                metric = collector.fetch_and_save_derivatives(pair.symbol, acc)
+                metric = collector.fetch_and_save_derivatives(
+                    pair.symbol, acc, snapshot_row=snapshot.get(pair.symbol),
+                )
                 if metric is not None:
                     metric_by_pair[pair.id] = metric
-                # 300, а не 220: одна свеча формирующаяся и отбрасывается
-                # quality-фильтром, EMA200 должна остаться прогретой.
-                from apps.market_data.models import Candle
-                from apps.market_data.quality import closed_candle_cutoff, evaluation_cache
-
-                needed_tfs = list(required_candle_timeframes(strategy_mode))
-                if strategy_mode != 'CARRY_ONLY':
-                    for tf_extra in ('1h', '4h', '12h', '1d'):
-                        if tf_extra not in needed_tfs:
-                            needed_tfs.append(tf_extra)
-                for tf_need in needed_tfs:
-                    limit_need = 300 if tf_need == '1h' else 260
-                    cutoff_need = closed_candle_cutoff(tf_need)
-                    already_fresh = (
-                        Candle.objects.filter(pair=pair, timeframe=tf_need, timestamp__gte=cutoff_need).exists()
-                        and Candle.objects.filter(pair=pair, timeframe=tf_need).count() >= 220
-                    )
-                    if not already_fresh:
-                        collector.fetch_and_save_candles(pair.symbol, tf_need, limit_need, account=acc)
                 total_updated += 1
 
                 if metric and metric.mark_price:
@@ -319,6 +353,43 @@ def run_market_data_scheduler():
                         getattr(metric, 'funding_rate', None),
                     )
 
+                # 300, а не 220: одна свеча формирующаяся и отбрасывается
+                # quality-фильтром, EMA200 должна остаться прогретой.
+                for tf_need in needed_tfs:
+                    limit_need = 300 if tf_need == '1h' else 260
+                    cutoff_need = closed_candle_cutoff(tf_need)
+                    already_fresh = (
+                        Candle.objects.filter(pair=pair, timeframe=tf_need, timestamp__gte=cutoff_need).exists()
+                        and Candle.objects.filter(pair=pair, timeframe=tf_need).count() >= 220
+                    )
+                    if not already_fresh:
+                        candle_work.append((pair, tf_need, limit_need))
+            except Exception as pe:
+                logger.error(f"Ошибка сбора для {pair.symbol}: {pe}")
+
+        # 3. Свечи: сеть — в потоках, запись — только из главного потока.
+        # SQLite не терпит параллельной записи, поэтому параллелится ожидание.
+        if candle_work:
+            fetched = []
+            with ThreadPoolExecutor(max_workers=MAX_CANDLE_WORKERS) as pool:
+                futures = {
+                    pool.submit(collector.fetch_ohlcv_rows, pair.symbol, tf, limit): (pair, tf)
+                    for pair, tf, limit in candle_work
+                }
+                for future in futures:
+                    pair, tf = futures[future]
+                    try:
+                        fetched.append((pair, tf, future.result()))
+                    except Exception as exc:
+                        logger.warning("Свечи %s %s не загружены: %s", pair.symbol, tf, exc)
+            for pair, tf, rows in fetched:
+                if rows:
+                    collector.save_candles(pair, tf, rows)
+
+        # 4. Оценка стратегии и карточки — по прежней логике.
+        for pair in pairs:
+            try:
+                metric = metric_by_pair.get(pair.id)
                 allocation_pct = Decimal('100')
                 if execution_mode in ('YOLO', 'HYBRID'):
                     decision = Orchestrator.evaluate(
@@ -687,6 +758,9 @@ def run_market_data_scheduler():
                 'pid': os.getpid(),
                 'interval_min': 5,
                 'pairs_updated': total_updated,
+                'pairs_selected': pairs_selected,
+                'pairs_skipped': pairs_skipped,
+                'snapshot_ms': snapshot_ms,
                 'signals_found': signals_found, 'trades_opened': trades_opened,
                 'proposals_created': proposals_created,
                 'proposals_rotated': proposals_rotated,
