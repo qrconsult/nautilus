@@ -133,15 +133,19 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     # Единая точка проверки для всех путей создания карточек: планировщик,
     # ручной скан в терминале и материализация сигналов с радара.
     global_settings = SystemGlobalSettings.get_settings()
-    gate = ResearchGate.evaluate(
-        pair, global_settings,
-        strategy=_signal_gate_strategy(signal, global_settings),
-    )
-    if not gate.allowed:
-        logger.info(
-            f"[SIGNALS] Карточка {pair.symbol} не создана: research gate — {gate.reason}"
+    # Research gate — предохранитель для реальных денег. На Testnet / демо
+    # карточки создаются без бэктеста: иначе пары без walk-forward никогда
+    # не дадут ни одной сделки, и статистику собрать невозможно.
+    if not getattr(account, 'is_testnet', True):
+        gate = ResearchGate.evaluate(
+            pair, global_settings,
+            strategy=_signal_gate_strategy(signal, global_settings),
         )
-        return None, Decimal('0'), Decimal('0')
+        if not gate.allowed:
+            logger.info(
+                f"[SIGNALS] Карточка {pair.symbol} не создана: research gate — {gate.reason}"
+            )
+            return None, Decimal('0'), Decimal('0')
 
     now = timezone.now()
     rotate_stale_proposals(account, current_prices={pair.symbol: signal.get('entry_price')})

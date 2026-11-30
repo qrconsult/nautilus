@@ -1505,6 +1505,90 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(len(resp.context["closed_manual_positions"]), 15)
         self.assertEqual(resp.context["closed_manual_pnl"], Decimal("85.00"))
 
+    def test_paper_account_gets_signals_without_walk_forward_backtest(self):
+        """В симуляции карточки создаются без бэктеста: иначе статистику не собрать."""
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        paper = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Paper Only",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000.00"),
+            is_testnet=True,
+            is_active=True,
+        )
+        pair = TradingPair.objects.create(
+            exchange=paper,
+            symbol="SOL/USDT:USDT",
+            base_asset="SOL",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+
+        prop, size_usd, qty = _create_manual_signal_proposal(
+            paper,
+            pair,
+            {
+                "pair": "SOL/USDT:USDT",
+                "action": "LONG",
+                "strategy": "preset_triple_st",
+                "source": "studio",
+                "timeframe": "4h",
+                "signal_at": "2026-11-30T00:00:00+00:00",
+                "entry_price": Decimal("100.00"),
+                "stop_loss": Decimal("98.00"),
+                "take_profit": Decimal("106.00"),
+            },
+        )
+
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop.pair_id, pair.id)
+        self.assertEqual(prop.status, "PENDING")
+
+    def test_real_money_account_still_requires_research_gate(self):
+        """Реальные деньги без бэктеста не получают карточку, даже при включённом LIVE."""
+        from apps.market_data.tasks import _create_manual_signal_proposal
+
+        real = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Real Bybit",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        pair = TradingPair.objects.create(
+            exchange=real,
+            symbol="XRP/USDT:USDT",
+            base_asset="XRP",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+
+        with patch.dict("os.environ", {"LIVE_TRADING_CONFIRM": "YES"}):
+            prop, _, _ = _create_manual_signal_proposal(
+                real,
+                pair,
+                {
+                    "pair": "XRP/USDT:USDT",
+                    "action": "LONG",
+                    "strategy": "preset_triple_st",
+                    "source": "studio",
+                    "timeframe": "4h",
+                    "signal_at": "2026-11-30T00:00:00+00:00",
+                    "entry_price": Decimal("1.00"),
+                    "stop_loss": Decimal("0.98"),
+                    "take_profit": Decimal("1.06"),
+                },
+            )
+
+        self.assertIsNone(prop)
+        self.assertFalse(
+            TradeProposal.objects.filter(account=real, pair=pair).exists()
+        )
+
     def test_signals_page_explains_outcome_counters(self):
         now = timezone.now()
         TradeProposal.objects.create(
