@@ -242,6 +242,9 @@
             {% if heartbeat %}
                 <span><i class="bi bi-heart-pulse text-success"></i> Последний цикл: {{ heartbeat.last_seen|date:"d.m H:i" }} {{ tz_label }}</span>
             {% endif %}
+            {% if snapshot_degraded %}
+                <span class="text-warning" title="Снимок рынка пуст: биржа не ответила или изменился формат. Цикл идёт по одной паре и может не уложиться в интервал."><i class="bi bi-exclamation-triangle"></i> Снимок рынка недоступен, сбор идёт по одной паре</span>
+            {% endif %}
             <span id="workerStatus" class="d-block w-100 small text-muted" aria-live="polite"></span>
         </div>
     </div>
@@ -1183,7 +1186,7 @@
                     <div class="sig-kpi-cell">
                         <div class="small muted">Profit Factor</div>
                         <div class="fs-6 fw-bold mono {% if archive_stats.profit_factor is not None and archive_stats.profit_factor >= 1.2 %}good{% elif archive_stats.profit_factor is not None %}warn{% else %}muted{% endif %}">
-                            {% if archive_stats.profit_factor is not None %}{{ archive_stats.profit_factor_label|default:archive_stats.profit_factor }}{% else %}-{% endif %}
+                            {% if archive_stats.profit_factor_label %}{{ archive_stats.profit_factor_label }}{% else %}—{% endif %}
                         </div>
                         <div class="muted" style="font-size:11px;">прибыль / убыток</div>
                     </div>

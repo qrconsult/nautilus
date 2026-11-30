@@ -2,7 +2,7 @@ import os
 import threading
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
 from django.core.management import call_command
@@ -452,13 +452,103 @@ class SchedulerBatchCollectionTests(TestCase):
     def test_zero_limit_selects_all_pairs(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):
-        self._prepare(collector_cls, {}, 0)
+        """0 — это «все пары». Проверяем на непустом снимке, где лимит реально мог бы сработать."""
+        snapshot = {
+            'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'CCC/USDT:USDT': {'turnover_24h': Decimal('700'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+        }
+        self._prepare(collector_cls, snapshot, 0)
 
         run_market_data_scheduler()
 
         hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
         self.assertEqual(hb.details.get('pairs_selected'), 3)
         self.assertEqual(hb.details.get('pairs_skipped'), 0)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_liquidity_cut_disabled_when_protection_unavailable(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        """Если нельзя определить пары с позициями, отбор выключается целиком."""
+        snapshot = {
+            'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'CCC/USDT:USDT': {'turnover_24h': Decimal('700'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+        }
+        self._prepare(collector_cls, snapshot, 1)
+
+        with patch(
+            'apps.market_data.tasks.Position.objects.filter',
+            side_effect=RuntimeError('нет таблицы'),
+        ):
+            run_market_data_scheduler()
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('pairs_selected'), 3)
+        self.assertEqual(hb.details.get('pairs_skipped'), 0)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_each_worker_thread_uses_its_own_exchange_client(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        """Клиент CCXT не потокобезопасен: у каждого потока должен быть свой."""
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'STUDIO_ACTIVE'
+        gs.execution_mode = 'SIGNALS'
+        gs.max_pairs_by_liquidity = 0
+        gs.save()
+
+        used = {}
+
+        def make_client(*args, **kwargs):
+            client = MagicMock()
+            client.fetch_market_snapshot.return_value = {}
+            client.fetch_and_save_derivatives.return_value = SimpleNamespace(
+                mark_price=Decimal('1'), spot_price=None,
+                funding_rate=Decimal('0'), open_interest=Decimal('0'),
+            )
+            client.save_candles.return_value = 0
+
+            def rows(symbol, timeframe, limit):
+                name = threading.current_thread().name
+                used.setdefault(name, set()).add(id(client))
+                return [{'timestamp': timezone.now(), 'open': Decimal('1'),
+                         'high': Decimal('1'), 'low': Decimal('1'),
+                         'close': Decimal('1'), 'volume': Decimal('1')}]
+
+            client.fetch_ohlcv_rows.side_effect = rows
+            return client
+
+        collector_cls.side_effect = make_client
+
+        run_market_data_scheduler()
+
+        self.assertGreater(len(used), 1, msg='свечи грузились в одном потоке')
+        for name, client_ids in used.items():
+            self.assertEqual(
+                len(client_ids), 1,
+                msg=f'поток {name} использовал {len(client_ids)} клиентов',
+            )
+        self.assertEqual(len({next(iter(v)) for v in used.values()}), len(used))
 
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
     @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})

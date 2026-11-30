@@ -125,8 +125,16 @@ class CryptoCollector:
                 if value is None or value == '':
                     return None
                 try:
-                    return datetime.fromtimestamp(int(value) / 1000, tz=dt_timezone.utc)
-                except (TypeError, ValueError, ArithmeticError, OSError):
+                    stamp = int(value)
+                except (TypeError, ValueError, ArithmeticError):
+                    return None
+                # 0 и отрицательные — это «время не задано», а не 1970 год:
+                # 1970 молча становится ключом расчётного момента в carry.
+                if stamp <= 0:
+                    return None
+                try:
+                    return datetime.fromtimestamp(stamp / 1000, tz=dt_timezone.utc)
+                except (ArithmeticError, OSError, ValueError):
                     return None
 
             if hasattr(ex, 'publicGetV5MarketTickers'):
@@ -144,11 +152,16 @@ class CryptoCollector:
                         'open_interest': to_decimal(row.get('openInterest')),
                         'open_interest_usd': to_decimal(row.get('openInterestValue')),
                         'next_funding_time': to_datetime_ms(row.get('nextFundingTime')),
+                        'funding_known': True,
                     }
                 return snapshot
 
             if hasattr(ex, 'fetch_tickers'):
                 tickers = ex.fetch_tickers() or {}
+                # Общий тикер не отдаёт funding и время расчёта. Ставить здесь
+                # ноль нельзя: accrue_funding отфильтрует такую метрику, и
+                # funding по открытым позициям молча перестанет начисляться.
+                # Признак funding_known отправляет пару на сетевой путь.
                 return {
                     symbol: {
                         'price': to_decimal(ticker.get('last') or ticker.get('close')),
@@ -157,6 +170,7 @@ class CryptoCollector:
                         'open_interest': None,
                         'open_interest_usd': None,
                         'next_funding_time': None,
+                        'funding_known': False,
                     }
                     for symbol, ticker in tickers.items()
                 }
@@ -299,6 +313,16 @@ class CryptoCollector:
             )
 
             derivative = self.is_derivative(symbol)
+            if (
+                snapshot_row is not None
+                and derivative
+                and not snapshot_row.get('funding_known', True)
+            ):
+                # Снимок без funding (общий тикер любой биржи, кроме Bybit):
+                # идём сетевым путём, иначе funding и время расчёта молча
+                # останутся нулём и пустотой, и funding не будет начисляться.
+                snapshot_row = None
+
             funding_rate = Decimal('0.0')
             mark_price = Decimal('0.0')
             predicted_funding_rate = None

@@ -2322,6 +2322,9 @@ def signals_desk_view(request):
         'arbiter_explain': arbiter_explain,
         'btc_divergence': btc_div,
         'heartbeat': heartbeat,
+        # Пустой снимок рынка — цикл идёт по одной паре и не влезает в интервал.
+        # Оператор должен видеть это на странице, а не только в логе.
+        'snapshot_degraded': (not hb_details.get('snapshot_ok', True)) if heartbeat else False,
         'scheduler_status': scheduler_status,
         'scheduler_external': scheduler_external,
         'worker_active': worker_active,

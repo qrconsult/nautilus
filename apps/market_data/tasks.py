@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
@@ -40,6 +41,25 @@ from apps.execution.models import Position, TradeProposal
 from apps.execution.outcome_evaluator import SignalOutcomeEvaluator
 from apps.execution.services import ExecutionEngine
 from apps.market_data.quality import evaluation_cache
+
+# У каждого потока свой клиент биржи, а значит и свой счётчик rate limit.
+# Без общего ограничителя суммарная частота выросла бы в 10 раз — это путь
+# к блокировке по IP. 20 запросов в секунду — прежний потолок одного клиента.
+CANDLE_MIN_INTERVAL = 0.05
+_candle_rate_lock = threading.Lock()
+_candle_last_request = [0.0]
+
+
+def _throttle_candle_request():
+    """Не даёт десяти потокам вместе превысить частоту одного клиента."""
+    with _candle_rate_lock:
+        now = time.monotonic()
+        wait = CANDLE_MIN_INTERVAL - (now - _candle_last_request[0])
+        if wait > 0:
+            time.sleep(wait)
+            now = time.monotonic()
+        _candle_last_request[0] = now
+
 
 logger = logging.getLogger(__name__)
 
@@ -239,31 +259,56 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     return proposal, size_usd, qty
 
 
-def _pairs_that_must_stay(account) -> set[int]:
+def _pairs_that_must_stay(account, limit: int = 0) -> set[int] | None:
     """
     Пары, которые нельзя выкинуть из цикла ради ликвидности.
 
     По ним открыта позиция, висит карточка или ещё не посчитан исход. Цена
     такой пары обязана обновляться каждый цикл: иначе трейлинг-стоп, проверка
     стопа и учёт PnL по открытой сделке молча перестают работать.
+
+    Возвращает None, если список определить не удалось. Это сигнал «не
+    отбирай пары вовсе»: ошибка запроса не должна включать отбор без защиты,
+    иначе возвращается ровно та ошибка, от которой эта функция и защищает.
     """
-    protected: set[int] = set()
+    must_stay: set[int] = set()
+    # Открытые позиции важнее всего: их цена нужна для стопа прямо сейчас.
     try:
-        protected.update(
+        must_stay.update(
             Position.objects.filter(account=account, status='OPEN')
             .values_list('pair_id', flat=True)
         )
-        protected.update(
+    except Exception as exc:
+        logger.warning("Не удалось прочитать открытые позиции: %s", exc)
+        return None
+    try:
+        must_stay.update(
             CarryPosition.objects.filter(account=account, status='OPEN')
             .values_list('pair_id', flat=True)
         )
-        protected.update(
+    except Exception as exc:
+        logger.warning("Не удалось прочитать открытые кэрри-позиции: %s", exc)
+        return None
+    try:
+        proposals = set(
             TradeProposal.objects.filter(account=account, outcome_is_final=False)
             .values_list('pair_id', flat=True)
         )
     except Exception as exc:
-        logger.warning("Не удалось определить пары вне отбора по ликвидности: %s", exc)
-    return protected
+        logger.warning("Не удалось прочитать незавершённые карточки: %s", exc)
+        return None
+
+    # Карточки ограничены: если оценка исходов застряла, они копятся и тихо
+    # съедают весь выигрыш от отбора по ликвидности.
+    extra = sorted(proposals - must_stay)
+    if limit and len(extra) > limit:
+        logger.warning(
+            "Незавершённых карточек %d, в цикл берутся первые %d",
+            len(extra), limit,
+        )
+        extra = extra[:limit]
+    must_stay.update(extra)
+    return must_stay
 
 
 def run_market_data_scheduler():
@@ -353,9 +398,19 @@ def run_market_data_scheduler():
             # Пары, которые нельзя терять из цикла: по ним открыты позиции,
             # висят карточки или ещё считается исход. Без их цены трейлинг-стоп,
             # проверка стопа и учёт PnL по открытой сделке просто не выполняются.
-            protected = _pairs_that_must_stay(acc)
-            pairs.extend(p for p in all_pairs[liquidity_limit:] if p.id in protected)
-            dropped = [p for p in all_pairs[liquidity_limit:] if p.id not in protected]
+            protected = _pairs_that_must_stay(acc, limit=liquidity_limit)
+            if protected is None:
+                # Список определить не удалось. Отбирать пары без защиты
+                # нельзя: это ровно та ошибка, от которой он и защищает.
+                # Лучше длинный цикл, чем незамеченный пропуск стопа.
+                logger.error(
+                    "[SIGNALS] отбор по ликвидности отключён: не удалось "
+                    "определить пары с открытыми позициями",
+                )
+                pairs = all_pairs
+            else:
+                pairs.extend(p for p in all_pairs[liquidity_limit:] if p.id in protected)
+            dropped = [p for p in all_pairs[liquidity_limit:] if p not in pairs]
             if dropped:
                 logger.info(
                     "[SIGNALS] вне отбора по ликвидности (%d пар): %s",
@@ -435,31 +490,61 @@ def run_market_data_scheduler():
 
         # 3. Свечи: сеть — в потоках, запись — только из главного потока.
         # SQLite не терпит параллельной записи, поэтому параллелится ожидание.
-        # Каждый поток работает со своим клиентом биржи: клиент CCXT хранит
-        # состояние (счётчик rate limit, сессию) и не рассчитан на общий доступ.
+        # Клиент CCXT хранит состояние (счётчик rate limit, сессию) и не
+        # рассчитан на общий доступ, поэтому у каждого потока свой клиент.
+        # Привязка именно к потоку, а не к задаче: ThreadPoolExecutor не даёт
+        # соответствия «задача -> поток», и клиент, привязанный к задаче,
+        # оказывается у двух потоков сразу.
         if candle_work:
-            clients = [collector] + [
-                CryptoCollector(acc.exchange_id, acc)
-                for _ in range(max(0, min(MAX_CANDLE_WORKERS, len(candle_work)) - 1))
-            ]
-            with ThreadPoolExecutor(max_workers=MAX_CANDLE_WORKERS) as pool:
-                futures = {}
-                for index, (pair, tf, limit) in enumerate(candle_work):
-                    client = clients[index % len(clients)]
-                    futures[
-                        pool.submit(client.fetch_ohlcv_rows, pair.symbol, tf, limit)
-                    ] = (pair, tf)
-                for future in as_completed(futures):
-                    pair, tf = futures[future]
+            thread_clients = threading.local()
+            closed_clients = []
+
+            def _client_for_thread():
+                client = getattr(thread_clients, 'client', None)
+                if client is None:
                     try:
-                        rows = future.result()
+                        client = CryptoCollector(acc.exchange_id, acc)
+                        closed_clients.append(client)
                     except Exception as exc:
-                        logger.warning("Свечи %s %s не загружены: %s", pair.symbol, tf, exc)
-                        continue
-                    # Пишем сразу, пока следующая пачка ещё грузится: память
-                    # держит одну пару, а не весь цикл.
-                    if rows:
-                        collector.save_candles(pair, tf, rows)
+                        # Клиент не создался — работаем общим: часть свечей
+                        # загрузится, цикл не упадёт.
+                        logger.warning("Свой клиент для потока не создан: %s", exc)
+                        client = collector
+                    thread_clients.client = client
+                return client
+
+            def _fetch(symbol, tf, limit):
+                _throttle_candle_request()
+                return _client_for_thread().fetch_ohlcv_rows(symbol, tf, limit)
+
+            try:
+                with ThreadPoolExecutor(max_workers=MAX_CANDLE_WORKERS) as pool:
+                    futures = {
+                        pool.submit(_fetch, pair.symbol, tf, limit): (pair, tf)
+                        for pair, tf, limit in candle_work
+                    }
+                    for future in as_completed(futures):
+                        pair, tf = futures[future]
+                        try:
+                            rows = future.result()
+                        except Exception as exc:
+                            logger.warning("Свечи %s %s не загружены: %s", pair.symbol, tf, exc)
+                            continue
+                        # Пишем сразу, пока следующая пачка ещё грузится: память
+                        # держит одну пару, а не весь цикл.
+                        if rows:
+                            try:
+                                collector.save_candles(pair, tf, rows)
+                            except Exception as exc:
+                                # Одна пара не должна ронять весь цикл и
+                                # оставлять heartbeat в состоянии «идёт».
+                                logger.error("Свечи %s %s не сохранены: %s", pair.symbol, tf, exc)
+            finally:
+                for client in closed_clients:
+                    try:
+                        client.exchange.close()
+                    except Exception:
+                        pass
 
         # 4. Оценка стратегии и карточки — по прежней логике.
         for pair in pairs:

@@ -486,6 +486,18 @@ class MarketSnapshotTests(TestCase):
         self.assertIn('BTC/USDT:USDT', snap)
         self.assertNotIn('BTC/USDT', snap)
 
+    def test_snapshot_treats_zero_funding_time_as_missing(self):
+        """nextFundingTime = 0 — это «не задано», а не 1 января 1970 года."""
+        collector, client = self._collector()
+        client.publicGetV5MarketTickers.return_value = {'result': {'list': [
+            {'symbol': 'BTCUSDT', 'lastPrice': '50000', 'turnover24h': '1000000000',
+             'nextFundingTime': '0'},
+        ]}}
+
+        snap = collector.fetch_market_snapshot()
+
+        self.assertIsNone(snap['BTC/USDT:USDT']['next_funding_time'])
+
 
 class DerivativesFromSnapshotTests(TestCase):
     """Со снимком рынка метрика пишется без единого запроса по паре."""
@@ -569,6 +581,40 @@ class DerivativesFromSnapshotTests(TestCase):
 
         client.fetch_funding_rate.assert_called_once()
         self.assertEqual(metric.mark_price, Decimal('49000'))
+
+    def test_snapshot_without_funding_goes_to_network(self):
+        """Общий тикер не отдаёт funding: пара идёт сетевым путём, а не нулём."""
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {'BTC/USDT:USDT': {'id': 'BTCUSDT'}}
+            client.load_markets.return_value = client.markets
+            client.fetch_funding_rate.return_value = {
+                'fundingRate': 0.0002,
+                'markPrice': 50000,
+                'nextFundingTimestamp': 1700000000000,
+            }
+            client.fetch_open_interest.return_value = {
+                'openInterestAmount': 100, 'openInterestValue': 5000000,
+            }
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+
+        row = {
+            'price': Decimal('50000'),
+            'turnover_24h': Decimal('1000000000'),
+            'funding_rate': None,
+            'open_interest': None,
+            'open_interest_usd': None,
+            'next_funding_time': None,
+            'funding_known': False,
+        }
+        metric = collector.fetch_and_save_derivatives(
+            'BTC/USDT:USDT', self.account, snapshot_row=row,
+        )
+
+        client.fetch_funding_rate.assert_called_once()
+        self.assertEqual(metric.funding_rate, Decimal('0.0002'))
+        self.assertIsNotNone(metric.next_funding_time)
 
 
 class CandleFetchSplitTests(TestCase):
