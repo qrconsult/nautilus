@@ -1152,17 +1152,27 @@ def strategies_studio_view(request):
             s['id'] for s in strategies if s.get('id') in ALL_MODE_PRESET_IDS
         ]
         badge_label = 'В НАБОРЕ ALL' if effective_active_ids else ''
+        active_mode_hint = (
+            'Режим ALL: LIVE разрешён, только если у всех 6 стратегий есть '
+            'свежий walk-forward fw-v1 с положительным OOS.'
+        )
     elif mode == 'STUDIO_ACTIVE':
-        effective_active_ids = [
-            s['id'] for s in strategies
-            if not s.get('builtin') and s.get('active')
-        ]
-        badge_label = 'АКТИВНА В ТЕРМИНАЛЕ' if effective_active_ids else ''
-    elif mode in ('AUTO', 'FUNDING_SQUEEZE', 'CARRY_ONLY'):
+        # Терминал использует только первую активную конфигурацию.
+        active_strategy = StrategyStudioService.get_active_strategy() or {}
+        active_id = str(active_strategy.get('id') or '')
+        effective_active_ids = [active_id] if active_id else []
+        badge_label = 'АКТИВНА В ТЕРМИНАЛЕ' if active_id else ''
+    elif mode == 'AUTO':
+        effective_active_ids = []
+        active_mode_hint = 'Режим AUTO: стратегии выбираются динамически по funding/ADX.'
+    elif mode == 'FUNDING_SQUEEZE':
         effective_active_ids = []
         active_mode_hint = (
-            f'Режим {mode}: стратегии выбираются динамически по funding/ADX.'
+            'Режим FUNDING_SQUEEZE: используется фиксированная стратегия по funding/OI.'
         )
+    elif mode == 'CARRY_ONLY':
+        effective_active_ids = []
+        active_mode_hint = 'Режим CARRY_ONLY: направленные входы отключены.'
     else:
         target_id = STRATEGY_MODE_TO_BUILTIN.get(mode)
         effective_active_ids = [target_id] if target_id else []

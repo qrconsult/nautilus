@@ -1,6 +1,7 @@
 import json
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -11,7 +12,7 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
 from apps.strategies.backtest import BacktestEngine, Bar, FundingPoint
 from apps.strategies.carry import CarryAnalyzer
-from apps.strategies.gate import ResearchGate
+from apps.strategies.gate import GateDecision, ResearchGate
 from apps.strategies.models import (
     BacktestResult, OrchestratorDecision, PathConfig, StrategyParams,
 )
@@ -413,6 +414,44 @@ class ResearchGateTests(ResearchTestBase):
     def test_strategy_for_mode_maps_all_to_aggregate_gate(self):
         self.assertEqual(ResearchGate.strategy_for_mode('ALL'), 'all')
         self.assertEqual(tuple(ResearchGate.ALL_STRATEGIES), ALL_MODE_STRATEGY_KEYS)
+
+    def _walk_forward_with_passing_gate(self, strategy='trend_breakout'):
+        self.seed_history(bars=420)
+        # Изолируем саму маркировку: отдельный бэктест «прошёл» гейт,
+        # но в ALL это не должно давать LIVE без остальных пяти стратегий.
+        with patch.object(
+            ResearchGate, 'evaluate_result',
+            return_value=GateDecision(True, 'тест: гейт пройден'),
+        ):
+            return BacktestEngine.run_walk_forward(
+                self.pair, strategy=strategy, train_days=7, test_days=2,
+                step_days=2, min_train_bars=50, min_test_bars=10,
+            )
+
+    def test_all_mode_does_not_approve_single_passing_result(self):
+        settings = self._research_settings_for_all()
+        settings.strategy_mode = 'ALL'
+        settings.save(update_fields=['strategy_mode'])
+        result = self._walk_forward_with_passing_gate()
+        self.assertNotEqual(result.status, 'INSUFFICIENT')
+        self.assertFalse(result.approved_for_live)
+
+    def test_all_mode_approves_result_when_every_strategy_passed(self):
+        settings = self._research_settings_for_all()
+        settings.strategy_mode = 'ALL'
+        settings.save(update_fields=['strategy_mode'])
+        for strategy in ALL_MODE_STRATEGY_KEYS:
+            if strategy != 'trend_breakout':
+                self._result(strategy=strategy)
+        result = self._walk_forward_with_passing_gate()
+        self.assertTrue(result.approved_for_live)
+
+    def test_single_mode_keeps_per_result_approval(self):
+        settings = self._research_settings_for_all()
+        settings.strategy_mode = 'TREND_BREAKOUT'
+        settings.save(update_fields=['strategy_mode'])
+        result = self._walk_forward_with_passing_gate()
+        self.assertTrue(result.approved_for_live)
 
 
 class BacktestEngineTests(ResearchTestBase):

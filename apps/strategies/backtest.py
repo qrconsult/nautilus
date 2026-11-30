@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 
 from django.utils import timezone
 
+from apps.accounts.models import SystemGlobalSettings
 from apps.market_data.models import Candle, DerivativesMetric, FundingHistory, OpenInterestHistory
 from apps.market_data.quality import closed_candle_cutoff
 from apps.strategies.gate import ResearchGate
@@ -1639,7 +1640,15 @@ class BacktestEngine:
             deflated_sharpe=metrics.get('deflated_sharpe', 0),
             is_oos_positive=oos_net > 0,
         )
-        decision = ResearchGate.evaluate_result(result)
+        settings = SystemGlobalSettings.get_settings()
+        if str(settings.strategy_mode or '').strip().upper() == 'ALL':
+            # В ALL один удачный бэктест не означает, что вся шестёрка
+            # стратегий допущена к LIVE: решение принимает агрегированный гейт.
+            decision = ResearchGate.evaluate(
+                result.pair, settings=settings, strategy='all',
+            )
+        else:
+            decision = ResearchGate.evaluate_result(result, settings=settings)
         result.approved_for_live = decision.allowed
         result.save(update_fields=['approved_for_live'])
         logger.info(

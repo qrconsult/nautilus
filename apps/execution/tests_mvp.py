@@ -18,7 +18,7 @@ from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.strategies.arbitrage import CrossExchangeArbitrageScanner
 from apps.strategies.lab_jobs import LabJobManager
-from apps.strategies.models import ArbScan, LabJob
+from apps.strategies.models import ArbScan, LabJob, StudioStrategy
 from apps.strategies.studio import StrategyStudioService
 from scripts.nautilus_mcp import handle_rpc
 
@@ -520,9 +520,39 @@ class StudioBadgeTests(TestCase):
             'rules': {'ema_trend': {'enabled': True, 'period': 50}},
             'active': True,
         })
+        StrategyStudioService.set_active('custom_badge_test')
         resp = self._set_mode('STUDIO_ACTIVE')
         self.assertContains(resp, 'АКТИВНА В ТЕРМИНАЛЕ')
         self.assertEqual(json.loads(resp.context['effective_active_ids']), ['custom_badge_test'])
+
+    def test_studio_badge_studio_active_follows_terminal_active_strategy(self):
+        # Терминал берёт первую активную конфигурацию; бейдж не должен
+        # помечать остальные активные пресеты.
+        for suffix in ('a', 'b'):
+            StrategyStudioService.save_strategy({
+                'id': f'custom_badge_{suffix}',
+                'name': f'Кастомный ансамбль {suffix}',
+                'timeframe': '4h',
+                'min_votes': 2,
+                'rules': {'ema_trend': {'enabled': True, 'period': 50}},
+                'active': True,
+            })
+        StudioStrategy.objects.filter(builtin=True).update(is_active=False)
+        active = StrategyStudioService.get_active_strategy()
+        self.assertEqual(active['id'], 'custom_badge_a')
+        resp = self._set_mode('STUDIO_ACTIVE')
+        self.assertEqual(json.loads(resp.context['effective_active_ids']), ['custom_badge_a'])
+
+    def test_studio_badge_all_mode_explains_live_gate(self):
+        resp = self._set_mode('ALL')
+        self.assertContains(resp, 'всех 6 стратегий')
+        self.assertContains(resp, 'fw-v1')
+
+    def test_fixed_modes_do_not_claim_dynamic_selection(self):
+        for mode in ('FUNDING_SQUEEZE', 'CARRY_ONLY'):
+            resp = self._set_mode(mode)
+            self.assertNotContains(resp, 'выбираются динамически')
+            self.assertContains(resp, mode)
 
 
 class GlobalAdminEndpointPermissionTests(TestCase):
