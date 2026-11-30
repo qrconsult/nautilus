@@ -710,6 +710,38 @@ class SignalCoPilotTests(TestCase):
             "preset_moderate_trend",
         })
 
+    def test_set_leverage_settings_persists_for_staff_only(self):
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+
+        resp = self.client.post("/signals/", {
+            "action": "set_leverage_settings",
+            "account_id": self.account.id,
+            "futures_leverage_mode": "FIXED",
+            "futures_leverage": "2",
+            "research_top_pairs": "7",
+        })
+        self.assertEqual(resp.status_code, 302)
+        gs = SystemGlobalSettings.get_settings()
+        self.assertEqual(gs.futures_leverage_mode, "FIXED")
+        self.assertEqual(gs.futures_leverage, 2)
+        self.assertEqual(gs.research_top_pairs, 7)
+        page = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertContains(page, "Плечо и ротация пар")
+
+        self.user.is_staff = False
+        self.user.save(update_fields=["is_staff"])
+        bad = self.client.post("/signals/", {
+            "action": "set_leverage_settings",
+            "account_id": self.account.id,
+            "futures_leverage_mode": "AUTO",
+            "futures_leverage": "3",
+        })
+        self.assertEqual(bad.status_code, 302)
+        gs.refresh_from_db()
+        self.assertEqual(gs.futures_leverage_mode, "FIXED")
+
     def test_signal_card_is_human_readable_with_tp_money_risk_and_exchange_qty(self):
         link_pair = TradingPair.objects.create(
             exchange=self.account,

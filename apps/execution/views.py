@@ -1574,6 +1574,30 @@ def signals_desk_view(request):
             messages.warning(request, "Неизвестная стратегия.")
             return _signals_redirect()
 
+        if action == 'set_leverage_settings':
+            if not request.user.is_staff:
+                messages.error(request, "Настройки плеча доступны только администратору.")
+                return _signals_redirect()
+            mode = (request.POST.get('futures_leverage_mode') or '').strip().upper()
+            if mode not in ('FIXED', 'AUTO'):
+                messages.warning(request, "Неизвестный режим плеча.")
+                return _signals_redirect()
+            leverage = safe_int(request.POST.get('futures_leverage'))
+            top_pairs = safe_int(request.POST.get('research_top_pairs'))
+            global_settings.futures_leverage_mode = mode
+            global_settings.futures_leverage = max(1, min(3, leverage if leverage is not None else 1))
+            global_settings.research_top_pairs = max(1, min(20, top_pairs if top_pairs is not None else 5))
+            global_settings.save(update_fields=[
+                'futures_leverage_mode', 'futures_leverage', 'research_top_pairs',
+            ])
+            RadarSnapshotService.invalidate(account=account)
+            messages.success(
+                request,
+                f"Плечо: {mode} ({global_settings.futures_leverage}x), пар в ротации: "
+                f"{global_settings.research_top_pairs}.",
+            )
+            return _signals_redirect()
+
         if action == 'save_telegram':
             if not request.user.is_staff:
                 messages.error(request, "Настройка Telegram-бота доступна только администратору (staff).")

@@ -290,6 +290,17 @@ class ExecutionEngine:
     def _open_live(cls, account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price, leverage: int = 1) -> Position:
         gateway = ExchangeGateway(account)
 
+        # На деривативах плечо должно быть выставлено ДО ордера: иначе ордер
+        # уйдёт с биржевым плечом по умолчанию и риск будет не тем, что расчитан.
+        if ':' in str(pair.symbol or '') and int(leverage or 1) > 1:
+            from apps.execution.leverage import LeverageService
+
+            if not LeverageService.apply_to_gateway(gateway, pair, leverage):
+                raise ValueError(
+                    f"Биржа не поддерживает установку плеча для {pair.symbol}: "
+                    f"запрошено {int(leverage)}x."
+                )
+
         amount = gateway.amount_to_precision(pair.symbol, size_usd / entry_price)
         if amount <= 0:
             raise ValueError(f"Объем позиции после округления равен нулю ({pair.symbol})")

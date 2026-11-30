@@ -9,6 +9,16 @@ from apps.risk.services import RiskManager
 class LeverageService:
     """Возвращает плечо и причину, почему выбран именно он."""
 
+    @staticmethod
+    def apply_to_gateway(gateway, pair, leverage: int) -> bool:
+        """Выставить плечо на бирже. Спот не поддерживает плечо."""
+        if ':' not in str(getattr(pair, 'symbol', '') or ''):
+            return False
+        setter = getattr(gateway, 'set_leverage', None)
+        if not callable(setter):
+            return False
+        return bool(setter(pair.symbol, int(leverage)))
+
     @classmethod
     def recommend(cls, pair, stop_pct: float | Decimal | None, settings=None) -> dict:
         settings = settings or SystemGlobalSettings.get_settings()
