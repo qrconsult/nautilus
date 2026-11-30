@@ -521,9 +521,11 @@ class DerivativesFromSnapshotTests(TestCase):
         # прежним поведением; проверяем, что по самой паре тикер не запрашивался.
         self.assertNotIn(call('BTC/USDT:USDT'), client.fetch_ticker.call_args_list)
         client.fetch_open_interest.assert_not_called()
-        self.assertEqual(metric.mark_price, Decimal('50000'))
-        self.assertEqual(metric.funding_rate, Decimal('0.0001'))
-        self.assertEqual(metric.open_interest_usd, Decimal('60000000'))
+        # Читаем обратно из базы: так проверяется и запись, и точность полей.
+        saved = DerivativesMetric.objects.get(pk=metric.pk)
+        self.assertEqual(saved.mark_price, Decimal('50000'))
+        self.assertEqual(saved.funding_rate, Decimal('0.0001'))
+        self.assertEqual(saved.open_interest_usd, Decimal('60000000'))
 
     def test_snapshot_row_keeps_next_funding_time(self):
         """Funding начисляется по next_funding_time; без него выплаты не идут."""
@@ -594,7 +596,9 @@ class CandleFetchSplitTests(TestCase):
             ccxt_mock.bybit.return_value = client
             collector = CryptoCollector('bybit')
 
-        rows = collector.fetch_ohlcv_rows('BTC/USDT:USDT', '1h', 300)
+        # Ноль запросов к базе — это и есть контракт: поток только ждёт биржу.
+        with self.assertNumQueries(0):
+            rows = collector.fetch_ohlcv_rows('BTC/USDT:USDT', '1h', 300)
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['close'], Decimal('1.5'))

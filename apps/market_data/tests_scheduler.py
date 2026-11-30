@@ -390,6 +390,8 @@ class SchedulerBatchCollectionTests(TestCase):
         self.assertEqual(hb.details.get('pairs_selected'), 2)
         self.assertEqual(hb.details.get('pairs_skipped'), 1)
         self.assertIsNotNone(hb.details.get('snapshot_ms'))
+        self.assertTrue(hb.details.get('snapshot_ok'))
+        self.assertEqual(hb.details.get('snapshot_symbols'), 3)
 
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
     @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
@@ -405,6 +407,8 @@ class SchedulerBatchCollectionTests(TestCase):
         hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
         self.assertEqual(hb.details.get('pairs_selected'), 3)
         self.assertEqual(hb.details.get('pairs_skipped'), 0)
+        # Пустой снимок — это деградация: цикл пошёл по одной паре, и это видно.
+        self.assertFalse(hb.details.get('snapshot_ok'))
 
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
     @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})

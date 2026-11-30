@@ -292,6 +292,8 @@ def run_market_data_scheduler():
     pairs_selected = 0
     pairs_skipped = 0
     snapshot_ms = 0
+    snapshot_ok = True
+    snapshot_symbols = 0
 
     SystemHeartbeat.objects.update_or_create(
         name='market_data_scheduler',
@@ -319,6 +321,16 @@ def run_market_data_scheduler():
         t_snapshot = time.perf_counter()
         snapshot = collector.fetch_market_snapshot()
         snapshot_ms += int((time.perf_counter() - t_snapshot) * 1000)
+        snapshot_symbols += len(snapshot)
+        if not snapshot:
+            # Биржа недоступна или эндпоинт изменился: цикл пойдёт по старому
+            # пути (запрос на каждую пару) и заметно удлинится. Это видно в
+            # heartbeat как snapshot_ok = False, а не «всё хорошо».
+            snapshot_ok = False
+            logger.warning(
+                "[SIGNALS] снимок рынка пуст для %s: обход %d пар по одной",
+                acc.name, len(all_pairs),
+            )
 
         def _turnover(pair):
             row = snapshot.get(pair.symbol) or {}
@@ -327,7 +339,12 @@ def run_market_data_scheduler():
             except (TypeError, ValueError):
                 return 0.0
 
-        liquidity_limit = max(0, int(global_settings.max_pairs_by_liquidity or 0))
+        raw_limit = global_settings.max_pairs_by_liquidity
+        if raw_limit is None:
+            # Старая строка настроек без колонки: ведём себя как по умолчанию,
+            # а не как «без ограничения» — иначе цикл тихо уходит за 5 минут.
+            raw_limit = 150
+        liquidity_limit = max(0, int(raw_limit))
         if snapshot and liquidity_limit and len(all_pairs) > liquidity_limit:
             # Порядок обхода — от ликвидных к неликвидным, независимо от того,
             # сработал ли лимит: так карточки создаются по одним и тем же парам.
@@ -819,6 +836,8 @@ def run_market_data_scheduler():
                 'pairs_selected': pairs_selected,
                 'pairs_skipped': pairs_skipped,
                 'snapshot_ms': snapshot_ms,
+                'snapshot_ok': snapshot_ok,
+                'snapshot_symbols': snapshot_symbols,
                 'signals_found': signals_found, 'trades_opened': trades_opened,
                 'proposals_created': proposals_created,
                 'proposals_rotated': proposals_rotated,
