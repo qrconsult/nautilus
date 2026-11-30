@@ -87,6 +87,13 @@ class SystemGlobalSettings(models.Model):
             "(берутся самые сильные сетапы). 0 — без ограничения."
         ),
     )
+    max_pairs_by_liquidity = models.PositiveSmallIntegerField(
+        default=150,
+        help_text=(
+            "Сколько пар обходить за цикл, начиная с самых ликвидных "
+            "(по обороту за 24 часа). 0 — все пары."
+        ),
+    )
     futures_leverage_mode = models.CharField(
         max_length=8, default='AUTO',
         choices=(('FIXED', 'FIXED'), ('AUTO', 'AUTO')),

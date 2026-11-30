@@ -722,6 +722,7 @@ class SignalCoPilotTests(TestCase):
             "futures_leverage": "2",
             "research_top_pairs": "7",
             "max_signal_cards_per_cycle": "30",
+            "max_pairs_by_liquidity": "120",
         })
         self.assertEqual(resp.status_code, 302)
         gs = SystemGlobalSettings.get_settings()
@@ -729,9 +730,11 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(gs.futures_leverage, 2)
         self.assertEqual(gs.research_top_pairs, 7)
         self.assertEqual(gs.max_signal_cards_per_cycle, 30)
+        self.assertEqual(gs.max_pairs_by_liquidity, 120)
         page = self.client.get(f"/signals/?account_id={self.account.id}")
         self.assertContains(page, "Плечо и ротация пар")
         self.assertContains(page, "Карточек за цикл")
+        self.assertContains(page, "Пар по ликвидности")
 
         self.user.is_staff = False
         self.user.save(update_fields=["is_staff"])

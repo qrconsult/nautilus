@@ -382,23 +382,29 @@
                                     <option value="FIXED" {% if global_settings.futures_leverage_mode == 'FIXED' %}selected{% endif %}>FIXED</option>
                                 </select>
                             </div>
-                            <div class="col-3">
+                            <div class="col-2">
                                 <label class="small muted">Плечо, x</label>
                                 <input type="number" name="futures_leverage" min="1" max="3" value="{{ global_settings.futures_leverage }}" class="form-control form-control-sm">
                             </div>
-                            <div class="col-3">
+                            <div class="col-2">
                                 <label class="small muted">Пар в ротации</label>
                                 <input type="number" name="research_top_pairs" min="1" max="20" value="{{ global_settings.research_top_pairs }}" class="form-control form-control-sm">
                             </div>
-                            <div class="col-3">
+                            <div class="col-2">
                                 <label class="small muted">Карточек за цикл</label>
                                 <input type="number" name="max_signal_cards_per_cycle" min="0" max="200" value="{{ global_settings.max_signal_cards_per_cycle }}" class="form-control form-control-sm" title="Сколько карточек сигналов создавать за один цикл. Берутся самые сильные сетапы. 0 — без ограничения.">
                             </div>
                             <div class="col-2">
+                                <label class="small muted">Пар по ликвидности</label>
+                                <input type="number" name="max_pairs_by_liquidity" min="0" max="1000" value="{{ global_settings.max_pairs_by_liquidity }}" class="form-control form-control-sm" title="Сколько пар обходить за цикл, начиная с самых ликвидных по обороту за 24 часа. 0 — все пары.">
+                            </div>
+                        </div>
+                        <div class="row g-2 align-items-end mt-1">
+                            <div class="col-2 ms-auto">
                                 <button type="submit" class="btn btn-outline-light btn-sm w-100">ОК</button>
                             </div>
                         </div>
-                        <div class="small muted mt-2">AUTO: риск на сделку / ширина стопа, потолок — риск-менеджер. Спот всегда 1x. Карточек за цикл: 0 — без ограничения, иначе берутся самые сильные сетапы.</div>
+                        <div class="small muted mt-2">AUTO: риск на сделку / ширина стопа, потолок — риск-менеджер. Спот всегда 1x. Карточек за цикл: 0 — без ограничения, иначе берутся самые сильные сетапы. Пар по ликвидности: 0 — все пары.</div>
                     </form>
                     {% endif %}
                     <form method="POST" class="d-grid">
