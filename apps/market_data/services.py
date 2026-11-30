@@ -94,11 +94,19 @@ class CryptoCollector:
         try:
             ex = self.exchange
             markets = ex.markets or ex.load_markets() or {}
-            id_to_symbol = {
-                str(market['id']): symbol
-                for symbol, market in markets.items()
-                if market.get('id')
-            }
+            # У спота и контракта на Bybit один и тот же raw id (BTCUSDT),
+            # поэтому контракт должен побеждать независимо от порядка обхода.
+            id_to_symbol = {}
+            for symbol, market in markets.items():
+                raw_id = market.get('id')
+                if not raw_id:
+                    continue
+                is_contract = bool(
+                    market.get('contract') or market.get('swap') or market.get('future')
+                )
+                if raw_id in id_to_symbol and not is_contract:
+                    continue
+                id_to_symbol[str(raw_id)] = symbol
 
             def to_decimal(value):
                 if value is None or value == '':
@@ -106,6 +114,14 @@ class CryptoCollector:
                 try:
                     return Decimal(str(value))
                 except (TypeError, ValueError, ArithmeticError):
+                    return None
+
+            def to_datetime_ms(value):
+                if value is None or value == '':
+                    return None
+                try:
+                    return datetime.fromtimestamp(int(value) / 1000, tz=dt_timezone.utc)
+                except (TypeError, ValueError, ArithmeticError, OSError):
                     return None
 
             if hasattr(ex, 'publicGetV5MarketTickers'):
@@ -122,6 +138,7 @@ class CryptoCollector:
                         'funding_rate': to_decimal(row.get('fundingRate')),
                         'open_interest': to_decimal(row.get('openInterest')),
                         'open_interest_usd': to_decimal(row.get('openInterestValue')),
+                        'next_funding_time': to_datetime_ms(row.get('nextFundingTime')),
                     }
                 return snapshot
 
@@ -134,6 +151,7 @@ class CryptoCollector:
                         'funding_rate': None,
                         'open_interest': None,
                         'open_interest_usd': None,
+                        'next_funding_time': None,
                     }
                     for symbol, ticker in tickers.items()
                 }
@@ -275,7 +293,6 @@ class CryptoCollector:
                 }
             )
 
-            ex_client, source_id = self._public_exchange_for(symbol)
             derivative = self.is_derivative(symbol)
             funding_rate = Decimal('0.0')
             mark_price = Decimal('0.0')
@@ -283,6 +300,10 @@ class CryptoCollector:
             next_funding_time = None
             open_interest = Decimal('0.0')
             open_interest_usd = Decimal('0.0')
+            # Клиент нужен только для сетевого пути: со снимком рынка
+            # ни одного запроса по паре не делается.
+            ex_client = None
+            source_id = self.exchange_id
 
             # 0. Готовый снимок рынка: ни одного запроса по этой паре
             if snapshot_row is not None:
@@ -290,9 +311,13 @@ class CryptoCollector:
                 mark_price = snapshot_row.get('price') or Decimal('0.0')
                 open_interest = snapshot_row.get('open_interest') or Decimal('0.0')
                 open_interest_usd = snapshot_row.get('open_interest_usd') or Decimal('0.0')
+                # Без next_funding_time accrue_funding не найдёт ни одного
+                # расчётного момента и funding перестанет начисляться.
+                next_funding_time = snapshot_row.get('next_funding_time')
 
             # 1. Запрос Funding Rate (только для деривативов)
             if snapshot_row is None and derivative:
+                ex_client, source_id = self._public_exchange_for(symbol)
                 try:
                     funding_info = ex_client.fetch_funding_rate(symbol)
                     funding_rate = Decimal(str(funding_info.get('fundingRate') or 0.0))
@@ -305,6 +330,8 @@ class CryptoCollector:
 
             # 2. Если цена не пришла через Funding, берем из Ticker
             if snapshot_row is None and mark_price == Decimal('0.0'):
+                if ex_client is None:
+                    ex_client, source_id = self._public_exchange_for(symbol)
                 try:
                     ticker = ex_client.fetch_ticker(symbol)
                     mark_price = Decimal(str(ticker.get('last') or ticker.get('close') or 0.0))
@@ -319,6 +346,8 @@ class CryptoCollector:
 
             # 3. Запрос Open Interest (OI) — только для деривативов
             if snapshot_row is None and derivative:
+                if ex_client is None:
+                    ex_client, source_id = self._public_exchange_for(symbol)
                 try:
                     oi_info = ex_client.fetch_open_interest(symbol)
                     open_interest = Decimal(str(oi_info.get('openInterestAmount') or 0.0))

@@ -410,6 +410,106 @@ class SchedulerBatchCollectionTests(TestCase):
     @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
     @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
     @patch('apps.market_data.tasks.CryptoCollector')
+    def test_pair_with_open_position_stays_in_cycle_despite_liquidity_cut(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        """Пара с открытой позицией обязана попасть в цикл: иначе стоп не проверяется."""
+        from apps.execution.models import Position
+
+        snapshot = {
+            'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'CCC/USDT:USDT': {'turnover_24h': Decimal('10'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+        }
+        collector = self._prepare(collector_cls, snapshot, 2)
+        ccc = TradingPair.objects.get(exchange=self.account, symbol='CCC/USDT:USDT')
+        Position.objects.create(
+            account=self.account, pair=ccc, side='LONG', status='OPEN',
+            size=Decimal('100'),
+            entry_price=Decimal('1'), stop_loss_price=Decimal('0.9'),
+        )
+
+        run_market_data_scheduler()
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('pairs_selected'), 3)
+        self.assertEqual(hb.details.get('pairs_skipped'), 0)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_zero_limit_selects_all_pairs(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        self._prepare(collector_cls, {}, 0)
+
+        run_market_data_scheduler()
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('pairs_selected'), 3)
+        self.assertEqual(hb.details.get('pairs_skipped'), 0)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_pair_missing_from_snapshot_is_logged(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        """Пара-призрак (нет в снимке) не должна исчезать молча."""
+        snapshot = {
+            'AAA/USDT:USDT': {'turnover_24h': Decimal('900'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+            'BBB/USDT:USDT': {'turnover_24h': Decimal('800'), 'price': Decimal('1'),
+                              'funding_rate': Decimal('0'), 'open_interest': None,
+                              'open_interest_usd': None},
+        }
+        self._prepare(collector_cls, snapshot, 0)
+
+        with self.assertLogs('apps.market_data.tasks', level='WARNING') as captured:
+            run_market_data_scheduler()
+
+        self.assertTrue(
+            any('CCC/USDT:USDT' in line for line in captured.output),
+            msg=captured.output,
+        )
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_candle_worker_exception_does_not_break_cycle(
+        self, collector_cls, _eval, _eval_account, _trailing,
+    ):
+        collector = self._prepare(collector_cls, {}, 0)
+        calls = {'n': 0}
+
+        def flaky_rows(symbol, timeframe, limit):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('биржа не ответила')
+            return []
+
+        collector.fetch_ohlcv_rows.side_effect = flaky_rows
+
+        run_market_data_scheduler()
+
+        hb = SystemHeartbeat.objects.get(name='market_data_scheduler')
+        self.assertEqual(hb.details.get('state'), 'ok')
+        self.assertGreater(calls['n'], 1)
+
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
     def test_candles_fetched_in_workers_and_saved_on_main_thread(
         self, collector_cls, _eval, _eval_account, _trailing,
     ):

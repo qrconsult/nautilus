@@ -449,6 +449,43 @@ class MarketSnapshotTests(TestCase):
 
         self.assertEqual(collector.fetch_market_snapshot(), {})
 
+    def test_snapshot_carries_next_funding_time(self):
+        """Без next_funding_time funding перестаёт начисляться по открытым позициям."""
+        collector, client = self._collector()
+        client.publicGetV5MarketTickers.return_value = {'result': {'list': [
+            {'symbol': 'BTCUSDT', 'lastPrice': '50000', 'turnover24h': '1000000000',
+             'fundingRate': '0.0001', 'nextFundingTime': '1700000000000'},
+        ]}}
+
+        snap = collector.fetch_market_snapshot()
+
+        self.assertIsNotNone(snap['BTC/USDT:USDT']['next_funding_time'])
+        self.assertEqual(
+            int(snap['BTC/USDT:USDT']['next_funding_time'].timestamp() * 1000),
+            1700000000000,
+        )
+
+    def test_snapshot_ignores_spot_market_with_same_raw_id(self):
+        """Спотовый BTCUSDT не должен подменять контракт BTCUSDT."""
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {
+                'BTC/USDT': {'id': 'BTCUSDT', 'spot': True},
+                'BTC/USDT:USDT': {'id': 'BTCUSDT', 'contract': True, 'swap': True},
+            }
+            client.load_markets.return_value = client.markets
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+
+        client.publicGetV5MarketTickers.return_value = {'result': {'list': [
+            {'symbol': 'BTCUSDT', 'lastPrice': '50000', 'turnover24h': '1000000000'},
+        ]}}
+
+        snap = collector.fetch_market_snapshot()
+
+        self.assertIn('BTC/USDT:USDT', snap)
+        self.assertNotIn('BTC/USDT', snap)
+
 
 class DerivativesFromSnapshotTests(TestCase):
     """Со снимком рынка метрика пишется без единого запроса по паре."""
@@ -487,6 +524,30 @@ class DerivativesFromSnapshotTests(TestCase):
         self.assertEqual(metric.mark_price, Decimal('50000'))
         self.assertEqual(metric.funding_rate, Decimal('0.0001'))
         self.assertEqual(metric.open_interest_usd, Decimal('60000000'))
+
+    def test_snapshot_row_keeps_next_funding_time(self):
+        """Funding начисляется по next_funding_time; без него выплаты не идут."""
+        with patch('apps.market_data.services.ccxt') as ccxt_mock:
+            client = MagicMock()
+            client.markets = {'BTC/USDT:USDT': {'id': 'BTCUSDT'}}
+            client.load_markets.return_value = client.markets
+            ccxt_mock.bybit.return_value = client
+            collector = CryptoCollector('bybit')
+
+        funding_at = datetime(2026, 1, 1, 8, 0, tzinfo=dt_timezone.utc)
+        row = {
+            'price': Decimal('50000'),
+            'turnover_24h': Decimal('1000000000'),
+            'funding_rate': Decimal('0.0001'),
+            'open_interest': Decimal('1200'),
+            'open_interest_usd': Decimal('60000000'),
+            'next_funding_time': funding_at,
+        }
+        metric = collector.fetch_and_save_derivatives(
+            'BTC/USDT:USDT', self.account, snapshot_row=row,
+        )
+
+        self.assertEqual(metric.next_funding_time, funding_at)
 
     def test_without_snapshot_row_keeps_network_path(self):
         with patch('apps.market_data.services.ccxt') as ccxt_mock:

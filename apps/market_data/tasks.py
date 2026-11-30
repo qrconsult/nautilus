@@ -1,7 +1,7 @@
 import logging
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
 from decimal import Decimal
 
@@ -27,6 +27,7 @@ def scheduler_source() -> str:
 # Потолок одновременных запросов свечей к бирже: ждём ответ, а не считаем,
 # поэтому потоки здесь работают. Запись в базу — только из главного потока.
 MAX_CANDLE_WORKERS = 10
+
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import CarryPosition
 from apps.strategies.orchestrator import Orchestrator
@@ -238,6 +239,33 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     return proposal, size_usd, qty
 
 
+def _pairs_that_must_stay(account) -> set[int]:
+    """
+    Пары, которые нельзя выкинуть из цикла ради ликвидности.
+
+    По ним открыта позиция, висит карточка или ещё не посчитан исход. Цена
+    такой пары обязана обновляться каждый цикл: иначе трейлинг-стоп, проверка
+    стопа и учёт PnL по открытой сделке молча перестают работать.
+    """
+    protected: set[int] = set()
+    try:
+        protected.update(
+            Position.objects.filter(account=account, status='OPEN')
+            .values_list('pair_id', flat=True)
+        )
+        protected.update(
+            CarryPosition.objects.filter(account=account, status='OPEN')
+            .values_list('pair_id', flat=True)
+        )
+        protected.update(
+            TradeProposal.objects.filter(account=account, outcome_is_final=False)
+            .values_list('pair_id', flat=True)
+        )
+    except Exception as exc:
+        logger.warning("Не удалось определить пары вне отбора по ликвидности: %s", exc)
+    return protected
+
+
 def run_market_data_scheduler():
     """
     Фоновый автопилотный цикл:
@@ -301,18 +329,39 @@ def run_market_data_scheduler():
 
         liquidity_limit = max(0, int(global_settings.max_pairs_by_liquidity or 0))
         if snapshot and liquidity_limit and len(all_pairs) > liquidity_limit:
+            # Порядок обхода — от ликвидных к неликвидным, независимо от того,
+            # сработал ли лимит: так карточки создаются по одним и тем же парам.
             all_pairs.sort(key=_turnover, reverse=True)
             pairs = all_pairs[:liquidity_limit]
-            missing = [p.symbol for p in all_pairs[liquidity_limit:] if p.symbol not in snapshot]
-            if missing:
+            # Пары, которые нельзя терять из цикла: по ним открыты позиции,
+            # висят карточки или ещё считается исход. Без их цены трейлинг-стоп,
+            # проверка стопа и учёт PnL по открытой сделке просто не выполняются.
+            protected = _pairs_that_must_stay(acc)
+            pairs.extend(p for p in all_pairs[liquidity_limit:] if p.id in protected)
+            dropped = [p for p in all_pairs[liquidity_limit:] if p.id not in protected]
+            if dropped:
                 logger.info(
                     "[SIGNALS] вне отбора по ликвидности (%d пар): %s",
-                    len(missing), ', '.join(missing[:10]),
+                    len(dropped), ', '.join(p.symbol for p in dropped[:10]),
+                )
+            ghosts = [p.symbol for p in pairs if p.symbol not in snapshot]
+            if ghosts:
+                logger.warning(
+                    "[SIGNALS] нет в снимке рынка (%d пар): %s",
+                    len(ghosts), ', '.join(ghosts[:10]),
                 )
         else:
             # Пустой снимок — биржа недоступна или эндпоинт изменился.
             # Отбирать «первые 150» по нулевому обороту нельзя: обходим все пары.
+            if snapshot:
+                all_pairs.sort(key=_turnover, reverse=True)
             pairs = all_pairs
+            ghosts = [p.symbol for p in pairs if p.symbol not in snapshot] if snapshot else []
+            if ghosts:
+                logger.warning(
+                    "[SIGNALS] нет в снимке рынка (%d пар): %s",
+                    len(ghosts), ', '.join(ghosts[:10]),
+                )
         pairs_selected += len(pairs)
         pairs_skipped += len(all_pairs) - len(pairs)
 
@@ -369,22 +418,31 @@ def run_market_data_scheduler():
 
         # 3. Свечи: сеть — в потоках, запись — только из главного потока.
         # SQLite не терпит параллельной записи, поэтому параллелится ожидание.
+        # Каждый поток работает со своим клиентом биржи: клиент CCXT хранит
+        # состояние (счётчик rate limit, сессию) и не рассчитан на общий доступ.
         if candle_work:
-            fetched = []
+            clients = [collector] + [
+                CryptoCollector(acc.exchange_id, acc)
+                for _ in range(max(0, min(MAX_CANDLE_WORKERS, len(candle_work)) - 1))
+            ]
             with ThreadPoolExecutor(max_workers=MAX_CANDLE_WORKERS) as pool:
-                futures = {
-                    pool.submit(collector.fetch_ohlcv_rows, pair.symbol, tf, limit): (pair, tf)
-                    for pair, tf, limit in candle_work
-                }
-                for future in futures:
+                futures = {}
+                for index, (pair, tf, limit) in enumerate(candle_work):
+                    client = clients[index % len(clients)]
+                    futures[
+                        pool.submit(client.fetch_ohlcv_rows, pair.symbol, tf, limit)
+                    ] = (pair, tf)
+                for future in as_completed(futures):
                     pair, tf = futures[future]
                     try:
-                        fetched.append((pair, tf, future.result()))
+                        rows = future.result()
                     except Exception as exc:
                         logger.warning("Свечи %s %s не загружены: %s", pair.symbol, tf, exc)
-            for pair, tf, rows in fetched:
-                if rows:
-                    collector.save_candles(pair, tf, rows)
+                        continue
+                    # Пишем сразу, пока следующая пачка ещё грузится: память
+                    # держит одну пару, а не весь цикл.
+                    if rows:
+                        collector.save_candles(pair, tf, rows)
 
         # 4. Оценка стратегии и карточки — по прежней логике.
         for pair in pairs:
