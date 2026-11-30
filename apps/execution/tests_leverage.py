@@ -70,6 +70,23 @@ class LeverageTests(TestCase):
         self.assertEqual(proposal.signal['recommended_leverage'], 2)
         self.assertIn('FIXED', proposal.signal['leverage_reason'])
 
+    def test_open_position_uses_and_clamps_leverage(self):
+        from apps.execution.services import ExecutionEngine
+
+        pos = ExecutionEngine.open_position(
+            account=self.swap.exchange, pair=self.swap, side='LONG',
+            size_usd=Decimal('100.00'), entry_price=Decimal('100.00'),
+            stop_loss_price=Decimal('99.50'), mode='MANUAL', leverage=2,
+        )
+        self.assertEqual(pos.leverage, 2)
+
+        capped = ExecutionEngine.open_position(
+            account=self.swap.exchange, pair=self.swap, side='LONG',
+            size_usd=Decimal('100.00'), entry_price=Decimal('100.00'),
+            stop_loss_price=Decimal('99.50'), mode='MANUAL', leverage=99,
+        )
+        self.assertEqual(capped.leverage, 3)
+
     def test_annotation_shows_recommended_leverage(self):
         from apps.execution.models import TradeProposal
         from apps.execution.views import _annotate_proposal
