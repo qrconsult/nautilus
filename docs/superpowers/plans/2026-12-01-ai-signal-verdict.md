@@ -129,7 +129,7 @@ git commit -m "feat(market_data): снимок индикаторов на мо�
 
 - [ ] **Step 1: Написать падающий тест**
 
-`setUp` класса: `User`, `ExchangeAccount(balance_usdt=5000, is_testnet=False, is_active=True)`, `TradingPair(symbol='BTC/USDT:USDT', is_active=True)`, `self.proposal = TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`. Имена полей — фактические: `entry_price`, `stop_loss_price`, `take_profit_price`; `account` и `pair` обязательны.
+`setUp` класса: `User`, `ExchangeAccount(balance_usdt=5000, is_testnet=False, is_active=True)`, `TradingPair(symbol='BTC/USDT:USDT', is_active=True)`, `self.proposal = TradeProposal.objects.create(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`. Карточка обязана быть сохранена: присвоение несохранённого объекта в `OneToOneField` падает с `ValueError`. Имена полей — фактические: `entry_price`, `stop_loss_price`, `take_profit_price`; `account` и `pair` обязательны.
 
 ```python
 class SignalVerdictModelTests(TestCase):
@@ -153,7 +153,7 @@ class SignalVerdictModelTests(TestCase):
             pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
             timeframe='1d', side='LONG',
         )
-        with self.assertRaises(IntegrityError):
+        with self.assertRaises(IntegrityError), transaction.atomic():
             SignalVerdict.objects.create(
                 proposal=self.proposal, account=self.account, decision='REJECT',
                 pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
