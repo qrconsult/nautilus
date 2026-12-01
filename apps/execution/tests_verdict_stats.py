@@ -228,3 +228,14 @@ class VerdictStatsTests(TestCase):
         )
         summary = shadow_summary(self.account)
         self.assertEqual(summary["per_link"][self.key]["rejected_total"], 2)
+
+    def test_rejected_total_excludes_junk_cards(self):
+        # Дубли, отказы риска и ошибки исполнения не станут сделками никогда.
+        # Если считать их в rejected_total, разница «отклонено − завершено»
+        # перестанет означать «ещё в работе» и смешается с мусором.
+        for reason in ("DUPLICATE", "INVALID_RISK", "EXEC_ERROR"):
+            self._finalized(r=0.0, pnl=0, decision="REJECT", final=False,
+                            failure_reason=reason)
+        self._finalized(r=0.0, pnl=0, decision="REJECT", final=False)
+        summary = shadow_summary(self.account)
+        self.assertEqual(summary["per_link"][self.key]["rejected_total"], 1)
