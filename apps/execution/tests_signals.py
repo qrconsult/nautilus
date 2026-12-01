@@ -2501,16 +2501,28 @@ class PlanShadowStatsTests(TestCase):
 
         Проверять по всей странице нельзя: « · PF » печатается и в колонке
         живых сделок, и совпадение нашлось бы в чужой ячейке.
+
+        Индекс берётся из шапки по названию, а не литералом: вставка колонки
+        иначе перенаправила бы проверку в соседнюю ячейку, и тест остался бы
+        зелёным, читая не то поле.
         """
         box = html.find('id="workingSetBox"')
         self.assertGreaterEqual(box, 0, "блок рабочего набора не найден")
         table = html.find('<table class="ds-table">', box)
         self.assertGreaterEqual(table, 0, "таблица рабочего набора не найдена")
+        thead = html[table:html.find("</thead>", table)]
+        headers = [
+            h.strip() for h in re.findall(r"<th\b[^>]*>(.*?)</th>", thead, re.S)
+        ]
+        self.assertIn("ИИ отклонил", headers, "колонка ИИ не найдена в шапке")
         body = html.find("<tbody>", table)
         row = html[body:html.find("</tr>", body)]
         cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
-        self.assertGreaterEqual(len(cells), 8, "в строке меньше восьми ячеек")
-        return re.sub(r"\s+", " ", cells[7]).strip()
+        self.assertEqual(
+            len(cells), len(headers),
+            "число ячеек в строке не совпало с числом колонок",
+        )
+        return re.sub(r"\s+", " ", cells[headers.index("ИИ отклонил")]).strip()
 
     @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
     def test_plan_block_shows_shadow_counters(self, _configured):
@@ -2531,6 +2543,10 @@ class PlanShadowStatsTests(TestCase):
         response = self.client.get("/signals/", {"account_id": self.account.id})
         self.assertContains(response, "ИИ не настроен")
         self.assertFalse(response.context["ai_configured"])
+        # Отсутствие ключа — не поломка. Если флаг ошибки взвестись, бейдж
+        # сменился бы на «ИИ не отвечает», и оператор пошёл бы в лог за
+        # несуществующей аварией. Проверяется явно, а не через текст.
+        self.assertFalse(response.context["ai_status_error"])
 
     def test_plan_table_header_matches_body_columns(self):
         # Пропажа одного <th> сдвигает все заголовки влево относительно их
