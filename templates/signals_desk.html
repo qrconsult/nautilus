@@ -172,6 +172,31 @@
         background: var(--bg-panel);
         z-index: 1;
     }
+    .plan-live-cell { min-width: 150px; }
+    .plan-live-count {
+        font-size: 12px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .plan-live-bar {
+        height: 4px;
+        border-radius: 2px;
+        background: rgba(148, 163, 184, 0.25);
+        overflow: hidden;
+        margin: 4px 0 3px;
+    }
+    .plan-live-bar-fill {
+        display: block;
+        height: 100%;
+        background: linear-gradient(90deg, #3b82f6, #22c55e);
+    }
+    .plan-live-detail {
+        font-size: 10.5px;
+        color: var(--text-muted);
+        line-height: 1.35;
+    }
     @media (max-width: 960px) {
         .sig-climate-grid { grid-template-columns: 1fr; }
         .sig-acc-summary { grid-template-columns: 1fr; gap: 6px; }
@@ -292,6 +317,7 @@
                             <th>Сделок</th>
                             <th>PF</th>
                             <th>Просадка</th>
+                            <th>Живых сделок</th>
                             <th>Гейт</th>
                         </tr>
                     </thead>
@@ -307,6 +333,26 @@
                                 <td class="mono">{{ row.trades|default_if_none:"—" }}</td>
                                 <td class="mono">{{ row.profit_factor|default_if_none:"—" }}</td>
                                 <td class="mono">{% if row.max_drawdown_pct is not None %}{{ row.max_drawdown_pct }}%{% else %}—{% endif %}</td>
+                                <td class="plan-live-cell">
+                                    <div class="plan-live-count">
+                                        {{ row.live_trades }} из 30
+                                        {% if row.live_trades >= 100 %}
+                                            <span class="ds-badge ds-badge-long">100+</span>
+                                        {% endif %}
+                                    </div>
+                                    <div class="plan-live-bar" role="img"
+                                         aria-label="Живых сделок {{ row.live_trades }} из 30"
+                                         title="До промежуточного среза (30 сделок): {{ row.progress_30_pct }}%. До решения о стратегии (100 сделок): {{ row.progress_100_pct }}%.">
+                                        <span class="plan-live-bar-fill" style="width: {{ row.progress_30_pct }}%"></span>
+                                    </div>
+                                    {% if row.live_trades %}
+                                        <div class="plan-live-detail">
+                                            {{ row.live_wins }} в плюс / {{ row.live_losses }} в минус{% if row.live_profit_factor %} · PF {{ row.live_profit_factor }}{% endif %}
+                                        </div>
+                                    {% else %}
+                                        <div class="plan-live-detail">Пока ни одной</div>
+                                    {% endif %}
+                                </td>
                                 <td>
                                     {% if row.gate_allowed %}
                                         <span class="ds-badge ds-badge-long">LIVE разрешён</span>

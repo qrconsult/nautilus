@@ -457,6 +457,60 @@ class SignalCoPilotTests(TestCase):
         self.assertFalse(rows[0]["gate_allowed"])
         self.assertIn("бэктест", rows[0]["gate_reason"].lower())
 
+    def test_signals_desk_counts_live_trades_per_link(self):
+        from apps.strategies.models import SignalPlanLink
+
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='trend_breakout', timeframe='1d',
+        )
+        base = dict(
+            account=self.account, pair=self.pair, side='LONG',
+            size_usd=Decimal('100'), entry_price=Decimal('100'),
+            stop_loss_price=Decimal('95'), expires_at=timezone.now(),
+            status='EXPIRED',
+            signal={'strategy': 'trend_breakout', 'timeframe': '1d'},
+        )
+        # Две сделки в плюс, одна в минус — это и есть живые сделки.
+        TradeProposal.objects.create(
+            **base, outcome_status='TP_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('20'), outcome_r=2.0,
+        )
+        TradeProposal.objects.create(
+            **base, outcome_status='TRAILING_PROFIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('10'), outcome_r=1.0,
+        )
+        TradeProposal.objects.create(
+            **base, outcome_status='SL_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('-10'), outcome_r=-1.0,
+        )
+        # Дубль карточки, отказ риска и ошибка исполнения — не сделки.
+        TradeProposal.objects.create(
+            **base, outcome_status='SL_HIT', outcome_is_final=True,
+            outcome_pnl_usd=Decimal('-10'), outcome_r=-1.0,
+            outcome_failure_reason='DUPLICATE',
+        )
+        TradeProposal.objects.create(
+            **base, outcome_status='NOT_FILLED', outcome_is_final=True,
+            outcome_failure_reason='INVALID_RISK',
+        )
+        TradeProposal.objects.create(
+            **base, outcome_status='NOT_FILLED', outcome_is_final=True,
+            outcome_failure_reason='EXEC_ERROR',
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        row = resp.context["plan_rows"][0]
+        self.assertEqual(row["live_trades"], 3)
+        self.assertEqual(row["live_wins"], 2)
+        self.assertEqual(row["live_losses"], 1)
+        self.assertEqual(row["live_profit_factor"], 3.0)
+        self.assertEqual(row["progress_30_pct"], 10)
+        self.assertEqual(row["progress_100_pct"], 3)
+        self.assertContains(resp, "Живых сделок")
+
     def test_signals_desk_plan_rows_empty_without_links(self):
         self.client.force_login(self.user)
         resp = self.client.get(f"/signals/?account_id={self.account.id}")

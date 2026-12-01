@@ -1488,6 +1488,66 @@ def _analog_plain_cached(pair) -> str:
     return text
 
 
+def _plan_live_counts(account) -> dict:
+    """Считает оценённые живые сделки по связкам счёта.
+
+    Ключ — (символ пары, стратегия, таймфрейм), значения — число сделок и
+    разбивка по исходам. Дубли карточек, отказы риска и ошибки исполнения
+    не считаются: это не сделки, а мусор в архиве. Прогресс набора нужно
+    считать по сделкам, иначе оператор увидит «100 сделок» там, где их 40.
+    """
+    counts: dict = {}
+    rows = (
+        TradeProposal.objects.filter(
+            account=account,
+            outcome_is_final=True,
+            outcome_status__in=FINAL_OUTCOME_STATUSES,
+            outcome_pnl_usd__isnull=False,
+        )
+        .exclude(outcome_failure_reason__in=('DUPLICATE', 'INVALID_RISK', 'EXEC_ERROR'))
+        .values_list('pair__symbol', 'signal', 'outcome_pnl_usd', 'outcome_r')
+    )
+    for symbol, sig, pnl, r_value in rows:
+        payload = sig if isinstance(sig, dict) else {}
+        strategy = str(payload.get('strategy') or 'unknown')
+        timeframe = str(payload.get('timeframe') or '')
+        bucket = counts.setdefault(
+            (symbol, strategy, timeframe),
+            {
+                'count': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
+                'total_pnl': 0.0, 'total_r': 0.0,
+                'gross_win': 0.0, 'gross_loss': 0.0,
+            },
+        )
+        bucket['count'] += 1
+        value = float(pnl or 0)
+        bucket['total_pnl'] += value
+        bucket['total_r'] += float(r_value or 0)
+        if (r_value or 0) > 0:
+            bucket['wins'] += 1
+        elif (r_value or 0) < 0:
+            bucket['losses'] += 1
+        else:
+            bucket['breakeven'] += 1
+        if value > 0:
+            bucket['gross_win'] += value
+        elif value < 0:
+            bucket['gross_loss'] += abs(value)
+    return counts
+
+
+def _live_profit_factor(bucket: dict):
+    """Профит-фактор по живым сделкам. None, если убытков ещё не было.
+
+    Пока убытков нет, делить не на что: «бесконечность» на экране читалась
+    бы как отличный результат по одной-двум сделкам.
+    """
+    gross_loss = float(bucket.get('gross_loss') or 0)
+    if gross_loss <= 0:
+        return None
+    return round(float(bucket.get('gross_win') or 0) / gross_loss, 2)
+
+
 @login_required
 def signals_desk_view(request):
     """
@@ -2301,6 +2361,10 @@ def signals_desk_view(request):
         btc_div = None
 
     # Рабочий набор: что включено и что об этом говорит гейт.
+    # Прогресс набора считается по уже оценённым живым сделкам: основная
+    # работа сейчас — набрать 30 сделок для промежуточного среза и 100 для
+    # решения о стратегии. Оператор не должен складывать это вручную.
+    live_counts = _plan_live_counts(account)
     plan_rows = []
     for link in (
         SignalPlanLink.objects.filter(pair__exchange=account)
@@ -2316,6 +2380,8 @@ def signals_desk_view(request):
         decision = ResearchGate.evaluate_result(result, global_settings) if result else None
         metrics = (result.metrics or {}) if result else {}
         pf = metrics.get('profit_factor')
+        live = live_counts.get((link.pair.symbol, link.strategy, link.timeframe)) or {}
+        live_trades = int(live.get('count') or 0)
         plan_rows.append({
             'symbol': link.pair.symbol,
             'strategy': link.strategy,
@@ -2329,6 +2395,13 @@ def signals_desk_view(request):
             'gate_allowed': bool(decision.allowed) if decision else None,
             'gate_reason': decision.reason if decision else 'нет бэктеста',
             'is_enabled': link.is_enabled,
+            'live_trades': live_trades,
+            'live_wins': int(live.get('wins') or 0),
+            'live_losses': int(live.get('losses') or 0),
+            'live_profit_factor': _live_profit_factor(live),
+            'live_pnl_usd': round(float(live.get('total_pnl') or 0), 2),
+            'progress_30_pct': min(100, round(live_trades / 30 * 100)),
+            'progress_100_pct': min(100, round(live_trades / 100 * 100)),
         })
 
     # План задаётся для конкретного счёта. Если у выбранного счёта его нет,
