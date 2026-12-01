@@ -45,17 +45,19 @@
 
 - [ ] **Step 1: Написать падающий тест**
 
+`setUp`: пользователь, `ExchangeAccount`, `TradingPair(symbol='BTC/USDT:USDT')`. `_add_candle(close, timestamp)` создаёт `Candle(pair=..., timeframe='1h', open=close, high=close*1.01, low=close*0.99, close=close, volume=1)`. `cutoff` — время последней созданной свечи плюс час.
+
 ```python
 class IndicatorSnapshotTests(TestCase):
     def test_snapshot_ignores_candles_after_cutoff(self):
-        # 260 свечей 1h, закрытие растёт от 100
-        # now = после 200-й свечи
-        # снапшот до добавления «дикой» свечи и после — одинаковый
+        # 260 свечей 1h с закрытием ровно 150; отсечка — после последней
         before = indicator_snapshot(self.pair, '1h', now=cutoff)
-        self._add_candle(close=9999, timestamp=cutoff + timedelta(hours=1))
+        self._add_candle(close=9999, timestamp=cutoff)
         after = indicator_snapshot(self.pair, '1h', now=cutoff)
         self.assertEqual(before, after)
-        self.assertLess(after['close'], 200)
+        self.assertEqual(after['close'], 150.0)
+        self.assertIsNotNone(after['ema200'])
+        self.assertEqual(after['bars'], 260)
 
     def test_snapshot_without_enough_candles_returns_empty(self):
         snap = indicator_snapshot(self.pair, '1h')
