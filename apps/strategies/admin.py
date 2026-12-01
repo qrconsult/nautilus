@@ -5,6 +5,7 @@ from .models import (
     CarryPosition,
     OrchestratorDecision,
     PathConfig,
+    SignalPlanLink,
     StrategyParams,
 )
 
@@ -65,3 +66,12 @@ class OrchestratorDecisionAdmin(admin.ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+
+@admin.register(SignalPlanLink)
+class SignalPlanLinkAdmin(admin.ModelAdmin):
+    list_display = ('pair', 'strategy', 'timeframe', 'priority', 'is_enabled', 'note')
+    list_filter = ('strategy', 'timeframe', 'is_enabled')
+    list_editable = ('priority', 'is_enabled')
+    search_fields = ('pair__symbol',)
+    ordering = ('priority', 'id')

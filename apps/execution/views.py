@@ -1528,6 +1528,7 @@ def signals_desk_view(request):
     valid_radar_strategies = (
         'ALL', 'AUTO', 'TREND_BREAKOUT', 'VOLATILITY_SQUEEZE', 'MEAN_REVERSION',
         'TRIPLE_SUPERTREND', 'MODERATE_TREND', 'FUNDING_SQUEEZE', 'STUDIO_ACTIVE',
+        'WATCHLIST',
     )
     raw_radar_strategy = (
         request.POST.get('radar_strategy') or request.GET.get('radar_strategy')

@@ -4,8 +4,11 @@ from .models import ExchangeAccount, TradingPair
 
 @admin.register(ExchangeAccount)
 class ExchangeAccountAdmin(admin.ModelAdmin):
-    list_display = ('name', 'user', 'exchange_id', 'is_testnet', 'is_active', 'balance_usdt', 'updated_at')
-    list_filter = ('user', 'exchange_id', 'is_testnet', 'is_active')
+    list_display = (
+        'name', 'user', 'exchange_id', 'is_testnet', 'research_only',
+        'is_active', 'balance_usdt', 'updated_at',
+    )
+    list_filter = ('user', 'exchange_id', 'is_testnet', 'research_only', 'is_active')
     search_fields = ('name', 'user__username')
 
 

@@ -3,9 +3,11 @@ from io import StringIO
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.contrib.auth.models import User
 from django.db import IntegrityError
 from django.test import TestCase
 
+from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.strategies.models import SignalPlanLink
 from apps.strategies.resolver import (
@@ -174,3 +176,62 @@ class SeedWatchlistCommandTests(TestCase):
     def test_dry_run_creates_nothing(self):
         call_command('seed_watchlist', '--dry-run', stdout=StringIO())
         self.assertEqual(SignalPlanLink.objects.count(), 0)
+
+
+class WatchlistAdminAndSelectorTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username='staff-user', password='x', is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Research', exchange_id='binance',
+            balance_usdt=Decimal('0'), is_testnet=False,
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC',
+        )
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='trend_breakout', timeframe='1d',
+        )
+
+    def test_watchlist_mode_is_persisted_by_signals_desk(self):
+        self.client.force_login(self.user)
+        resp = self.client.post('/signals/', {
+            'action': 'set_strategy_mode',
+            'account_id': self.account.id,
+            'scan_strategy': 'WATCHLIST',
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().strategy_mode, 'WATCHLIST',
+        )
+
+    def test_radar_accepts_watchlist_without_changing_global_mode(self):
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'AUTO'
+        gs.save(update_fields=['strategy_mode'])
+        self.client.force_login(self.user)
+        resp = self.client.get(
+            f'/signals/?account_id={self.account.id}&radar_strategy=WATCHLIST',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['radar_strategy'], 'WATCHLIST')
+
+    def test_plan_link_is_editable_in_admin(self):
+        from django.contrib import admin
+
+        from apps.strategies.admin import SignalPlanLinkAdmin
+
+        self.assertIsInstance(admin.site._registry[SignalPlanLink], SignalPlanLinkAdmin)
+        self.assertIn('is_enabled', SignalPlanLinkAdmin.list_editable)
+        self.assertIn('priority', SignalPlanLinkAdmin.list_editable)
+
+    def test_account_admin_shows_research_only(self):
+        from django.contrib import admin
+
+        from apps.exchanges.admin import ExchangeAccountAdmin
+
+        model_admin = admin.site._registry[ExchangeAccount]
+        self.assertIsInstance(model_admin, ExchangeAccountAdmin)
+        self.assertIn('research_only', ExchangeAccountAdmin.list_display)
+        self.assertIn('research_only', ExchangeAccountAdmin.list_filter)
