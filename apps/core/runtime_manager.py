@@ -181,17 +181,30 @@ class RuntimeServiceManager:
         from django.utils import timezone
 
         from apps.core.models import SystemHeartbeat
+        from apps.core.scheduler_worker import pid_alive
 
         hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
         age_minutes = None
+        process_alive = True
         if hb is not None:
             age_minutes = max(0.0, (timezone.now() - hb.last_seen).total_seconds() / 60.0)
-        fresh = bool(age_minutes is not None and age_minutes <= cls.HEARTBEAT_FRESH_MINUTES)
+            pid = (hb.details or {}).get('pid')
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                # Свежая метка не доказывает, что процесс жив: после остановки
+                # она остаётся «свежей» ещё четверть часа, и экран показывал
+                # работающий планировщик при выключенной системе.
+                process_alive = pid_alive(pid)
+        fresh = bool(
+            age_minutes is not None
+            and age_minutes <= cls.HEARTBEAT_FRESH_MINUTES
+            and process_alive
+        )
         with cls._lock:
             in_app_running = bool(cls._state['scheduler']['running'])
         return {
             'heartbeat_fresh': fresh,
             'heartbeat_age_minutes': age_minutes,
+            'process_alive': process_alive,
             'in_app_running': in_app_running,
             'active': bool(fresh or in_app_running),
         }

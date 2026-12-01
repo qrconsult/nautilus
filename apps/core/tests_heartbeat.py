@@ -71,6 +71,22 @@ class SchedulerHeartbeatTests(TestCase):
         self.assertIn('heartbeat', data['scheduler']['last_status'])
         self.assertIsNotNone(data['scheduler']['last_run'])
 
+    def test_scheduler_with_dead_process_pid_is_not_active(self):
+        # Метка свежая, но процесса с этим PID уже нет: планировщик остановлен,
+        # а не работает. Иначе экран показывает идущую обработку при выключке.
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={
+                'last_seen': timezone.now(),
+                'details': {'source': 'worker', 'pid': 29728},
+            },
+        )
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=False):
+            data = self.client.get('/api/system/services/').json()['services']
+        self.assertFalse(data['scheduler_heartbeat']['fresh'])
+        self.assertFalse(data['scheduler']['active'])
+        self.assertFalse(data['scheduler']['process_alive'])
+
     def test_scheduler_stale_heartbeat_is_not_active(self):
         SystemHeartbeat.objects.update_or_create(
             name='market_data_scheduler',

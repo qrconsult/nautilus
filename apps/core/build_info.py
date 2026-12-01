@@ -108,21 +108,39 @@ def build_details() -> dict:
     }
 
 
+def _process_is_alive(details: dict) -> bool:
+    """Существует ли ещё процесс, записавший heartbeat.
+
+    Свежести метки недостаточно: остановленный или упавший воркер оставляет
+    последнюю запись, и она выглядит «живой» ещё четверть часа. Если PID в
+    метке нет (например, контейнер), доверяем свежести.
+    """
+    pid = details.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True
+    from apps.core.scheduler_worker import pid_alive
+
+    return pid_alive(pid)
+
+
 def describe_stale_process(details: dict | None, last_seen=None) -> dict | None:
     """Сравнивает версию процесса с репозиторием.
 
     Возвращает словарь для предупреждения на экране или None, если версии
     совпадают, сравнивать нечего или процесс уже не работает.
 
-    Свежесть обязательна: остановленный воркер оставляет в базе последнюю
-    запись с прежним коммитом, и без этой проверки экран сообщал бы
-    «работает на старой версии» при полностью выключенной системе.
+    Проверка живости обязательна: остановленный воркер оставляет в базе
+    последнюю запись с прежним коммитом. Без неё экран сообщал бы
+    «работает на старой версии» при полностью выключенной системе, и
+    сообщение нельзя было бы отличить от настоящего рассинхрона.
     """
     details = details or {}
     running = details.get('git_commit')
     if not running:
         return None
     if not _heartbeat_is_fresh(last_seen):
+        return None
+    if not _process_is_alive(details):
         return None
     actual = current_commit()
     if not actual or actual == running:

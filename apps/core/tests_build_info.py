@@ -46,6 +46,24 @@ class BuildInfoTests(SimpleTestCase):
         )
         self.assertIsNone(stale)
 
+    def test_no_warning_when_process_pid_is_gone(self):
+        # Свежая метка от процесса, которого уже нет: он не перезапущен,
+        # он просто остановлен. Предупреждение о старой версии тут неуместно.
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=False):
+            stale = build_info.describe_stale_process(
+                {'git_commit': 'deadbeef1234', 'pid': 29728},
+                timezone.now(),
+            )
+        self.assertIsNone(stale)
+
+    def test_warning_when_process_pid_is_alive(self):
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True):
+            stale = build_info.describe_stale_process(
+                {'git_commit': 'deadbeef1234', 'pid': 29728},
+                timezone.now(),
+            )
+        self.assertIsNotNone(stale)
+
     def test_no_warning_without_heartbeat_time(self):
         self.assertIsNone(
             build_info.describe_stale_process({'git_commit': 'deadbeef1234'}, None)

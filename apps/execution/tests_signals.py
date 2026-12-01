@@ -563,7 +563,8 @@ class SignalCoPilotTests(TestCase):
         )
         self.client.force_login(self.user)
 
-        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        with patch('apps.core.scheduler_worker.pid_alive', return_value=True):
+            resp = self.client.get(f"/signals/?account_id={self.account.id}")
 
         self.assertEqual(resp.status_code, 200)
         self.assertIsNotNone(resp.context["process_stale"])

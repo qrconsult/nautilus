@@ -1056,10 +1056,15 @@ def api_system_services(request):
         scheduler = services.get('scheduler') or {}
         scheduler['active'] = activity['active']
         scheduler['heartbeat_fresh'] = activity['heartbeat_fresh']
+        scheduler['process_alive'] = activity['process_alive']
         if activity['heartbeat_fresh'] and not scheduler.get('running'):
             scheduler['last_status'] = 'Работает (подтверждено heartbeat)'
             scheduler['last_run'] = heartbeat['last_seen']
+        elif not activity['process_alive']:
+            # Метка свежая, но процесса нет: воркер остановлен или упал.
+            scheduler['last_status'] = 'Остановлен (процесс не найден)'
         heartbeat['fresh'] = activity['heartbeat_fresh']
+        heartbeat['process_alive'] = activity['process_alive']
         services['scheduler'] = scheduler
         return JsonResponse({'ok': True, 'services': services})
     if request.method != 'POST':
