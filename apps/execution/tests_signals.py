@@ -457,6 +457,45 @@ class SignalCoPilotTests(TestCase):
         self.assertFalse(rows[0]["gate_allowed"])
         self.assertIn("бэктест", rows[0]["gate_reason"].lower())
 
+    def test_signals_desk_warns_when_working_set_mode_is_off(self):
+        # Блок набора не должен обещать «торгуются только эти связки», пока
+        # режим WATCHLIST не включён: при AUTO система оценивает весь рынок,
+        # и карточки по связкам плана не создаются.
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.strategies.models import SignalPlanLink
+
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='trend_breakout', timeframe='1d',
+        )
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'AUTO'
+        gs.save(update_fields=['strategy_mode'])
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Режим набора не включён")
+        self.assertNotContains(resp, "Торгуются только эти связки")
+
+    def test_signals_desk_confirms_working_set_when_mode_is_on(self):
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.strategies.models import SignalPlanLink
+
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='trend_breakout', timeframe='1d',
+        )
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'WATCHLIST'
+        gs.save(update_fields=['strategy_mode'])
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Торгуются только эти связки")
+        self.assertNotContains(resp, "Режим набора не включён")
+
     def test_signals_desk_counts_live_trades_per_link(self):
         from apps.strategies.models import SignalPlanLink
 
