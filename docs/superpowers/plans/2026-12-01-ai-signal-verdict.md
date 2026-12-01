@@ -617,6 +617,7 @@ git commit -m "feat(decision): проход по очереди с бюджет�
 **Files:**
 - Create: `apps/decision/management/__init__.py`, `apps/decision/management/commands/__init__.py`
 - Create: `apps/decision/management/commands/run_verdicts.py`
+- Create: `apps/decision/tests_run_verdicts_command.py`
 - Modify: `apps/market_data/management/commands/run_scheduler.py:97-99`
 - Test: `apps/market_data/tests_scheduler.py`
 
@@ -633,23 +634,53 @@ def test_run_full_cycle_calls_verdict_pass(self):
          patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
          patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
          patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
-        call_command('run_scheduler', once=True, verbosity=0)
+        run_scheduler_cmd.run_full_cycle(force_secondary=True)
     verdicts.assert_called_once()
 
 def test_verdict_failure_does_not_break_cycle(self):
-    # сбой внутри прохода ловится в run_verdicts, поэтому рвём сервис, а не обёртку
+    # Сантехника ловится в run_verdicts, поэтому рвём сервис, а не обёртку.
+    # Вызов идёт напрямую в run_full_cycle, а не через call_command: в
+    # Command.handle весь цикл обёрнут в try/except, и тест через него
+    # проходил бы даже при полностью сломанной обработке ошибки.
     with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
          patch('apps.decision.verdicts.SignalVerdictService.run', side_effect=RuntimeError('сбой')), \
-         patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+         patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss, \
+         patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
+         patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+        run_scheduler_cmd.run_full_cycle(force_secondary=True)  # не бросает
+    rss.assert_called_once()
+    funding.assert_called_once()
+
+def test_verdict_pass_runs_before_rss(self):
+    # Порядок «данные -> вердикт -> RSS» осознан, но без теста съедет
+    # при первой же правке функции.
+    order = []
+    with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+         patch('apps.market_data.management.commands.run_scheduler.run_verdicts', side_effect=lambda: order.append('verdicts')), \
+         patch('apps.market_data.management.commands.run_scheduler.sync_rss', side_effect=lambda: order.append('rss')), \
          patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
          patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
-        call_command('run_scheduler', once=True, verbosity=0)  # не бросает
+        run_scheduler_cmd.run_full_cycle(force_secondary=True)
+    self.assertEqual(order, ['verdicts', 'rss'])
 ```
+
+**Тест на сбой обязан проверять, что цикл продолжился.** Без `rss.assert_called_once()` и `funding.assert_called_once()` он проверяет только «не бросило», а это выполняется и тогда, когда проход молча съел весь цикл. Два утверждения превращают его в проверку «сбой в тени не отменил сбор данных».
+
+**Ни один тест здесь не идёт через `call_command`.** `Command.handle` оборачивает `run_full_cycle` в `try/except Exception` (`run_scheduler.py:159-163`), поэтому через него исключение не выйдет наружу ни при каком дефекте. Вызов напрямую — единственный способ проверить саму обработку.
+
+**`memory/scheduler_worker.json` — рабочий файл, тесты не должны его трогать.** `Command.handle` при `NAUTILUS_SCHEDULER_SOURCE=worker` вызывает `register_worker_pid()`, а тот перезаписывает файл запуска текущим PID. Проверено на живой машине: полный прогон `SchedulerTasksTests` оставляет в файле PID тестового раннера, сохраняя исходный как `launcher_pid`. После этого `stop_worker()` сравнивает чужой PID с heartbeat и отказывает в остановке, а `spawn_worker()` считает запуск свежим. Отказ от `call_command` в этих двух тестах закрывает проблему полностью; отдельно патчить `register_worker_pid` не нужно.
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_scheduler.SchedulerTasksTests.test_run_full_cycle_calls_verdict_pass --parallel 1`
 Expected: FAIL — `AttributeError: <module ...> does not have the attribute 'run_verdicts'`
+
+Перед коммитом проверить, что тесты не трогают файл запуска:
+
+```
+git status --porcelain memory/
+```
+Expected: пусто. Файл в `.gitignore`, поэтому вместо `git status` допустимо сверить содержимое `memory/scheduler_worker.json` до и после прогона — оно обязано совпасть.
 
 - [ ] **Step 3: Реализовать команду и хук**
 
@@ -672,7 +703,7 @@ def run_verdicts():
     # Молчаливо пустой проход — тоже событие: чаще всего это исчерпанный бюджет
     # или отсутствие ключа. Без строки в логе проход выглядит как «работает».
     if result.get('skipped_budget'):
-        logger.warning("AI verdicts: бюджет прохода исчерпан, очередь не пуста: %s", result)
+        logger.warning("AI verdicts: budget exhausted, queue is not empty: %s", result)
     return result
 ```
 
@@ -682,20 +713,53 @@ def run_verdicts():
 
 Команда `run_verdicts.py`: `--limit` (int, по умолчанию `None`), `--account` (int, по умолчанию `None`); в `handle` резолвить аккаунт через `ExchangeAccount.objects.filter(id=...)`, вызывать `SignalVerdictService.run(account=..., limit=...)`, писать в stdout счётчики; при выключенном флаге — сообщение «Теневой проход ИИ выключен в настройках».
 
+**`--limit` валидируется.** Отрицательное значение отклонить в `add_arguments` или в начале `handle`: `CommandError("Лимит не может быть отрицательным.")`. Иначе `--limit -1` даёт `processed >= limit` на первой карточке, команда печатает нули и «Проход завершён», а оператор решит, что очередь пуста.
+
+**Вывод команды покрывается тестом.** Ручной прогон не воспроизводим в CI, а два пути — выключенный флаг и несуществующий аккаунт — проверяются без сети и без ключа. Отдельный файл `apps/decision/tests_run_verdicts_command.py`, класс на `TestCase`:
+
+```python
+class RunVerdictsCommandTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='op', password='x')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Op', exchange_id='bybit',
+            balance_usdt=Decimal('1000.00'), is_testnet=False, is_active=True,
+        )
+
+    def test_disabled_flag_reports_and_exits(self):
+        # get_settings() берёт первую строку, а не id=1: правим именно её,
+        # иначе тест создал бы вторую настройку и проверял не тот объект
+        s = SystemGlobalSettings.get_settings()
+        s.ai_verdict_enabled = False
+        s.save()
+        out = StringIO()
+        call_command('run_verdicts', stdout=out)
+        self.assertIn('выключен в настройках', out.getvalue())
+
+    def test_unknown_account_raises_command_error(self):
+        with self.assertRaises(CommandError):
+            call_command('run_verdicts', account=999999, stdout=StringIO())
+
+    def test_negative_limit_is_rejected(self):
+        with self.assertRaises(CommandError):
+            call_command('run_verdicts', limit=-1, stdout=StringIO())
+```
+
+**Проверка лимита идёт до `run()`.** Иначе при выключенном флаге `run` вернёт нули раньше, чем дойдёт до валидации, и тест на отрицательный лимит проверял бы не то. Порядок в `handle`: флаг не проверяется отдельно, сначала валидация аргументов, затем разрешение аккаунта, затем `run`.
+
+**Файл оканчивается переводом строки.** `git diff` помечает отсутствие `\ No newline at end of file`, и линтеры считают это дефектом.
+
+**Логи в `run_verdicts()` — на одном языке.** В файле `run_scheduler.py` все сообщения английские (`Funding backfill failed...`, `Post-RSS knowledge pipeline failed...`), значит и новые должны быть английскими: `"AI verdicts: budget exhausted, queue is not empty: %s"`. Русский текст в логах файла, где всё остальное английское, читается как случайная вставка, а логи — не пользовательский интерфейс, требование «на русском» к ним не относится.
+
 - [ ] **Step 4: Убедиться, что тесты проходят**
 
-Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_scheduler --parallel 1`
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_scheduler apps.decision.tests_run_verdicts_command --parallel 1`
 Expected: OK
 
-- [ ] **Step 5: Ручная проверка без ключа**
-
-Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --limit 3`
-Expected: сообщение о выключенном флаге либо счётчики с `unavailable > 0`, ни одного исключения.
-
-- [ ] **Step 6: Коммит**
+- [ ] **Step 5: Коммит**
 
 ```bash
-git add apps/decision/management apps/market_data/management/commands/run_scheduler.py apps/market_data/tests_scheduler.py
+git add apps/decision/management apps/decision/tests_run_verdicts_command.py apps/market_data/management/commands/run_scheduler.py apps/market_data/tests_scheduler.py
 git commit -m "feat(decision): команда run_verdicts и запуск после цикла"
 ```
 
@@ -714,7 +778,9 @@ git commit -m "feat(decision): команда run_verdicts и запуск по�
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='')`: создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='EXPIRED', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now(), signal={'strategy': 'triple_supertrend', 'timeframe': '1d'}, outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`.
+Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='', strategy='triple_supertrend')`: создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='EXPIRED', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now(), signal={'strategy': strategy, 'timeframe': '1d'}, outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy=strategy, timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`.
+
+**`strategy` — параметр, а не константа.** Последний тест сравнивает сводку по двум разным связкам, и ему нужны две группы с разным профит-фактором. С общей стратегией обе группы слились бы в одну.
 
 **`signal` обязателен.** `count_outcomes` группирует по `signal['strategy']` и `signal['timeframe']`, а `TradeProposal.signal` по умолчанию — пустой словарь (`apps/execution/models.py`). Без явного `signal` все карточки попадут в группу `(symbol, 'unknown', '')`, и каждый тест упадёт с `KeyError` на `self.key`. Проверь фактические имена полей исхода в `apps/execution/models.py` (`outcome_failure_reason` — `CharField(max_length=24)`); используй существующие.
 
@@ -790,6 +856,20 @@ class VerdictStatsTests(TestCase):
         for _ in range(7):
             self._finalized(r=1.0, pnl=10, decision='APPROVE')
         self.assertFalse(shadow_summary(self.account)['total']['alarm'])
+
+    def test_total_profit_factor_sums_buckets_not_averages_links(self):
+        # Связка А: 30 плюсов по 10, убытков нет — своего PF не даёт.
+        # Связка Б: один плюс на 1 и один минус на 50 — PF 0,02.
+        # Среднее по связкам дало бы 0,02 и «сравнение невозможно»;
+        # сумма бакетов даёт 301 / 50 = 6,02 и вердикт «режет заработок».
+        for _ in range(30):
+            self._finalized(r=1.0, pnl=10, decision='REJECT')
+        self._finalized(r=1.0, pnl=1, decision='REJECT', strategy='trend_breakout')
+        self._finalized(r=-1.0, pnl=-50, decision='REJECT', strategy='trend_breakout')
+        summary = shadow_summary(self.account)
+        self.assertEqual(summary['total']['rejected_finished'], 32)
+        self.assertEqual(summary['total']['rejected_pf'], 6.02)
+        self.assertEqual(summary['total']['verdict_tone'], 'bad')
 ```
 
 - [ ] **Step 2: Убедиться, что тесты падают**
@@ -816,17 +896,41 @@ if verdict_filter == 'only_approve' and decision != 'APPROVE':
 
 `verdict_counts(account)` — `SignalVerdict.objects.filter(account=account).values('decision').annotate(n=Count('id'))`, вернуть словарь `{'APPROVE': n, 'REJECT': n, 'UNAVAILABLE': n}` с нулями по умолчанию.
 
+Сложение бакетов — отдельная функция, чтобы её можно было прочитать и проверить:
+
+```python
+def _merge_buckets(buckets) -> dict:
+    """Почленное сложение бакетов: сумма денег, а не среднее коэффициентов."""
+    merged = {
+        'count': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
+        'total_pnl': 0.0, 'total_r': 0.0,
+        'gross_win': 0.0, 'gross_loss': 0.0,
+    }
+    for bucket in buckets:
+        for field in merged:
+            merged[field] += bucket.get(field) or 0
+    return merged
+```
+
+`signal` может быть не словарём (битая карточка) — `count_outcomes` уже защищён в исходном теле (`payload = sig if isinstance(sig, dict) else {}`), проверь, что при переносе эта защита не потерялась: без неё одна карточка с `signal=[]` уронит страницу, а страница открывается каждым запросом.
+
 `shadow_summary(account)`:
 - `rejected = count_outcomes(account, verdict_filter='only_reject')`, `approved = count_outcomes(account, verdict_filter='only_approve')`.
-- `per_link` — ключи из группировки отклонённых: `{'rejected': N, 'pf': float|None}`, где `N` — `count` из `rejected` (завершённых отклонённых), `pf = profit_factor(bucket)` по группе отклонённых. Лишний `finished` не нужен: он потребовал бы третьего запроса, а интерфейс задачи 8 показывает только `rejected` и `pf`. Если по связке нет отклонённых, `rejected = 0` и `pf = None`.
+- `per_link` — ключи из **объединения** ключей `rejected` и `approved` (одним проходом, без третьего запроса): `{'rejected': N, 'rejected_total': M, 'pf': float|None}`, где `N` — `count` из `rejected` (завершённые отклонённые сделки), `M` — сколько сигналов ИИ отклонил по этой связке вообще, `pf = profit_factor(bucket)` по группе отклонённых. Если по связке нет отклонённых, `rejected = 0` и `pf = None`.
+
+**`rejected` и `rejected_total` — разные числа, и путать их нельзя.** `rejected` — это сделки с завершённым исходом, они идут в профит-фактор. `rejected_total` — все отклонённые карточки, включая те, что ещё не завершились. На экране нужны оба: «отклонено: 50, завершено: 12» читается однозначно, а «отклонено: 12» рядом со строкой «живых сделок: 3» создаёт ложное впечатление, что ИИ отклонил всего двенадцать сигналов. `M` берётся одним запросом: `SignalVerdict.objects.filter(account=account, decision='REJECT').values('pair_symbol', 'strategy', 'timeframe').annotate(n=Count('id'))` — это один запрос по индексу `(pair_symbol, strategy, timeframe)`, а не запрос на связку.
 - `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
 
-Правило текста, порядок проверок важен:
+**Сводный профит-фактор складывается по бакетам, а не усредняется по связкам.** `rejected_finished` — сумма `count` по связкам, `rejected_pf = profit_factor(суммарный_бакет)`, где суммарный бакет — почленное сложение `gross_win` и `gross_loss` по всем связкам, и только потом деление. Усреднение готовых PF — грубая ошибка: связка с одной сделкой и PF 300 уравняется в весе со связкой на сто сделок, и сводка покажет прибыльный фильтр там, где он убыточен. Готовые `profit_factor(bucket)` по каждой связке остаются только в `per_link`, для разбора. Бакеты обеих групп берутся из одного прохода по `count_outcomes`: `rejected` и `approved` — уже готовые словари, складывать нужно их значения, а не пересчитывать запрос.
+
+Правило текста. Порядок проверок важен, и он выведен из арифметики, а не из вкуса:
+
 - `not ready` → `verdict_text = f"Тень: {n} из 30 отклонённых сделок завершено. Данных для вывода о фильтре пока нет."`, `verdict_tone = 'muted'`.
-- `ready` и `rejected_pf is not None` и `rejected_pf > 1.2` → `"Фильтр отклоняет прибыльные сделки: профит-фактор отклонённых {rejected_pf}. Он режет заработок."`, `'bad'`. Эта проверка идёт **до** проверки на `None`: убыточность отклонённой группы видна и без второй группы, а `test_shadow_summary_flags_filter_cutting_profit` состоит только из отклонённых карточек — при обратном порядке `approved_pf` был бы `None` и тест получил бы «Сравнение невозможно» вместо «режет заработок».
-- `ready` и (`rejected_pf is None` или `approved_pf is None`) → `"Сравнение невозможно: в одной из групп ещё нет убыточных сделок."`, `'muted'`.
+- `ready` и `rejected_pf is None` → у отклонённых нет ни одной убыточной сделки, значит фильтр отбрасывает только прибыль. `"Фильтр отклоняет только прибыльные сделки: убыточных среди отклонённых нет."`, `'bad'`. Эта ветка обязана стоять **до** любых сравнений: `profit_factor` возвращает `None` именно при нулевом валовом убытке, и трактовать это как «сравнение невозможно» — значит назвать худший случай фильтра неопределённостью.
+- `ready` и `rejected_pf > 1.2` → `"Фильтр отклоняет прибыльные сделки: профит-фактор отклонённых {rejected_pf}. Он режет заработок."`, `'bad'`. Проверка идёт до проверки на `approved_pf is None`: убыточность отклонённой группы видна и без второй группы, а `test_shadow_summary_flags_filter_cutting_profit` состоит только из отклонённых карточек — при обратном порядке тест получил бы «Сравнение невозможно» вместо «режет заработок».
+- `ready` и `approved_pf is None` → `"Сравнение невозможно: среди одобренных ещё нет убыточных сделок."`, `'muted'`.
 - `ready` и `rejected_pf < 1.0` и `approved_pf >= 1.2` → `"Фильтр помогает: отклонённые PF {rejected_pf} против одобренных {approved_pf}."`, `'good'`.
-- иначе → `"Разница между группами не выражена: отклонённые PF {rejected_pf}, одобренные PF {approved_pf}."`, `'warn'`.
+- иначе → `"Разница между группами не выражена: отклонённые PF {rejected_pf}, одобренные PF {approved_pf}."`, `'warn'`. Сюда попадают случаи вроде «отклонённые 1,1 против одобренных 1,15»: разница есть, но она внутри шума, и объявлять её пользой фильтра нельзя.
 
 В `views.py` заменить `_plan_live_counts`/`_live_profit_factor` на импорт `count_outcomes as _plan_live_counts` и `profit_factor as _live_profit_factor` — вызовы на строках 2445 и 2479 не меняются.
 
@@ -853,7 +957,7 @@ git commit -m "feat(execution): живая статистика с фильтр�
 
 **Interfaces:**
 - Consumes: `shadow_summary` из Task 7; `SignalVerdictService.is_configured`, `pending_count` из Tasks 4–5.
-- Produces: ключи контекста `plan_rows[*].ai_rejected`, `plan_rows[*].ai_rejected_pf`, `ai_shadow` (словарь `total`), `ai_configured` (bool), `ai_pending` (int).
+- Produces: ключи контекста `plan_rows[*].ai_rejected`, `plan_rows[*].ai_rejected_total`, `plan_rows[*].ai_rejected_pf`, `ai_shadow` (словарь `total`), `ai_configured` (bool), `ai_pending` (int).
 
 - [ ] **Step 1: Написать падающий тест**
 
@@ -868,6 +972,7 @@ class PlanShadowStatsTests(TestCase):
         self.assertContains(response, 'Тень: 1 из 30')
         row = response.context['plan_rows'][0]
         self.assertEqual(row['ai_rejected'], 1)
+        self.assertEqual(row['ai_rejected_total'], 1)
 
     @patch('apps.decision.verdicts.SignalVerdictService.is_configured', return_value=False)
     def test_plan_block_says_ai_not_configured(self, _configured):
@@ -885,9 +990,11 @@ Expected: FAIL — `KeyError: 'ai_rejected'`
 
 В `signals_desk_view` рядом с `live_counts`: `ai_shadow = shadow_summary(account)`. Отдельный запрос по отклонённым не нужен — `ai_shadow['per_link']` уже содержит их. Ленивый импорт `from apps.decision.verdicts import SignalVerdictService` для `ai_configured = SignalVerdictService.is_configured()` и `ai_pending = SignalVerdictService.pending_count(account)`; оба в `try/except`, при ошибке `False`/`0`.
 
-В `plan_rows.append` добавить `'ai_rejected': int((ai_shadow['per_link'].get(key) or {}).get('rejected') or 0)` и `'ai_rejected_pf': (ai_shadow['per_link'].get(key) or {}).get('pf')`, где `key = (link.pair.symbol, link.strategy, link.timeframe)`.
+В `plan_rows.append` добавить `'ai_rejected': int((ai_shadow['per_link'].get(key) or {}).get('rejected') or 0)`, `'ai_rejected_total': int((ai_shadow['per_link'].get(key) or {}).get('rejected_total') or 0)` и `'ai_rejected_pf': (ai_shadow['per_link'].get(key) or {}).get('pf')`, где `key = (link.pair.symbol, link.strategy, link.timeframe)`.
 
-Шаблон: после колонки «Живых сделок» — колонка «ИИ отклонил» с ячейкой `{{ row.ai_rejected }}{% if row.ai_rejected_pf %} · PF {{ row.ai_rejected_pf }}{% endif %}`, пустое состояние «нет». Над таблицей — строка состояния, и она показывает состояние данных всегда, независимо от ключа: бейдж `ai_shadow.total.verdict_text` с классом по `ai_shadow.total.verdict_tone`. Дополнительно: при `not ai_configured` — бейдж `ds-badge-muted` «ИИ не настроен: нет ключа провайдера»; если `ai_configured and ai_pending` — бейдж «Без вердикта ИИ: {{ ai_pending }}»; если `ai_shadow.total.alarm` — бейдж `ds-badge-warn` «ИИ отклоняет больше половины сигналов: {{ ai_shadow.total.reject_share|floatformat:2 }}».
+Шаблон: после колонки «Живых сделок» — колонка «ИИ отклонил» с ячейкой `{{ row.ai_rejected_total }}{% if row.ai_rejected %}<span class="ds-muted"> · завершено {{ row.ai_rejected }}</span>{% endif %}{% if row.ai_rejected_pf %} · PF {{ row.ai_rejected_pf }}{% endif %}`, пустое состояние «нет».
+
+Два числа, а не одно: «отклонено 50 · завершено 12» показывает и объём работы фильтра, и вес доказательства. Одно число заставило бы оператора гадать, о чём оно. Над таблицей — строка состояния, и она показывает состояние данных всегда, независимо от ключа: бейдж `ai_shadow.total.verdict_text` с классом по `ai_shadow.total.verdict_tone`. Дополнительно: при `not ai_configured` — бейдж `ds-badge-muted` «ИИ не настроен: нет ключа провайдера»; если `ai_configured and ai_pending` — бейдж «Без вердикта ИИ: {{ ai_pending }}»; если `ai_shadow.total.alarm` — бейдж `ds-badge-warn` «ИИ отклоняет больше половины сигналов: {{ ai_shadow.total.reject_share|floatformat:2 }}».
 
 Счётчик теней не прячется за отсутствием ключа: он говорит о состоянии данных, а бейдж настройки — о состоянии конфигурации. Иначе на счёте без ключа оператор не увидит, сколько отклонённых сделок уже накопилось.
 
