@@ -242,6 +242,9 @@
             {% if heartbeat %}
                 <span><i class="bi bi-heart-pulse text-success"></i> Последний цикл: {{ heartbeat.last_seen|date:"d.m H:i" }} {{ tz_label }}</span>
             {% endif %}
+            {% if heartbeat.details.protected_truncated %}
+                <span class="text-warning" title="Незавершённых карточек больше, чем помещается в цикл: часть исходов не получит свежую цену и может истечь без оценки. Сократите число открытых карточек."><i class="bi bi-exclamation-triangle"></i> Карточек вне цикла: {{ heartbeat.details.protected_truncated }}</span>
+            {% endif %}
             {% if snapshot_degraded %}
                 <span class="text-warning" title="Снимок рынка пуст: биржа не ответила или изменился формат. Цикл идёт по одной паре и может не уложиться в интервал."><i class="bi bi-exclamation-triangle"></i> Снимок рынка недоступен, сбор идёт по одной паре</span>
             {% endif %}

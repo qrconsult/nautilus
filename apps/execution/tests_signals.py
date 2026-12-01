@@ -1164,6 +1164,36 @@ class SignalCoPilotTests(TestCase):
         self.assertNotContains(resp, "btnWorkerToggle")
         self.assertNotContains(resp, "btnRefreshNow")
 
+    def test_signals_page_warns_about_cards_left_out_of_cycle(self):
+        SystemHeartbeat.objects.update_or_create(
+            name="market_data_scheduler",
+            defaults={
+                "last_seen": timezone.now(),
+                "details": {"source": "worker", "protected_truncated": 3},
+            },
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get("/signals/")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Карточек вне цикла: 3")
+
+    def test_signals_page_hides_warning_without_truncation(self):
+        SystemHeartbeat.objects.update_or_create(
+            name="market_data_scheduler",
+            defaults={
+                "last_seen": timezone.now(),
+                "details": {"source": "worker", "protected_truncated": 0},
+            },
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get("/signals/")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, "Карточек вне цикла")
+
     def test_signals_page_shows_stop_action_for_ui_managed_worker(self):
         self.user.is_staff = True
         self.user.save(update_fields=["is_staff"])
