@@ -436,6 +436,33 @@ class SignalCoPilotTests(TestCase):
         self.assertIsNotNone(proposal)
         self.assertEqual(proposal.mode, "LIVE")
 
+    def test_signals_desk_shows_working_set_block(self):
+        from apps.strategies.models import SignalPlanLink
+
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='trend_breakout', timeframe='1d',
+        )
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Рабочий набор")
+        rows = resp.context["plan_rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["symbol"], self.pair.symbol)
+        self.assertEqual(rows[0]["timeframe"], "1d")
+        self.assertFalse(rows[0]["gate_allowed"])
+        self.assertIn("бэктест", rows[0]["gate_reason"].lower())
+
+    def test_signals_desk_plan_rows_empty_without_links(self):
+        self.client.force_login(self.user)
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["plan_rows"], [])
+
     def test_signals_desk_view_full_manual_workflow(self):
         self.user.is_staff = True
         self.user.save(update_fields=["is_staff"])

@@ -249,6 +249,74 @@
         </div>
     </div>
 
+    <!-- Рабочий набор: только связки, прошедшие walk-forward -->
+    <div class="ds-card mb-4" id="workingSetBox">
+        <div class="ds-card-header flex-wrap gap-2">
+            <div>
+                <span><i class="bi bi-list-check"></i> Рабочий набор</span>
+                <div class="small muted mt-1">
+                    {% if plan_rows %}
+                        Торгуются только эти связки: радар и автосканер показывают сигналы лишь по ним.
+                    {% else %}
+                        План не заполнен. Наполните его командой seed_watchlist.
+                    {% endif %}
+                </div>
+            </div>
+            {% if request.user.is_staff %}
+                <form method="POST" class="d-inline">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="set_strategy_mode">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                    <input type="hidden" name="scan_strategy" value="WATCHLIST">
+                    <button type="submit" class="ds-btn ds-btn-sm"{% if global_settings.strategy_mode == 'WATCHLIST' %} disabled{% endif %}>
+                        {% if global_settings.strategy_mode == 'WATCHLIST' %}Рабочий набор включён{% else %}Включить рабочий набор{% endif %}
+                    </button>
+                </form>
+            {% endif %}
+        </div>
+        {% if plan_rows %}
+        <div class="ds-card-body p-0">
+            <div class="table-responsive">
+                <table class="ds-table">
+                    <thead>
+                        <tr>
+                            <th>Пара</th>
+                            <th>Стратегия</th>
+                            <th>ТФ</th>
+                            <th>Сделок</th>
+                            <th>PF</th>
+                            <th>Просадка</th>
+                            <th>Гейт</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in plan_rows %}
+                            <tr>
+                                <td class="mono">{{ row.symbol }}</td>
+                                <td>
+                                    {{ row.strategy_label }}
+                                    {% if not row.is_enabled %}<span class="ds-badge ds-badge-muted">выключена</span>{% endif %}
+                                </td>
+                                <td class="mono">{{ row.timeframe }}</td>
+                                <td class="mono">{{ row.trades|default_if_none:"—" }}</td>
+                                <td class="mono">{{ row.profit_factor|default_if_none:"—" }}</td>
+                                <td class="mono">{% if row.max_drawdown_pct is not None %}{{ row.max_drawdown_pct }}%{% else %}—{% endif %}</td>
+                                <td>
+                                    {% if row.gate_allowed %}
+                                        <span class="ds-badge ds-badge-long">LIVE разрешён</span>
+                                    {% else %}
+                                        <span class="ds-badge ds-badge-warn" title="{{ row.gate_reason }}">{{ row.gate_reason }}</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
+    </div>
+
     <!-- 1. Макро-саммари и фильтр сделок (простым языком) -->
     <section class="sig-climate" aria-label="Макро-фон и фильтр сигналов">
         <div class="sig-climate-grid">

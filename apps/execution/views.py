@@ -47,7 +47,9 @@ from apps.strategies.orchestrator import Orchestrator
 from apps.strategies.carry import CarryAnalyzer  # noqa: F401
 from apps.strategies.carry_radar import CarryRadarService
 from apps.strategies.lab_jobs import LabJobManager
-from apps.strategies.models import BacktestResult, CarryPosition, LabJob, RadarSnapshot
+from apps.strategies.models import (
+    BacktestResult, CarryPosition, LabJob, RadarSnapshot, SignalPlanLink,
+)
 # Keep the engine importable from views: tests patch it to prove research is async.
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.resolver import (
@@ -57,6 +59,7 @@ from apps.strategies.resolver import (
 )
 from apps.strategies.snapshots import RadarSnapshotService
 from apps.strategies.studio import StrategyStudioService
+from apps.strategies.watchlist import PLAN_STRATEGY_LABELS
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
 from apps.decision.influencer_context import InfluencerContextService
@@ -2297,6 +2300,37 @@ def signals_desk_view(request):
     except Exception:
         btc_div = None
 
+    # Рабочий набор: что включено и что об этом говорит гейт.
+    plan_rows = []
+    for link in (
+        SignalPlanLink.objects.filter(pair__exchange=account)
+        .select_related('pair')
+        .order_by('priority', 'id')
+    ):
+        result = (
+            BacktestResult.objects
+            .filter(pair=link.pair, strategy=link.strategy, timeframe=link.timeframe)
+            .order_by('-created_at')
+            .first()
+        )
+        decision = ResearchGate.evaluate_result(result, global_settings) if result else None
+        metrics = (result.metrics or {}) if result else {}
+        pf = metrics.get('profit_factor')
+        plan_rows.append({
+            'symbol': link.pair.symbol,
+            'strategy': link.strategy,
+            'strategy_label': PLAN_STRATEGY_LABELS.get(link.strategy, link.strategy),
+            'timeframe': link.timeframe,
+            'trades': result.oos_trades if result else None,
+            'profit_factor': round(float(pf), 2) if pf is not None else None,
+            'max_drawdown_pct': (
+                round(float(result.oos_max_drawdown_pct), 1) if result else None
+            ),
+            'gate_allowed': bool(decision.allowed) if decision else None,
+            'gate_reason': decision.reason if decision else 'нет бэктеста',
+            'is_enabled': link.is_enabled,
+        })
+
     context = {
         'nav_active': 'signals',
         'accounts': accounts,
@@ -2316,6 +2350,7 @@ def signals_desk_view(request):
         'radar_tf': radar_tf,
         'radar_tf_options': radar_tf_options,
         'radar_strategy': radar_strategy,
+        'plan_rows': plan_rows,
         'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,
         'fund_snapshot': fund_snapshot,
