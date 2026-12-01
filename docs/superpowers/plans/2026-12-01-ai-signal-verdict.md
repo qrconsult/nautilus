@@ -263,7 +263,9 @@ class VerdictInputTests(TestCase):
 
     def test_short_rr_ratio_flips_the_denominator(self):
         # SHORT: (entry - tp) / (stop - entry) = (100 - 90) / (105 - 100) = 2.0
-        short = self._proposal()
+        # берём карточку из setUp: вторая PENDING по той же паре нарушит
+        # uniq_pending_proposal_per_pair
+        short = self.proposal
         short.side = 'SHORT'
         short.take_profit_price = 90
         short.stop_loss_price = 105
@@ -283,7 +285,7 @@ Expected: FAIL — `ModuleNotFoundError: apps.decision.verdicts`
 
 `build_input` собирает плоский словарь: `pair`, `side`, `strategy`, `timeframe`, `entry_price`, `stop_loss`, `take_profit`, `stop_pct`, `rr_ratio`, `rules_reason`, `signal_at`, `derivatives` (`funding_rate_pct`, `oi_usd`, `oi_change_24h_pct` из `proposal.signal['metrics']`), `indicators` (результат `indicator_snapshot(proposal.pair, timeframe, now=proposal.created_at)`), `base_rates` (`available`, `sample_size`, `summary_line` из `HistoricalStatsService.compute_setup_base_rates(..., timeframe=timeframe, now=proposal.created_at)` в `try/except`, при ошибке `{'available': False, 'sample_size': 0, 'summary_line': ''}`).
 
-`atr_pct` в `derivatives` не дублируется: ATR — это индикатор, а не метрика деривативов, и он уже приходит в `indicators['atr_pct']`, посчитанный на момент сигнала из свечей. В `signal['metrics']` его никогда не бывает: единственный источник `metrics` — `apps/strategies/studio.py:1051`, и он кладёт только `funding_rate_pct`. Поле-пустышка в входе модели хуже, чем его отсутствие.
+`atr_pct` в `derivatives` не дублируется. Причин две. Первая: для рабочего набора его в `metrics` нет — сигналы Studio кладут только `funding_rate_pct` (`apps/strategies/studio.py:1051`), а связки плана идут через `apps/strategies/resolver.py:181`. Вторая, важнее: старый `moderate_trend` (`apps/strategies/services.py:321,347,370,386`) кладёт свой ATR, посчитанный по его собственным барам и умноженный на 100. Два ATR из разных источников под одним именем в одном входе модели — хуже, чем один канонический. Канонический — `indicators['atr_pct']`, он считается на момент сигнала из свечей и совпадает с тем, что видит панель качества данных (`apps/market_data/quality.py:224`).
 
 Все значения приводятся к JSON-совместимым: `Decimal` → `float`, `datetime` → ISO-строка. `rr_ratio` считается как `(tp - entry) / (entry - stop)` для `LONG` и `(entry - tp) / (stop - entry)` для `SHORT`; `None`, если тейк или стоп отсутствуют либо знаменатель нулевой.
 
