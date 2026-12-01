@@ -512,17 +512,60 @@ class VerdictRunTests(TestCase):
         # читаем из базы: обратная связь на объекте карточки может быть закэширована
         verdict = SignalVerdict.objects.get(proposal=old)
         self.assertEqual(verdict.error, 'TOO_OLD')
-        self.assertEqual(verdict.attempts, 3)
+        # провайдер не вызывался ни разу — счётчик обязан это отражать
+        self.assertEqual(verdict.attempts, 0)
+        self.assertEqual(verdict.input_snapshot, {})
+        self.assertEqual(verdict.input_digest, '')
         self.assertEqual(result['evaluated'], 0)
 
     @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
     def test_unavailable_card_is_retried_until_three_attempts(self, call):
         self._make_card()
-        SignalVerdictService.run(account=self.account, limit=1)
-        SignalVerdictService.run(account=self.account, limit=1)
-        SignalVerdictService.run(account=self.account, limit=1)
+        first = SignalVerdictService.run(account=self.account, limit=1)
+        second = SignalVerdictService.run(account=self.account, limit=1)
+        third = SignalVerdictService.run(account=self.account, limit=1)
         self.assertEqual(call.call_count, 3)
+        self.assertEqual(first['unavailable'], 1)
+        self.assertEqual(second['unavailable'], 1)
+        self.assertEqual(third['unavailable'], 1)
         self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}')
+    def test_approved_counter_is_reported(self, _call):
+        self._make_card()
+        result = SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(result['approved'], 1)
+        self.assertEqual(result['rejected'], 0)
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": false, "confidence": 0.8, "risk_level": "HIGH", "reasoning": "Против тренда"}')
+    def test_rejected_counter_is_reported(self, _call):
+        self._make_card()
+        result = SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(result['rejected'], 1)
+        self.assertEqual(result['approved'], 0)
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}')
+    def test_broken_card_does_not_stop_the_pass(self, call):
+        # signal не словарь: карточка получает UNAVAILABLE, но проход идёт дальше
+        cards = self._make_cards(2)
+        TradeProposal.objects.filter(pk=cards[0].pk).update(signal=['не', 'словарь'])
+        result = SignalVerdictService.run(account=self.account, limit=2)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(result['evaluated'], 2)
+        self.assertEqual(result['unavailable'], 1)
+        self.assertEqual(result['approved'], 1)
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}')
+    def test_stale_cards_do_not_escape_the_budget(self, call):
+        # бюджет покрывает и проход по просроченным: часы уже в конце бюджета
+        self._make_card(created_at=timezone.now() - timedelta(days=8))
+        # первый вызов задаёт deadline (0 + 60), дальше часы уже за пределами
+        ticks = iter([0.0] + [999.0] * 10)
+        with patch('apps.decision.verdicts._monotonic', side_effect=lambda: next(ticks)):
+            result = SignalVerdictService.run(account=self.account, budget_sec=60)
+        self.assertTrue(result['skipped_budget'])
+        self.assertEqual(result['expired'], 0)
+        self.assertEqual(call.call_count, 0)
 
     def test_only_manual_cards_are_selected(self):
         self._make_card(mode='PAPER')
@@ -542,10 +585,16 @@ Expected: FAIL — `AttributeError: ... has no attribute 'run'`
 
 `run`:
 1. `global_settings = SystemGlobalSettings.get_settings()`. Если `not ai_verdict_enabled` — вернуть `{'enabled': False, ... нули}` и ничего не писать.
-2. `limit = limit or ai_verdict_batch_size`, `budget = budget_sec or ai_verdict_budget_sec`.
-3. Просрочка: карточки старше 7 дней из очереди получают терминальный вердикт. `account` в `SignalVerdict` обязателен, а `update_or_create` при отсутствии строки создаёт её — поэтому `defaults` обязан нести не только `decision='UNAVAILABLE'`, `error='TOO_OLD'`, `attempts=3`, но и `account=proposal.account`, `pair_symbol`, `strategy`, `timeframe`, `side`, `provider`, `model_name`, `prompt_version`. Иначе создание упадёт с `IntegrityError: NOT NULL constraint failed: decision_signalverdict.account_id`. Снимок и дайджест для просроченной карточки не считаются: вход не нужен, провайдер не вызывался, провенанс пустой. Счётчик `expired`.
-4. Обход очереди: сначала из списка убираются просроченные карточки, затем перед каждым вызовом `if _monotonic() >= deadline: skipped_budget = True; break`. Просроченная карточка не должна попасть ни в `evaluated`, ни в `unavailable`: она уже получила терминальный вердикт на шаге 3, и второй проход по ней только запутает счётчики.
-5. Каждая карточка через `evaluate`; подсчёт по `decision`.
+2. `limit` — `if limit is None: limit = ai_verdict_batch_size` (ноль остаётся нулём: «оценивать нечего» — осмысленный лимит). Бюджет — `budget_sec or ai_verdict_budget_sec or DEFAULT_VERDICT_BUDGET_SEC`, где `DEFAULT_VERDICT_BUDGET_SEC = 60`. Ноль в бюджете не валиден: `ai_verdict_budget_sec` — `PositiveSmallIntegerField` в админке, ноль там выставляется случайно, а последствие молчаливое — `deadline` наступает сразу, проход не делает ничего и так навсегда, без единой строки в логе. Поэтому ноль и `None` у бюджета означают одно: брать умолчание.
+3. `deadline = _monotonic() + budget` считается **до** любых записей. Бюджет покрывает весь проход, а не только вызовы провайдера.
+4. Просрочка: карточки старше 7 дней из очереди получают терминальный вердикт. `account` в `SignalVerdict` обязателен, а `update_or_create` при отсутствии строки создаёт её — поэтому `defaults` несёт `account=proposal.account`, `pair_symbol`, `strategy`, `timeframe`, `side`, `provider`, `model_name`, `prompt_version`, `decision='UNAVAILABLE'`, `error='TOO_OLD'`, плюс явные пустые провенансы (`input_digest=''`, `input_snapshot={}`, `raw_response=''`, `latency_ms=None`, `confidence=None`, `reasoning=''`). Без явных пустых полей повторная запись по строке, у которой уже была настоящая попытка, оставила бы снимок и дайджест от старого провайдера рядом с новым `provider`/`model_name` — провенанс начал бы противоречить сам себе. Снимок и дайджест для просроченной карточки не считаются: вход не нужен. `attempts=0`, а не 3: провайдер не вызывался ни разу, и счётчик обязан это отражать — терминальность обеспечивает `error='TOO_OLD'`, которую исключает `_pending_queryset`. Счётчик `expired`. В цикле просрочки тоже проверяется бюджет: `if _monotonic() >= deadline: result['skipped_budget'] = True; break`. Иначе первый проход после включения флага на существующей базе выгребет весь накопленный архив просроченных карточек одним куском, по два запроса на карточку, и никакой бюджет его не остановит. Пропущенные просроченные карточки остаются в очереди до следующего прохода.
+5. Обход очереди: перед каждой карточкой `if _monotonic() >= deadline: skipped_budget = True; break`. Просроченная карточка не должна попасть ни в `evaluated`, ни в `unavailable`: она уже получила терминальный вердикт на шаге 4, и второй проход по ней только запутает счётчики.
+6. Каждая карточка через `evaluate` в `try/except Exception` с `logger.warning`: одна битая карточка (например, `signal` не словарь) не должна ронять проход и не должна навсегда заслонять собой остальные — очередь отсортирована по `created_at`, и падающая карточка встала бы в ту же позицию при каждом прогоне.
+7. Подсчёт по `decision`: `APPROVE` → `approved`, `REJECT` → `rejected`, остальное → `unavailable`.
+
+`evaluate` тоже не должен падать целиком из-за одной карточки: в `evaluate` перед `build_input` добавь `if not isinstance(proposal.signal or {}, dict): raise VerdictProviderError('Сигнал карточки повреждён: ожидался объект')` — это переводит битую карточку в штатный `UNAVAILABLE` с сохранением строки, а не в необработанное исключение. `run` всё равно оборачивает вызов в `try/except Exception`, но второй рубеж не заменяет первый: без явной проверки битая карточка оставила бы после себя только `logger.warning` и запись без вердикта.
+
+Порог попыток `MAX_ATTEMPTS = 3` — модульная константа, и `evaluate` обязан брать его оттуда же, а не хардкодить `>= 3`: иначе правка константы разведёт фильтр очереди и потолок повторов.
 
 `pending_count` — `_pending_queryset(account).count()`.
 
