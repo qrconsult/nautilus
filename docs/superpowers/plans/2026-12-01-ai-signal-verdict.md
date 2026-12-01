@@ -212,11 +212,14 @@ git commit -m "feat(decision): модель вердикта ИИ и настр�
 
 В `setUp` построить 240 свечей 1h с шагом час, закрытие 150 у всех; `self.proposal.created_at = последняя созданная свеча + 1 час`. Затем добавить ещё 20 свечей с закрытием 9999 после этой точки.
 
+**Якорь сдвинут в прошлое на 340 часов, и это не косметика.** Если 240 «чистых» свечей заканчиваются прямо перед текущим часом, то 20 «отравленных» попадают в будущее относительно настенных часов, и тест проходит даже без `now=proposal.created_at`: отсечка по текущему времени тоже их отсекает. Тогда главное свойство задачи не защищено ничем. `anchor = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=340)` ставит `created_at` примерно на 100 часов в прошлое, и «отравленные» свечи оказываются между `created_at` и текущим моментом — без `now=` снимок увидит 9999 и тест покраснеет.
+
 ```python
 class VerdictInputTests(TestCase):
     def test_input_uses_signal_moment_not_now(self):
         # свечи 1h: до отсечки закрытие ровно 150, после — 9999
-        # карточка создана на отсечке
+        # карточка создана через час после последней «чистой» свечи,
+        # а «отравленные» лежат между created_at и текущим моментом
         snapshot = SignalVerdictService.build_input(self.proposal)
         self.assertEqual(snapshot['indicators']['close'], 150.0)
 
@@ -237,12 +240,44 @@ class VerdictInputTests(TestCase):
         self.assertIsNone(snap['take_profit'])
         self.assertIsNone(snap['rr_ratio'])
         self.assertEqual(snap['indicators']['bars'], 0)
+
+    def test_input_survives_base_rates_failure(self):
+        # сбой вспомогательного сервиса не роняет вход: базовые ставки становятся заглушкой
+        with patch.object(
+            HistoricalStatsService, 'compute_setup_base_rates', side_effect=RuntimeError('нет истории'),
+        ):
+            snap = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(
+            snap['base_rates'],
+            {'available': False, 'sample_size': 0, 'summary_line': ''},
+        )
+        self.assertEqual(snap['indicators']['close'], 150.0)
+
+    def test_input_survives_indicator_failure(self):
+        # то же для снимка индикаторов: пустой снимок вместо падения прохода
+        with patch('apps.decision.verdicts.indicator_snapshot', side_effect=RuntimeError('битые свечи')):
+            snap = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(snap['indicators']['bars'], 0)
+        self.assertIsNone(snap['indicators']['close'])
+        self.assertEqual(snap['side'], 'LONG')
+
+    def test_short_rr_ratio_flips_the_denominator(self):
+        # SHORT: (entry - tp) / (stop - entry) = (100 - 90) / (105 - 100) = 2.0
+        short = self._proposal()
+        short.side = 'SHORT'
+        short.take_profit_price = 90
+        short.stop_loss_price = 105
+        short.save()
+        snap = SignalVerdictService.build_input(short)
+        self.assertAlmostEqual(snap['rr_ratio'], 2.0, places=6)
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.VerdictInputTests --parallel 1`
 Expected: FAIL — `ModuleNotFoundError: apps.decision.verdicts`
+
+Дополнительно понадобятся импорты в тестовом файле: `from unittest.mock import patch` и `from apps.decision.historical_stats import HistoricalStatsService` (для `patch.object`).
 
 - [ ] **Step 3: Реализовать `build_input` и `input_digest`**
 
@@ -251,6 +286,10 @@ Expected: FAIL — `ModuleNotFoundError: apps.decision.verdicts`
 `atr_pct` в `derivatives` не дублируется: ATR — это индикатор, а не метрика деривативов, и он уже приходит в `indicators['atr_pct']`, посчитанный на момент сигнала из свечей. В `signal['metrics']` его никогда не бывает: единственный источник `metrics` — `apps/strategies/studio.py:1051`, и он кладёт только `funding_rate_pct`. Поле-пустышка в входе модели хуже, чем его отсутствие.
 
 Все значения приводятся к JSON-совместимым: `Decimal` → `float`, `datetime` → ISO-строка. `rr_ratio` считается как `(tp - entry) / (entry - stop)` для `LONG` и `(entry - tp) / (stop - entry)` для `SHORT`; `None`, если тейк или стоп отсутствуют либо знаменатель нулевой.
+
+`_as_float` не проверяет пустую строку отдельно: `float('')` и так бросает `ValueError`, и та же ветка вернёт `None`. Отдельное условие `value == ''` создаёт ложное впечатление особого случая.
+
+`indicator_snapshot` вызывается так же защищённо, как и `compute_setup_base_rates`: `try/except Exception` и при сбое — пустой снимок `{'close': None, 'ema200': None, 'ema50': None, 'rsi14': None, 'supertrend': [None, None, None], 'atr_pct': None, 'bars': 0, 'last_candle_at': None}` (ровно контракт пустого ряда из Task 1), `logger.debug`. Причина та же, что у базовых ставок: одна битая свеча не должна ронять весь теневой проход. Тесты на оба сбоя — в Step 1.
 
 `input_digest(snapshot)` = `hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()`.
 
