@@ -24,6 +24,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Логи планировщика и веб-сервера читаются как UTF-8. Без этого Python берёт
+# кодировку локали (cp1251) и кириллица в файлах превращается в мусор.
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONUTF8 = '1'
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 
