@@ -374,9 +374,9 @@ class SignalVerdict(models.Model):
     """Теневой вердикт ИИ по карточке сигнала (торговлю не блокирует)."""
 
     DECISION_CHOICES = [
-        ('APPROVE', 'Approve'),
-        ('REJECT', 'Reject'),
-        ('UNAVAILABLE', 'Unavailable'),
+        ('APPROVE', 'Одобрить'),
+        ('REJECT', 'Отклонить'),
+        ('UNAVAILABLE', 'Недоступно'),
     ]
 
     proposal = models.OneToOneField(

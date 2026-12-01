@@ -1,10 +1,11 @@
 from datetime import timedelta
 
 from django.contrib.auth.models import User
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 from django.utils import timezone
 
+from apps.accounts.models import SystemGlobalSettings
 from apps.decision.models import SignalVerdict
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import TradeProposal
@@ -47,9 +48,12 @@ class SignalVerdictModelTests(TestCase):
             pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
             timeframe='1d', side='LONG',
         )
-        with self.assertRaises(IntegrityError):
+        with self.assertRaises(IntegrityError), transaction.atomic():
             SignalVerdict.objects.create(
                 proposal=self.proposal, account=self.account, decision='REJECT',
                 pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
                 timeframe='1d', side='LONG',
             )
+
+    def test_shadow_pass_is_off_by_default(self):
+        self.assertFalse(SystemGlobalSettings.get_settings().ai_verdict_enabled)
