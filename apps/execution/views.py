@@ -5,6 +5,7 @@ from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 import ccxt
 from django.conf import settings as django_settings
+from django.core.exceptions import ObjectDoesNotExist
 from django.core.management import call_command
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
@@ -1141,6 +1142,37 @@ _OUTCOME_LABEL_HINT = (
     'не учитываются.'
 )
 
+_AI_VERDICT_LABELS = {
+    'APPROVE': 'входи',
+    'REJECT': 'не входи',
+    'UNAVAILABLE': 'нет ответа',
+}
+
+
+def _ai_verdict_row(verdict) -> dict:
+    """Вердикт для колонки ИИ: код остаётся хранимым значением, на экран идёт метка.
+
+    `title` собирается из непустых частей: пустая причина не должна оставлять
+    разделитель в начале подсказки.
+    """
+    decision = str(verdict.decision or '').upper()
+    parts = []
+    reasoning = (verdict.reasoning or '').strip()
+    if reasoning:
+        parts.append(reasoning)
+    if verdict.confidence is not None:
+        parts.append(f'Уверенность: {round(verdict.confidence * 100)}%')
+    error = (verdict.error or '').strip()
+    if decision == 'UNAVAILABLE' and error:
+        parts.append(error)
+    return {
+        'state': decision.lower(),
+        'label': _AI_VERDICT_LABELS.get(decision, decision.lower()),
+        'reasoning': verdict.reasoning or '',
+        'confidence': verdict.confidence,
+        'title': ' · '.join(parts),
+    }
+
 
 def _format_outcome_fields(proposal: TradeProposal) -> dict:
     """Format persisted TradeProposal outcome metrics into UI-ready Russian labels and numeric flags."""
@@ -2079,7 +2111,7 @@ def signals_desk_view(request):
         TradeProposal.objects.filter(
             account=account, account__user=request.user, status='PENDING', expires_at__gt=now,
         )
-        .select_related('pair')
+        .select_related('pair', 'ai_verdict')
         .order_by('-created_at')
     )
 
@@ -2264,6 +2296,18 @@ def signals_desk_view(request):
             funding_pct = float(snap.funding_rate * 100)
         else:
             funding_pct = None
+
+        ai_row = None
+        if matched_prop is not None:
+            # Обратный OneToOne без связанной строки бросает исключение, а не
+            # возвращает None: отсутствие вердикта — норма, а не ошибка.
+            try:
+                verdict = matched_prop.ai_verdict
+            except ObjectDoesNotExist:
+                verdict = None
+            if verdict is not None:
+                ai_row = _ai_verdict_row(verdict)
+
         live_scans.append({
             'pair': p,
             'display_symbol': _display_symbol(p.symbol)[0],
@@ -2274,6 +2318,7 @@ def signals_desk_view(request):
             'proposal_id': matched_prop.id if matched_prop else None,
             'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
             'has_open_position': has_open,
+            'ai': ai_row,
             'mark_price': mark_price,
             'mark_price_fmt': _fmt_price(mark_price) if mark_price else None,
             'funding_pct': funding_pct,

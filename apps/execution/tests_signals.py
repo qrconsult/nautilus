@@ -2618,3 +2618,171 @@ class PlanShadowStatsTests(TestCase):
         self.assertContains(response, "ошибка конфигурации")
         self.assertNotContains(response, "нет ключа провайдера")
         self.assertTrue(response.context["ai_status_error"])
+
+
+class RadarVerdictColumnTests(TestCase):
+    """Колонка вердикта ИИ в строке радара."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="radar_verdict", password="secret")
+        UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Radar Verdict",
+            exchange_id="bybit",
+            balance_usdt=Decimal("3000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.pair,
+            strategy="triple_supertrend",
+            timeframe="1d",
+            is_enabled=True,
+        )
+        # Радар набора читает связки из снапшота, а не считает стратегии:
+        # сетевых вызовов и пересчёта в тесте не будет.
+        RadarSnapshot.objects.create(
+            account=self.account,
+            pair=self.pair,
+            strategy_mode="WATCHLIST",
+            action="LONG",
+            timeframe="1d",
+            computed_at=timezone.now(),
+            scan_payload={
+                "action": "LONG",
+                "timeframe": "1d",
+                "links": [
+                    {
+                        "action": "LONG",
+                        "strategy": "triple_supertrend",
+                        "timeframe": "1d",
+                        "strategy_label": "Triple SuperTrend (1d)",
+                        "reason": "разворот",
+                        "signal_at": (timezone.now() - timedelta(hours=1)).isoformat(),
+                    },
+                ],
+            },
+        )
+        self.client.force_login(self.user)
+
+    def _make_card(self):
+        proposal = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            status="PENDING",
+            side="LONG",
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=110,
+            size_usd=1000,
+            expires_at=timezone.now() + timedelta(hours=4),
+            signal={"strategy": "triple_supertrend", "timeframe": "1d"},
+        )
+        SignalVerdict.objects.create(
+            proposal=proposal,
+            account=self.account,
+            decision="REJECT",
+            confidence=0.756,
+            reasoning="Вход против режима",
+            pair_symbol=self.pair.symbol,
+            strategy="triple_supertrend",
+            timeframe="1d",
+        )
+        return proposal
+
+    def _get_radar(self):
+        return self.client.get("/signals/", {
+            "account_id": self.account.id,
+            "radar_strategy": "WATCHLIST",
+            "radar_tf": "ALL",
+        })
+
+    def _radar_table(self, html):
+        """Таблица радара, найденная по уникальному заголовку колонки.
+
+        Брать «первую ds-table на странице» нельзя: таблиц с этим классом
+        в шаблоне шесть, и первая — рабочий набор. Заголовок «Сигнал, время
+        и оценка» встречается только в радаре, поэтому граница поиска
+        строится от него назад к открывающему тегу таблицы.
+        """
+        marker = html.find("Сигнал, время и оценка")
+        self.assertGreaterEqual(marker, 0, "таблица радара не найдена")
+        start = html.rfind('<table class="ds-table">', 0, marker)
+        self.assertGreaterEqual(start, 0, "открывающий тег таблицы радара не найден")
+        return html[start:html.find("</table>", marker)]
+
+    def test_radar_row_shows_verdict_only_with_current_card(self):
+        self._make_card()
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        ai_rows = [r for r in response.context["live_scans"] if r["ai"]]
+        self.assertTrue(ai_rows, "в радаре нет строки с вердиктом ИИ")
+        row = ai_rows[0]
+        self.assertEqual(row["ai"]["label"], "не входи")
+        self.assertEqual(row["ai"]["state"], "reject")
+        self.assertContains(response, "не входи")
+
+    def test_radar_row_without_card_has_no_verdict(self):
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(all(r["ai"] is None for r in response.context["live_scans"]))
+        self.assertContains(response, "нет карточки")
+
+    def test_verdict_title_keeps_order_and_rounds_confidence(self):
+        # Подсказка собирается из непустых частей: причина, затем уверенность
+        # целым процентом. Порядок и округление проверяются явно, иначе
+        # 0.756 могло бы остаться «75,6%» или уехать в конец строки.
+        self._make_card()
+        response = self._get_radar()
+        self.assertContains(
+            response,
+            'title="Вход против режима · Уверенность: 76%"',
+        )
+
+    def test_unavailable_verdict_title_is_error_without_leading_separator(self):
+        # Пустая причина не должна оставлять разделитель в начале подсказки:
+        # « · провайдер не ответил» читается как обрыв строки.
+        proposal = self._make_card()
+        SignalVerdict.objects.filter(proposal=proposal).update(
+            decision="UNAVAILABLE",
+            reasoning="",
+            confidence=None,
+            error="провайдер не ответил",
+        )
+        response = self._get_radar()
+        self.assertContains(response, "нет ответа")
+        self.assertContains(response, 'title="провайдер не ответил"')
+        self.assertNotContains(response, 'title=" · ')
+
+    def test_radar_table_header_matches_body_columns(self):
+        # Пропажа одного <th> не роняет страницу: подписи съезжают на ячейку,
+        # и «Сигнал, время и оценка» встаёт над колонкой ИИ. Поэтому число и
+        # порядок колонок проверяются явно.
+        self._make_card()
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        table = self._radar_table(response.content.decode())
+        thead = table[:table.find("</thead>")]
+        headers = [
+            re.sub(r"\s+", " ", h).strip()
+            for h in re.findall(r"<th\b[^>]*>(.*?)</th>", thead, re.S)
+        ]
+        self.assertEqual(headers, [
+            "Пара / Статус заявки",
+            "Цена / Funding",
+            "Сигнал, время и оценка 1h → 24h",
+            "ИИ",
+        ])
+        row_html = table[table.find("</thead>"):table.find("</tbody>")]
+        first_row = row_html[:row_html.find("</tr>")]
+        self.assertEqual(len(re.findall(r"<td\b", first_row)), len(headers))

@@ -1086,6 +1086,7 @@
                                 <th>Пара / Статус заявки</th>
                                 <th>Цена / Funding</th>
                                 <th>Сигнал, время и оценка 1h → 24h</th>
+                                <th>ИИ</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -1179,9 +1180,16 @@
                                         </details>
                                         {% endif %}
                                     </td>
+                                    <td style="vertical-align:top;">
+                                        {% if row.ai %}
+                                            <span class="ds-badge {% if row.ai.state == 'approve' %}ds-badge-long{% elif row.ai.state == 'reject' %}ds-badge-short{% else %}ds-badge-warn{% endif %}"{% if row.ai.title %} title="{{ row.ai.title }}"{% endif %}>{{ row.ai.label }}</span>
+                                        {% else %}
+                                            <span class="muted" style="font-size:0.78rem;">нет карточки</span>
+                                        {% endif %}
+                                    </td>
                                 </tr>
                             {% empty %}
-                                <tr><td colspan="3" class="text-center muted py-3">Нет активных пар</td></tr>
+                                <tr><td colspan="4" class="text-center muted py-3">Нет активных пар</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
