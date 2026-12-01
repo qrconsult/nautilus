@@ -126,18 +126,30 @@ def _rejected_totals(account) -> dict:
     Это не то же число, что count_outcomes: там только сделки с завершённым
     исходом. На экране нужны оба — «отклонено: 50, завершено: 12» читается
     однозначно, а одно «12» рядом с «живых сделок: 3» вводит в заблуждение.
+
+    Ключ берётся из карточки — так же, как в count_outcomes, — а не из
+    денормализованных pair_symbol/strategy/timeframe вердикта. Иначе у карточки
+    с битым signal ключи расходятся: в сигнале нет таймфрейма, а в вердикте он
+    настоящий, и rejected_total читается нулём. Согласовывать отдельные поля
+    бессмысленно: ключ составляется из трёх, и достаточно расхождения в одном.
+
+    values('proposal__signal') группирует по всему JSON целиком, поэтому две
+    карточки одной связки с разными прочими ключами сигнала приходят разными
+    строками. Слияние идёт через накопление, а не присваивание.
     """
     totals: dict = {}
     rows = (
         SignalVerdict.objects.filter(account=account, decision='REJECT')
-        .values('pair_symbol', 'strategy', 'timeframe')
+        .values('proposal__pair__symbol', 'proposal__signal')
         .annotate(n=Count('id'))
     )
     for row in rows:
+        payload = row.get('proposal__signal')
+        payload = payload if isinstance(payload, dict) else {}
         key = (
-            row.get('pair_symbol') or '',
-            row.get('strategy') or 'unknown',
-            row.get('timeframe') or '',
+            row.get('proposal__pair__symbol') or '',
+            str(payload.get('strategy') or 'unknown'),
+            str(payload.get('timeframe') or ''),
         )
         totals[key] = totals.get(key, 0) + int(row.get('n') or 0)
     return totals

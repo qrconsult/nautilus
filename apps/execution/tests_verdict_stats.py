@@ -201,3 +201,30 @@ class VerdictStatsTests(TestCase):
         # статистику: «only_rejects» вместо «only_reject» вернул бы всё.
         with self.assertRaises(ValueError):
             count_outcomes(self.account, verdict_filter="only_rejects")
+
+    def test_rejected_total_matches_broken_signal_key(self):
+        # Ключ отклонённых обязан совпадать с ключом сделки, иначе счётчик
+        # «отклонено N» читается нулём именно у битых карточек.
+        for _ in range(2):
+            proposal = self._finalized(r=1.0, pnl=10, decision="REJECT", final=False)
+            TradeProposal.objects.filter(pk=proposal.pk).update(signal=[])
+        summary = shadow_summary(self.account)
+        self.assertIn(("BTC/USDT:USDT", "unknown", ""), summary["per_link"])
+        self.assertEqual(
+            summary["per_link"][("BTC/USDT:USDT", "unknown", "")]["rejected_total"], 2,
+        )
+
+    def test_rejected_total_merges_signal_groups_of_one_link(self):
+        # values('proposal__signal') группирует по всему JSON: карточки одной
+        # связки с разными прочими ключами сигнала приходят разными строками.
+        # Счётчик обязан сложить их, а не перезаписать последней группой.
+        first = self._finalized(r=1.0, pnl=10, decision="REJECT", final=False)
+        second = self._finalized(r=1.0, pnl=10, decision="REJECT", final=False)
+        TradeProposal.objects.filter(pk=first.pk).update(
+            signal={"strategy": "triple_supertrend", "timeframe": "1d", "entry_price": 100},
+        )
+        TradeProposal.objects.filter(pk=second.pk).update(
+            signal={"strategy": "triple_supertrend", "timeframe": "1d", "entry_price": 101},
+        )
+        summary = shadow_summary(self.account)
+        self.assertEqual(summary["per_link"][self.key]["rejected_total"], 2)
