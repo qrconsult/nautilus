@@ -363,6 +363,42 @@ class VerdictEvaluateTests(VerdictTestBase):
         second = SignalVerdictService.evaluate(self.proposal)
         self.assertEqual(first.pk, second.pk)
         self.assertEqual(second.attempts, 2)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_third_failure_stops_calling_provider(self, call):
+        # потолок попыток: после третьей неудачи провайдер больше не дёргается
+        SignalVerdictService.evaluate(self.proposal)
+        SignalVerdictService.evaluate(self.proposal)
+        third = SignalVerdictService.evaluate(self.proposal)
+        fourth = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(third.attempts, 3)
+        self.assertEqual(fourth.attempts, 3)
+        self.assertEqual(call.call_count, 3)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_failure_writes_provenance(self, _call):
+        verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.decision, 'UNAVAILABLE')
+        self.assertEqual(len(verdict.input_digest), 64)
+        self.assertEqual(verdict.input_snapshot['pair'], 'BTC/USDT:USDT')
+        self.assertEqual(verdict.input_snapshot['side'], 'LONG')
+
+    def test_success_after_failures_keeps_attempts_monotonic(self):
+        # два сбоя, потом успех: счётчик не сбрасывается в 1
+        calls = {'n': 0}
+
+        def flaky(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] < 3:
+                raise VerdictProviderError('сбой')
+            return '{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}'
+
+        with patch('apps.decision.verdicts._call_provider', side_effect=flaky):
+            SignalVerdictService.evaluate(self.proposal)
+            SignalVerdictService.evaluate(self.proposal)
+            third = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(third.decision, 'APPROVE')
+        self.assertEqual(third.attempts, 3)
 ```
 
 - [ ] **Step 2: Убедиться, что тесты падают**
@@ -387,7 +423,7 @@ Expected: FAIL — `AttributeError: type object 'SignalVerdictService' has no at
 `_parse_payload(raw: str) -> VerdictPayload` — срезать markdown-обёртку, взять от первого `{` до последнего `}`, `json.loads`, провалидировать pydantic-моделью `VerdictPayload(is_approved: bool, confidence: float, risk_level: str, reasoning: str)`. `confidence` зажимается в `0..1`, `risk_level` приводится к верхнему регистру и проверяется на `LOW`/`MEDIUM`/`HIGH` (иначе `MEDIUM`). Невалидный JSON → `VerdictProviderError`.
 
 `evaluate(proposal, force=False)`:
-1. Существующую запись брать через `getattr(proposal, 'ai_verdict', None)`: обратная связь `OneToOne` при отсутствии строки бросает `RelatedObjectDoesNotExist`, а не возвращает `None`.
+1. Существующую запись брать **из базы**, а не через обратную связь: `existing = SignalVerdict.objects.filter(proposal=proposal).first()`. `getattr(proposal, 'ai_verdict', None)` читает кэш обратной связи один-к-одному, а `update_or_create` обновляет только строку вердикта и кэш карточки не сбрасывает. С одним переиспользуемым объектом карточки это даёт застой счётчика: третья попытка читает закэшированное `attempts=2` и пишет `2` снова, потолок в три вызова не срабатывает никогда, а платный провайдер опрашивается без ограничения. Второе следствие того же кэша: после `force=True`, перезаписавшего успех на `UNAVAILABLE`, следующий обычный вызов вернёт закэшированный `APPROVE`, которого в базе уже нет.
 2. Если запись есть, `not force` и `decision != 'UNAVAILABLE'` — вернуть как есть.
 3. Если запись есть, `attempts >= 3` и `not force` — вернуть как есть.
 4. Собрать `snapshot` и `digest`, замерить `time.monotonic()`.
@@ -395,10 +431,13 @@ Expected: FAIL — `AttributeError: type object 'SignalVerdictService' has no at
 6. На успехе записать `decision='APPROVE'/'REJECT'`, `confidence`, `risk_level`, `reasoning`, `raw_response[:4000]`, `latency_ms`, `error=''`.
 7. `attempts` — монотонный счётчик вызовов провайдера: `(существующее значение или 0) + 1`, и на успехе, и на сбое. Сбрасывать в 1 на успехе нельзя: после пары сбоев и успеха счётчик соврёт о числе попыток.
 8. `input_snapshot` и `input_digest` пишутся в обоих случаях — провенанс нужен и у неудачной попытки, иначе повтор её затрёт.
-9. Денормализованные поля `account`, `pair_symbol`, `strategy`, `timeframe`, `side`, `provider`, `model_name`, `prompt_version` заполняются из снимка и `resolve_provider()`.
-10. Сохранение — `update_or_create(proposal=proposal, defaults={...})`, чтобы повторная попытка писала в ту же строку.
+9. Денормализованные поля `account`, `pair_symbol`, `strategy`, `timeframe`, `side`, `provider`, `model_name`, `prompt_version` заполняются из снимка и `resolve_provider()`. `model_name` — **действующая** модель: если настройка пуста, `_call_provider` подставляет свою по умолчанию, и запись обязана хранить ту, что реально отвечала, иначе провенанс врёт.
+10. `SystemGlobalSettings.get_settings()` вызывается один раз и передаётся в `resolve_provider(settings)` — не два запроса на сигнал.
+11. Сохранение — `update_or_create(proposal=proposal, defaults={...})`, чтобы повторная попытка писала в ту же строку.
 
-`is_configured()` — `bool(resolve_provider()[2])`.
+`_parse_payload` берёт объект через `json.JSONDecoder().raw_decode` от первого `{`, а не срезом до последней `}`: у Anthropic нет режима строгого JSON, и фигурная скобка в тексте после объекта сломала бы разбор валидного ответа.
+
+`is_configured()` — `bool(resolve_provider()[2]) and provider in _SUPPORTED_PROVIDERS`, где `_SUPPORTED_PROVIDERS = ('google', 'openai', 'anthropic')`. Формула в брифе была `bool(resolve_provider()[2])`, но она врёт для `deepseek`: провайдер выбирается в настройках, ключ может лежать в `AdvisorCredential`, а ветки вызова нет — экран показал бы «настроено», а каждый вызов вернул бы `UNAVAILABLE`. Советник ведёт себя так же: `deepseek` у него падает в режим отказа. Экран не должен обещать то, чего система не умеет.
 
 - [ ] **Step 4: Убедиться, что тесты проходят**
 
