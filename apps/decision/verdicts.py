@@ -12,19 +12,36 @@ import json
 import logging
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
+from django.db.models import Q
+from django.utils import timezone
 from pydantic import BaseModel, Field
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.historical_stats import HistoricalStatsService
 from apps.decision.models import AdvisorCredential, SignalVerdict
+from apps.execution.models import TradeProposal
 from apps.market_data.indicators import indicator_snapshot
 
 logger = logging.getLogger(__name__)
 
+# Часы бюджета прохода. Обёртка на уровне модуля нужна, чтобы тест мог
+# подменить `apps.decision.verdicts._monotonic`: патч `time.monotonic` до
+# связанной ссылки не достаёт.
+_monotonic = time.monotonic
+
 PROMPT_VERSION = 'v1'
+
+# Карточка старше этого срока получает терминальный вердикт без вызова модели:
+# свечной истории для честного входа уже не собрать, а очередь не должна
+# забиваться вечно ожидающими строками.
+TOO_OLD_AFTER_DAYS = 7
+
+# Потолок попыток для UNAVAILABLE: после третьей сбойной попытки карточка
+# выходит из очереди, чтобы один мёртвый провайдер не крутился бесконечно.
+MAX_ATTEMPTS = 3
 
 SYSTEM_PROMPT = (
     'Ты — второй фильтр по уже сформированному сигналу правил. '
@@ -246,6 +263,44 @@ def _call_provider(
     )
 
 
+def _empty_run_result(enabled: bool) -> dict:
+    """Полный набор счётчиков прохода: вызывающий код читает ключи всегда."""
+    return {
+        'enabled': enabled,
+        'evaluated': 0,
+        'approved': 0,
+        'rejected': 0,
+        'unavailable': 0,
+        'skipped_budget': False,
+        'expired': 0,
+    }
+
+
+def _pending_queryset(account=None):
+    """Карточки, которым ещё нужен вердикт, в порядке создания.
+
+    Фильтра по `status` здесь нет осознанно: завершённые сделки по определению
+    уже не PENDING, и с таким фильтром теневая статистика осталась бы на нуле
+    навсегда. Вход собирается из свечей, обрезанных на `created_at`, поэтому
+    поздняя оценка не заглядывает в будущее.
+    """
+    queryset = TradeProposal.objects.filter(mode='MANUAL').select_related(
+        'pair', 'account',
+    )
+    if account is not None:
+        queryset = queryset.filter(account=account)
+
+    queryset = queryset.filter(
+        Q(ai_verdict__isnull=True)
+        | Q(
+            ai_verdict__decision='UNAVAILABLE',
+            ai_verdict__attempts__lt=MAX_ATTEMPTS,
+        ),
+    )
+    # TOO_OLD — терминальный вердикт: попыток больше не будет.
+    return queryset.exclude(ai_verdict__error='TOO_OLD').order_by('created_at')
+
+
 class SignalVerdictService:
     """Сбор входа, вызов провайдера и запись теневого вердикта."""
 
@@ -424,3 +479,85 @@ class SignalVerdictService:
             },
         )
         return verdict
+
+    @staticmethod
+    def pending_count(account=None) -> int:
+        """Сколько карточек ещё ждут вердикта."""
+        return _pending_queryset(account).count()
+
+    @staticmethod
+    def run(account=None, limit: int | None = None, budget_sec: int | None = None) -> dict:
+        """Один проход по очереди: просрочка, лимит карточек и бюджет по часам.
+
+        Возвращает полный набор счётчиков даже при выключенном флаге: вызывающий
+        код читает ключи без проверок.
+        """
+        settings = SystemGlobalSettings.get_settings()
+        if not settings.ai_verdict_enabled:
+            return _empty_run_result(False)
+
+        result = _empty_run_result(True)
+
+        # `None` — «взять из настроек». Ноль остаётся нулём: это валидный лимит.
+        if limit is None:
+            limit = settings.ai_verdict_batch_size
+        if budget_sec is None:
+            budget_sec = settings.ai_verdict_budget_sec
+
+        cards = list(_pending_queryset(account))
+
+        # Просрочка считается до обхода очереди: такие карточки получают
+        # терминальный вердикт и в evaluated/unavailable не попадают.
+        now = timezone.now()
+        stale_before = now - timedelta(days=TOO_OLD_AFTER_DAYS)
+        provider, model_name, _api_key = SignalVerdictService.resolve_provider(settings)
+
+        fresh_cards = []
+        for proposal in cards:
+            if proposal.created_at is None or proposal.created_at >= stale_before:
+                fresh_cards.append(proposal)
+                continue
+
+            signal = proposal.signal or {}
+            # `account` обязателен: update_or_create создаёт строку впервые,
+            # и без него падает NOT NULL. Снимок не считается — вход не нужен.
+            SignalVerdict.objects.update_or_create(
+                proposal=proposal,
+                defaults={
+                    'account': proposal.account,
+                    'decision': 'UNAVAILABLE',
+                    'provider': provider,
+                    'model_name': model_name,
+                    'prompt_version': PROMPT_VERSION,
+                    'attempts': MAX_ATTEMPTS,
+                    'error': 'TOO_OLD',
+                    'pair_symbol': proposal.pair.symbol if proposal.pair_id else '',
+                    'strategy': str(signal.get('strategy') or ''),
+                    'timeframe': str(signal.get('timeframe') or ''),
+                    'side': str(proposal.side or ''),
+                },
+            )
+            result['expired'] += 1
+
+        deadline = _monotonic() + max(0, int(budget_sec or 0))
+        processed = 0
+        for proposal in fresh_cards:
+            if limit is not None and processed >= limit:
+                break
+            # Проверка перед вызовом: бюджет уже съеден — остаток остаётся
+            # в очереди нетронутым, следующий проход его подберёт.
+            if _monotonic() >= deadline:
+                result['skipped_budget'] = True
+                break
+
+            verdict = SignalVerdictService.evaluate(proposal)
+            processed += 1
+            result['evaluated'] += 1
+            if verdict.decision == 'APPROVE':
+                result['approved'] += 1
+            elif verdict.decision == 'REJECT':
+                result['rejected'] += 1
+            else:
+                result['unavailable'] += 1
+
+        return result

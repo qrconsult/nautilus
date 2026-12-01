@@ -293,6 +293,126 @@ class VerdictEvaluateTests(VerdictTestBase):
         self.assertEqual(third.attempts, 3)
 
 
+class VerdictRunTests(VerdictTestBase):
+    """Проход по очереди: флаг, лимит, бюджет настенных часов, терминальная просрочка."""
+
+    def setUp(self):
+        super().setUp()
+        # Базовый setUp оставляет PENDING-карточку на self.pair: она заняла бы
+        # единственный слот пары и попадала бы в счётчики прохода.
+        self.proposal.delete()
+        self.settings_row = SystemGlobalSettings.get_settings()
+        self.settings_row.ai_verdict_enabled = True
+        self.settings_row.ai_verdict_batch_size = 10
+        self.settings_row.ai_verdict_budget_sec = 60
+        self.settings_row.save()
+        self._pair_seq = 0
+
+    def _make_card(self, **kwargs):
+        created_at = kwargs.pop('created_at', self.cutoff)
+        values = {
+            'account': self.account,
+            'pair': self.pair,
+            'mode': 'MANUAL',
+            'status': 'PENDING',
+            'side': 'LONG',
+            'entry_price': 100,
+            'stop_loss_price': 95,
+            'take_profit_price': 110,
+            'size_usd': 1000,
+            'expires_at': timezone.now() + timedelta(hours=4),
+            'signal': {
+                'strategy': 'triple_supertrend',
+                'timeframe': '1h',
+                'signal_at': created_at.isoformat(),
+            },
+        }
+        values.update(kwargs)
+        card = TradeProposal(**values)
+        card.save()
+        # created_at — auto_now_add: переданное значение молча игнорируется.
+        TradeProposal.objects.filter(pk=card.pk).update(created_at=created_at)
+        card.refresh_from_db()
+        return card
+
+    def _make_cards(self, n):
+        # Отдельная пара на карточку: вторая PENDING-карточка по той же паре
+        # падает с IntegrityError (uniq_pending_proposal_per_pair).
+        cards = []
+        for i in range(n):
+            self._pair_seq += 1
+            symbol = f'RUN{self._pair_seq}/USDT:USDT'
+            pair = TradingPair.objects.create(
+                exchange=self.account, symbol=symbol,
+                base_asset=f'RUN{self._pair_seq}', quote_asset='USDT', is_active=True,
+            )
+            cards.append(
+                self._make_card(pair=pair, created_at=self.cutoff + timedelta(minutes=i)),
+            )
+        return cards
+
+    def test_disabled_flag_writes_nothing(self):
+        self.settings_row.ai_verdict_enabled = False
+        self.settings_row.save()
+        result = SignalVerdictService.run(account=self.account)
+        self.assertFalse(result['enabled'])
+        self.assertEqual(result['evaluated'], 0)
+        self.assertFalse(SignalVerdict.objects.exists())
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_limit_caps_cards_per_run(self, call):
+        self._make_cards(5)
+        result = SignalVerdictService.run(account=self.account, limit=2)
+        self.assertEqual(result['evaluated'], 2)
+        self.assertEqual(call.call_count, 2)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_budget_stops_midway_and_leaves_rest_pending(self, call):
+        self._make_cards(5)
+        # часы: каждый вызов провайдера съедает 30 секунд
+        clock = {'t': 0.0}
+
+        def slow_call(*args, **kwargs):
+            clock['t'] += 30.0
+            return '{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}'
+
+        call.side_effect = slow_call
+        with patch('apps.decision.verdicts._monotonic', side_effect=lambda: clock['t']):
+            result = SignalVerdictService.run(account=self.account, limit=5, budget_sec=60)
+        self.assertTrue(result['skipped_budget'])
+        self.assertEqual(result['evaluated'], 2)
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 3)
+
+    def test_cards_older_than_week_get_terminal_too_old(self):
+        old = self._make_card(created_at=timezone.now() - timedelta(days=8))
+        result = SignalVerdictService.run(account=self.account)
+        self.assertEqual(result['expired'], 1)
+        # читаем из базы: обратная связь на объекте карточки может быть закэширована
+        verdict = SignalVerdict.objects.get(proposal=old)
+        self.assertEqual(verdict.error, 'TOO_OLD')
+        self.assertEqual(verdict.attempts, 3)
+        self.assertEqual(result['evaluated'], 0)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_unavailable_card_is_retried_until_three_attempts(self, call):
+        self._make_card()
+        SignalVerdictService.run(account=self.account, limit=1)
+        SignalVerdictService.run(account=self.account, limit=1)
+        SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+    def test_only_manual_cards_are_selected(self):
+        self._make_card(mode='PAPER')
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+
 class VerdictPayloadTests(SimpleTestCase):
     """Контракт разбора ответа: мусор не должен превращаться в вердикт."""
 
