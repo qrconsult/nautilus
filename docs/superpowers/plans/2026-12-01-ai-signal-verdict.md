@@ -45,24 +45,45 @@
 
 - [ ] **Step 1: Написать падающий тест**
 
-`setUp`: пользователь, `ExchangeAccount`, `TradingPair(symbol='BTC/USDT:USDT')` и вторая пара `TradingPair(symbol='NEW/USDT:USDT')` без единой свечи (`self.bare_pair`). `_add_candle(close, timestamp)` создаёт `Candle(pair=..., timeframe='1h', open=close, high=close*1.01, low=close*0.99, close=close, volume=1)`. 260 свечей лежат в прошлом, последняя — `timezone.now() - 3 часа`; `cutoff` — время последней созданной свечи плюс час.
+`setUp`: пользователь, `ExchangeAccount`, `TradingPair(symbol='BTC/USDT:USDT')` и вторая пара `TradingPair(symbol='NEW/USDT:USDT')` без единой свечи (`self.bare_pair`). `_add_candle(close, timestamp)` создаёт `Candle(pair=..., timeframe='1h', open=close, high=close*1.01, low=close*0.99, close=close, volume=1)`. 260 свечей лежат в прошлом, последняя — `timezone.now() - 3 часа` (сохранить в `self.last_ts`); `self.now = self.last_ts + timedelta(hours=1)` — настоящая отсечка приходится ровно на последнюю свечу.
 
 ```python
 class IndicatorSnapshotTests(TestCase):
     def test_snapshot_ignores_candles_after_cutoff(self):
-        # 260 свечей 1h с закрытием ровно 150; отсечка — после последней
-        before = indicator_snapshot(self.pair, '1h', now=cutoff)
-        self._add_candle(close=9999, timestamp=cutoff)
-        after = indicator_snapshot(self.pair, '1h', now=cutoff)
+        # 260 свечей 1h с закрытием ровно 150; now — через час после последней
+        before = indicator_snapshot(self.pair, '1h', now=self.now)
+        self._add_candle(close=9999, timestamp=self.now)
+        after = indicator_snapshot(self.pair, '1h', now=self.now)
         self.assertEqual(before, after)
         self.assertEqual(after['close'], 150.0)
         self.assertIsNotNone(after['ema200'])
         self.assertEqual(after['bars'], 260)
 
+    def test_candle_exactly_at_cutoff_is_included(self):
+        # свеча ровно на closed_candle_cutoff уже закрыта и входит в выборку
+        later = self.last_ts + timedelta(hours=2)          # отсечка придётся на last_ts + 1h
+        self._add_candle(close=777, timestamp=self.last_ts + timedelta(hours=1))
+        snap = indicator_snapshot(self.pair, '1h', now=later)
+        self.assertEqual(snap['bars'], 261)
+        self.assertEqual(snap['close'], 777.0)
+
     def test_snapshot_without_enough_candles_returns_empty(self):
         snap = indicator_snapshot(self.bare_pair, '1h')
+        self.assertEqual(snap, {
+            'close': None, 'ema200': None, 'ema50': None, 'rsi14': None,
+            'supertrend': [None, None, None], 'atr_pct': None,
+            'bars': 0, 'last_candle_at': None,
+        })
+
+    def test_short_history_leaves_long_periods_empty(self):
+        # 100 свечей: ema50 считается, ema200 — нет
+        short_pair = TradingPair.objects.create(symbol='SHORT/USDT:USDT', is_active=True, ...)
+        for i in range(100):
+            Candle.objects.create(pair=short_pair, timeframe='1h', timestamp=..., open=100, high=101, low=99, close=100, volume=1)
+        snap = indicator_snapshot(short_pair, '1h', now=...)
+        self.assertIsNotNone(snap['ema50'])
         self.assertIsNone(snap['ema200'])
-        self.assertEqual(snap['bars'], 0)
+        self.assertEqual(snap['bars'], 100)
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
@@ -77,7 +98,7 @@ def indicator_snapshot(pair: TradingPair, timeframe: str = '4h', now=None) -> di
     """Последние значения индикаторов на закрытых свечах. now — точка отсечения."""
 ```
 
-Запрос свечей: `Candle.objects.filter(pair=pair, timeframe=timeframe, timestamp__lte=closed_candle_cutoff(timeframe, now=now)).order_by('-timestamp')[:350]`, затем `reverse()`. Строить `Bar` так же, как в `compute_chart_payload` (строки 164–183), но без сети и без `fetch_if_missing`. Считать `_ema(closes, 200)`, `_ema(closes, 50)`, `_rsi(closes, 14)`, три `_supertrend(bars, p, m)` для `(10, 1.0)`, `(11, 2.0)`, `(12, 3.0)`, `average_true_range_pct(bars)`. Берётся последнее непустое значение каждого ряда; `None`, если ряд пуст или свечей меньше периода. `last_candle_at` — ISO-строка `candles[-1].timestamp` или `None`.
+Запрос свечей: `Candle.objects.filter(pair=pair, timeframe=timeframe, timestamp__lte=closed_candle_cutoff(timeframe, now=now)).order_by('-timestamp')[:350]`, затем `reverse()`. Свеча с `timestamp == closed_candle_cutoff(timeframe, now)` уже закрыта и в выборку входит — так же, как во всём остальном коде проекта (`closed_candle_cutoff` в `apps/market_data/quality.py:100`, докстрока «Свеча с `timestamp == cutoff` уже закрыта»). Строить `Bar` так же, как в `compute_chart_payload` (строки 164–183), но без сети и без `fetch_if_missing`. Считать `_ema(closes, 200)`, `_ema(closes, 50)`, `_rsi(closes, 14)`, три `_supertrend(bars, p, m)` для `(10, 1.0)`, `(11, 2.0)`, `(12, 3.0)`, `average_true_range_pct(bars)`. Берётся последнее непустое значение каждого ряда; `None`, если ряд пуст или свечей меньше периода. `atr_pct` округляется до трёх знаков, как в `apps/market_data/quality.py:224`. `last_candle_at` — ISO-строка `candles[-1].timestamp` или `None`.
 
 - [ ] **Step 4: Убедиться, что тесты проходят**
 
