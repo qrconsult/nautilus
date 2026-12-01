@@ -282,8 +282,10 @@ git commit -m "feat(decision): вход вердикта на момент си�
 
 - [ ] **Step 1: Написать падающий тест**
 
+Вспомогательные методы и `setUp` уже есть в `VerdictInputTests` (Task 3). Вынеси их в общий базовый класс `VerdictTestBase(TestCase)` в том же файле, а `VerdictInputTests` и новый `VerdictEvaluateTests` унаследуй от него. Иначе тесты этой задачи придётся копировать, и два набора фикстур разойдутся. Поведение существующих трёх тестов не меняется — они просто наследуют фикстуры.
+
 ```python
-class VerdictEvaluateTests(TestCase):
+class VerdictEvaluateTests(VerdictTestBase):
     @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": false, "confidence": 0.8, "risk_level": "HIGH", "reasoning": "Против режима"}')
     def test_reject_is_saved_with_provenance(self, _call):
         verdict = SignalVerdictService.evaluate(self.proposal)
@@ -331,21 +333,29 @@ Expected: FAIL — `AttributeError: type object 'SignalVerdictService' has no at
 
 `VerdictProviderError(Exception)` — единственный тип сбоя, который превращается в `UNAVAILABLE`.
 
-`resolve_provider()`: провайдер и модель из `SystemGlobalSettings.get_settings()` (`default_llm_provider`, `default_model_name`); ключ — `AdvisorCredential.get_key()`, иначе переменная окружения по провайдеру (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+`SYSTEM_PROMPT` — модульная константа рядом с `PROMPT_VERSION`, на русском. Смысл: «ты — второй фильтр по уже сформированному сигналу правил; решай, входить или нет; смотри на согласованность тренда, волатильность, funding, тонкость базовых ставок; сомнение трактуй как отказ; отвечай строго JSON `{is_approved, confidence, risk_level, reasoning}`». Точные формулировки — на усмотрение исполнителя, но промпт обязан запрещать добавление ключей и требовать `reasoning` на русском.
+
+`user_content` — короткая русская шапка «Сетап на момент сигнала» и ниже `json.dumps(snapshot, ensure_ascii=False, indent=2, default=str)`. Снимок передаётся целиком, без сокращений: модель должна видеть те же числа, что сохранены в `input_snapshot`.
+
+`resolve_provider()`: провайдер и модель из `SystemGlobalSettings.get_settings()` (`default_llm_provider`, `default_model_name`); ключ — `AdvisorCredential.get_key()`, иначе переменная окружения по провайдеру (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). Для провайдера `local` ключа нет: `_call_provider` бросает `VerdictProviderError('Провайдер local не поддерживается теневым проходом')`, `is_configured()` возвращает `False`. Персональные ключи профилей не используются.
 
 `evaluate` не проверяет наличие ключа сам. Пустой ключ — это забота `_call_provider`: он бросает `VerdictProviderError('Ключ провайдера не задан')`, и `evaluate` пишет `UNAVAILABLE`. Одна ветка вместо двух: иначе проверка ключа в `evaluate` дублирует проверку в `_call_provider`, а тесты, подменяющие `_call_provider`, молча получали бы `UNAVAILABLE` вместо вердикта. `is_configured()` существует только для экрана.
 
-`_call_provider(provider, model_name, api_key, system_prompt, user_content, timeout_sec) -> str` — модульная функция (её подменяют тесты). Google: `genai.Client(api_key=..., http_options={'timeout': timeout_sec * 1000})`, `response_mime_type='application/json'`. OpenAI: `OpenAI(api_key=..., timeout=timeout_sec)`, `response_format={'type': 'json_object'}`. Anthropic: `Anthropic(api_key=..., timeout=timeout_sec)`. Любое исключение SDK → `VerdictProviderError(str(exc))`.
+`_call_provider(provider, model_name, api_key, system_prompt, user_content, timeout_sec) -> str` — модульная функция (её подменяют тесты). `timeout_sec` берётся из `SystemGlobalSettings.get_settings().ai_verdict_timeout_sec`. Google: `genai.Client(api_key=..., http_options={'timeout': timeout_sec * 1000})`, `response_mime_type='application/json'`. OpenAI: `OpenAI(api_key=..., timeout=timeout_sec)`, `response_format={'type': 'json_object'}`. Anthropic: `Anthropic(api_key=..., timeout=timeout_sec)`. Любое исключение SDK → `VerdictProviderError(str(exc))`.
 
 `_parse_payload(raw: str) -> VerdictPayload` — срезать markdown-обёртку, взять от первого `{` до последнего `}`, `json.loads`, провалидировать pydantic-моделью `VerdictPayload(is_approved: bool, confidence: float, risk_level: str, reasoning: str)`. `confidence` зажимается в `0..1`, `risk_level` приводится к верхнему регистру и проверяется на `LOW`/`MEDIUM`/`HIGH` (иначе `MEDIUM`). Невалидный JSON → `VerdictProviderError`.
 
 `evaluate(proposal, force=False)`:
-1. Если `proposal.ai_verdict` существует и `not force` и `decision != 'UNAVAILABLE'` — вернуть как есть.
-2. Если существует и `attempts >= 3` и `not force` — вернуть как есть.
-3. Собрать `snapshot` и `digest`, замерить `time.monotonic()`.
-4. Вызвать `_call_provider`; на `VerdictProviderError` записать `decision='UNAVAILABLE'`, `error=str(exc)`, `attempts` увеличить.
-5. На успехе записать `decision='APPROVE'/'REJECT'`, `confidence`, `risk_level`, `reasoning`, `raw_response[:4000]`, `latency_ms`, `attempts=1`, `error=''`.
-6. Сохранение — `update_or_create(proposal=proposal, defaults={...})`, чтобы повторная попытка писала в ту же строку.
+1. Существующую запись брать через `getattr(proposal, 'ai_verdict', None)`: обратная связь `OneToOne` при отсутствии строки бросает `RelatedObjectDoesNotExist`, а не возвращает `None`.
+2. Если запись есть, `not force` и `decision != 'UNAVAILABLE'` — вернуть как есть.
+3. Если запись есть, `attempts >= 3` и `not force` — вернуть как есть.
+4. Собрать `snapshot` и `digest`, замерить `time.monotonic()`.
+5. Вызвать `_call_provider`; на `VerdictProviderError` записать `decision='UNAVAILABLE'`, `error=str(exc)`.
+6. На успехе записать `decision='APPROVE'/'REJECT'`, `confidence`, `risk_level`, `reasoning`, `raw_response[:4000]`, `latency_ms`, `error=''`.
+7. `attempts` — монотонный счётчик вызовов провайдера: `(существующее значение или 0) + 1`, и на успехе, и на сбое. Сбрасывать в 1 на успехе нельзя: после пары сбоев и успеха счётчик соврёт о числе попыток.
+8. `input_snapshot` и `input_digest` пишутся в обоих случаях — провенанс нужен и у неудачной попытки, иначе повтор её затрёт.
+9. Денормализованные поля `account`, `pair_symbol`, `strategy`, `timeframe`, `side`, `provider`, `model_name`, `prompt_version` заполняются из снимка и `resolve_provider()`.
+10. Сохранение — `update_or_create(proposal=proposal, defaults={...})`, чтобы повторная попытка писала в ту же строку.
 
 `is_configured()` — `bool(resolve_provider()[2])`.
 
@@ -375,7 +385,9 @@ git commit -m "feat(decision): вызов провайдера и запись �
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательные методы класса: `_make_card(**kwargs)` создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`; переданные `**kwargs` переопределяют значения по умолчанию; `created_at` при необходимости проставляется через `filter(pk=...).update(created_at=...)` — поле `auto_now_add`. `_make_cards(n)` вызывает его `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
+Вспомогательные методы класса: `_make_card(**kwargs)` создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`; переданные `**kwargs` переопределяют значения по умолчанию, но `created_at` извлекается из `kwargs` до `create` и проставляется после сохранения через `filter(pk=...).update(created_at=...)` — поле `auto_now_add`, и `create(created_at=...)` его молча проигнорирует. `_make_cards(n)` вызывает его `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
+
+Часы для теста бюджета: в модуле `verdicts.py` завести `_monotonic = time.monotonic` и в `run` звать `_monotonic()`. Тест подменяет `apps.decision.verdicts._monotonic`, а не `time.monotonic`: подмена последнего меняет поведение всего процесса на время блока, включая Django.
 
 ```python
 class VerdictRunTests(TestCase):
@@ -445,7 +457,7 @@ Expected: FAIL — `AttributeError: ... has no attribute 'run'`
 1. `global_settings = SystemGlobalSettings.get_settings()`. Если `not ai_verdict_enabled` — вернуть `{'enabled': False, ... нули}` и ничего не писать.
 2. `limit = limit or ai_verdict_batch_size`, `budget = budget_sec or ai_verdict_budget_sec`.
 3. Просрочка: карточки старше 7 дней из очереди получают `update_or_create(..., decision='UNAVAILABLE', error='TOO_OLD', attempts=3)`; счётчик `expired`.
-4. Обход очереди: перед каждым вызовом `if time.monotonic() >= deadline: skipped_budget = True; break`.
+4. Обход очереди: перед каждым вызовом `if _monotonic() >= deadline: skipped_budget = True; break`.
 5. Каждая карточка через `evaluate`; подсчёт по `decision`.
 
 `pending_count` — `_pending_queryset(account).count()`.
