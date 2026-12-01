@@ -465,11 +465,11 @@ git commit -m "feat(decision): вызов провайдера и запись �
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательные методы класса: `_make_card(**kwargs)` создаёт `TradeProposal(account=self.account, pair=kwargs.pop('pair', self.pair), mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`; переданные `**kwargs` переопределяют значения по умолчанию, но `created_at` извлекается из `kwargs` до `create` и проставляется после сохранения через `filter(pk=...).update(created_at=...)` — поле `auto_now_add`, и `create(created_at=...)` его молча проигнорирует. `_make_cards(n)` создаёт **отдельную пару на каждую карточку** и вызывает `_make_card(pair=...)` `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
+Вспомогательные методы класса: `_make_card(**kwargs)` собирает словарь значений по умолчанию `{'account': self.account, 'pair': self.pair, 'mode': 'MANUAL', 'status': 'PENDING', 'side': 'LONG', 'entry_price': 100, 'stop_loss_price': 95, 'take_profit_price': 110, 'size_usd': 1000, 'expires_at': timezone.now() + timedelta(hours=4)}`, накладывает на него `kwargs` и передаёт результат в `TradeProposal(**values).save()`; писать `TradeProposal(mode='MANUAL', ..., **kwargs)` нельзя — при `mode='PAPER'` в `kwargs` Python бросит `TypeError: got multiple values for keyword argument 'mode'`. `created_at` извлекается из `kwargs` до создания и проставляется после сохранения через `filter(pk=...).update(created_at=...)` — поле `auto_now_add`, и `create(created_at=...)` его молча проигнорирует. Метод возвращает объект, перечитанный из базы (`refresh_from_db()`), чтобы `created_at` в памяти совпадал с базой. `_make_cards(n)` создаёт **отдельную пару на каждую карточку** и вызывает `_make_card(pair=...)` `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
 
 **Почему пара на карточку, а не общая.** На `TradeProposal` стоит `UniqueConstraint(fields=['account', 'pair'], condition=Q(status='PENDING'), name='uniq_pending_proposal_per_pair')` (`apps/execution/models.py:219-223`). Вторая `PENDING`-карточка по той же паре падает с `IntegrityError`, и `_make_cards(5)` не создаст ничего. Отдельные пары — не обход ограничения, а честная модель: в рабочем наборе 12 связок на разных парах.
 
-Часы для теста бюджета: в модуле `verdicts.py` завести `_monotonic = time.monotonic` и в `run` звать `_monotonic()`. Тест подменяет `apps.decision.verdicts._monotonic`, а не `time.monotonic`: подмена последнего меняет поведение всего процесса на время блока, включая Django.
+Часы для теста бюджета: в модуле `verdicts.py` завести `_monotonic = time.monotonic` и в `run` звать `_monotonic()`. Тест подменяет `apps.decision.verdicts._monotonic`, а не `time.monotonic`. Подменять `time.monotonic` бесполезно: `_monotonic` связывается с исходной функцией в момент импорта модуля, и патч атрибута модуля `time` до неё не достаёт — бюджет не сработает, тест покажет `evaluated == 5` и `skipped_budget == False`. Заодно подмена глобальных часов меняет поведение всего процесса на время блока, включая Django.
 
 ```python
 class VerdictRunTests(TestCase):
@@ -499,7 +499,7 @@ class VerdictRunTests(TestCase):
             return '{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}'
 
         call.side_effect = slow_call
-        with patch('apps.decision.verdicts.time.monotonic', side_effect=lambda: clock['t']):
+        with patch('apps.decision.verdicts._monotonic', side_effect=lambda: clock['t']):
             result = SignalVerdictService.run(account=self.account, limit=5, budget_sec=60)
         self.assertTrue(result['skipped_budget'])
         self.assertEqual(result['evaluated'], 2)
@@ -509,8 +509,11 @@ class VerdictRunTests(TestCase):
         old = self._make_card(created_at=timezone.now() - timedelta(days=8))
         result = SignalVerdictService.run(account=self.account)
         self.assertEqual(result['expired'], 1)
-        self.assertEqual(old.ai_verdict.error, 'TOO_OLD')
-        self.assertEqual(old.ai_verdict.attempts, 3)
+        # читаем из базы: обратная связь на объекте карточки может быть закэширована
+        verdict = SignalVerdict.objects.get(proposal=old)
+        self.assertEqual(verdict.error, 'TOO_OLD')
+        self.assertEqual(verdict.attempts, 3)
+        self.assertEqual(result['evaluated'], 0)
 
     @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
     def test_unavailable_card_is_retried_until_three_attempts(self, call):
@@ -535,11 +538,13 @@ Expected: FAIL — `AttributeError: ... has no attribute 'run'`
 
 Общий queryset «нужен вердикт» — модульная функция `_pending_queryset(account=None)`: `TradeProposal.objects.filter(mode='MANUAL')`, `select_related('pair', 'account')`, фильтр `Q(ai_verdict__isnull=True) | Q(ai_verdict__decision='UNAVAILABLE', ai_verdict__attempts__lt=3)`, исключение `ai_verdict__error='TOO_OLD'`, сортировка `created_at` по возрастанию.
 
+**Фильтра по `status` нет, и это осознанно.** Карточка, которая успела истечь до прохода, всё равно должна получить вердикт. Вход собирается из свечей, обрезанных на `proposal.created_at` (Task 3), поэтому поздняя оценка видит ровно то, что видела система в момент сигнала, — заглядывания в будущее нет. А без этого не будет и теневой статистики: завершённые сделки по определению уже не `PENDING`, и фильтр `status='PENDING'` оставил бы `shadow_summary` на нуле навсегда. Не «исправляй» это добавлением статуса.
+
 `run`:
 1. `global_settings = SystemGlobalSettings.get_settings()`. Если `not ai_verdict_enabled` — вернуть `{'enabled': False, ... нули}` и ничего не писать.
 2. `limit = limit or ai_verdict_batch_size`, `budget = budget_sec or ai_verdict_budget_sec`.
-3. Просрочка: карточки старше 7 дней из очереди получают `update_or_create(..., decision='UNAVAILABLE', error='TOO_OLD', attempts=3)`; счётчик `expired`.
-4. Обход очереди: перед каждым вызовом `if _monotonic() >= deadline: skipped_budget = True; break`.
+3. Просрочка: карточки старше 7 дней из очереди получают терминальный вердикт. `account` в `SignalVerdict` обязателен, а `update_or_create` при отсутствии строки создаёт её — поэтому `defaults` обязан нести не только `decision='UNAVAILABLE'`, `error='TOO_OLD'`, `attempts=3`, но и `account=proposal.account`, `pair_symbol`, `strategy`, `timeframe`, `side`, `provider`, `model_name`, `prompt_version`. Иначе создание упадёт с `IntegrityError: NOT NULL constraint failed: decision_signalverdict.account_id`. Снимок и дайджест для просроченной карточки не считаются: вход не нужен, провайдер не вызывался, провенанс пустой. Счётчик `expired`.
+4. Обход очереди: сначала из списка убираются просроченные карточки, затем перед каждым вызовом `if _monotonic() >= deadline: skipped_budget = True; break`. Просроченная карточка не должна попасть ни в `evaluated`, ни в `unavailable`: она уже получила терминальный вердикт на шаге 3, и второй проход по ней только запутает счётчики.
 5. Каждая карточка через `evaluate`; подсчёт по `decision`.
 
 `pending_count` — `_pending_queryset(account).count()`.
@@ -651,7 +656,9 @@ git commit -m "feat(decision): команда run_verdicts и запуск по�
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='')`: создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='EXPIRED', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now(), outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`. Проверь фактические имена полей исхода в `apps/execution/models.py` (`outcome_failure_reason` — `CharField(max_length=24)`); используй существующие.
+Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='')`: создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='EXPIRED', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now(), signal={'strategy': 'triple_supertrend', 'timeframe': '1d'}, outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`.
+
+**`signal` обязателен.** `count_outcomes` группирует по `signal['strategy']` и `signal['timeframe']`, а `TradeProposal.signal` по умолчанию — пустой словарь (`apps/execution/models.py`). Без явного `signal` все карточки попадут в группу `(symbol, 'unknown', '')`, и каждый тест упадёт с `KeyError` на `self.key`. Проверь фактические имена полей исхода в `apps/execution/models.py` (`outcome_failure_reason` — `CharField(max_length=24)`); используй существующие.
 
 ```python
 class VerdictStatsTests(TestCase):
@@ -753,13 +760,13 @@ if verdict_filter == 'only_approve' and decision != 'APPROVE':
 
 `shadow_summary(account)`:
 - `rejected = count_outcomes(account, verdict_filter='only_reject')`, `approved = count_outcomes(account, verdict_filter='only_approve')`.
-- `per_link` — объединение ключей обеих группировок: `{'rejected': N, 'finished': M, 'pf': float|None}`, где `N` и `M` — `count` из `rejected` (завершённых отклонённых), `pf = profit_factor(bucket)`.
+- `per_link` — ключи из группировки отклонённых: `{'rejected': N, 'pf': float|None}`, где `N` — `count` из `rejected` (завершённых отклонённых), `pf = profit_factor(bucket)` по группе отклонённых. Лишний `finished` не нужен: он потребовал бы третьего запроса, а интерфейс задачи 8 показывает только `rejected` и `pf`. Если по связке нет отклонённых, `rejected = 0` и `pf = None`.
 - `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
 
-Правило текста:
+Правило текста, порядок проверок важен:
 - `not ready` → `verdict_text = f"Тень: {n} из 30 отклонённых сделок завершено. Данных для вывода о фильтре пока нет."`, `verdict_tone = 'muted'`.
+- `ready` и `rejected_pf is not None` и `rejected_pf > 1.2` → `"Фильтр отклоняет прибыльные сделки: профит-фактор отклонённых {rejected_pf}. Он режет заработок."`, `'bad'`. Эта проверка идёт **до** проверки на `None`: убыточность отклонённой группы видна и без второй группы, а `test_shadow_summary_flags_filter_cutting_profit` состоит только из отклонённых карточек — при обратном порядке `approved_pf` был бы `None` и тест получил бы «Сравнение невозможно» вместо «режет заработок».
 - `ready` и (`rejected_pf is None` или `approved_pf is None`) → `"Сравнение невозможно: в одной из групп ещё нет убыточных сделок."`, `'muted'`.
-- `ready` и `rejected_pf > 1.2` → `"Фильтр отклоняет прибыльные сделки: профит-фактор отклонённых {rejected_pf}. Он режет заработок."`, `'bad'`.
 - `ready` и `rejected_pf < 1.0` и `approved_pf >= 1.2` → `"Фильтр помогает: отклонённые PF {rejected_pf} против одобренных {approved_pf}."`, `'good'`.
 - иначе → `"Разница между группами не выражена: отклонённые PF {rejected_pf}, одобренные PF {approved_pf}."`, `'warn'`.
 
@@ -796,14 +803,16 @@ git commit -m "feat(execution): живая статистика с фильтр�
 
 ```python
 class PlanShadowStatsTests(TestCase):
-    def test_plan_block_shows_shadow_counters(self):
+    @patch('apps.decision.verdicts.SignalVerdictService.is_configured', return_value=False)
+    def test_plan_block_shows_shadow_counters(self, _configured):
         # карточка с REJECT и завершённым исходом по первой связке плана
         response = self.client.get('/signals/', {'account_id': self.account.id})
         self.assertContains(response, 'Тень: 1 из 30')
         row = response.context['plan_rows'][0]
         self.assertEqual(row['ai_rejected'], 1)
 
-    def test_plan_block_says_ai_not_configured(self):
+    @patch('apps.decision.verdicts.SignalVerdictService.is_configured', return_value=False)
+    def test_plan_block_says_ai_not_configured(self, _configured):
         response = self.client.get('/signals/', {'account_id': self.account.id})
         self.assertContains(response, 'ИИ не настроен')
         self.assertFalse(response.context['ai_configured'])
@@ -851,12 +860,12 @@ git commit -m "feat(execution): теневые счётчики ИИ в блок
 
 - [ ] **Step 1: Написать падающий тест**
 
-`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d')`, `RadarSnapshot(account=..., pair=..., strategy_mode='WATCHLIST', scan_payload={'links': [{'strategy': 'triple_supertrend', 'timeframe': '1d', 'action': 'LONG', 'signal_at': ...}]})`, `self.client.force_login(self.user)`. Карточка — `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4), signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` с `SignalVerdict(proposal=..., account=self.account, decision='REJECT', reasoning='Вход против режима', pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`.
+`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d')`, `RadarSnapshot(account=..., pair=..., strategy_mode='WATCHLIST', scan_payload={'links': [{'strategy': 'triple_supertrend', 'timeframe': '1d', 'action': 'LONG', 'signal_at': ...}]})`, `self.client.force_login(self.user)`. Карточку `setUp` **не создаёт** — второй тест проверяет радар без неё. Помощник `_make_card()` создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4), signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` и `SignalVerdict(proposal=..., account=self.account, decision='REJECT', reasoning='Вход против режима', pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`; вызывается только в первом тесте.
 
 ```python
 class RadarVerdictColumnTests(TestCase):
     def test_radar_row_shows_verdict_only_with_current_card(self):
-        # карточка PENDING по связке с вердиктом REJECT
+        self._make_card()  # карточка PENDING по связке с вердиктом REJECT
         response = self.client.get('/signals/', {
             'account_id': self.account.id, 'radar_strategy': 'WATCHLIST', 'radar_tf': 'ALL',
         })
