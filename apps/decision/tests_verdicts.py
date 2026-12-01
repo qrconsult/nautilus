@@ -309,7 +309,10 @@ class VerdictRunTests(VerdictTestBase):
         self._pair_seq = 0
 
     def _make_card(self, **kwargs):
-        created_at = kwargs.pop('created_at', self.cutoff)
+        # По умолчанию карточка свежая: привязка к self.cutoff сделала бы срок
+        # карточки зависимым от якоря свечей, и при сдвиге якоря тесты молча
+        # начали бы проверять просроченные карточки.
+        created_at = kwargs.pop('created_at', timezone.now())
         values = {
             'account': self.account,
             'pair': self.pair,
@@ -339,6 +342,7 @@ class VerdictRunTests(VerdictTestBase):
         # Отдельная пара на карточку: вторая PENDING-карточка по той же паре
         # падает с IntegrityError (uniq_pending_proposal_per_pair).
         cards = []
+        base = timezone.now() - timedelta(minutes=n)
         for i in range(n):
             self._pair_seq += 1
             symbol = f'RUN{self._pair_seq}/USDT:USDT'
@@ -347,7 +351,7 @@ class VerdictRunTests(VerdictTestBase):
                 base_asset=f'RUN{self._pair_seq}', quote_asset='USDT', is_active=True,
             )
             cards.append(
-                self._make_card(pair=pair, created_at=self.cutoff + timedelta(minutes=i)),
+                self._make_card(pair=pair, created_at=base + timedelta(minutes=i)),
             )
         return cards
 
@@ -396,17 +400,72 @@ class VerdictRunTests(VerdictTestBase):
         # читаем из базы: обратная связь на объекте карточки может быть закэширована
         verdict = SignalVerdict.objects.get(proposal=old)
         self.assertEqual(verdict.error, 'TOO_OLD')
-        self.assertEqual(verdict.attempts, 3)
+        # провайдер не вызывался ни разу — счётчик обязан это отражать
+        self.assertEqual(verdict.attempts, 0)
+        self.assertEqual(verdict.input_snapshot, {})
+        self.assertEqual(verdict.input_digest, '')
         self.assertEqual(result['evaluated'], 0)
 
     @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
     def test_unavailable_card_is_retried_until_three_attempts(self, call):
         self._make_card()
-        SignalVerdictService.run(account=self.account, limit=1)
-        SignalVerdictService.run(account=self.account, limit=1)
-        SignalVerdictService.run(account=self.account, limit=1)
+        first = SignalVerdictService.run(account=self.account, limit=1)
+        second = SignalVerdictService.run(account=self.account, limit=1)
+        third = SignalVerdictService.run(account=self.account, limit=1)
         self.assertEqual(call.call_count, 3)
+        self.assertEqual(first['unavailable'], 1)
+        self.assertEqual(second['unavailable'], 1)
+        self.assertEqual(third['unavailable'], 1)
         self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_approved_counter_is_reported(self, _call):
+        self._make_card()
+        result = SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(result['approved'], 1)
+        self.assertEqual(result['rejected'], 0)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": false, "confidence": 0.8, "risk_level": "HIGH", "reasoning": "Против тренда"}',
+    )
+    def test_rejected_counter_is_reported(self, _call):
+        self._make_card()
+        result = SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(result['rejected'], 1)
+        self.assertEqual(result['approved'], 0)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_broken_card_does_not_stop_the_pass(self, call):
+        # signal не словарь: карточка получает UNAVAILABLE, но проход идёт дальше
+        cards = self._make_cards(2)
+        TradeProposal.objects.filter(pk=cards[0].pk).update(signal=['не', 'словарь'])
+        result = SignalVerdictService.run(account=self.account, limit=2)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(result['evaluated'], 2)
+        self.assertEqual(result['unavailable'], 1)
+        self.assertEqual(result['approved'], 1)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_stale_cards_do_not_escape_the_budget(self, call):
+        # бюджет покрывает и проход по просроченным: часы уже в конце бюджета
+        self._make_card(created_at=timezone.now() - timedelta(days=8))
+        # первый вызов задаёт deadline (0 + 60), дальше часы уже за пределами
+        ticks = iter([0.0] + [999.0] * 10)
+        with patch('apps.decision.verdicts._monotonic', side_effect=lambda: next(ticks)):
+            result = SignalVerdictService.run(account=self.account, budget_sec=60)
+        self.assertTrue(result['skipped_budget'])
+        self.assertEqual(result['expired'], 0)
+        self.assertEqual(call.call_count, 0)
 
     def test_only_manual_cards_are_selected(self):
         self._make_card(mode='PAPER')

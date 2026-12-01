@@ -43,6 +43,11 @@ TOO_OLD_AFTER_DAYS = 7
 # выходит из очереди, чтобы один мёртвый провайдер не крутился бесконечно.
 MAX_ATTEMPTS = 3
 
+# Бюджет прохода по умолчанию. Ноль в `ai_verdict_budget_sec` (поле допускает
+# ноль и легко выставляется случайно) не глушит проход навсегда: ноль и None
+# у бюджета означают «брать это значение».
+DEFAULT_VERDICT_BUDGET_SEC = 60
+
 SYSTEM_PROMPT = (
     'Ты — второй фильтр по уже сформированному сигналу правил. '
     'Правила решили, что сетап достоин входа; твоя задача — согласиться или отказать. '
@@ -412,23 +417,29 @@ class SignalVerdictService:
         # только строку вердикта и кэш `proposal.ai_verdict` не сбрасывает.
         existing = SignalVerdict.objects.filter(proposal=proposal).first()
         if existing is not None and not force:
-            if existing.decision != 'UNAVAILABLE' or existing.attempts >= 3:
+            if existing.decision != 'UNAVAILABLE' or existing.attempts >= MAX_ATTEMPTS:
                 return existing
 
-        snapshot = SignalVerdictService.build_input(proposal)
-        digest = SignalVerdictService.input_digest(snapshot)
+        # Битая карточка (signal не объект) должна стать штатным UNAVAILABLE
+        # с записью, а не необработанным исключением внутри build_input.
+        snapshot = {}
+        digest = ''
         # Один запрос настроек на сигнал: тот же объект уходит в resolve_provider.
         settings = SystemGlobalSettings.get_settings()
         provider, model_name, api_key = SignalVerdictService.resolve_provider(settings)
 
-        user_content = (
-            'Сетап на момент сигнала:\n'
-            + json.dumps(snapshot, ensure_ascii=False, indent=2, default=str)
-        )
-
         started = time.monotonic()
         raw = ''
         try:
+            if not isinstance(proposal.signal or {}, dict):
+                raise VerdictProviderError('Сигнал карточки повреждён: ожидался объект')
+
+            snapshot = SignalVerdictService.build_input(proposal)
+            digest = SignalVerdictService.input_digest(snapshot)
+            user_content = (
+                'Сетап на момент сигнала:\n'
+                + json.dumps(snapshot, ensure_ascii=False, indent=2, default=str)
+            )
             raw = _call_provider(
                 provider,
                 model_name,
@@ -501,16 +512,27 @@ class SignalVerdictService:
         # `None` — «взять из настроек». Ноль остаётся нулём: это валидный лимит.
         if limit is None:
             limit = settings.ai_verdict_batch_size
-        if budget_sec is None:
-            budget_sec = settings.ai_verdict_budget_sec
+        # У бюджета ноль не валиден: поле в админке выставляется случайно, а
+        # последствие молчаливое — deadline наступает сразу и проход навсегда
+        # ничего не делает без единой строки в логе. Ноль и None — «по умолчанию».
+        budget_sec = (
+            budget_sec
+            or settings.ai_verdict_budget_sec
+            or DEFAULT_VERDICT_BUDGET_SEC
+        )
 
         cards = list(_pending_queryset(account))
 
+        # Бюджет покрывает весь проход, а не только вызовы провайдера: deadline
+        # считается до первой записи, включая проход по просроченным карточкам.
+        deadline = _monotonic() + int(budget_sec)
+
         # Просрочка считается до обхода очереди: такие карточки получают
         # терминальный вердикт и в evaluated/unavailable не попадают.
-        now = timezone.now()
-        stale_before = now - timedelta(days=TOO_OLD_AFTER_DAYS)
-        provider, model_name, _api_key = SignalVerdictService.resolve_provider(settings)
+        stale_before = timezone.now() - timedelta(days=TOO_OLD_AFTER_DAYS)
+        # Провайдер резолвится только если просрочка реально есть: обращение к
+        # AdvisorCredential и окружению на каждом прогоне не нужно.
+        provider_info = None
 
         fresh_cards = []
         for proposal in cards:
@@ -518,19 +540,41 @@ class SignalVerdictService:
                 fresh_cards.append(proposal)
                 continue
 
-            signal = proposal.signal or {}
+            # Первый проход после включения флага на существующей базе выгреб
+            # бы весь архив карточек старше недели одним куском, по два запроса
+            # на карточку. Остаток остаётся в очереди до следующего прохода.
+            if _monotonic() >= deadline:
+                result['skipped_budget'] = True
+                break
+
+            if provider_info is None:
+                provider_info = SignalVerdictService.resolve_provider(settings)
+            provider, model_name, _api_key = provider_info
+
+            signal = proposal.signal if isinstance(proposal.signal, dict) else {}
             # `account` обязателен: update_or_create создаёт строку впервые,
             # и без него падает NOT NULL. Снимок не считается — вход не нужен.
+            # Провенанс вызова очищается явно: повтор по строке с настоящей
+            # попыткой иначе оставил бы снимок старого провайдера рядом с новым
+            # provider/model_name.
             SignalVerdict.objects.update_or_create(
                 proposal=proposal,
                 defaults={
                     'account': proposal.account,
                     'decision': 'UNAVAILABLE',
+                    # Провайдер не вызывался ни разу: счётчик это отражает, а
+                    # терминальность обеспечивает error='TOO_OLD'.
+                    'attempts': 0,
+                    'error': 'TOO_OLD',
                     'provider': provider,
                     'model_name': model_name,
                     'prompt_version': PROMPT_VERSION,
-                    'attempts': MAX_ATTEMPTS,
-                    'error': 'TOO_OLD',
+                    'input_digest': '',
+                    'input_snapshot': {},
+                    'raw_response': '',
+                    'latency_ms': None,
+                    'confidence': None,
+                    'reasoning': '',
                     'pair_symbol': proposal.pair.symbol if proposal.pair_id else '',
                     'strategy': str(signal.get('strategy') or ''),
                     'timeframe': str(signal.get('timeframe') or ''),
@@ -539,10 +583,9 @@ class SignalVerdictService:
             )
             result['expired'] += 1
 
-        deadline = _monotonic() + max(0, int(budget_sec or 0))
         processed = 0
         for proposal in fresh_cards:
-            if limit is not None and processed >= limit:
+            if processed >= limit:
                 break
             # Проверка перед вызовом: бюджет уже съеден — остаток остаётся
             # в очереди нетронутым, следующий проход его подберёт.
@@ -550,7 +593,20 @@ class SignalVerdictService:
                 result['skipped_budget'] = True
                 break
 
-            verdict = SignalVerdictService.evaluate(proposal)
+            # Одна битая карточка не должна ронять проход и не должна навсегда
+            # заслонять остальные: очередь отсортирована по created_at, и такая
+            # карточка встала бы в ту же позицию при каждом прогоне.
+            try:
+                verdict = SignalVerdictService.evaluate(proposal)
+            except Exception as exc:
+                logger.warning(
+                    "Теневой вердикт не записан для карточки %s: %s",
+                    proposal.pk, exc,
+                )
+                continue
+
+            # Счётчики растут только после успешного возврата: упавшая карточка
+            # не считается оценённой.
             processed += 1
             result['evaluated'] += 1
             if verdict.decision == 'APPROVE':
