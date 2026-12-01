@@ -246,7 +246,9 @@ Expected: FAIL — `ModuleNotFoundError: apps.decision.verdicts`
 
 - [ ] **Step 3: Реализовать `build_input` и `input_digest`**
 
-`build_input` собирает плоский словарь: `pair`, `side`, `strategy`, `timeframe`, `entry_price`, `stop_loss`, `take_profit`, `stop_pct`, `rr_ratio`, `rules_reason`, `signal_at`, `derivatives` (`funding_rate_pct`, `oi_usd`, `atr_pct` из `proposal.signal['metrics']`), `indicators` (результат `indicator_snapshot(proposal.pair, timeframe, now=proposal.created_at)`), `base_rates` (`available`, `sample_size`, `summary_line` из `HistoricalStatsService.compute_setup_base_rates(..., timeframe=timeframe, now=proposal.created_at)` в `try/except`, при ошибке `{'available': False, 'sample_size': 0, 'summary_line': ''}`).
+`build_input` собирает плоский словарь: `pair`, `side`, `strategy`, `timeframe`, `entry_price`, `stop_loss`, `take_profit`, `stop_pct`, `rr_ratio`, `rules_reason`, `signal_at`, `derivatives` (`funding_rate_pct`, `oi_usd`, `oi_change_24h_pct` из `proposal.signal['metrics']`), `indicators` (результат `indicator_snapshot(proposal.pair, timeframe, now=proposal.created_at)`), `base_rates` (`available`, `sample_size`, `summary_line` из `HistoricalStatsService.compute_setup_base_rates(..., timeframe=timeframe, now=proposal.created_at)` в `try/except`, при ошибке `{'available': False, 'sample_size': 0, 'summary_line': ''}`).
+
+`atr_pct` в `derivatives` не дублируется: ATR — это индикатор, а не метрика деривативов, и он уже приходит в `indicators['atr_pct']`, посчитанный на момент сигнала из свечей. В `signal['metrics']` его никогда не бывает: единственный источник `metrics` — `apps/strategies/studio.py:1051`, и он кладёт только `funding_rate_pct`. Поле-пустышка в входе модели хуже, чем его отсутствие.
 
 Все значения приводятся к JSON-совместимым: `Decimal` → `float`, `datetime` → ISO-строка. `rr_ratio` считается как `(tp - entry) / (entry - stop)` для `LONG` и `(entry - tp) / (stop - entry)` для `SHORT`; `None`, если тейк или стоп отсутствуют либо знаменатель нулевой.
 
