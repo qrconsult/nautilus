@@ -33,6 +33,7 @@ from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutco
 from apps.execution.verdict_stats import (
     count_outcomes as _plan_live_counts,
     profit_factor as _live_profit_factor,
+    shadow_summary as _plan_shadow_summary,
 )
 from apps.risk.services import RiskManager
 from apps.execution.services import ExecutionEngine
@@ -2387,6 +2388,27 @@ def signals_desk_view(request):
     # работа сейчас — набрать 30 сделок для промежуточного среза и 100 для
     # решения о стратегии. Оператор не должен складывать это вручную.
     live_counts = _plan_live_counts(account)
+    # Теневая сводка считается один раз на страницу: в строках связок — только
+    # выборка по ключу. Отдельный запрос по отклонённым не нужен.
+    ai_shadow = _plan_shadow_summary(account)
+    # Состояние ИИ — свойство счёта, а не связки: ключ и очередь одни на всех.
+    # Конфигурация бывает битой (провайдер без ключа, кривые настройки), и
+    # страница обязана отрисоваться всё равно: отсюда try/except и False/0.
+    ai_configured = False
+    ai_pending = 0
+    try:
+        from apps.decision.verdicts import SignalVerdictService
+    except Exception:
+        SignalVerdictService = None
+    if SignalVerdictService is not None:
+        try:
+            ai_configured = bool(SignalVerdictService.is_configured())
+        except Exception:
+            ai_configured = False
+        try:
+            ai_pending = int(SignalVerdictService.pending_count(account))
+        except Exception:
+            ai_pending = 0
     plan_rows = []
     for link in (
         SignalPlanLink.objects.filter(pair__exchange=account)
@@ -2402,7 +2424,11 @@ def signals_desk_view(request):
         decision = ResearchGate.evaluate_result(result, global_settings) if result else None
         metrics = (result.metrics or {}) if result else {}
         pf = metrics.get('profit_factor')
-        live = live_counts.get((link.pair.symbol, link.strategy, link.timeframe)) or {}
+        link_key = (link.pair.symbol, link.strategy, link.timeframe)
+        live = live_counts.get(link_key) or {}
+        # Связки может не быть в per_link вовсе — это ноль отклонённых, а не
+        # отсутствие данных: ноль здесь факт, а не прочерк.
+        ai_link = ai_shadow['per_link'].get(link_key) or {}
         live_trades = int(live.get('count') or 0)
         plan_rows.append({
             'symbol': link.pair.symbol,
@@ -2422,6 +2448,9 @@ def signals_desk_view(request):
             'live_losses': int(live.get('losses') or 0),
             'live_profit_factor': _live_profit_factor(live),
             'live_pnl_usd': round(float(live.get('total_pnl') or 0), 2),
+            'ai_rejected': int(ai_link.get('rejected') or 0),
+            'ai_rejected_total': int(ai_link.get('rejected_total') or 0),
+            'ai_rejected_pf': ai_link.get('pf'),
             'progress_30_pct': min(100, round(live_trades / 30 * 100)),
             'progress_100_pct': min(100, round(live_trades / 100 * 100)),
         })
@@ -2463,6 +2492,9 @@ def signals_desk_view(request):
         'radar_strategy': radar_strategy,
         'plan_rows': plan_rows,
         'plan_other_account': plan_other_account,
+        'ai_shadow': ai_shadow,
+        'ai_configured': ai_configured,
+        'ai_pending': ai_pending,
         'process_stale': process_stale,
         'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,

@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
 from apps.core.models import SystemHeartbeat
+from apps.decision.models import SignalVerdict
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import Position, TradeProposal
 from apps.execution.services import ExecutionEngine
@@ -16,7 +17,7 @@ from apps.execution.streaming import RealtimeMonitor
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.market_data.tasks import run_market_data_scheduler
 from apps.risk.models import RiskSettings
-from apps.strategies.models import RadarSnapshot
+from apps.strategies.models import RadarSnapshot, SignalPlanLink
 from apps.strategies.services import (
     MeanReversionStrategy,
     TrendBreakoutStrategy,
@@ -2422,5 +2423,82 @@ class SignalCoPilotTests(TestCase):
         self.assertTrue(prop.outcome_is_final)
         self.assertEqual(prop.outcome_mode, "ACTUAL")
         self.assertEqual(prop.outcome_status, "SL_HIT")
+
+
+class PlanShadowStatsTests(TestCase):
+    """Теневые счётчики ИИ в блоке рабочего набора."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="plan_shadow", password="secret")
+        UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Plan Shadow",
+            exchange_id="bybit",
+            balance_usdt=Decimal("3000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.pair,
+            strategy="triple_supertrend",
+            timeframe="1d",
+            is_enabled=True,
+        )
+        self.client.force_login(self.user)
+
+    def _seed_rejected_card(self):
+        """Карточка с REJECT и завершённым исходом по первой связке плана."""
+        proposal = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            status="EXPIRED",
+            side="LONG",
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=110,
+            size_usd=1000,
+            expires_at=timezone.now(),
+            outcome_is_final=True,
+            outcome_status="SL_HIT",
+            outcome_pnl_usd=-10,
+            outcome_r=-1.0,
+            signal={"strategy": "triple_supertrend", "timeframe": "1d"},
+        )
+        SignalVerdict.objects.create(
+            proposal=proposal,
+            account=self.account,
+            decision="REJECT",
+            pair_symbol=self.pair.symbol,
+            strategy="triple_supertrend",
+            timeframe="1d",
+        )
+        return proposal
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_plan_block_shows_shadow_counters(self, _configured):
+        self._seed_rejected_card()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "Тень: 1 из 30")
+        # Ячейка колонки «ИИ отклонил»: и объём фильтра, и вес доказательства.
+        self.assertContains(response, "завершено 1")
+        row = response.context["plan_rows"][0]
+        self.assertEqual(row["ai_rejected"], 1)
+        self.assertEqual(row["ai_rejected_total"], 1)
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_plan_block_says_ai_not_configured(self, _configured):
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ИИ не настроен")
+        self.assertFalse(response.context["ai_configured"])
 
 
