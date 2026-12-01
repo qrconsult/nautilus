@@ -629,6 +629,15 @@ class VerdictStatsTests(TestCase):
         self._finalized(r=1.0, pnl=10, decision=None)
         self.assertEqual(count_outcomes(self.account)[self.key]['count'], 2)
 
+    def test_unavailable_is_not_counted_as_approved_in_shadow(self):
+        # теневое сравнение — только по карточкам, которые ИИ решил
+        self._finalized(r=1.0, pnl=10, decision='UNAVAILABLE')
+        self._finalized(r=1.0, pnl=10, decision=None)
+        self._finalized(r=1.0, pnl=10, decision='APPROVE')
+        self.assertEqual(
+            count_outcomes(self.account, verdict_filter='only_approve')[self.key]['count'], 1,
+        )
+
     def test_shadow_summary_not_ready_below_thirty(self):
         for _ in range(12):
             self._finalized(r=-1.0, pnl=-10, decision='REJECT')
@@ -693,14 +702,18 @@ if verdict_filter == 'exclude_reject' and decision == 'REJECT':
     continue
 if verdict_filter == 'only_reject' and decision != 'REJECT':
     continue
+if verdict_filter == 'only_approve' and decision != 'APPROVE':
+    continue
 ```
+
+Три фильтра, а не два. `exclude_reject` — это живая статистика связки: там карточки без вердикта и с `UNAVAILABLE` считаются обычными, потому что сбой ИИ не должен молча уменьшать выборку. Теневое сравнение — другое: там сравниваются ровно две группы, которые ИИ решил, иначе в «одобренные» попадут карточки, которых ИИ не видел, и сравнение покажет разницу между «отклонёнными» и «всеми остальными», а не качество фильтра. Поэтому `shadow_summary` берёт `only_reject` и `only_approve`.
 
 `profit_factor` — как `_live_profit_factor`, перенести без изменений.
 
 `verdict_counts(account)` — `SignalVerdict.objects.filter(account=account).values('decision').annotate(n=Count('id'))`, вернуть словарь `{'APPROVE': n, 'REJECT': n, 'UNAVAILABLE': n}` с нулями по умолчанию.
 
 `shadow_summary(account)`:
-- `rejected = count_outcomes(account, verdict_filter='only_reject')`, `approved = count_outcomes(account)`.
+- `rejected = count_outcomes(account, verdict_filter='only_reject')`, `approved = count_outcomes(account, verdict_filter='only_approve')`.
 - `per_link` — объединение ключей обеих группировок: `{'rejected': N, 'finished': M, 'pf': float|None}`, где `N` и `M` — `count` из `rejected` (завершённых отклонённых), `pf = profit_factor(bucket)`.
 - `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
 
