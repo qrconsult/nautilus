@@ -1,10 +1,17 @@
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.db import IntegrityError
 from django.test import TestCase
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.strategies.models import SignalPlanLink
+from apps.strategies.resolver import (
+    evaluate_active_strategy,
+    evaluate_active_strategy_multitf,
+    required_candle_timeframes,
+)
+from apps.strategies.watchlist import enabled_links, plan_timeframes
 
 
 class SignalPlanLinkModelTests(TestCase):
@@ -40,3 +47,93 @@ class SignalPlanLinkModelTests(TestCase):
 
     def test_account_is_research_only_by_default_false(self):
         self.assertFalse(self.account.research_only)
+
+
+class WatchlistResolverTests(TestCase):
+    def setUp(self):
+        self.account = ExchangeAccount.objects.create(
+            name='Research', exchange_id='binance',
+            balance_usdt=Decimal('0'), is_testnet=False,
+        )
+        self.btc = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC',
+        )
+        self.doge = TradingPair.objects.create(
+            symbol='DOGE/USDT:USDT', exchange=self.account, base_asset='DOGE',
+        )
+        SignalPlanLink.objects.create(
+            pair=self.btc, strategy='trend_breakout', timeframe='1d', priority=0,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.btc, strategy='triple_supertrend', timeframe='1d', priority=5,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.doge, strategy='volatility_squeeze', timeframe='12h', priority=10,
+        )
+
+    def test_plan_timeframes_returns_link_timeframes(self):
+        self.assertEqual(plan_timeframes(self.account), ('12h', '1d'))
+
+    def test_plan_timeframes_is_not_empty_without_links(self):
+        SignalPlanLink.objects.all().delete()
+        self.assertEqual(plan_timeframes(self.account), ('1h', '4h'))
+
+    def test_required_candle_timeframes_watchlist_uses_account(self):
+        self.assertEqual(
+            required_candle_timeframes('WATCHLIST', account=self.account),
+            ('12h', '1d'),
+        )
+
+    def test_links_are_scoped_to_account(self):
+        other = ExchangeAccount.objects.create(
+            name='Other', exchange_id='bybit', is_testnet=True,
+        )
+        self.assertEqual(enabled_links(other), [])
+
+    @patch('apps.strategies.services.TrendBreakoutStrategy.analyze')
+    def test_watchlist_returns_link_strategy_with_its_timeframe(self, mock_analyze):
+        mock_analyze.return_value = {
+            'action': 'LONG', 'strategy': 'trend_breakout', 'timeframe': '1d',
+            'entry_price': 100.0, 'stop_loss': 95.0, 'take_profit': 110.0,
+        }
+        res = evaluate_active_strategy(
+            self.btc, self.account, timeframe='1h', strategy_mode='WATCHLIST',
+        )
+        self.assertEqual(res['action'], 'LONG')
+        self.assertEqual(res['timeframe'], '1d')
+        self.assertEqual(res['source'], 'builtin')
+
+    def test_pair_outside_plan_returns_hold(self):
+        stranger = TradingPair.objects.create(
+            symbol='XRP/USDT:USDT', exchange=self.account, base_asset='XRP',
+        )
+        res = evaluate_active_strategy(
+            stranger, self.account, strategy_mode='WATCHLIST',
+        )
+        self.assertEqual(res['action'], 'HOLD')
+
+    def test_unknown_strategy_in_plan_is_skipped(self):
+        SignalPlanLink.objects.create(
+            pair=self.doge, strategy='no_such_strategy', timeframe='1d', priority=0,
+        )
+        res = evaluate_active_strategy(
+            self.doge, self.account, strategy_mode='WATCHLIST',
+        )
+        self.assertIn(res['action'], ('HOLD', 'LONG', 'SHORT'))
+
+    def test_multitf_watchlist_returns_single_evaluation_without_matrix(self):
+        res = evaluate_active_strategy_multitf(
+            self.doge, self.account, strategy_mode='WATCHLIST',
+        )
+        self.assertEqual(res['tf_matrix'], [])
+        self.assertEqual(res['evals_by_tf'], {})
+
+    @patch('apps.strategies.resolver.StrategyStudioService.get_active_strategy')
+    def test_watchlist_takes_precedence_over_custom_studio_recipe(self, mock_active):
+        mock_active.return_value = {
+            'id': 'custom_x', 'name': 'Custom', 'builtin': False, 'timeframe': '4h',
+        }
+        res = evaluate_active_strategy(
+            self.btc, self.account, strategy_mode='WATCHLIST',
+        )
+        self.assertNotEqual(res.get('source'), 'studio')

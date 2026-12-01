@@ -15,6 +15,7 @@ from apps.strategies.services import (
     VolatilitySqueezeStrategy,
 )
 from apps.strategies.studio import StrategyStudioService
+from apps.strategies.watchlist import PLAN_STRATEGY_LABELS, links_for_symbol, plan_timeframes
 
 
 VALID_RADAR_TIMEFRAMES: tuple[str, ...] = ('1h', '4h', '12h', '1d')
@@ -114,6 +115,23 @@ def _builtin_strategies(
         return [(ModerateTrendStrategy.from_db(symbol, account), 'Moderate Trend')]
     if strategy_mode == 'FUNDING_SQUEEZE':
         return [(FundingOISqueezeStrategy.from_db(symbol, account), 'Funding / OI Squeeze')]
+    if strategy_mode == 'WATCHLIST':
+        items: list[tuple[object, str]] = []
+        for link in links_for_symbol(account, symbol):
+            tf_link = link.timeframe
+            if link.strategy == 'trend_breakout':
+                strat = TrendBreakoutStrategy(tf_link)
+            elif link.strategy == 'triple_supertrend':
+                strat = TripleSuperTrendStrategy(timeframe=tf_link)
+            elif link.strategy == 'volatility_squeeze':
+                strat = VolatilitySqueezeStrategy(tf_link)
+            elif link.strategy == 'mean_reversion':
+                strat = MeanReversionStrategy(tf_link)
+            else:
+                continue
+            label = PLAN_STRATEGY_LABELS.get(link.strategy, link.strategy)
+            items.append((strat, f'{label} ({tf_link})'))
+        return items
     return []
 
 
@@ -178,7 +196,7 @@ def evaluate_active_strategy(
     mode = (strategy_mode or gs.strategy_mode or 'AUTO').upper()
 
     active_studio = StrategyStudioService.get_active_strategy()
-    use_studio = (
+    use_studio = mode != 'WATCHLIST' and (
         mode == 'STUDIO_ACTIVE'
         or (strategy_mode is None and active_studio and not active_studio.get('builtin', False))
     )
@@ -302,6 +320,13 @@ def evaluate_active_strategy_multitf(
 ) -> dict:
     """Evaluate active strategy across multiple timeframes, keeping the full 1h..24h matrix."""
     gs = global_settings or SystemGlobalSettings.get_settings()
+    mode = str(strategy_mode or gs.strategy_mode or 'AUTO').upper()
+    if mode == 'WATCHLIST':
+        # У связки ровно один таймфрейм: матрица по четырём была бы выдумкой.
+        res = evaluate_active_strategy(pair, account, gs, strategy_mode='WATCHLIST')
+        res['tf_matrix'] = []
+        res['evals_by_tf'] = {}
+        return res
     evals: list[dict] = []
     active_evals: list[dict] = []
     eval_by_req_tf: dict[str, dict] = {}
@@ -354,9 +379,11 @@ def evaluate_active_strategy_multitf(
     return chosen
 
 
-def required_candle_timeframes(strategy_mode: str | None) -> tuple[str, ...]:
+def required_candle_timeframes(strategy_mode: str | None, account=None) -> tuple[str, ...]:
     """Return candle timeframes needed for a scheduled cycle of the given strategy_mode."""
     mode = str(strategy_mode or 'AUTO').upper()
+    if mode == 'WATCHLIST':
+        return plan_timeframes(account) if account is not None else ('12h', '1d')
     if mode == 'STUDIO_ACTIVE':
         active_studio = StrategyStudioService.get_active_strategy()
         st_tf = (active_studio or {}).get('timeframe') or '4h'
