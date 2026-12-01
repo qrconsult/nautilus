@@ -909,7 +909,36 @@ class VerdictStatsTests(TestCase):
         TradeProposal.objects.filter(pk=proposal.pk).update(signal=[])
         stats = count_outcomes(self.account, verdict_filter='only_reject')
         self.assertEqual(stats[('BTC/USDT:USDT', 'unknown', '')]['count'], 1)
+
+    def test_rejected_total_matches_broken_signal_key(self):
+        # Ключ отклонённых обязан совпадать с ключом сделки, иначе счётчик
+        # «отклонено N» читается нулём именно у битых карточек.
+        for _ in range(2):
+            proposal = self._finalized(r=1.0, pnl=10, decision='REJECT', final=False)
+            TradeProposal.objects.filter(pk=proposal.pk).update(signal=[])
+        summary = shadow_summary(self.account)
+        self.assertIn(('BTC/USDT:USDT', 'unknown', ''), summary['per_link'])
+        self.assertEqual(
+            summary['per_link'][('BTC/USDT:USDT', 'unknown', '')]['rejected_total'], 2,
+        )
+
+    def test_rejected_total_merges_signal_groups_of_one_link(self):
+        # values('proposal__signal') группирует по всему JSON: карточки одной
+        # связки с разными прочими ключами сигнала приходят разными строками.
+        # Счётчик обязан сложить их, а не перезаписать последней группой.
+        first = self._finalized(r=1.0, pnl=10, decision='REJECT', final=False)
+        second = self._finalized(r=1.0, pnl=10, decision='REJECT', final=False)
+        TradeProposal.objects.filter(pk=first.pk).update(
+            signal={'strategy': 'triple_supertrend', 'timeframe': '1d', 'entry_price': 100},
+        )
+        TradeProposal.objects.filter(pk=second.pk).update(
+            signal={'strategy': 'triple_supertrend', 'timeframe': '1d', 'entry_price': 101},
+        )
+        summary = shadow_summary(self.account)
+        self.assertEqual(summary['per_link'][self.key]['rejected_total'], 2)
 ```
+
+**Два теста обязаны падать при откате реализации — проверь мутацией.** Первый ловит подмену ключа на денормализованные поля вердикта. Второй ловит присваивание вместо накопления в `_rejected_totals`. Без этой проверки правка пройдёт зелёной, будучи неверной: в первом раунде так и случилось — нормализовали `strategy`, тест на битый сигнал проверял только `count_outcomes`, и расхождение ключей осталось незамеченным.
 
 **`_finalized` получает `final=True`.** Тест на связку без завершённых сделок создаёт карточки с `outcome_is_final=False`, а помощник из брифа всегда ставит `True`. Параметр нужен, иначе тест не воспроизведёт случай «отклонено 3, завершено 0»: все три карточки попадут в завершённые, и проверка `rejected == 0` провалится по противоположной причине. При `final=False` занули `outcome_status`, `outcome_pnl_usd` и `outcome_r` — незавершённая карточка не имеет исхода.
 
@@ -961,7 +990,30 @@ def _merge_buckets(buckets) -> dict:
 
 **Объединение обязано включать `_rejected_totals`, а не только две группы сделок.** `rejected` и `approved` — словари `count_outcomes`, где лежат **только завершённые** сделки. Связка, у которой ИИ отклонил 50 карточек и ни одна ещё не закрылась, отсутствует в обоих словарях целиком. Если брать ключи только оттуда, эта связка не появится в `per_link` вообще, и на экране не будет ни «отклонено 50», ни «завершено 0» — ровно тот случай, ради которого `rejected_total` и вводился. Ключи: `list(rejected) + [k for k in approved if k not in rejected] + [k for k in rejected_totals if k not in rejected and k not in approved]`.
 
-**Фолбэки ключа обязаны совпадать у обоих источников.** `count_outcomes` подставляет `strategy or 'unknown'` и `timeframe or ''`, потому что карточка может иметь битый `signal`. Если `_rejected_totals` подставит просто `or ''`, то карточка с `signal=[]` попадёт в `rejected` под ключом `(sym, 'unknown', '')`, а её вердикт — под `(sym, '', '1h')`. `rejected_total` для связки прочитается как ноль, и «отклонено 50 · завершено 0» превратится в «отклонено 0». Нормализуй фолбэки `_rejected_totals` теми же значениями: `strategy or 'unknown'`, `timeframe or ''`.
+**Ключ берётся из карточки, а не из полей вердикта.** `SignalVerdict` хранит денормализованные `pair_symbol`/`strategy`/`timeframe`, и кажется естественным сгруппировать по ним — один простой запрос, без join на JSON. Это ошибка. `count_outcomes` строит ключ из `signal` карточки: `(symbol, signal['strategy'] or 'unknown', signal['timeframe'] or '')`. У карточки с битым `signal` (`signal=[]`) таймфрейма в сигнале нет, а в вердикте он настоящий. Ключи расходятся, и `rejected_total` читается нулём именно у тех карточек, ради которых счётчик и вводился. Согласовывать отдельные поля бесполезно: ключ составляется из трёх, достаточно расхождения в одном.
+
+Правильно — **один источник ключа**: `_rejected_totals` берёт символ и `signal` из карточки.
+
+```python
+rows = (
+    SignalVerdict.objects.filter(account=account, decision='REJECT')
+    .values('proposal__pair__symbol', 'proposal__signal')
+    .annotate(n=Count('id'))
+)
+for row in rows:
+    payload = row.get('proposal__signal')
+    payload = payload if isinstance(payload, dict) else {}
+    key = (
+        row.get('proposal__pair__symbol') or '',
+        str(payload.get('strategy') or 'unknown'),
+        str(payload.get('timeframe') or ''),
+    )
+    totals[key] = totals.get(key, 0) + int(row.get('n') or 0)
+```
+
+**Накопление, а не присваивание.** `values('proposal__signal')` группирует по всему JSON целиком, а не по двум полям внутри него. Две карточки одной связки с разными остальными ключами сигнала (например разный `entry_price` в снимке) приходят разными строками с одинаковым `(sym, strategy, tf)`. `totals[key] = n` потеряло бы все группы кроме последней; нужно `totals.get(key, 0) + n`.
+
+Защита `isinstance(payload, dict)` здесь так же обязательна, как в `count_outcomes`: карточка с `signal=[]` роняет и этот запрос.
 
 **`rejected` и `rejected_total` — разные числа, и путать их нельзя.** `rejected` — это сделки с завершённым исходом, они идут в профит-фактор. `rejected_total` — все отклонённые карточки, включая те, что ещё не завершились. На экране нужны оба: «отклонено: 50, завершено: 12» читается однозначно, а «отклонено: 12» рядом со строкой «живых сделок: 3» создаёт ложное впечатление, что ИИ отклонил всего двенадцать сигналов. `M` берётся одним запросом: `SignalVerdict.objects.filter(account=account, decision='REJECT').values('pair_symbol', 'strategy', 'timeframe').annotate(n=Count('id'))` — это один запрос по индексу `(pair_symbol, strategy, timeframe)`, а не запрос на связку.
 - `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
