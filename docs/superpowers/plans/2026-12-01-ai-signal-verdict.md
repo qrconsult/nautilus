@@ -1,0 +1,826 @@
+# ИИ-фильтр сигналов: теневой вердикт — план работ
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Каждая карточка сигнала получает теневой вердикт ИИ («входи / не входи»), который сохраняется с полным провенансом, не блокирует торговлю и позволяет через несколько месяцев сравнить профит-фактор отклонённых и одобренных сделок.
+
+**Architecture:** Отдельная модель `SignalVerdict` в `apps/decision` связана с карточкой один-к-одному. Отдельный проход `SignalVerdictService.run()` вызывается после торгового цикла, укладывается в бюджет по настенным часам и пишет `UNAVAILABLE` при любом сбое. Живая статистика связки исключает только явные `REJECT`; теневая статистика считается по сумме связок счёта.
+
+**Tech Stack:** Django 5, SQLite, pydantic, провайдеры google/openai/anthropic, Django TestCase.
+
+**Spec:** `docs/superpowers/specs/2026-12-01-ai-signal-verdict-design.md`
+
+## Global Constraints
+
+- Ключей провайдеров нет ни в `.env`, ни в `AdvisorCredential`, ни в профилях. Проход обязан работать без ключа и не портить карточки.
+- Цикл планировщика — 5 минут. Проход не удлиняет цикл: бюджет по настенным часам, по умолчанию 60 секунд.
+- `LLMSanityChecker` и `LLMVerdict` не менять: у них семантика fail-closed, у тени противоположная.
+- У карточки ровно один вердикт. Перезапись только через `force=True`; повторная попытка при `attempts < 3` пишет в ту же строку.
+- `UNAVAILABLE` не значит «не входи». Такая карточка считается в живой статистике как обычная.
+- Живая статистика исключает только `decision='REJECT'`.
+- Теневая статистика — общая по счёту, не по связкам. Порог 30 завершённых отклонённых сделок.
+- Колонка вердикта в радаре привязана только к текущей карточке связки. Нет карточки — «нет карточки», а не «не оценивалась».
+- Метрики для вердикта считаются на момент сигнала (`proposal.created_at`), не на момент прохода.
+- Весь текст в интерфейсе — на русском, без emoji и иероглифов.
+- Риск 1 % на сделку не трогать. Реальные деньги не включать: `allow_live_trading=False`.
+
+## Review Focus
+
+- **Карточка без свечей нужного таймфрейма** (новая пара, мало истории): `indicator_snapshot` возвращает пустые значения, вердикт всё равно пишется, проход не падает.
+- **Карточка без тейк-профита** (`take_profit_price=None`): расчёт `rr_ratio` не делит на ноль и не бросает исключение.
+- **Модель ответила не-JSON** (обёртка в markdown, лишний текст): ответ извлекается, при неудаче — `UNAVAILABLE`, а не падение прохода.
+- **Бюджет исчерпан посреди прохода**: остаток очереди остаётся без вердикта и не получает `TOO_OLD`, следующий цикл продолжает с того же места.
+- **ИИ выключен или ключа нет**: проход ничего не пишет, на экране «ИИ не настроен», а не молчаливое «всё хорошо».
+
+---
+
+### Task 1: Снимок индикаторов на момент сигнала
+
+**Files:**
+- Modify: `apps/market_data/indicators.py` (после `compute_chart_payload`)
+- Test: `apps/market_data/tests_indicators.py`
+
+**Interfaces:**
+- Produces: `indicator_snapshot(pair, timeframe: str = '4h', now=None) -> dict` с ключами `close`, `ema200`, `ema50`, `rsi14`, `supertrend` (список из трёх `1`/`-1`/`None`), `atr_pct`, `bars`, `last_candle_at` (ISO-строка или `None`).
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+class IndicatorSnapshotTests(TestCase):
+    def test_snapshot_ignores_candles_after_cutoff(self):
+        # 260 свечей 1h, закрытие растёт от 100
+        # now = после 200-й свечи
+        # снапшот до добавления «дикой» свечи и после — одинаковый
+        before = indicator_snapshot(self.pair, '1h', now=cutoff)
+        self._add_candle(close=9999, timestamp=cutoff + timedelta(hours=1))
+        after = indicator_snapshot(self.pair, '1h', now=cutoff)
+        self.assertEqual(before, after)
+        self.assertLess(after['close'], 200)
+
+    def test_snapshot_without_enough_candles_returns_empty(self):
+        snap = indicator_snapshot(self.pair, '1h')
+        self.assertIsNone(snap['ema200'])
+        self.assertEqual(snap['bars'], 0)
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_indicators.IndicatorSnapshotTests --parallel 1`
+Expected: FAIL — `ImportError: cannot import name 'indicator_snapshot'`
+
+- [ ] **Step 3: Реализовать `indicator_snapshot`**
+
+```python
+def indicator_snapshot(pair: TradingPair, timeframe: str = '4h', now=None) -> dict:
+    """Последние значения индикаторов на закрытых свечах. now — точка отсечения."""
+```
+
+Запрос свечей: `Candle.objects.filter(pair=pair, timeframe=timeframe, timestamp__lte=closed_candle_cutoff(timeframe, now=now)).order_by('-timestamp')[:350]`, затем `reverse()`. Строить `Bar` так же, как в `compute_chart_payload` (строки 164–183), но без сети и без `fetch_if_missing`. Считать `_ema(closes, 200)`, `_ema(closes, 50)`, `_rsi(closes, 14)`, три `_supertrend(bars, p, m)` для `(10, 1.0)`, `(11, 2.0)`, `(12, 3.0)`, `average_true_range_pct(bars)`. Берётся последнее непустое значение каждого ряда; `None`, если ряд пуст или свечей меньше периода. `last_candle_at` — ISO-строка `candles[-1].timestamp` или `None`.
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_indicators --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/market_data/indicators.py apps/market_data/tests_indicators.py
+git commit -m "feat(market_data): снимок индикаторов на момент сигнала"
+```
+
+---
+
+### Task 2: Модель `SignalVerdict` и настройки
+
+**Files:**
+- Modify: `apps/decision/models.py` (в конец файла)
+- Create: `apps/decision/migrations/0004_signalverdict.py` (генерируется)
+- Modify: `apps/accounts/models.py` (`SystemGlobalSettings`, перед `updated_at`)
+- Create: `apps/accounts/migrations/0024_ai_verdict_settings.py` (генерируется)
+- Test: `apps/decision/tests_verdicts.py` (новый файл)
+
+**Interfaces:**
+- Produces: модель `SignalVerdict` с полями `proposal`, `account`, `decision`, `confidence`, `risk_level`, `reasoning`, `provider`, `model_name`, `prompt_version`, `latency_ms`, `attempts`, `error`, `input_digest`, `input_snapshot`, `raw_response`, `pair_symbol`, `strategy`, `timeframe`, `side`, `created_at`, `updated_at`. Обратная связь от карточки — `proposal.ai_verdict`.
+- Produces: `SystemGlobalSettings.ai_verdict_enabled` (`False`), `ai_verdict_batch_size` (`10`), `ai_verdict_timeout_sec` (`20`), `ai_verdict_budget_sec` (`60`).
+
+- [ ] **Step 1: Написать падающий тест**
+
+`setUp` класса: `User`, `ExchangeAccount(balance_usdt=5000, is_testnet=False, is_active=True)`, `TradingPair(symbol='BTC/USDT:USDT', is_active=True)`, `self.proposal = TradeProposal(mode='MANUAL', status='PENDING', side='LONG', entry=100, stop=95, tp=110, size_usd=1000, expires_at=now+4h)`.
+
+```python
+class SignalVerdictModelTests(TestCase):
+    def test_defaults_and_reverse_relation(self):
+        verdict = SignalVerdict.objects.create(
+            proposal=self.proposal, account=self.account,
+            decision='REJECT', confidence=0.8, risk_level='HIGH',
+            reasoning='Вход против режима', provider='google',
+            model_name='gemini-2.5-flash', prompt_version='v1',
+            input_digest='abc', input_snapshot={'pair': 'BTC/USDT:USDT'},
+            pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
+            timeframe='1d', side='LONG',
+        )
+        self.assertEqual(self.proposal.ai_verdict.decision, 'REJECT')
+        self.assertEqual(verdict.attempts, 1)
+        self.assertEqual(verdict.raw_response, '')
+
+    def test_second_verdict_for_same_proposal_is_rejected(self):
+        SignalVerdict.objects.create(
+            proposal=self.proposal, account=self.account, decision='APPROVE',
+            pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
+            timeframe='1d', side='LONG',
+        )
+        with self.assertRaises(IntegrityError):
+            SignalVerdict.objects.create(
+                proposal=self.proposal, account=self.account, decision='REJECT',
+                pair_symbol='BTC/USDT:USDT', strategy='triple_supertrend',
+                timeframe='1d', side='LONG',
+            )
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.SignalVerdictModelTests --parallel 1`
+Expected: FAIL — `ImportError: cannot import name 'SignalVerdict'`
+
+- [ ] **Step 3: Добавить модель и настройки**
+
+`SignalVerdict`: `proposal = models.OneToOneField('execution.TradeProposal', on_delete=models.CASCADE, related_name='ai_verdict')`; `account = models.ForeignKey('exchanges.ExchangeAccount', on_delete=models.CASCADE, related_name='ai_verdicts')`; `decision = models.CharField(max_length=16, choices=[('APPROVE','Approve'),('REJECT','Reject'),('UNAVAILABLE','Unavailable')], db_index=True)`; `confidence = models.FloatField(null=True, blank=True)`; `risk_level = models.CharField(max_length=8, blank=True, default='')`; `reasoning = models.TextField(blank=True)`; `provider = models.CharField(max_length=32, blank=True, default='')`; `model_name = models.CharField(max_length=64, blank=True, default='')`; `prompt_version = models.CharField(max_length=16, blank=True, default='')`; `latency_ms = models.PositiveIntegerField(null=True, blank=True)`; `attempts = models.PositiveSmallIntegerField(default=1)`; `error = models.TextField(blank=True, default='')`; `input_digest = models.CharField(max_length=64, blank=True, default='', db_index=True)`; `input_snapshot = models.JSONField(default=dict, blank=True)`; `raw_response = models.TextField(blank=True, default='')`; `pair_symbol = models.CharField(max_length=64, blank=True, default='')`; `strategy = models.CharField(max_length=64, blank=True, default='')`; `timeframe = models.CharField(max_length=8, blank=True, default='')`; `side = models.CharField(max_length=8, blank=True, default='')`; `created_at = models.DateTimeField(auto_now_add=True)`; `updated_at = models.DateTimeField(auto_now=True)`.
+
+`Meta`: индексы `(account, decision)` и `(pair_symbol, strategy, timeframe)`, `verbose_name = 'Вердикт ИИ по сигналу'`.
+
+В `SystemGlobalSettings` перед `updated_at`: `ai_verdict_enabled = models.BooleanField(default=False, help_text="Оценивать карточки сигналов теневым вердиктом ИИ")`, `ai_verdict_batch_size = models.PositiveSmallIntegerField(default=10, help_text="Сколько карточек оценивать за один проход")`, `ai_verdict_timeout_sec = models.PositiveSmallIntegerField(default=20, help_text="Таймаут одного вызова провайдера, секунды")`, `ai_verdict_budget_sec = models.PositiveSmallIntegerField(default=60, help_text="Бюджет прохода по настенным часам, секунды")`.
+
+- [ ] **Step 4: Сгенерировать миграции и применить**
+
+Run: `& ".venv\Scripts\python.exe" manage.py makemigrations decision accounts`
+Run: `& ".venv\Scripts\python.exe" manage.py migrate`
+Expected: `0004_signalverdict` и `0024_ai_verdict_settings` созданы, миграция применяется.
+
+- [ ] **Step 5: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.SignalVerdictModelTests --parallel 1`
+Expected: OK
+
+- [ ] **Step 6: Коммит**
+
+```bash
+git add apps/decision/models.py apps/decision/migrations apps/accounts/models.py apps/accounts/migrations apps/decision/tests_verdicts.py
+git commit -m "feat(decision): модель вердикта ИИ и настройки теневого прохода"
+```
+
+---
+
+### Task 3: Вход вердикта на момент сигнала
+
+**Files:**
+- Create: `apps/decision/verdicts.py`
+- Modify: `apps/decision/historical_stats.py` (`compute_setup_base_rates` — параметр `now`)
+- Test: `apps/decision/tests_verdicts.py`
+
+**Interfaces:**
+- Consumes: `indicator_snapshot(pair, timeframe, now)` из Task 1.
+- Produces: `SignalVerdictService.build_input(proposal) -> dict`; `SignalVerdictService.input_digest(snapshot: dict) -> str`; константа `PROMPT_VERSION = 'v1'`.
+- Produces: `HistoricalStatsService.compute_setup_base_rates(..., now=None)` — обратная совместимость сохранена.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Вспомогательные методы класса: `_proposal(pair=None, take_profit='110.0', strategy='triple_supertrend', timeframe='1h')` создаёт `TradeProposal(mode='MANUAL', status='PENDING', side='LONG', entry=100, stop=95, size_usd=1000)` на `self.pair` или переданной паре; `self.proposal` — результат `_proposal()` в `setUp`; `_add_candle(close, timestamp)` создаёт `Candle(pair=self.pair, timeframe='1h', ...)` с заданными `open/high/low` вокруг `close`.
+
+В `setUp` построить 240 свечей 1h с шагом час, закрытие 150 у всех; `self.proposal.created_at = последняя созданная свеча + 1 час`. Затем добавить ещё 20 свечей с закрытием 9999 после этой точки.
+
+```python
+class VerdictInputTests(TestCase):
+    def test_input_uses_signal_moment_not_now(self):
+        # свечи 1h: до отсечки закрытие ровно 150, после — 9999
+        # карточка создана на отсечке
+        snapshot = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(snapshot['indicators']['close'], 150.0)
+
+    def test_digest_is_stable_for_same_snapshot(self):
+        snap = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(
+            SignalVerdictService.input_digest(snap),
+            SignalVerdictService.input_digest(json.loads(json.dumps(snap))),
+        )
+
+    def test_input_survives_missing_take_profit_and_no_candles(self):
+        bare_pair = TradingPair.objects.create(
+            exchange=self.account, symbol='NEW/USDT:USDT',
+            base_asset='NEW', quote_asset='USDT', is_active=True,
+        )
+        proposal = self._proposal(pair=bare_pair, take_profit=None)
+        snap = SignalVerdictService.build_input(proposal)  # свечей по паре нет вообще
+        self.assertIsNone(snap['take_profit'])
+        self.assertIsNone(snap['rr_ratio'])
+        self.assertEqual(snap['indicators']['bars'], 0)
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.VerdictInputTests --parallel 1`
+Expected: FAIL — `ModuleNotFoundError: apps.decision.verdicts`
+
+- [ ] **Step 3: Реализовать `build_input` и `input_digest`**
+
+`build_input` собирает плоский словарь: `pair`, `side`, `strategy`, `timeframe`, `entry_price`, `stop_loss`, `take_profit`, `stop_pct`, `rr_ratio`, `rules_reason`, `signal_at`, `derivatives` (`funding_rate_pct`, `oi_usd`, `atr_pct` из `proposal.signal['metrics']`), `indicators` (результат `indicator_snapshot(proposal.pair, timeframe, now=proposal.created_at)`), `base_rates` (`available`, `sample_size`, `summary_line` из `HistoricalStatsService.compute_setup_base_rates(..., timeframe=timeframe, now=proposal.created_at)` в `try/except`, при ошибке `{'available': False, 'sample_size': 0, 'summary_line': ''}`).
+
+Все значения приводятся к JSON-совместимым: `Decimal` → `float`, `datetime` → ISO-строка. `rr_ratio` считается как `(tp - entry) / (entry - stop)` для `LONG` и `(entry - tp) / (stop - entry)` для `SHORT`; `None`, если тейк или стоп отсутствуют либо знаменатель нулевой.
+
+`input_digest(snapshot)` = `hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()`.
+
+В `historical_stats.py` добавить параметр `now: datetime | None = None` в `compute_setup_base_rates` и передать его в `closed_candle_cutoff(timeframe, now=now)`.
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.VerdictInputTests apps.decision.tests_macro_analogs --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/decision/verdicts.py apps/decision/historical_stats.py apps/decision/tests_verdicts.py
+git commit -m "feat(decision): вход вердикта на момент сигнала"
+```
+
+---
+
+### Task 4: Вызов провайдера и запись вердикта
+
+**Files:**
+- Modify: `apps/decision/verdicts.py`
+- Test: `apps/decision/tests_verdicts.py`
+
+**Interfaces:**
+- Consumes: `build_input`, `input_digest`, `PROMPT_VERSION` из Task 3.
+- Produces: `SignalVerdictService.evaluate(proposal, force: bool = False) -> SignalVerdict`; `SignalVerdictService.is_configured() -> bool`; `SignalVerdictService.resolve_provider() -> tuple[str, str, str]` (провайдер, модель, ключ); исключение `VerdictProviderError`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+class VerdictEvaluateTests(TestCase):
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": false, "confidence": 0.8, "risk_level": "HIGH", "reasoning": "Против режима"}')
+    def test_reject_is_saved_with_provenance(self, _call):
+        verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.decision, 'REJECT')
+        self.assertEqual(verdict.prompt_version, 'v1')
+        self.assertEqual(verdict.attempts, 1)
+        self.assertEqual(verdict.pair_symbol, 'BTC/USDT:USDT')
+        self.assertEqual(len(verdict.input_digest), 64)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('нет ключа'))
+    def test_failure_is_unavailable_not_reject(self, _call):
+        verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.decision, 'UNAVAILABLE')
+        self.assertIn('нет ключа', verdict.error)
+
+    @patch('apps.decision.verdicts._call_provider', return_value='```json\n{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}\n```')
+    def test_markdown_wrapped_json_is_parsed(self, _call):
+        self.assertEqual(SignalVerdictService.evaluate(self.proposal).decision, 'APPROVE')
+
+    @patch('apps.decision.verdicts._call_provider', return_value='не json вовсе')
+    def test_garbage_answer_is_unavailable(self, _call):
+        self.assertEqual(SignalVerdictService.evaluate(self.proposal).decision, 'UNAVAILABLE')
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}')
+    def test_second_call_without_force_keeps_first_verdict(self, call):
+        first = SignalVerdictService.evaluate(self.proposal)
+        second = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(call.call_count, 1)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_retry_increments_attempts_on_same_row(self, _call):
+        first = SignalVerdictService.evaluate(self.proposal)
+        second = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(second.attempts, 2)
+```
+
+- [ ] **Step 2: Убедиться, что тесты падают**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.VerdictEvaluateTests --parallel 1`
+Expected: FAIL — `AttributeError: type object 'SignalVerdictService' has no attribute 'evaluate'`
+
+- [ ] **Step 3: Реализовать вызов и запись**
+
+`VerdictProviderError(Exception)` — единственный тип сбоя, который превращается в `UNAVAILABLE`.
+
+`resolve_provider()`: провайдер и модель из `SystemGlobalSettings.get_settings()` (`default_llm_provider`, `default_model_name`); ключ — `AdvisorCredential.get_key()`, иначе переменная окружения по провайдеру (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+
+`evaluate` не проверяет наличие ключа сам. Пустой ключ — это забота `_call_provider`: он бросает `VerdictProviderError('Ключ провайдера не задан')`, и `evaluate` пишет `UNAVAILABLE`. Одна ветка вместо двух: иначе проверка ключа в `evaluate` дублирует проверку в `_call_provider`, а тесты, подменяющие `_call_provider`, молча получали бы `UNAVAILABLE` вместо вердикта. `is_configured()` существует только для экрана.
+
+`_call_provider(provider, model_name, api_key, system_prompt, user_content, timeout_sec) -> str` — модульная функция (её подменяют тесты). Google: `genai.Client(api_key=..., http_options={'timeout': timeout_sec * 1000})`, `response_mime_type='application/json'`. OpenAI: `OpenAI(api_key=..., timeout=timeout_sec)`, `response_format={'type': 'json_object'}`. Anthropic: `Anthropic(api_key=..., timeout=timeout_sec)`. Любое исключение SDK → `VerdictProviderError(str(exc))`.
+
+`_parse_payload(raw: str) -> VerdictPayload` — срезать markdown-обёртку, взять от первого `{` до последнего `}`, `json.loads`, провалидировать pydantic-моделью `VerdictPayload(is_approved: bool, confidence: float, risk_level: str, reasoning: str)`. `confidence` зажимается в `0..1`, `risk_level` приводится к верхнему регистру и проверяется на `LOW`/`MEDIUM`/`HIGH` (иначе `MEDIUM`). Невалидный JSON → `VerdictProviderError`.
+
+`evaluate(proposal, force=False)`:
+1. Если `proposal.ai_verdict` существует и `not force` и `decision != 'UNAVAILABLE'` — вернуть как есть.
+2. Если существует и `attempts >= 3` и `not force` — вернуть как есть.
+3. Собрать `snapshot` и `digest`, замерить `time.monotonic()`.
+4. Вызвать `_call_provider`; на `VerdictProviderError` записать `decision='UNAVAILABLE'`, `error=str(exc)`, `attempts` увеличить.
+5. На успехе записать `decision='APPROVE'/'REJECT'`, `confidence`, `risk_level`, `reasoning`, `raw_response[:4000]`, `latency_ms`, `attempts=1`, `error=''`.
+6. Сохранение — `update_or_create(proposal=proposal, defaults={...})`, чтобы повторная попытка писала в ту же строку.
+
+`is_configured()` — `bool(resolve_provider()[2])`.
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/decision/verdicts.py apps/decision/tests_verdicts.py
+git commit -m "feat(decision): вызов провайдера и запись теневого вердикта"
+```
+
+---
+
+### Task 5: Проход по очереди с бюджетом
+
+**Files:**
+- Modify: `apps/decision/verdicts.py`
+- Test: `apps/decision/tests_verdicts.py`
+
+**Interfaces:**
+- Consumes: `evaluate`, `is_configured` из Task 4.
+- Produces: `SignalVerdictService.run(account=None, limit: int | None = None, budget_sec: int | None = None) -> dict` с ключами `enabled`, `evaluated`, `approved`, `rejected`, `unavailable`, `skipped_budget`, `expired`; `SignalVerdictService.pending_count(account=None) -> int`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Вспомогательные методы класса: `_make_card(**kwargs)` создаёт `TradeProposal(mode='MANUAL', status='PENDING', side='LONG', entry=100, stop=95, tp=110, size_usd=1000, expires_at=now+4h)` на `self.pair`; `_make_cards(n)` вызывает его `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
+
+```python
+class VerdictRunTests(TestCase):
+    def test_disabled_flag_writes_nothing(self):
+        self.settings_row.ai_verdict_enabled = False
+        self.settings_row.save()
+        result = SignalVerdictService.run(account=self.account)
+        self.assertFalse(result['enabled'])
+        self.assertEqual(result['evaluated'], 0)
+        self.assertFalse(SignalVerdict.objects.exists())
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}')
+    def test_limit_caps_cards_per_run(self, call):
+        self._make_cards(5)
+        result = SignalVerdictService.run(account=self.account, limit=2)
+        self.assertEqual(result['evaluated'], 2)
+        self.assertEqual(call.call_count, 2)
+
+    @patch('apps.decision.verdicts._call_provider', return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}')
+    def test_budget_stops_midway_and_leaves_rest_pending(self, call):
+        self._make_cards(5)
+        # часы: каждый вызов провайдера съедает 30 секунд
+        clock = {'t': 0.0}
+
+        def slow_call(*args, **kwargs):
+            clock['t'] += 30.0
+            return '{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}'
+
+        call.side_effect = slow_call
+        with patch('apps.decision.verdicts.time.monotonic', side_effect=lambda: clock['t']):
+            result = SignalVerdictService.run(account=self.account, limit=5, budget_sec=60)
+        self.assertTrue(result['skipped_budget'])
+        self.assertEqual(result['evaluated'], 2)
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 3)
+
+    def test_cards_older_than_week_get_terminal_too_old(self):
+        old = self._make_card(created_at=timezone.now() - timedelta(days=8))
+        result = SignalVerdictService.run(account=self.account)
+        self.assertEqual(result['expired'], 1)
+        self.assertEqual(old.ai_verdict.error, 'TOO_OLD')
+        self.assertEqual(old.ai_verdict.attempts, 3)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_unavailable_card_is_retried_until_three_attempts(self, call):
+        self._make_card()
+        SignalVerdictService.run(account=self.account, limit=1)
+        SignalVerdictService.run(account=self.account, limit=1)
+        SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+    def test_only_manual_cards_are_selected(self):
+        self._make_card(mode='PAPER')
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+```
+
+- [ ] **Step 2: Убедиться, что тесты падают**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts.VerdictRunTests --parallel 1`
+Expected: FAIL — `AttributeError: ... has no attribute 'run'`
+
+- [ ] **Step 3: Реализовать `run` и `pending_count`**
+
+Общий queryset «нужен вердикт» — модульная функция `_pending_queryset(account=None)`: `TradeProposal.objects.filter(mode='MANUAL')`, `select_related('pair', 'account')`, фильтр `Q(ai_verdict__isnull=True) | Q(ai_verdict__decision='UNAVAILABLE', ai_verdict__attempts__lt=3)`, исключение `ai_verdict__error='TOO_OLD'`, сортировка `created_at` по возрастанию.
+
+`run`:
+1. `global_settings = SystemGlobalSettings.get_settings()`. Если `not ai_verdict_enabled` — вернуть `{'enabled': False, ... нули}` и ничего не писать.
+2. `limit = limit or ai_verdict_batch_size`, `budget = budget_sec or ai_verdict_budget_sec`.
+3. Просрочка: карточки старше 7 дней из очереди получают `update_or_create(..., decision='UNAVAILABLE', error='TOO_OLD', attempts=3)`; счётчик `expired`.
+4. Обход очереди: перед каждым вызовом `if time.monotonic() >= deadline: skipped_budget = True; break`.
+5. Каждая карточка через `evaluate`; подсчёт по `decision`.
+
+`pending_count` — `_pending_queryset(account).count()`.
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision.tests_verdicts --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/decision/verdicts.py apps/decision/tests_verdicts.py
+git commit -m "feat(decision): проход по очереди с бюджетом и лимитом попыток"
+```
+
+---
+
+### Task 6: Команда и запуск после цикла
+
+**Files:**
+- Create: `apps/decision/management/__init__.py`, `apps/decision/management/commands/__init__.py`
+- Create: `apps/decision/management/commands/run_verdicts.py`
+- Modify: `apps/market_data/management/commands/run_scheduler.py:97-99`
+- Test: `apps/market_data/tests_scheduler.py`
+
+**Interfaces:**
+- Consumes: `SignalVerdictService.run` из Task 5.
+- Produces: команда `manage.py run_verdicts --limit N --account ID`; функция `run_verdicts()` в `run_scheduler.py`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+def test_run_full_cycle_calls_verdict_pass(self):
+    with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+         patch('apps.market_data.management.commands.run_scheduler.run_verdicts') as verdicts, \
+         patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+         patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
+         patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+        call_command('run_scheduler', once=True, verbosity=0)
+    verdicts.assert_called_once()
+
+def test_verdict_failure_does_not_break_cycle(self):
+    # сбой внутри прохода ловится в run_verdicts, поэтому рвём сервис, а не обёртку
+    with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+         patch('apps.decision.verdicts.SignalVerdictService.run', side_effect=RuntimeError('сбой')), \
+         patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+         patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
+         patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+        call_command('run_scheduler', once=True, verbosity=0)  # не бросает
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_scheduler.SchedulerTasksTests.test_run_full_cycle_calls_verdict_pass --parallel 1`
+Expected: FAIL — `AttributeError: <module ...> does not have the attribute 'run_verdicts'`
+
+- [ ] **Step 3: Реализовать команду и хук**
+
+`run_scheduler.py`: добавить функцию
+
+```python
+def run_verdicts():
+    """Теневой проход ИИ по карточкам сигналов. Сбой не роняет цикл."""
+    from apps.decision.verdicts import SignalVerdictService
+    try:
+        result = SignalVerdictService.run()
+        if result.get('evaluated'):
+            logger.info("AI verdicts: %s", result)
+        return result
+    except Exception as exc:
+        logger.warning("AI verdict pass failed: %s", exc)
+        return {}
+```
+
+Вызов — в `run_full_cycle` сразу после `count = run_market_data_scheduler()` и `now_mono = time.monotonic()`.
+
+Команда `run_verdicts.py`: `--limit` (int, по умолчанию `None`), `--account` (int, по умолчанию `None`); в `handle` резолвить аккаунт через `ExchangeAccount.objects.filter(id=...)`, вызывать `SignalVerdictService.run(account=..., limit=...)`, писать в stdout счётчики; при выключенном флаге — сообщение «Теневой проход ИИ выключен в настройках».
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.market_data.tests_scheduler --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Ручная проверка без ключа**
+
+Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --limit 3`
+Expected: сообщение о выключенном флаге либо счётчики с `unavailable > 0`, ни одного исключения.
+
+- [ ] **Step 6: Коммит**
+
+```bash
+git add apps/decision/management apps/market_data/management/commands/run_scheduler.py apps/market_data/tests_scheduler.py
+git commit -m "feat(decision): команда run_verdicts и запуск после цикла"
+```
+
+---
+
+### Task 7: Статистика: живая с фильтром и теневая
+
+**Files:**
+- Create: `apps/execution/verdict_stats.py`
+- Modify: `apps/execution/views.py:1493-1550` (удалить `_plan_live_counts` и `_live_profit_factor`, импортировать новые)
+- Test: `apps/execution/tests_verdict_stats.py`
+
+**Interfaces:**
+- Consumes: `TradeProposal`, `FINAL_OUTCOME_STATUSES`.
+- Produces: `count_outcomes(account, *, verdict_filter: str = 'exclude_reject') -> dict` (ключ `(symbol, strategy, timeframe)`); `profit_factor(bucket) -> float | None`; `verdict_counts(account) -> dict`; `shadow_summary(account) -> dict` с ключами `per_link` и `total`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='')`: создаёт `TradeProposal(mode='MANUAL', status='EXPIRED', outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`.
+
+```python
+class VerdictStatsTests(TestCase):
+    def test_reject_is_excluded_from_live_and_counted_in_shadow(self):
+        self._finalized(r=1.0, pnl=10, decision='REJECT')
+        self._finalized(r=-1.0, pnl=-10, decision='APPROVE')
+        live = count_outcomes(self.account)
+        shadow = count_outcomes(self.account, verdict_filter='only_reject')
+        self.assertEqual(live[self.key]['count'], 1)
+        self.assertEqual(shadow[self.key]['count'], 1)
+
+    def test_unavailable_and_missing_verdict_count_as_live(self):
+        self._finalized(r=1.0, pnl=10, decision='UNAVAILABLE')
+        self._finalized(r=1.0, pnl=10, decision=None)
+        self.assertEqual(count_outcomes(self.account)[self.key]['count'], 2)
+
+    def test_shadow_summary_not_ready_below_thirty(self):
+        for _ in range(12):
+            self._finalized(r=-1.0, pnl=-10, decision='REJECT')
+        summary = shadow_summary(self.account)
+        self.assertFalse(summary['total']['ready'])
+        self.assertIn('12 из 30', summary['total']['verdict_text'])
+
+    def test_shadow_summary_ready_and_reports_rejects_losing(self):
+        # отклонённые: 30 минусов; одобренные: 30 плюсов и 5 мелких минусов
+        for _ in range(30):
+            self._finalized(r=-1.0, pnl=-10, decision='REJECT')
+        for _ in range(30):
+            self._finalized(r=1.0, pnl=10, decision='APPROVE')
+        for _ in range(5):
+            self._finalized(r=-1.0, pnl=-1, decision='APPROVE')
+        summary = shadow_summary(self.account)
+        self.assertTrue(summary['total']['ready'])
+        self.assertEqual(summary['total']['verdict_tone'], 'good')
+
+    def test_shadow_summary_flags_filter_cutting_profit(self):
+        # отклонённые прибыльны: 30 плюсов против 5 мелких минусов
+        for _ in range(30):
+            self._finalized(r=1.0, pnl=10, decision='REJECT')
+        for _ in range(5):
+            self._finalized(r=-1.0, pnl=-1, decision='REJECT')
+        summary = shadow_summary(self.account)
+        self.assertTrue(summary['total']['ready'])
+        self.assertEqual(summary['total']['verdict_tone'], 'bad')
+
+    def test_duplicates_and_invalid_risk_still_excluded(self):
+        self._finalized(r=1.0, pnl=10, decision='REJECT', failure_reason='DUPLICATE')
+        self.assertEqual(count_outcomes(self.account, verdict_filter='only_reject'), {})
+
+    def test_alarm_when_rejects_exceed_half_of_verdicts(self):
+        for _ in range(8):
+            self._finalized(r=-1.0, pnl=-10, decision='REJECT')
+        for _ in range(2):
+            self._finalized(r=1.0, pnl=10, decision='APPROVE')
+        summary = shadow_summary(self.account)
+        self.assertTrue(summary['total']['alarm'])
+        self.assertEqual(summary['total']['reject_share'], 0.8)
+
+    def test_no_alarm_when_rejects_are_minority(self):
+        for _ in range(3):
+            self._finalized(r=-1.0, pnl=-10, decision='REJECT')
+        for _ in range(7):
+            self._finalized(r=1.0, pnl=10, decision='APPROVE')
+        self.assertFalse(shadow_summary(self.account)['total']['alarm'])
+```
+
+- [ ] **Step 2: Убедиться, что тесты падают**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_verdict_stats --parallel 1`
+Expected: FAIL — `ModuleNotFoundError: apps.execution.verdict_stats`
+
+- [ ] **Step 3: Реализовать модуль**
+
+`count_outcomes` — тот же запрос, что в текущем `_plan_live_counts`, плюс `'ai_verdict__decision'` в `values_list`. Тело цикла — как в исходной функции (строки 1512–1537 `views.py`), плюс:
+
+```python
+if verdict_filter == 'exclude_reject' and decision == 'REJECT':
+    continue
+if verdict_filter == 'only_reject' and decision != 'REJECT':
+    continue
+```
+
+`profit_factor` — как `_live_profit_factor`, перенести без изменений.
+
+`verdict_counts(account)` — `SignalVerdict.objects.filter(account=account).values('decision').annotate(n=Count('id'))`, вернуть словарь `{'APPROVE': n, 'REJECT': n, 'UNAVAILABLE': n}` с нулями по умолчанию.
+
+`shadow_summary(account)`:
+- `rejected = count_outcomes(account, verdict_filter='only_reject')`, `approved = count_outcomes(account)`.
+- `per_link` — объединение ключей обеих группировок: `{'rejected': N, 'finished': M, 'pf': float|None}`, где `N` и `M` — `count` из `rejected` (завершённых отклонённых), `pf = profit_factor(bucket)`.
+- `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
+
+Правило текста:
+- `not ready` → `verdict_text = f"Тень: {n} из 30 отклонённых сделок завершено. Данных для вывода о фильтре пока нет."`, `verdict_tone = 'muted'`.
+- `ready` и (`rejected_pf is None` или `approved_pf is None`) → `"Сравнение невозможно: в одной из групп ещё нет убыточных сделок."`, `'muted'`.
+- `ready` и `rejected_pf > 1.2` → `"Фильтр отклоняет прибыльные сделки: профит-фактор отклонённых {rejected_pf}. Он режет заработок."`, `'bad'`.
+- `ready` и `rejected_pf < 1.0` и `approved_pf >= 1.2` → `"Фильтр помогает: отклонённые PF {rejected_pf} против одобренных {approved_pf}."`, `'good'`.
+- иначе → `"Разница между группами не выражена: отклонённые PF {rejected_pf}, одобренные PF {approved_pf}."`, `'warn'`.
+
+В `views.py` заменить `_plan_live_counts`/`_live_profit_factor` на импорт `count_outcomes as _plan_live_counts` и `profit_factor as _live_profit_factor` — вызовы на строках 2445 и 2479 не меняются.
+
+- [ ] **Step 4: Убедиться, что тесты проходят и старая статистика не сломалась**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_verdict_stats apps.execution.tests_signals apps.execution.tests_outcomes --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/execution/verdict_stats.py apps/execution/tests_verdict_stats.py apps/execution/views.py
+git commit -m "feat(execution): живая статистика с фильтром вердикта и теневая сводка"
+```
+
+---
+
+### Task 8: Блок «Рабочий набор» — теневые счётчики
+
+**Files:**
+- Modify: `apps/execution/views.py` (около 2445–2500)
+- Modify: `templates/signals_desk.html:338-399`
+- Test: `apps/execution/tests_signals.py`
+
+**Interfaces:**
+- Consumes: `shadow_summary` из Task 7; `SignalVerdictService.is_configured`, `pending_count` из Tasks 4–5.
+- Produces: ключи контекста `plan_rows[*].ai_rejected`, `plan_rows[*].ai_rejected_pf`, `ai_shadow` (словарь `total`), `ai_configured` (bool), `ai_pending` (int).
+
+- [ ] **Step 1: Написать падающий тест**
+
+`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d', is_enabled=True)`, `self.client.force_login(self.user)`. Карточка для счётчиков — `TradeProposal(mode='MANUAL', status='EXPIRED', outcome_is_final=True, outcome_status='SL_HIT', outcome_pnl_usd=-10, outcome_r=-1.0, signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` плюс `SignalVerdict(decision='REJECT', ...)`.
+
+```python
+class PlanShadowStatsTests(TestCase):
+    def test_plan_block_shows_shadow_counters(self):
+        # карточка с REJECT и завершённым исходом по первой связке плана
+        response = self.client.get('/signals/', {'account_id': self.account.id})
+        self.assertContains(response, 'Тень: 1 из 30')
+        row = response.context['plan_rows'][0]
+        self.assertEqual(row['ai_rejected'], 1)
+
+    def test_plan_block_says_ai_not_configured(self):
+        response = self.client.get('/signals/', {'account_id': self.account.id})
+        self.assertContains(response, 'ИИ не настроен')
+        self.assertFalse(response.context['ai_configured'])
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_signals.PlanShadowStatsTests.test_plan_block_shows_shadow_counters --parallel 1`
+Expected: FAIL — `KeyError: 'ai_rejected'`
+
+- [ ] **Step 3: Собрать контекст и разметку**
+
+В `signals_desk_view` рядом с `live_counts`: `ai_shadow = shadow_summary(account)`. Отдельный запрос по отклонённым не нужен — `ai_shadow['per_link']` уже содержит их. Ленивый импорт `from apps.decision.verdicts import SignalVerdictService` для `ai_configured = SignalVerdictService.is_configured()` и `ai_pending = SignalVerdictService.pending_count(account)`; оба в `try/except`, при ошибке `False`/`0`.
+
+В `plan_rows.append` добавить `'ai_rejected': int((ai_shadow['per_link'].get(key) or {}).get('rejected') or 0)` и `'ai_rejected_pf': (ai_shadow['per_link'].get(key) or {}).get('pf')`, где `key = (link.pair.symbol, link.strategy, link.timeframe)`.
+
+Шаблон: после колонки «Живых сделок» — колонка «ИИ отклонил» с ячейкой `{{ row.ai_rejected }}{% if row.ai_rejected_pf %} · PF {{ row.ai_rejected_pf }}{% endif %}`, пустое состояние «нет». Над таблицей — строка состояния, и она показывает состояние данных всегда, независимо от ключа: бейдж `ai_shadow.total.verdict_text` с классом по `ai_shadow.total.verdict_tone`. Дополнительно: при `not ai_configured` — бейдж `ds-badge-muted` «ИИ не настроен: нет ключа провайдера»; если `ai_configured and ai_pending` — бейдж «Без вердикта ИИ: {{ ai_pending }}»; если `ai_shadow.total.alarm` — бейдж `ds-badge-warn` «ИИ отклоняет больше половины сигналов: {{ ai_shadow.total.reject_share|floatformat:2 }}».
+
+Счётчик теней не прячется за отсутствием ключа: он говорит о состоянии данных, а бейдж настройки — о состоянии конфигурации. Иначе на счёте без ключа оператор не увидит, сколько отклонённых сделок уже накопилось.
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_signals --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/execution/views.py templates/signals_desk.html apps/execution/tests_signals.py
+git commit -m "feat(execution): теневые счётчики ИИ в блоке рабочего набора"
+```
+
+---
+
+### Task 9: Колонка вердикта в радаре
+
+**Files:**
+- Modify: `apps/execution/views.py` (2133–2139 запрос, 2322–2336 `_append_live_scan`)
+- Modify: `templates/signals_desk.html:1055-1120`
+- Test: `apps/execution/tests_signals.py`
+
+**Interfaces:**
+- Consumes: `SignalVerdict` через `matched_prop.ai_verdict`.
+- Produces: `live_scans[*].ai` — `None` либо словарь `{'state', 'label', 'reasoning', 'confidence'}`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d')`, `RadarSnapshot(account=..., pair=..., strategy_mode='WATCHLIST', scan_payload={'links': [{'strategy': 'triple_supertrend', 'timeframe': '1d', 'action': 'LONG', 'signal_at': ...}]})`, `self.client.force_login(self.user)`. Карточка — `TradeProposal(mode='MANUAL', status='PENDING', expires_at=now+4h, signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` с `SignalVerdict(decision='REJECT', reasoning='Вход против режима')`.
+
+```python
+class RadarVerdictColumnTests(TestCase):
+    def test_radar_row_shows_verdict_only_with_current_card(self):
+        # карточка PENDING по связке с вердиктом REJECT
+        response = self.client.get('/signals/', {
+            'account_id': self.account.id, 'radar_strategy': 'WATCHLIST', 'radar_tf': 'ALL',
+        })
+        row = next(r for r in response.context['live_scans'] if r['ai'])
+        self.assertEqual(row['ai']['label'], 'не входи')
+        self.assertContains(response, 'не входи')
+
+    def test_radar_row_without_card_has_no_verdict(self):
+        response = self.client.get('/signals/', {
+            'account_id': self.account.id, 'radar_strategy': 'WATCHLIST', 'radar_tf': 'ALL',
+        })
+        self.assertTrue(all(r['ai'] is None for r in response.context['live_scans']))
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_signals.RadarVerdictColumnTests.test_radar_row_shows_verdict_only_with_current_card --parallel 1`
+Expected: FAIL — `KeyError: 'ai'`
+
+- [ ] **Step 3: Добавить вердикт в строку радара**
+
+В запрос `raw_proposals` добавить `.select_related('ai_verdict')`. В `_append_live_scan` собрать вердикт так, чтобы отсутствие связи не бросало исключение:
+
+```python
+verdict = None
+if matched_prop is not None:
+    try:
+        verdict = matched_prop.ai_verdict
+    except ObjectDoesNotExist:
+        verdict = None
+```
+
+`ObjectDoesNotExist` — из `django.core.exceptions`. `getattr(matched_prop, 'ai_verdict', None)` тоже работает, но полагается на то, что у обратной связи один-к-одному `RelatedObjectDoesNotExist` наследует `AttributeError`; явный `try` не ломается, если это когда-нибудь изменится.
+
+Положить `'ai'` в словарь строки: `None`, если карточки или вердикта нет; иначе `{'state': decision.lower(), 'label': {...}[decision], 'reasoning': reasoning, 'confidence': confidence}` с метками `APPROVE → 'входи'`, `REJECT → 'не входи'`, `UNAVAILABLE → 'нет ответа'`.
+
+Шаблон: четвёртая колонка «ИИ». Пусто → «нет карточки»; `UNAVAILABLE` → бейдж «нет ответа» с `title` из `reasoning`; иначе бейдж с меткой, `title` из `reasoning` и уверенностью.
+
+- [ ] **Step 4: Убедиться, что тесты проходят**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_signals --parallel 1`
+Expected: OK
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add apps/execution/views.py templates/signals_desk.html apps/execution/tests_signals.py
+git commit -m "feat(execution): колонка вердикта ИИ в радаре"
+```
+
+---
+
+### Task 10: Живая проверка и документация
+
+**Files:**
+- Modify: `D:\Рабочие файлы\Obsidian\Nautilus\Nautilus торговый терминал\Changelog\2026-12.md`
+- Modify: `...\Работы\01 — Сделано.md`, `...\Работы\02 — В работе.md`, `...\Обзор страниц\02 — Сигналы.md`
+
+- [ ] **Step 1: Полный прогон тестов**
+
+Run: `& ".venv\Scripts\python.exe" manage.py test apps.decision apps.execution apps.market_data apps.strategies --parallel 1`
+Expected: OK, ни одного FAIL.
+
+- [ ] **Step 2: Включить флаг на рабочей базе и прогнать проход без ключа**
+
+Run: `& ".venv\Scripts\python.exe" manage.py shell -c "from apps.accounts.models import SystemGlobalSettings as S; s=S.get_settings(); s.ai_verdict_enabled=True; s.save()"`
+Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --limit 5`
+Expected: `unavailable > 0`, карточки получили вердикт `UNAVAILABLE` с текстом про ключ, исключений нет.
+
+- [ ] **Step 3: Проверить страницу в браузере Orca**
+
+Открыть `http://127.0.0.1:8000/signals/?account_id=20&radar_strategy=WATCHLIST&radar_tf=ALL`, снять скриншот и убедиться: в блоке набора виден бейдж «ИИ не настроен: нет ключа провайдера», в радаре колонка «ИИ» показывает «нет карточки» либо «нет ответа», консоль браузера чистая.
+
+- [ ] **Step 4: Записать в Obsidian**
+
+Changelog — запись «Теневой вердикт ИИ по сигналам» с типом `feat`, тем что и зачем, как проверено и коммитами. «Сделано» — строка про теневой проход. «В работе» — пункт «Накопить 30 завершённых отклонённых сделок» с оговоркой, что без ключа провайдера качество не проверяется. «Сигналы» — описание колонки и бейджей.
+
+- [ ] **Step 5: Коммит**
+
+```bash
+git add -A
+git commit -m "docs: теневой вердикт ИИ в базе знаний"
+```
+
+---
+
+## Проверка плана против проекта
+
+- Модель вердикта и провенанс — Task 2, 4.
+- Метрики на момент сигнала — Task 1, 3.
+- Бюджет прохода и лимит карточек — Task 5.
+- Отказ как `UNAVAILABLE`, не как отказ во входе — Task 4, 7.
+- Один вердикт на карточку — Task 2 (`OneToOne`), Task 4 (`update_or_create`).
+- Запуск после цикла и команда — Task 6.
+- Живая статистика без `REJECT` — Task 7.
+- Теневая статистика по счёту и порог 30 — Task 7, 8.
+- Сигнал тревоги «отклоняет больше половины» — Task 7, 8.
+- Колонка радара только по текущей карточке — Task 9.
+- Работа без ключа — Task 4, 5, 6, 10.

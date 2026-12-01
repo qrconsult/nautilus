@@ -34,3 +34,6 @@ graphify-out/
 # Isolated worktrees for implementation plans
 .worktrees/
 
+
+# Ledger and review packages for subagent-driven plan execution
+.superpowers/
