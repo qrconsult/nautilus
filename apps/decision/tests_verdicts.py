@@ -1,16 +1,23 @@
 import json
+import os
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.historical_stats import HistoricalStatsService
 from apps.decision.models import SignalVerdict
-from apps.decision.verdicts import SignalVerdictService
+from apps.decision.verdicts import (
+    SYSTEM_PROMPT,
+    SignalVerdictService,
+    VerdictProviderError,
+    _call_provider,
+    _parse_payload,
+)
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import TradeProposal
 from apps.market_data.models import Candle
@@ -64,7 +71,9 @@ class SignalVerdictModelTests(TestCase):
         self.assertFalse(SystemGlobalSettings.get_settings().ai_verdict_enabled)
 
 
-class VerdictInputTests(TestCase):
+class VerdictTestBase(TestCase):
+    """Общие фикстуры теневого вердикта: счёт, пара, история свечей, карточка."""
+
     def setUp(self):
         self.user = User.objects.create_user('u_verdict_input', password='pw')
         self.account = ExchangeAccount.objects.create(
@@ -129,6 +138,8 @@ class VerdictInputTests(TestCase):
             volume=1,
         )
 
+
+class VerdictInputTests(VerdictTestBase):
     def test_input_uses_signal_moment_not_now(self):
         # свечи 1h: до отсечки закрытие ровно 150, после — 9999
         # карточка создана через час после последней «чистой» свечи,
@@ -184,3 +195,117 @@ class VerdictInputTests(TestCase):
         short.save()
         snap = SignalVerdictService.build_input(short)
         self.assertAlmostEqual(snap['rr_ratio'], 2.0, places=6)
+
+
+class VerdictEvaluateTests(VerdictTestBase):
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": false, "confidence": 0.8, "risk_level": "HIGH", "reasoning": "Против режима"}',
+    )
+    def test_reject_is_saved_with_provenance(self, _call):
+        verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.decision, 'REJECT')
+        self.assertEqual(verdict.prompt_version, 'v1')
+        self.assertEqual(verdict.attempts, 1)
+        self.assertEqual(verdict.pair_symbol, 'BTC/USDT:USDT')
+        self.assertEqual(len(verdict.input_digest), 64)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        side_effect=VerdictProviderError('нет ключа'),
+    )
+    def test_failure_is_unavailable_not_reject(self, _call):
+        verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.decision, 'UNAVAILABLE')
+        self.assertIn('нет ключа', verdict.error)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='```json\n{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}\n```',
+    )
+    def test_markdown_wrapped_json_is_parsed(self, _call):
+        self.assertEqual(SignalVerdictService.evaluate(self.proposal).decision, 'APPROVE')
+
+    @patch('apps.decision.verdicts._call_provider', return_value='не json вовсе')
+    def test_garbage_answer_is_unavailable(self, _call):
+        self.assertEqual(SignalVerdictService.evaluate(self.proposal).decision, 'UNAVAILABLE')
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_second_call_without_force_keeps_first_verdict(self, call):
+        first = SignalVerdictService.evaluate(self.proposal)
+        second = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(call.call_count, 1)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        side_effect=VerdictProviderError('сбой'),
+    )
+    def test_retry_increments_attempts_on_same_row(self, _call):
+        first = SignalVerdictService.evaluate(self.proposal)
+        second = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(second.attempts, 2)
+
+
+class VerdictPayloadTests(SimpleTestCase):
+    """Контракт разбора ответа: мусор не должен превращаться в вердикт."""
+
+    def test_confidence_is_clamped_and_risk_normalised(self):
+        payload = _parse_payload(
+            '{"is_approved": true, "confidence": 1.7, "risk_level": " high ", "reasoning": "Ок"}',
+        )
+        self.assertTrue(payload.is_approved)
+        self.assertEqual(payload.confidence, 1.0)
+        self.assertEqual(payload.risk_level, 'HIGH')
+
+    def test_unknown_risk_level_and_negative_confidence_fall_back(self):
+        payload = _parse_payload(
+            '{"is_approved": false, "confidence": -3, "risk_level": "КРИТИЧНЫЙ", "reasoning": "Нет"}',
+        )
+        self.assertEqual(payload.confidence, 0.0)
+        self.assertEqual(payload.risk_level, 'MEDIUM')
+
+    def test_missing_key_is_provider_error(self):
+        with self.assertRaises(VerdictProviderError):
+            _parse_payload('{"is_approved": true, "confidence": 0.5}')
+
+
+class VerdictProviderConfigTests(TestCase):
+    """Локальный провайдер и пустой ключ: сбой до сети, без реальных вызовов."""
+
+    def setUp(self):
+        self.settings_row = SystemGlobalSettings.get_settings()
+
+    def test_local_provider_is_not_configured(self):
+        self.settings_row.default_llm_provider = 'local'
+        self.settings_row.default_model_name = 'llama3'
+        self.settings_row.save()
+        self.assertFalse(SignalVerdictService.is_configured())
+        with self.assertRaises(VerdictProviderError) as ctx:
+            _call_provider('local', 'llama3', '', SYSTEM_PROMPT, 'сетап', 5)
+        self.assertIn('local', str(ctx.exception))
+
+    def test_missing_key_is_not_configured_and_raises(self):
+        self.settings_row.default_llm_provider = 'google'
+        self.settings_row.save()
+        with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value=''), \
+                patch.dict(os.environ, {'GEMINI_API_KEY': '', 'OPENAI_API_KEY': '', 'ANTHROPIC_API_KEY': ''}):
+            self.assertFalse(SignalVerdictService.is_configured())
+            with self.assertRaises(VerdictProviderError) as ctx:
+                _call_provider('google', 'gemini-2.5-flash', '', SYSTEM_PROMPT, 'сетап', 5)
+        self.assertIn('Ключ провайдера не задан', str(ctx.exception))
+
+    def test_stored_key_makes_provider_configured(self):
+        self.settings_row.default_llm_provider = 'openai'
+        self.settings_row.default_model_name = 'gpt-4o-mini'
+        self.settings_row.save()
+        with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value='sk-test'):
+            self.assertTrue(SignalVerdictService.is_configured())
+            self.assertEqual(
+                SignalVerdictService.resolve_provider(),
+                ('openai', 'gpt-4o-mini', 'sk-test'),
+            )

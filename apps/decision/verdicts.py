@@ -1,8 +1,8 @@
-"""Вход теневого вердикта ИИ: что видела система в момент сигнала.
+"""Теневой вердикт ИИ: вход, вызов провайдера и запись решения.
 
 Модуль собирает плоский словарь «как выглядел сетап на момент создания
-карточки» и считает его отпечаток. Сети здесь нет: вызов провайдера и
-запись вердикта — следующий слой.
+карточки», считает его отпечаток, спрашивает провайдера и пишет вердикт в
+`SignalVerdict`. Торговлю вердикт не блокирует: это теневой проход.
 """
 
 from __future__ import annotations
@@ -10,17 +10,60 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import time
 from datetime import datetime
 from decimal import Decimal
 
+from pydantic import BaseModel, Field
+
+from apps.accounts.models import SystemGlobalSettings
 from apps.decision.historical_stats import HistoricalStatsService
+from apps.decision.models import AdvisorCredential, SignalVerdict
 from apps.market_data.indicators import indicator_snapshot
 
 logger = logging.getLogger(__name__)
 
 PROMPT_VERSION = 'v1'
 
+SYSTEM_PROMPT = (
+    'Ты — второй фильтр по уже сформированному сигналу правил. '
+    'Правила решили, что сетап достоин входа; твоя задача — согласиться или отказать. '
+    'Смотри на согласованность тренда и индикаторов, на волатильность (ATR), '
+    'на ставку финансирования и открытый интерес, а также на тонкость базовых ставок: '
+    'маленькая выборка — слабое свидетельство. '
+    'Сомнение трактуй как отказ. '
+    'Отвечай строго одним JSON-объектом ровно с четырьмя ключами: '
+    '{"is_approved": true или false, "confidence": число от 0 до 1, '
+    '"risk_level": "LOW" или "MEDIUM" или "HIGH", "reasoning": "обоснование"}. '
+    'Не добавляй других ключей, не оборачивай JSON в markdown и не пиши текст вне JSON. '
+    'Поле reasoning заполняй на русском языке.'
+)
+
+# Провайдеры, у которых есть SDK, и переменные окружения с их ключами.
+_ENV_KEYS = {
+    'google': 'GEMINI_API_KEY',
+    'openai': 'OPENAI_API_KEY',
+    'anthropic': 'ANTHROPIC_API_KEY',
+}
+
+_RISK_LEVELS = ('LOW', 'MEDIUM', 'HIGH')
+
 _BASE_RATES_UNAVAILABLE = {'available': False, 'sample_size': 0, 'summary_line': ''}
+
+
+class VerdictProviderError(Exception):
+    """Единственный сбой, который теневой проход превращает в UNAVAILABLE."""
+
+
+class VerdictPayload(BaseModel):
+    """Ровно четыре ключа, которые обязана вернуть модель."""
+
+    is_approved: bool = Field(description='Одобрен ли вход в сделку')
+    confidence: float = Field(description='Уверенность от 0.0 до 1.0')
+    risk_level: str = Field(description='Уровень риска: LOW, MEDIUM, HIGH')
+    reasoning: str = Field(description='Обоснование решения на русском языке')
+
 
 # Контракт пустого ряда индикаторов из Task 1 — ровно то, что возвращает
 # indicator_snapshot, когда закрытых свечей нет.
@@ -82,8 +125,116 @@ def _rr_ratio(side: str, entry, stop, take_profit) -> float | None:
     return numerator / denominator
 
 
+def _parse_payload(raw: str) -> VerdictPayload:
+    """Ответ модели → проверенный вердикт.
+
+    Снимает markdown-обёртку, берёт от первой `{` до последней `}`, парсит
+    JSON и прогоняет его через pydantic. Любой дефект — VerdictProviderError:
+    недописанный ответ нельзя трактовать как согласие или отказ.
+    """
+    text = (raw or '').strip()
+    start = text.find('{')
+    end = text.rfind('}')
+    if start == -1 or end <= start:
+        raise VerdictProviderError('Ответ провайдера не содержит JSON-объекта')
+
+    try:
+        data = json.loads(text[start:end + 1])
+    except (TypeError, ValueError) as exc:
+        raise VerdictProviderError(f'Ответ провайдера не разобран как JSON: {exc}') from exc
+
+    try:
+        payload = VerdictPayload(**data)
+    except Exception as exc:
+        raise VerdictProviderError(f'Ответ провайдера не соответствует схеме: {exc}') from exc
+
+    # Модель любит отдавать 1.2 или -0.1: зажимаем в контракт.
+    try:
+        payload.confidence = min(1.0, max(0.0, float(payload.confidence)))
+    except (TypeError, ValueError):
+        payload.confidence = 0.0
+
+    risk = str(payload.risk_level or '').strip().upper()
+    payload.risk_level = risk if risk in _RISK_LEVELS else 'MEDIUM'
+    payload.reasoning = str(payload.reasoning or '').strip()
+    return payload
+
+
+def _call_provider(
+    provider, model_name, api_key, system_prompt, user_content, timeout_sec,
+) -> str:
+    """Один синхронный вызов провайдера. Возвращает сырой текст ответа.
+
+    SDK импортируются внутри функции: отсутствие одного пакета не должно
+    ломать импорт модуля. Любое исключение SDK — VerdictProviderError.
+    """
+    provider = str(provider or '').strip().lower()
+
+    if provider == 'local':
+        raise VerdictProviderError('Провайдер local не поддерживается теневым проходом')
+    if not api_key:
+        raise VerdictProviderError('Ключ провайдера не задан')
+
+    try:
+        timeout = max(1, int(timeout_sec or 20))
+    except (TypeError, ValueError):
+        timeout = 20
+
+    try:
+        if provider == 'google':
+            from google import genai
+
+            client = genai.Client(
+                api_key=api_key,
+                http_options={'timeout': timeout * 1000},
+            )
+            response = client.models.generate_content(
+                model=model_name or 'gemini-2.5-flash',
+                contents=user_content,
+                config={
+                    'system_instruction': system_prompt,
+                    'response_mime_type': 'application/json',
+                },
+            )
+            return response.text or ''
+
+        if provider == 'openai':
+            from openai import OpenAI
+
+            client = OpenAI(api_key=api_key, timeout=timeout)
+            completion = client.chat.completions.create(
+                model=model_name or 'gpt-4o-mini',
+                messages=[
+                    {'role': 'system', 'content': system_prompt},
+                    {'role': 'user', 'content': user_content},
+                ],
+                response_format={'type': 'json_object'},
+            )
+            return completion.choices[0].message.content or ''
+
+        if provider == 'anthropic':
+            from anthropic import Anthropic
+
+            client = Anthropic(api_key=api_key, timeout=timeout)
+            message = client.messages.create(
+                model=model_name or 'claude-3-5-haiku-20241022',
+                max_tokens=500,
+                system=system_prompt,
+                messages=[{'role': 'user', 'content': user_content}],
+            )
+            return message.content[0].text or ''
+    except VerdictProviderError:
+        raise
+    except Exception as exc:
+        raise VerdictProviderError(str(exc)) from exc
+
+    raise VerdictProviderError(
+        f'Провайдер {provider} не поддерживается теневым проходом',
+    )
+
+
 class SignalVerdictService:
-    """Сбор входа теневого вердикта; вызов провайдера — в следующей задаче."""
+    """Сбор входа, вызов провайдера и запись теневого вердикта."""
 
     @staticmethod
     def build_input(proposal) -> dict:
@@ -153,3 +304,98 @@ class SignalVerdictService:
             snapshot, sort_keys=True, ensure_ascii=False, default=str,
         )
         return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def resolve_provider() -> tuple[str, str, str]:
+        """Провайдер, модель и ключ теневого прохода: только глобальные настройки."""
+        settings = SystemGlobalSettings.get_settings()
+        provider = str(settings.default_llm_provider or '').strip().lower()
+        model_name = str(settings.default_model_name or '').strip()
+
+        # Локальная LLM теневому проходу недоступна: ключа у неё нет.
+        if provider == 'local':
+            return provider, model_name, ''
+
+        api_key = (AdvisorCredential.get_key() or '').strip()
+        if not api_key:
+            env_name = _ENV_KEYS.get(provider)
+            api_key = (os.getenv(env_name) or '').strip() if env_name else ''
+        return provider, model_name, api_key
+
+    @staticmethod
+    def is_configured() -> bool:
+        """Есть ли ключ для выбранного провайдера. Для экрана, не для evaluate."""
+        return bool(SignalVerdictService.resolve_provider()[2])
+
+    @staticmethod
+    def evaluate(proposal, force: bool = False) -> SignalVerdict:
+        """Спросить провайдера и записать вердикт в ту же строку при повторе."""
+        # Обратная связь OneToOne без строки бросает RelatedObjectDoesNotExist.
+        existing = getattr(proposal, 'ai_verdict', None)
+        if existing is not None and not force:
+            if existing.decision != 'UNAVAILABLE' or existing.attempts >= 3:
+                return existing
+
+        snapshot = SignalVerdictService.build_input(proposal)
+        digest = SignalVerdictService.input_digest(snapshot)
+        provider, model_name, api_key = SignalVerdictService.resolve_provider()
+        settings = SystemGlobalSettings.get_settings()
+
+        user_content = (
+            'Сетап на момент сигнала:\n'
+            + json.dumps(snapshot, ensure_ascii=False, indent=2, default=str)
+        )
+
+        started = time.monotonic()
+        raw = ''
+        try:
+            raw = _call_provider(
+                provider,
+                model_name,
+                api_key,
+                SYSTEM_PROMPT,
+                user_content,
+                settings.ai_verdict_timeout_sec,
+            )
+            payload = _parse_payload(raw)
+        except VerdictProviderError as exc:
+            decision = 'UNAVAILABLE'
+            confidence = None
+            risk_level = ''
+            reasoning = ''
+            error = str(exc)
+        else:
+            decision = 'APPROVE' if payload.is_approved else 'REJECT'
+            confidence = payload.confidence
+            risk_level = payload.risk_level
+            reasoning = payload.reasoning
+            error = ''
+
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+
+        verdict, _ = SignalVerdict.objects.update_or_create(
+            proposal=proposal,
+            defaults={
+                'account': proposal.account,
+                'decision': decision,
+                'confidence': confidence,
+                'risk_level': risk_level,
+                'reasoning': reasoning,
+                'provider': provider,
+                'model_name': model_name,
+                'prompt_version': PROMPT_VERSION,
+                'latency_ms': latency_ms,
+                # Монотонный счётчик вызовов: сбой не обнуляет историю попыток.
+                'attempts': (existing.attempts if existing is not None else 0) + 1,
+                'error': error,
+                # Провенанс пишется и при сбое, иначе повтор затрёт вход неудачи.
+                'input_digest': digest,
+                'input_snapshot': snapshot,
+                'raw_response': (raw or '')[:4000],
+                'pair_symbol': str(snapshot.get('pair') or ''),
+                'strategy': str(snapshot.get('strategy') or ''),
+                'timeframe': str(snapshot.get('timeframe') or ''),
+                'side': str(snapshot.get('side') or ''),
+            },
+        )
+        return verdict
