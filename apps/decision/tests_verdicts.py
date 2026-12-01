@@ -250,6 +250,48 @@ class VerdictEvaluateTests(VerdictTestBase):
         self.assertEqual(first.pk, second.pk)
         self.assertEqual(second.attempts, 2)
 
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        side_effect=VerdictProviderError('сбой'),
+    )
+    def test_third_failure_stops_calling_provider(self, call):
+        # потолок попыток: после третьей неудачи провайдер больше не дёргается
+        SignalVerdictService.evaluate(self.proposal)
+        SignalVerdictService.evaluate(self.proposal)
+        third = SignalVerdictService.evaluate(self.proposal)
+        fourth = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(third.attempts, 3)
+        self.assertEqual(fourth.attempts, 3)
+        self.assertEqual(call.call_count, 3)
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        side_effect=VerdictProviderError('сбой'),
+    )
+    def test_failure_writes_provenance(self, _call):
+        verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.decision, 'UNAVAILABLE')
+        self.assertEqual(len(verdict.input_digest), 64)
+        self.assertEqual(verdict.input_snapshot['pair'], 'BTC/USDT:USDT')
+        self.assertEqual(verdict.input_snapshot['side'], 'LONG')
+
+    def test_success_after_failures_keeps_attempts_monotonic(self):
+        # два сбоя, потом успех: счётчик не сбрасывается в 1
+        calls = {'n': 0}
+
+        def flaky(*args, **kwargs):
+            calls['n'] += 1
+            if calls['n'] < 3:
+                raise VerdictProviderError('сбой')
+            return '{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}'
+
+        with patch('apps.decision.verdicts._call_provider', side_effect=flaky):
+            SignalVerdictService.evaluate(self.proposal)
+            SignalVerdictService.evaluate(self.proposal)
+            third = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(third.decision, 'APPROVE')
+        self.assertEqual(third.attempts, 3)
+
 
 class VerdictPayloadTests(SimpleTestCase):
     """Контракт разбора ответа: мусор не должен превращаться в вердикт."""
@@ -309,3 +351,11 @@ class VerdictProviderConfigTests(TestCase):
                 SignalVerdictService.resolve_provider(),
                 ('openai', 'gpt-4o-mini', 'sk-test'),
             )
+
+    def test_deepseek_with_stored_key_is_not_configured(self):
+        # ключ есть, но ветки вызова у deepseek нет: экран не должен обещать вызов
+        self.settings_row.default_llm_provider = 'deepseek'
+        self.settings_row.default_model_name = 'deepseek-chat'
+        self.settings_row.save()
+        with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value='sk-deepseek'):
+            self.assertFalse(SignalVerdictService.is_configured())

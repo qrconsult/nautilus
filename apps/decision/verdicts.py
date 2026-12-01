@@ -47,6 +47,17 @@ _ENV_KEYS = {
     'anthropic': 'ANTHROPIC_API_KEY',
 }
 
+# Единственные провайдеры, у которых есть ветка вызова в _call_provider.
+# Настройка может выбрать и deepseek, но вызывать его теневым проходом нечем.
+_SUPPORTED_PROVIDERS = ('google', 'openai', 'anthropic')
+
+# Действующая модель по умолчанию: используется и в вызове, и в провенансе.
+_DEFAULT_MODELS = {
+    'google': 'gemini-2.5-flash',
+    'openai': 'gpt-4o-mini',
+    'anthropic': 'claude-3-5-haiku-20241022',
+}
+
 _RISK_LEVELS = ('LOW', 'MEDIUM', 'HIGH')
 
 _BASE_RATES_UNAVAILABLE = {'available': False, 'sample_size': 0, 'summary_line': ''}
@@ -128,18 +139,20 @@ def _rr_ratio(side: str, entry, stop, take_profit) -> float | None:
 def _parse_payload(raw: str) -> VerdictPayload:
     """Ответ модели → проверенный вердикт.
 
-    Снимает markdown-обёртку, берёт от первой `{` до последней `}`, парсит
-    JSON и прогоняет его через pydantic. Любой дефект — VerdictProviderError:
-    недописанный ответ нельзя трактовать как согласие или отказ.
+    Снимает markdown-обёртку, берёт JSON-объект от первой `{` через
+    `raw_decode` (а не срезом до последней `}`) и прогоняет его через pydantic.
+    У Anthropic нет режима строгого JSON, поэтому фигурная скобка в тексте после
+    объекта не должна ломать разбор валидного ответа. Любой дефект —
+    VerdictProviderError: недописанный ответ нельзя трактовать как согласие
+    или отказ.
     """
     text = (raw or '').strip()
     start = text.find('{')
-    end = text.rfind('}')
-    if start == -1 or end <= start:
+    if start == -1:
         raise VerdictProviderError('Ответ провайдера не содержит JSON-объекта')
 
     try:
-        data = json.loads(text[start:end + 1])
+        data, _end = json.JSONDecoder().raw_decode(text, start)
     except (TypeError, ValueError) as exc:
         raise VerdictProviderError(f'Ответ провайдера не разобран как JSON: {exc}') from exc
 
@@ -189,7 +202,7 @@ def _call_provider(
                 http_options={'timeout': timeout * 1000},
             )
             response = client.models.generate_content(
-                model=model_name or 'gemini-2.5-flash',
+                model=model_name or _DEFAULT_MODELS['google'],
                 contents=user_content,
                 config={
                     'system_instruction': system_prompt,
@@ -203,7 +216,7 @@ def _call_provider(
 
             client = OpenAI(api_key=api_key, timeout=timeout)
             completion = client.chat.completions.create(
-                model=model_name or 'gpt-4o-mini',
+                model=model_name or _DEFAULT_MODELS['openai'],
                 messages=[
                     {'role': 'system', 'content': system_prompt},
                     {'role': 'user', 'content': user_content},
@@ -217,7 +230,7 @@ def _call_provider(
 
             client = Anthropic(api_key=api_key, timeout=timeout)
             message = client.messages.create(
-                model=model_name or 'claude-3-5-haiku-20241022',
+                model=model_name or _DEFAULT_MODELS['anthropic'],
                 max_tokens=500,
                 system=system_prompt,
                 messages=[{'role': 'user', 'content': user_content}],
@@ -306,11 +319,20 @@ class SignalVerdictService:
         return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
     @staticmethod
-    def resolve_provider() -> tuple[str, str, str]:
-        """Провайдер, модель и ключ теневого прохода: только глобальные настройки."""
-        settings = SystemGlobalSettings.get_settings()
+    def resolve_provider(settings=None) -> tuple[str, str, str]:
+        """Провайдер, действующая модель и ключ теневого прохода.
+
+        Модель резолвится здесь один раз: если настройка пуста, берётся
+        умолчание провайдера, и запись вердикта хранит ту же модель, что
+        реально уходит в вызов.
+        """
+        if settings is None:
+            settings = SystemGlobalSettings.get_settings()
         provider = str(settings.default_llm_provider or '').strip().lower()
-        model_name = str(settings.default_model_name or '').strip()
+        model_name = (
+            str(settings.default_model_name or '').strip()
+            or _DEFAULT_MODELS.get(provider, '')
+        )
 
         # Локальная LLM теневому проходу недоступна: ключа у неё нет.
         if provider == 'local':
@@ -324,22 +346,25 @@ class SignalVerdictService:
 
     @staticmethod
     def is_configured() -> bool:
-        """Есть ли ключ для выбранного провайдера. Для экрана, не для evaluate."""
-        return bool(SignalVerdictService.resolve_provider()[2])
+        """Готов ли выбранный провайдер к вызову. Для экрана, не для evaluate."""
+        provider, _model_name, api_key = SignalVerdictService.resolve_provider()
+        return bool(api_key) and provider in _SUPPORTED_PROVIDERS
 
     @staticmethod
     def evaluate(proposal, force: bool = False) -> SignalVerdict:
         """Спросить провайдера и записать вердикт в ту же строку при повторе."""
-        # Обратная связь OneToOne без строки бросает RelatedObjectDoesNotExist.
-        existing = getattr(proposal, 'ai_verdict', None)
+        # Читаем из базы, а не через обратную связь: update_or_create обновляет
+        # только строку вердикта и кэш `proposal.ai_verdict` не сбрасывает.
+        existing = SignalVerdict.objects.filter(proposal=proposal).first()
         if existing is not None and not force:
             if existing.decision != 'UNAVAILABLE' or existing.attempts >= 3:
                 return existing
 
         snapshot = SignalVerdictService.build_input(proposal)
         digest = SignalVerdictService.input_digest(snapshot)
-        provider, model_name, api_key = SignalVerdictService.resolve_provider()
+        # Один запрос настроек на сигнал: тот же объект уходит в resolve_provider.
         settings = SystemGlobalSettings.get_settings()
+        provider, model_name, api_key = SignalVerdictService.resolve_provider(settings)
 
         user_content = (
             'Сетап на момент сигнала:\n'
