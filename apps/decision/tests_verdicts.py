@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
@@ -7,6 +8,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
+from apps.decision.historical_stats import HistoricalStatsService
 from apps.decision.models import SignalVerdict
 from apps.decision.verdicts import SignalVerdictService
 from apps.exchanges.models import ExchangeAccount, TradingPair
@@ -75,7 +77,10 @@ class VerdictInputTests(TestCase):
         )
 
         # 240 закрытых часовых свечей до отсечки с постоянной ценой 150.
-        anchor = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=240)
+        # Якорь уведён на 340 часов в прошлое, чтобы «отравленные» свечи легли
+        # между created_at и текущим моментом: иначе отсечка по текущему времени
+        # отсекала бы их сама, и тест не различал бы подмену now на настенные часы.
+        anchor = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=340)
         self.last_ts = anchor + timedelta(hours=239)
         for i in range(240):
             self._add_candle(150, anchor + timedelta(hours=i))
@@ -126,7 +131,8 @@ class VerdictInputTests(TestCase):
 
     def test_input_uses_signal_moment_not_now(self):
         # свечи 1h: до отсечки закрытие ровно 150, после — 9999
-        # карточка создана на отсечке
+        # карточка создана через час после последней «чистой» свечи,
+        # а «отравленные» лежат между created_at и текущим моментом
         snapshot = SignalVerdictService.build_input(self.proposal)
         self.assertEqual(snapshot['indicators']['close'], 150.0)
 
@@ -147,3 +153,34 @@ class VerdictInputTests(TestCase):
         self.assertIsNone(snap['take_profit'])
         self.assertIsNone(snap['rr_ratio'])
         self.assertEqual(snap['indicators']['bars'], 0)
+
+    def test_input_survives_base_rates_failure(self):
+        # сбой вспомогательного сервиса не роняет вход: базовые ставки становятся заглушкой
+        with patch.object(
+            HistoricalStatsService, 'compute_setup_base_rates', side_effect=RuntimeError('нет истории'),
+        ):
+            snap = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(
+            snap['base_rates'],
+            {'available': False, 'sample_size': 0, 'summary_line': ''},
+        )
+        self.assertEqual(snap['indicators']['close'], 150.0)
+
+    def test_input_survives_indicator_failure(self):
+        # то же для снимка индикаторов: пустой снимок вместо падения прохода
+        with patch('apps.decision.verdicts.indicator_snapshot', side_effect=RuntimeError('битые свечи')):
+            snap = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(snap['indicators']['bars'], 0)
+        self.assertIsNone(snap['indicators']['close'])
+        self.assertEqual(snap['side'], 'LONG')
+
+    def test_short_rr_ratio_flips_the_denominator(self):
+        # SHORT: (entry - tp) / (stop - entry) = (100 - 90) / (105 - 100) = 2.0
+        # Берём карточку из setUp: на пару допускается только одна PENDING-карточка.
+        short = self.proposal
+        short.side = 'SHORT'
+        short.take_profit_price = 90
+        short.stop_loss_price = 105
+        short.save()
+        snap = SignalVerdictService.build_input(short)
+        self.assertAlmostEqual(snap['rr_ratio'], 2.0, places=6)

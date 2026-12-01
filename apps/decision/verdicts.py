@@ -22,10 +22,30 @@ PROMPT_VERSION = 'v1'
 
 _BASE_RATES_UNAVAILABLE = {'available': False, 'sample_size': 0, 'summary_line': ''}
 
+# Контракт пустого ряда индикаторов из Task 1 — ровно то, что возвращает
+# indicator_snapshot, когда закрытых свечей нет.
+_INDICATORS_UNAVAILABLE = {
+    'close': None,
+    'ema200': None,
+    'ema50': None,
+    'rsi14': None,
+    'supertrend': [None, None, None],
+    'atr_pct': None,
+    'bars': 0,
+    'last_candle_at': None,
+}
+
+
+def _empty_indicators() -> dict:
+    """Свежая копия пустого снимка: список внутри не должен быть общим."""
+    snapshot = dict(_INDICATORS_UNAVAILABLE)
+    snapshot['supertrend'] = [None, None, None]
+    return snapshot
+
 
 def _as_float(value) -> float | None:
-    """Decimal/строка/число → float; None, если значение пустое или битое."""
-    if value is None or value == '':
+    """Decimal/строка/число → float; None, если значение отсутствует или битое."""
+    if value is None:
         return None
     if isinstance(value, Decimal):
         return float(value)
@@ -96,6 +116,16 @@ class SignalVerdictService:
         except Exception as exc:
             logger.debug("Базовые ставки недоступны для %s: %s", proposal.pair, exc)
 
+        # Снимок индикаторов может упасть на битой свече — по той же причине,
+        # что и базовые ставки: одна пара не должна ронять теневой проход.
+        try:
+            indicators = indicator_snapshot(
+                proposal.pair, timeframe, now=proposal.created_at,
+            )
+        except Exception as exc:
+            logger.debug("Индикаторы недоступны для %s: %s", proposal.pair, exc)
+            indicators = _empty_indicators()
+
         return {
             'pair': proposal.pair.symbol,
             'side': side,
@@ -111,11 +141,9 @@ class SignalVerdictService:
             'derivatives': {
                 'funding_rate_pct': _as_float(metrics.get('funding_rate_pct')),
                 'oi_usd': _as_float(metrics.get('oi_usd')),
-                'atr_pct': _as_float(metrics.get('atr_pct')),
+                'oi_change_24h_pct': _as_float(metrics.get('oi_change_24h_pct')),
             },
-            'indicators': indicator_snapshot(
-                proposal.pair, timeframe, now=proposal.created_at,
-            ),
+            'indicators': indicators,
             'base_rates': base_rates,
         }
 
