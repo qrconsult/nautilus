@@ -108,7 +108,7 @@ git commit -m "feat(market_data): снимок индикаторов на мо�
 
 - [ ] **Step 1: Написать падающий тест**
 
-`setUp` класса: `User`, `ExchangeAccount(balance_usdt=5000, is_testnet=False, is_active=True)`, `TradingPair(symbol='BTC/USDT:USDT', is_active=True)`, `self.proposal = TradeProposal(mode='MANUAL', status='PENDING', side='LONG', entry=100, stop=95, tp=110, size_usd=1000, expires_at=now+4h)`.
+`setUp` класса: `User`, `ExchangeAccount(balance_usdt=5000, is_testnet=False, is_active=True)`, `TradingPair(symbol='BTC/USDT:USDT', is_active=True)`, `self.proposal = TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`. Имена полей — фактические: `entry_price`, `stop_loss_price`, `take_profit_price`; `account` и `pair` обязательны.
 
 ```python
 class SignalVerdictModelTests(TestCase):
@@ -187,7 +187,7 @@ git commit -m "feat(decision): модель вердикта ИИ и настр�
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательные методы класса: `_proposal(pair=None, take_profit='110.0', strategy='triple_supertrend', timeframe='1h')` создаёт `TradeProposal(mode='MANUAL', status='PENDING', side='LONG', entry=100, stop=95, size_usd=1000)` на `self.pair` или переданной паре; `self.proposal` — результат `_proposal()` в `setUp`; `_add_candle(close, timestamp)` создаёт `Candle(pair=self.pair, timeframe='1h', ...)` с заданными `open/high/low` вокруг `close`.
+Вспомогательные методы класса: `_proposal(pair=None, take_profit=110, strategy='triple_supertrend', timeframe='1h')` создаёт `TradeProposal(account=self.account, pair=pair or self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=take_profit, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))` и проставляет `created_at` вручную через `update()`; `self.proposal` — результат `_proposal()` в `setUp`; `_add_candle(close, timestamp)` создаёт `Candle(pair=self.pair, timeframe='1h', ...)` с заданными `open/high/low` вокруг `close`. Имена полей карточки — фактические: `entry_price`, `stop_loss_price`, `take_profit_price`.
 
 В `setUp` построить 240 свечей 1h с шагом час, закрытие 150 у всех; `self.proposal.created_at = последняя созданная свеча + 1 час`. Затем добавить ещё 20 свечей с закрытием 9999 после этой точки.
 
@@ -352,7 +352,7 @@ git commit -m "feat(decision): вызов провайдера и запись �
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательные методы класса: `_make_card(**kwargs)` создаёт `TradeProposal(mode='MANUAL', status='PENDING', side='LONG', entry=100, stop=95, tp=110, size_usd=1000, expires_at=now+4h)` на `self.pair`; `_make_cards(n)` вызывает его `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
+Вспомогательные методы класса: `_make_card(**kwargs)` создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4))`; переданные `**kwargs` переопределяют значения по умолчанию; `created_at` при необходимости проставляется через `filter(pk=...).update(created_at=...)` — поле `auto_now_add`. `_make_cards(n)` вызывает его `n` раз с разными `created_at`. `self.settings_row` — `SystemGlobalSettings.get_settings()` в `setUp`, в нём `ai_verdict_enabled = True`, `ai_verdict_batch_size = 10`, `ai_verdict_budget_sec = 60`. Тест выключенного флага выставляет `ai_verdict_enabled = False` сам.
 
 ```python
 class VerdictRunTests(TestCase):
@@ -534,7 +534,7 @@ git commit -m "feat(decision): команда run_verdicts и запуск по�
 
 - [ ] **Step 1: Написать падающий тест**
 
-Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='')`: создаёт `TradeProposal(mode='MANUAL', status='EXPIRED', outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`.
+Вспомогательный метод класса `_finalized(*, r, pnl, decision=None, failure_reason='')`: создаёт `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='EXPIRED', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now(), outcome_is_final=True, outcome_status='TP_HIT' при pnl > 0 иначе 'SL_HIT', outcome_pnl_usd=pnl, outcome_r=r, outcome_failure_reason=failure_reason)`; при `decision` создаёт `SignalVerdict(proposal=..., account=self.account, decision=decision, pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`. В `setUp` завести `self.key = (self.pair.symbol, 'triple_supertrend', '1d')`. Проверь фактические имена полей исхода в `apps/execution/models.py` (`outcome_failure_reason` — `CharField(max_length=24)`); используй существующие.
 
 ```python
 class VerdictStatsTests(TestCase):
@@ -662,7 +662,7 @@ git commit -m "feat(execution): живая статистика с фильтр�
 
 - [ ] **Step 1: Написать падающий тест**
 
-`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d', is_enabled=True)`, `self.client.force_login(self.user)`. Карточка для счётчиков — `TradeProposal(mode='MANUAL', status='EXPIRED', outcome_is_final=True, outcome_status='SL_HIT', outcome_pnl_usd=-10, outcome_r=-1.0, signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` плюс `SignalVerdict(decision='REJECT', ...)`.
+`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d', is_enabled=True)`, `self.client.force_login(self.user)`. Карточка для счётчиков — `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='EXPIRED', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now(), outcome_is_final=True, outcome_status='SL_HIT', outcome_pnl_usd=-10, outcome_r=-1.0, signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` плюс `SignalVerdict(proposal=..., account=self.account, decision='REJECT', pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`.
 
 ```python
 class PlanShadowStatsTests(TestCase):
@@ -721,7 +721,7 @@ git commit -m "feat(execution): теневые счётчики ИИ в блок
 
 - [ ] **Step 1: Написать падающий тест**
 
-`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d')`, `RadarSnapshot(account=..., pair=..., strategy_mode='WATCHLIST', scan_payload={'links': [{'strategy': 'triple_supertrend', 'timeframe': '1d', 'action': 'LONG', 'signal_at': ...}]})`, `self.client.force_login(self.user)`. Карточка — `TradeProposal(mode='MANUAL', status='PENDING', expires_at=now+4h, signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` с `SignalVerdict(decision='REJECT', reasoning='Вход против режима')`.
+`setUp` класса: пользователь, счёт, `TradingPair`, `SignalPlanLink(pair=..., strategy='triple_supertrend', timeframe='1d')`, `RadarSnapshot(account=..., pair=..., strategy_mode='WATCHLIST', scan_payload={'links': [{'strategy': 'triple_supertrend', 'timeframe': '1d', 'action': 'LONG', 'signal_at': ...}]})`, `self.client.force_login(self.user)`. Карточка — `TradeProposal(account=self.account, pair=self.pair, mode='MANUAL', status='PENDING', side='LONG', entry_price=100, stop_loss_price=95, take_profit_price=110, size_usd=1000, expires_at=timezone.now() + timedelta(hours=4), signal={'strategy': 'triple_supertrend', 'timeframe': '1d'})` с `SignalVerdict(proposal=..., account=self.account, decision='REJECT', reasoning='Вход против режима', pair_symbol=self.pair.symbol, strategy='triple_supertrend', timeframe='1d')`.
 
 ```python
 class RadarVerdictColumnTests(TestCase):
