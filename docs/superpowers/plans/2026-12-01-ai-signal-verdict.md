@@ -881,7 +881,37 @@ class VerdictStatsTests(TestCase):
         self.assertEqual(summary['total']['rejected_finished'], 32)
         self.assertEqual(summary['total']['rejected_pf'], 6.02)
         self.assertEqual(summary['total']['verdict_tone'], 'bad')
+
+    def test_approved_only_link_appears_with_zero_rejected(self):
+        # Связка есть только среди одобренных: она обязана быть в per_link,
+        # иначе задача 8 не сможет единообразно смотреть словарь.
+        self._finalized(r=1.0, pnl=10, decision='APPROVE')
+        summary = shadow_summary(self.account)
+        self.assertIn(self.key, summary['per_link'])
+        self.assertEqual(summary['per_link'][self.key]['rejected'], 0)
+        self.assertIsNone(summary['per_link'][self.key]['pf'])
+
+    def test_link_with_rejects_but_no_finished_trades_is_still_listed(self):
+        # Ради этого случая и вводился rejected_total: ИИ отклонил карточки,
+        # ни одна ещё не закрылась. Ключи из одних только групп сделок его
+        # потеряли бы, и на экране не было бы «отклонено 3 · завершено 0».
+        for _ in range(3):
+            self._finalized(r=0.0, pnl=0, decision='REJECT', final=False)
+        summary = shadow_summary(self.account)
+        self.assertIn(self.key, summary['per_link'])
+        self.assertEqual(summary['per_link'][self.key]['rejected'], 0)
+        self.assertEqual(summary['per_link'][self.key]['rejected_total'], 3)
+
+    def test_broken_signal_does_not_crash_live_stats(self):
+        # Карточка с signal=[] не должна ронять страницу: она открывается
+        # каждым запросом, и одна битая строка в архиве её обрушит.
+        proposal = self._finalized(r=1.0, pnl=10, decision='REJECT')
+        TradeProposal.objects.filter(pk=proposal.pk).update(signal=[])
+        stats = count_outcomes(self.account, verdict_filter='only_reject')
+        self.assertEqual(stats[('BTC/USDT:USDT', 'unknown', '')]['count'], 1)
 ```
+
+**`_finalized` получает `final=True`.** Тест на связку без завершённых сделок создаёт карточки с `outcome_is_final=False`, а помощник из брифа всегда ставит `True`. Параметр нужен, иначе тест не воспроизведёт случай «отклонено 3, завершено 0»: все три карточки попадут в завершённые, и проверка `rejected == 0` провалится по противоположной причине. При `final=False` занули `outcome_status`, `outcome_pnl_usd` и `outcome_r` — незавершённая карточка не имеет исхода.
 
 - [ ] **Step 2: Убедиться, что тесты падают**
 
@@ -927,7 +957,11 @@ def _merge_buckets(buckets) -> dict:
 
 `shadow_summary(account)`:
 - `rejected = count_outcomes(account, verdict_filter='only_reject')`, `approved = count_outcomes(account, verdict_filter='only_approve')`.
-- `per_link` — ключи из **объединения** ключей `rejected` и `approved` (одним проходом, без третьего запроса): `{'rejected': N, 'rejected_total': M, 'pf': float|None}`, где `N` — `count` из `rejected` (завершённые отклонённые сделки), `M` — сколько сигналов ИИ отклонил по этой связке вообще, `pf = profit_factor(bucket)` по группе отклонённых. Если по связке нет отклонённых, `rejected = 0` и `pf = None`.
+- `per_link` — ключи из **объединения трёх источников**: `rejected`, `approved` и `_rejected_totals` (одним проходом, без третьего запроса по карточкам): `{'rejected': N, 'rejected_total': M, 'pf': float|None}`, где `N` — `count` из `rejected` (завершённые отклонённые сделки), `M` — сколько сигналов ИИ отклонил по этой связке вообще, `pf = profit_factor(bucket)` по группе отклонённых. Если по связке нет отклонённых, `rejected = 0` и `pf = None`.
+
+**Объединение обязано включать `_rejected_totals`, а не только две группы сделок.** `rejected` и `approved` — словари `count_outcomes`, где лежат **только завершённые** сделки. Связка, у которой ИИ отклонил 50 карточек и ни одна ещё не закрылась, отсутствует в обоих словарях целиком. Если брать ключи только оттуда, эта связка не появится в `per_link` вообще, и на экране не будет ни «отклонено 50», ни «завершено 0» — ровно тот случай, ради которого `rejected_total` и вводился. Ключи: `list(rejected) + [k for k in approved if k not in rejected] + [k for k in rejected_totals if k not in rejected and k not in approved]`.
+
+**Фолбэки ключа обязаны совпадать у обоих источников.** `count_outcomes` подставляет `strategy or 'unknown'` и `timeframe or ''`, потому что карточка может иметь битый `signal`. Если `_rejected_totals` подставит просто `or ''`, то карточка с `signal=[]` попадёт в `rejected` под ключом `(sym, 'unknown', '')`, а её вердикт — под `(sym, '', '1h')`. `rejected_total` для связки прочитается как ноль, и «отклонено 50 · завершено 0» превратится в «отклонено 0». Нормализуй фолбэки `_rejected_totals` теми же значениями: `strategy or 'unknown'`, `timeframe or ''`.
 
 **`rejected` и `rejected_total` — разные числа, и путать их нельзя.** `rejected` — это сделки с завершённым исходом, они идут в профит-фактор. `rejected_total` — все отклонённые карточки, включая те, что ещё не завершились. На экране нужны оба: «отклонено: 50, завершено: 12» читается однозначно, а «отклонено: 12» рядом со строкой «живых сделок: 3» создаёт ложное впечатление, что ИИ отклонил всего двенадцать сигналов. `M` берётся одним запросом: `SignalVerdict.objects.filter(account=account, decision='REJECT').values('pair_symbol', 'strategy', 'timeframe').annotate(n=Count('id'))` — это один запрос по индексу `(pair_symbol, strategy, timeframe)`, а не запрос на связку.
 - `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
