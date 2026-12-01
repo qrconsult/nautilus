@@ -1155,7 +1155,7 @@ def _ai_verdict_row(verdict) -> dict:
     `title` собирается из непустых частей: пустая причина не должна оставлять
     разделитель в начале подсказки.
     """
-    decision = str(verdict.decision or '').upper()
+    decision = str(verdict.decision or '').strip().upper()
     parts = []
     reasoning = (verdict.reasoning or '').strip()
     if reasoning:
@@ -1167,7 +1167,9 @@ def _ai_verdict_row(verdict) -> dict:
         parts.append(error)
     return {
         'state': decision.lower(),
-        'label': _AI_VERDICT_LABELS.get(decision, decision.lower()),
+        # Неизвестный код не должен давать пустую цветную пилюлю: лучше
+        # честное «неизвестно», чем бейдж без текста.
+        'label': _AI_VERDICT_LABELS.get(decision) or 'неизвестно',
         'reasoning': verdict.reasoning or '',
         'confidence': verdict.confidence,
         'title': ' · '.join(parts),

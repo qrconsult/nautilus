@@ -2775,6 +2775,23 @@ class RadarVerdictColumnTests(TestCase):
             'title="Вход против режима · Уверенность: 76%"',
         )
 
+    def test_verdict_title_shows_zero_confidence(self):
+        # 0.0 — валидное значение: провайдер возвращает его, когда уверенность
+        # не распознана. Проверка на истинность вместо `is not None` молча
+        # выкинула бы «Уверенность: 0%», и ни один тест не упал бы.
+        proposal = self._make_card()
+        SignalVerdict.objects.filter(proposal=proposal).update(confidence=0.0)
+        response = self._get_radar()
+        self.assertContains(response, "Уверенность: 0%")
+
+    def test_unknown_decision_does_not_render_empty_badge(self):
+        # Пустой код дал бы цветную пилюлю без текста: оператор увидел бы
+        # значок и не смог бы прочитать вердикт. Лучше честное «неизвестно».
+        proposal = self._make_card()
+        SignalVerdict.objects.filter(proposal=proposal).update(decision="")
+        response = self._get_radar()
+        self.assertContains(response, "неизвестно")
+
     def test_unavailable_verdict_title_is_error_without_leading_separator(self):
         # Пустая причина не должна оставлять разделитель в начале подсказки:
         # « · провайдер не ответил» читается как обрыв строки.
