@@ -2398,16 +2398,21 @@ def signals_desk_view(request):
     ai_pending = 0
     try:
         from apps.decision.verdicts import SignalVerdictService
-    except Exception:
+    except Exception as exc:
+        # Без импорта страница всё равно отрисуется, но бейдж скажет «нет
+        # ключа провайдера» — и это будет неправдой. Причину оставляем в логе.
+        logger.warning("AI verdict service недоступен: %s", exc)
         SignalVerdictService = None
     if SignalVerdictService is not None:
         try:
             ai_configured = bool(SignalVerdictService.is_configured())
-        except Exception:
+        except Exception as exc:
+            logger.warning("AI is_configured упал: %s", exc)
             ai_configured = False
         try:
             ai_pending = int(SignalVerdictService.pending_count(account))
-        except Exception:
+        except Exception as exc:
+            logger.warning("AI pending_count упал: %s", exc)
             ai_pending = 0
     plan_rows = []
     for link in (

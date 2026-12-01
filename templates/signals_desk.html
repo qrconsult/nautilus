@@ -404,7 +404,7 @@
                                 </td>
                                 <td class="mono">
                                     {% if row.ai_rejected_total %}
-                                        {{ row.ai_rejected_total }}{% if row.ai_rejected %}<span class="muted"> · завершено {{ row.ai_rejected }}</span>{% endif %}{% if row.ai_rejected_pf %} · PF {{ row.ai_rejected_pf }}{% endif %}
+                                        {{ row.ai_rejected_total }}{% if row.ai_rejected %}<span class="muted"> · завершено {{ row.ai_rejected }}</span>{% endif %}{% if row.ai_rejected_pf is not None %} · PF {{ row.ai_rejected_pf }}{% endif %}
                                     {% else %}
                                         <span class="muted">нет</span>
                                     {% endif %}

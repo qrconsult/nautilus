@@ -1,3 +1,4 @@
+import re
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -2501,4 +2502,59 @@ class PlanShadowStatsTests(TestCase):
         self.assertContains(response, "ИИ не настроен")
         self.assertFalse(response.context["ai_configured"])
 
+    def test_plan_table_header_matches_body_columns(self):
+        # Пропажа одного <th> сдвигает все заголовки на ячейку вправо, и
+        # таблица продолжает рендериться. Поэтому число и порядок колонок
+        # проверяются явно, а не на глаз.
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        html = response.content.decode()
+        start = html.find('<table class="ds-table">')
+        self.assertGreaterEqual(start, 0, "таблица рабочего набора не найдена")
+        table = html[start:]
+        thead = table[:table.find("</thead>")]
+        headers = [h.strip() for h in re.findall(r"<th>(.*?)</th>", thead, re.S)]
+        self.assertEqual(headers, [
+            "Пара", "Стратегия", "ТФ", "Сделок", "PF", "Просадка",
+            "Живых сделок", "ИИ отклонил", "Гейт",
+        ])
+        row_html = table[table.find("</thead>"):table.find("</tbody>")]
+        first_row = row_html[:row_html.find("</tr>")]
+        self.assertEqual(len(re.findall(r"<td", first_row)), len(headers))
 
+    @patch("apps.execution.views._plan_shadow_summary")
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_plan_block_marks_bad_verdict_red(self, _configured, summary):
+        # `bad` — худший случай: фильтр отбрасывает прибыль. Если цепочка
+        # условий в шаблоне провалится в `else`, оператор увидит его серым,
+        # как «данных пока нет». Проверяется класс, а не текст.
+        summary.return_value = {
+            "per_link": {},
+            "total": {
+                "rejected_finished": 40, "approved_finished": 5,
+                "rejected_pf": 1.8, "approved_pf": 1.1, "ready": True,
+                "verdict_text": "Фильтр отклоняет прибыльные сделки",
+                "verdict_tone": "bad",
+                "reject_share": 0.7, "alarm": False,
+            },
+        }
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        html = response.content.decode()
+        # `ds-badge-short` есть и в других блоках страницы (макро-режим, стоп-лоссы),
+        # поэтому проверяется именно бейдж теневого прогона: берётся его
+        # открывающий тег по title, а не вся страница.
+        marker = html.find('title="Теневой прогон')
+        self.assertGreaterEqual(marker, 0, "бейдж теневого прогона не найден")
+        tag_start = html.rfind("<span", 0, marker)
+        tag = html[tag_start:html.find(">", marker) + 1]
+        self.assertIn("ds-badge-short", tag)
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_shadow_cell_shows_zero_profit_factor(self, _configured):
+        # Одна отклонённая карточка, убыток 10: gross_win=0, gross_loss=10,
+        # profit_factor=0.0. Это лучший исход для фильтра, и прятать его
+        # за проверкой на истинность нельзя — ноль в шаблоне ложен.
+        self._seed_rejected_card()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        # LANGUAGE_CODE='ru-ru' — Django локализует дробную часть в запятую.
+        self.assertContains(response, "PF 0,0")
+        self.assertEqual(response.context["plan_rows"][0]["ai_rejected_pf"], 0.0)
