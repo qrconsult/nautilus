@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from apps.accounts.models import UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
-from apps.market_data.indicators import ALLOWED_INDICATORS, compute_chart_payload
+from apps.market_data.indicators import ALLOWED_INDICATORS, compute_chart_payload, indicator_snapshot
 from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
 from apps.market_data.quality import DataQualityChecker
 from apps.strategies.backtest import Bar, _supertrend, _wavetrend
@@ -240,3 +240,68 @@ class IndicatorsServiceTests(TestCase):
         self.assertEqual(clean['trade_mode'], 'PAPER')
         self.assertEqual(clean['chart_engine'], 'tradingview')
         self.assertEqual(clean['indicators'], ['ema20', 'rsi14'])
+
+
+class IndicatorSnapshotTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='snapshot_user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name='Bybit Snapshot',
+            exchange_id='bybit',
+            balance_usdt=Decimal('1000.0'),
+            is_testnet=False,
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT',
+            exchange=self.account,
+            base_asset='BTC',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        # Свечи ставим позже текущего момента. Тогда снимок по умолчанию
+        # (now=None) не видит ни одной закрытой свечи — это и есть проверка
+        # пустого ряда; а с явным now=cutoff в снимок попадают все 260.
+        anchor = timezone.now().replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)
+        objs = []
+        for i in range(260):
+            ts = anchor + timedelta(hours=i)
+            objs.append(Candle(
+                pair=self.pair,
+                timeframe='1h',
+                timestamp=ts,
+                open=150,
+                high=150 * 1.01,
+                low=150 * 0.99,
+                close=150,
+                volume=1,
+            ))
+        Candle.objects.bulk_create(objs)
+        self.last_ts = anchor + timedelta(hours=259)
+        self.cutoff = self.last_ts + timedelta(hours=1)
+
+    def _add_candle(self, close, timestamp):
+        return Candle.objects.create(
+            pair=self.pair,
+            timeframe='1h',
+            timestamp=timestamp,
+            open=close,
+            high=close * 1.01,
+            low=close * 0.99,
+            close=close,
+            volume=1,
+        )
+
+    def test_snapshot_ignores_candles_after_cutoff(self):
+        before = indicator_snapshot(self.pair, '1h', now=self.cutoff)
+        self._add_candle(close=9999, timestamp=self.cutoff)
+        after = indicator_snapshot(self.pair, '1h', now=self.cutoff)
+        self.assertEqual(before, after)
+        self.assertEqual(after['close'], 150.0)
+        self.assertIsNotNone(after['ema200'])
+        self.assertEqual(after['bars'], 260)
+
+    def test_snapshot_without_enough_candles_returns_empty(self):
+        snap = indicator_snapshot(self.pair, '1h')
+        self.assertIsNone(snap['ema200'])
+        self.assertEqual(snap['bars'], 0)
