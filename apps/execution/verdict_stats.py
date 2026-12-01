@@ -21,6 +21,10 @@ SHADOW_MIN_TRADES = 30
 # Минимум решённых вердиктов, ниже которого доля отказов не считается тревогой.
 SHADOW_ALARM_MIN_DECIDED = 10
 
+# Допустимые значения verdict_filter. Неизвестное значение — ошибка вызова,
+# а не молча выключенная фильтрация.
+VALID_VERDICT_FILTERS = ('exclude_reject', 'only_reject', 'only_approve')
+
 EMPTY_BUCKET = {
     'count': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
     'total_pnl': 0.0, 'total_r': 0.0,
@@ -36,6 +40,8 @@ def count_outcomes(account, *, verdict_filter: str = 'exclude_reject') -> dict:
     не считаются: это не сделки, а мусор в архиве. Прогресс набора нужно
     считать по сделкам, иначе оператор увидит «100 сделок» там, где их 40.
     """
+    if verdict_filter not in VALID_VERDICT_FILTERS:
+        raise ValueError(f"Неизвестный фильтр вердикта: {verdict_filter!r}")
     counts: dict = {}
     rows = (
         TradeProposal.objects.filter(
@@ -130,7 +136,7 @@ def _rejected_totals(account) -> dict:
     for row in rows:
         key = (
             row.get('pair_symbol') or '',
-            row.get('strategy') or '',
+            row.get('strategy') or 'unknown',
             row.get('timeframe') or '',
         )
         totals[key] = totals.get(key, 0) + int(row.get('n') or 0)
@@ -145,7 +151,16 @@ def shadow_summary(account) -> dict:
     verdicts = verdict_counts(account)
 
     per_link: dict = {}
-    for key in list(rejected.keys()) + [k for k in approved.keys() if k not in rejected]:
+    # Ключи — объединение трёх источников. rejected/approved содержат только
+    # завершённые сделки, поэтому связка, где ИИ отклонил карточки, но ни одна
+    # ещё не закрылась, есть только в rejected_totals. Без третьего слагаемого
+    # она исчезла бы из сводки вместе с «отклонено 50 · завершено 0».
+    keys = (
+        list(rejected)
+        + [k for k in approved if k not in rejected]
+        + [k for k in rejected_totals if k not in rejected and k not in approved]
+    )
+    for key in keys:
         bucket = rejected.get(key) or {}
         per_link[key] = {
             'rejected': int(bucket.get('count') or 0),

@@ -39,6 +39,7 @@ class VerdictStatsTests(TestCase):
         decision=None,
         failure_reason="",
         strategy="triple_supertrend",
+        final=True,
     ):
         proposal = TradeProposal.objects.create(
             account=self.account,
@@ -52,10 +53,10 @@ class VerdictStatsTests(TestCase):
             size_usd=1000,
             expires_at=timezone.now(),
             signal={"strategy": strategy, "timeframe": "1d"},
-            outcome_is_final=True,
-            outcome_status="TP_HIT" if pnl > 0 else "SL_HIT",
-            outcome_pnl_usd=pnl,
-            outcome_r=r,
+            outcome_is_final=final,
+            outcome_status=("TP_HIT" if pnl > 0 else "SL_HIT") if final else "",
+            outcome_pnl_usd=pnl if final else None,
+            outcome_r=r if final else None,
             outcome_failure_reason=failure_reason,
         )
         if decision:
@@ -122,6 +123,8 @@ class VerdictStatsTests(TestCase):
 
     def test_duplicates_and_invalid_risk_still_excluded(self):
         self._finalized(r=1.0, pnl=10, decision="REJECT", failure_reason="DUPLICATE")
+        self._finalized(r=1.0, pnl=10, decision="REJECT", failure_reason="INVALID_RISK")
+        self._finalized(r=1.0, pnl=10, decision="REJECT", failure_reason="EXEC_ERROR")
         self.assertEqual(count_outcomes(self.account, verdict_filter="only_reject"), {})
 
     def test_alarm_when_rejects_exceed_half_of_verdicts(self):
@@ -164,3 +167,37 @@ class VerdictStatsTests(TestCase):
         self.assertEqual(summary["total"]["rejected_finished"], 32)
         self.assertEqual(summary["total"]["rejected_pf"], 6.02)
         self.assertEqual(summary["total"]["verdict_tone"], "bad")
+
+    def test_approved_only_link_appears_with_zero_rejected(self):
+        # Связка есть только среди одобренных: она обязана быть в per_link,
+        # иначе задача 8 не сможет единообразно смотреть словарь.
+        self._finalized(r=1.0, pnl=10, decision="APPROVE")
+        summary = shadow_summary(self.account)
+        self.assertIn(self.key, summary["per_link"])
+        self.assertEqual(summary["per_link"][self.key]["rejected"], 0)
+        self.assertIsNone(summary["per_link"][self.key]["pf"])
+
+    def test_link_with_rejects_but_no_finished_trades_is_still_listed(self):
+        # Ради этого случая и вводился rejected_total: ИИ отклонил карточки,
+        # ни одна ещё не закрылась. Ключи из одних только групп сделок его
+        # потеряли бы, и на экране не было бы «отклонено 3 · завершено 0».
+        for _ in range(3):
+            self._finalized(r=0.0, pnl=0, decision="REJECT", final=False)
+        summary = shadow_summary(self.account)
+        self.assertIn(self.key, summary["per_link"])
+        self.assertEqual(summary["per_link"][self.key]["rejected"], 0)
+        self.assertEqual(summary["per_link"][self.key]["rejected_total"], 3)
+
+    def test_broken_signal_does_not_crash_live_stats(self):
+        # Карточка с signal=[] не должна ронять страницу: она открывается
+        # каждым запросом, и одна битая строка в архиве её обрушит.
+        proposal = self._finalized(r=1.0, pnl=10, decision="REJECT")
+        TradeProposal.objects.filter(pk=proposal.pk).update(signal=[])
+        stats = count_outcomes(self.account, verdict_filter="only_reject")
+        self.assertEqual(stats[("BTC/USDT:USDT", "unknown", "")]["count"], 1)
+
+    def test_unknown_verdict_filter_raises(self):
+        # Опечатка в фильтре не должна молча возвращать нефильтрованную
+        # статистику: «only_rejects» вместо «only_reject» вернул бы всё.
+        with self.assertRaises(ValueError):
+            count_outcomes(self.account, verdict_filter="only_rejects")
