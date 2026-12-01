@@ -857,6 +857,17 @@ class VerdictStatsTests(TestCase):
             self._finalized(r=1.0, pnl=10, decision='APPROVE')
         self.assertFalse(shadow_summary(self.account)['total']['alarm'])
 
+    def test_all_wins_rejects_are_worst_case_not_unknown(self):
+        # У отклонённых нет ни одного убытка: profit_factor вернёт None.
+        # Это не «сравнение невозможно», а худший случай фильтра.
+        for _ in range(30):
+            self._finalized(r=1.0, pnl=10, decision='REJECT')
+        summary = shadow_summary(self.account)
+        self.assertTrue(summary['total']['ready'])
+        self.assertIsNone(summary['total']['rejected_pf'])
+        self.assertEqual(summary['total']['verdict_tone'], 'bad')
+        self.assertIn('только прибыльные', summary['total']['verdict_text'])
+
     def test_total_profit_factor_sums_buckets_not_averages_links(self):
         # Связка А: 30 плюсов по 10, убытков нет — своего PF не даёт.
         # Связка Б: один плюс на 1 и один минус на 50 — PF 0,02.
@@ -994,7 +1005,9 @@ Expected: FAIL — `KeyError: 'ai_rejected'`
 
 Шаблон: после колонки «Живых сделок» — колонка «ИИ отклонил» с ячейкой `{{ row.ai_rejected_total }}{% if row.ai_rejected %}<span class="ds-muted"> · завершено {{ row.ai_rejected }}</span>{% endif %}{% if row.ai_rejected_pf %} · PF {{ row.ai_rejected_pf }}{% endif %}`, пустое состояние «нет».
 
-Два числа, а не одно: «отклонено 50 · завершено 12» показывает и объём работы фильтра, и вес доказательства. Одно число заставило бы оператора гадать, о чём оно. Над таблицей — строка состояния, и она показывает состояние данных всегда, независимо от ключа: бейдж `ai_shadow.total.verdict_text` с классом по `ai_shadow.total.verdict_tone`. Дополнительно: при `not ai_configured` — бейдж `ds-badge-muted` «ИИ не настроен: нет ключа провайдера»; если `ai_configured and ai_pending` — бейдж «Без вердикта ИИ: {{ ai_pending }}»; если `ai_shadow.total.alarm` — бейдж `ds-badge-warn` «ИИ отклоняет больше половины сигналов: {{ ai_shadow.total.reject_share|floatformat:2 }}».
+Два числа, а не одно: «отклонено 50 · завершено 12» показывает и объём работы фильтра, и вес доказательства. Одно число заставило бы оператора гадать, о чём оно.
+
+**`<th>` тоже добавляется.** В шапке таблицы сейчас восемь колонок (`templates/signals_desk.html:344-351`), и без нового `<th>` заголовки съедут на одну ячейку относительно строк: «Живых сделок» встанет над колонкой ИИ, и оператор прочитает числа не под теми подписями. Порядок: `<th>Живых сделок</th>`, затем `<th>ИИ отклонил</th>`, затем `<th>Гейт</th>` — и точно так же в `<tbody>`. Над таблицей — строка состояния, и она показывает состояние данных всегда, независимо от ключа: бейдж `ai_shadow.total.verdict_text` с классом по `ai_shadow.total.verdict_tone`. Дополнительно: при `not ai_configured` — бейдж `ds-badge-muted` «ИИ не настроен: нет ключа провайдера»; если `ai_configured and ai_pending` — бейдж «Без вердикта ИИ: {{ ai_pending }}»; если `ai_shadow.total.alarm` — бейдж `ds-badge-warn` «ИИ отклоняет больше половины сигналов: {{ ai_shadow.total.reject_share|floatformat:2 }}».
 
 Счётчик теней не прячется за отсутствием ключа: он говорит о состоянии данных, а бейдж настройки — о состоянии конфигурации. Иначе на счёте без ключа оператор не увидит, сколько отклонённых сделок уже накопилось.
 
@@ -1069,6 +1082,8 @@ if matched_prop is not None:
 
 Шаблон: четвёртая колонка «ИИ». Пусто → «нет карточки»; `UNAVAILABLE` → бейдж «нет ответа» с `title` из `reasoning`; иначе бейдж с меткой, `title` из `reasoning` и уверенностью.
 
+**`<th>` добавляется в шапку.** В радаре сейчас три колонки (`templates/signals_desk.html:1057-1061`). Без четвёртого `<th>` подписи съедут на ячейку, и «Сигнал, время и оценка» встанет над колонкой ИИ. Проверь и `<td colspan>`, если такие есть в таблице.
+
 - [ ] **Step 4: Убедиться, что тесты проходят**
 
 Run: `& ".venv\Scripts\python.exe" manage.py test apps.execution.tests_signals --parallel 1`
@@ -1097,8 +1112,12 @@ Expected: OK, ни одного FAIL.
 - [ ] **Step 2: Включить флаг на рабочей базе и прогнать проход без ключа**
 
 Run: `& ".venv\Scripts\python.exe" manage.py shell -c "from apps.accounts.models import SystemGlobalSettings as S; s=S.get_settings(); s.ai_verdict_enabled=True; s.save()"`
-Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --limit 1`
+Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --account 20 --limit 1`
 Expected: `unavailable == 1`, карточка получила вердикт `UNAVAILABLE` с текстом про ключ, исключений нет.
+
+**`--account 20` обязателен.** Без него проход идёт по всем счетам, и проверка исправности задевает чужие очереди. На рабочей базе один счёт, но привычка «проверять без ограничения» однажды сработает там, где счетов несколько.
+
+**Проход заодно проставит `TOO_OLD` старым карточкам — это ожидаемо, но запись настоящая.** Очередь не фильтруется по статусу, и карточки старше семи дней получат терминальный `UNAVAILABLE`. Так и задумано: такие карточки всё равно не должны оцениваться, а без отметки они висели бы в очереди вечно. Но перед прогоном полезно знать, сколько их: `manage.py shell -c "from apps.execution.models import TradeProposal as P; from django.utils import timezone; from datetime import timedelta; print(P.objects.filter(mode='MANUAL', created_at__lt=timezone.now()-timedelta(days=7)).count())"`. Если число большое, бюджет в 60 секунд оборвёт проход на середине, и остаток доедет следующим циклом — это нормальный ход, а не сбой.
 
 **Затем флаг обязательно выключить обратно:**
 
