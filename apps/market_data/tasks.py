@@ -9,6 +9,7 @@ from decimal import Decimal
 from django.utils import timezone
 
 from apps.core.models import SystemHeartbeat
+from apps.core.build_info import build_details
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.accounts.models import UserTradingProfile, SystemGlobalSettings
 from apps.market_data.services import CryptoCollector
@@ -396,6 +397,9 @@ def run_market_data_scheduler():
         'source': scheduler_source(),
         'pid': os.getpid(),
         'interval_min': 5,
+        # Версия кода процесса и папка запуска: по ним видно, что воркер
+        # работает со старой копией, а не что в коде ошибка.
+        **build_details(),
     }
     if 'snapshot_ok' in previous_details:
         running_details['snapshot_ok'] = previous_details['snapshot_ok']
@@ -1002,6 +1006,7 @@ def run_market_data_scheduler():
                 'proposals_skipped_by_limit': proposals_skipped_by_limit,
                 'carry_opened': carry_opened, 'carry_marked': carry_marked,
                 'duration_sec': round((finished - started).total_seconds(), 2),
+                **build_details(),
             },
         },
     )

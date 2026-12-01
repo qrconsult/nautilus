@@ -229,6 +229,28 @@
         </div>
     </div>
 
+    {% if process_stale %}
+    <div class="ds-card mb-4" id="staleProcessBox" style="border-color: rgba(245, 158, 11, 0.55);">
+        <div class="ds-card-body">
+            <div class="d-flex align-items-start gap-2">
+                <i class="bi bi-exclamation-triangle" style="color:#f59e0b;font-size:18px;line-height:1.2;"></i>
+                <div>
+                    <div class="fw-semibold" style="font-size:13.5px;">Фоновый процесс работает на старой версии кода</div>
+                    <div class="small text-secondary mt-1">
+                        Планировщик запущен на коммите <code class="mono">{{ process_stale.running_commit }}</code>,
+                        а в репозитории уже <code class="mono">{{ process_stale.repo_commit }}</code>.
+                        Папка запуска: <code class="mono">{{ process_stale.workdir }}</code>.
+                    </div>
+                    <div class="small text-secondary mt-1">
+                        Пока процесс не перезапущен, правки в коде не действуют. Прежде чем искать ошибку,
+                        перезапустите планировщик из рабочей папки.
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
     <!-- Exchange Profile Tabs -->
     <div class="d-flex flex-wrap gap-2 mb-3 align-items-center">
         {% for acc in accounts %}

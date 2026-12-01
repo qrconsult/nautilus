@@ -511,6 +511,26 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(row["progress_100_pct"], 3)
         self.assertContains(resp, "Живых сделок")
 
+    def test_signals_desk_warns_when_worker_runs_stale_code(self):
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={
+                'last_seen': timezone.now(),
+                'details': {
+                    'state': 'ok', 'source': 'worker', 'pid': 4242,
+                    'git_commit': 'deadbeef1234', 'workdir': 'D:\\other\\copy',
+                },
+            },
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNotNone(resp.context["process_stale"])
+        self.assertContains(resp, "старой версии кода")
+        self.assertContains(resp, "deadbeef1234")
+
     def test_signals_desk_plan_rows_empty_without_links(self):
         self.client.force_login(self.user)
         resp = self.client.get(f"/signals/?account_id={self.account.id}")

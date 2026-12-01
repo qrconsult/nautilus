@@ -22,6 +22,7 @@ from apps.accounts.services import (
 )
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.core.scheduler_worker import read_launch
+from apps.core.build_info import describe_stale_process
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.exchanges.health import ExchangeHealth
 from apps.market_data.quality import DataQualityChecker, fetch_latest_metrics_for_pairs
@@ -2353,6 +2354,11 @@ def signals_desk_view(request):
     worker_pid = hb_pid if worker_managed else None
     data_as_of_display = _fmt_signal_dt(heartbeat.last_seen) if heartbeat else None
 
+    # Рассинхрон версий: воркер стартовал на старом коммите. Это главная
+    # причина «дефектов», которых в коде уже нет, поэтому предупреждение
+    # ставится выше остальных блоков страницы.
+    process_stale = describe_stale_process(hb_details)
+
     btc_div = None
     try:
         from apps.decision.models import DivergenceSnapshot
@@ -2441,6 +2447,7 @@ def signals_desk_view(request):
         'radar_strategy': radar_strategy,
         'plan_rows': plan_rows,
         'plan_other_account': plan_other_account,
+        'process_stale': process_stale,
         'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,
         'fund_snapshot': fund_snapshot,
