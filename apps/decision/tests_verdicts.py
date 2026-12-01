@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 
 from django.contrib.auth.models import User
@@ -7,8 +8,10 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.models import SignalVerdict
+from apps.decision.verdicts import SignalVerdictService
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import TradeProposal
+from apps.market_data.models import Candle
 
 
 class SignalVerdictModelTests(TestCase):
@@ -57,3 +60,90 @@ class SignalVerdictModelTests(TestCase):
 
     def test_shadow_pass_is_off_by_default(self):
         self.assertFalse(SystemGlobalSettings.get_settings().ai_verdict_enabled)
+
+
+class VerdictInputTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('u_verdict_input', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Bybit', exchange_id='bybit',
+            balance_usdt=5000, is_testnet=False, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT',
+            base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+
+        # 240 закрытых часовых свечей до отсечки с постоянной ценой 150.
+        anchor = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=240)
+        self.last_ts = anchor + timedelta(hours=239)
+        for i in range(240):
+            self._add_candle(150, anchor + timedelta(hours=i))
+
+        # Карточка создана через час после последней свечи: её отсечка — ровно last_ts.
+        self.cutoff = self.last_ts + timedelta(hours=1)
+        self.proposal = self._proposal()
+
+        # Свечи после отсечки не должны попасть в снимок.
+        for i in range(20):
+            self._add_candle(9999, self.cutoff + timedelta(hours=1 + i))
+
+    def _proposal(self, pair=None, take_profit=110, strategy='triple_supertrend', timeframe='1h'):
+        created_at = getattr(self, 'cutoff', timezone.now())
+        proposal = TradeProposal.objects.create(
+            account=self.account,
+            pair=pair or self.pair,
+            mode='MANUAL',
+            status='PENDING',
+            side='LONG',
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=take_profit,
+            size_usd=1000,
+            signal={
+                'strategy': strategy,
+                'timeframe': timeframe,
+                'signal_at': created_at.isoformat(),
+            },
+            expires_at=timezone.now() + timedelta(hours=4),
+        )
+        # auto_now_add перетирает переданное значение, поэтому ставим вручную.
+        TradeProposal.objects.filter(pk=proposal.pk).update(created_at=created_at)
+        proposal.refresh_from_db()
+        return proposal
+
+    def _add_candle(self, close, timestamp):
+        return Candle.objects.create(
+            pair=self.pair,
+            timeframe='1h',
+            timestamp=timestamp,
+            open=close,
+            high=close * 1.01,
+            low=close * 0.99,
+            close=close,
+            volume=1,
+        )
+
+    def test_input_uses_signal_moment_not_now(self):
+        # свечи 1h: до отсечки закрытие ровно 150, после — 9999
+        # карточка создана на отсечке
+        snapshot = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(snapshot['indicators']['close'], 150.0)
+
+    def test_digest_is_stable_for_same_snapshot(self):
+        snap = SignalVerdictService.build_input(self.proposal)
+        self.assertEqual(
+            SignalVerdictService.input_digest(snap),
+            SignalVerdictService.input_digest(json.loads(json.dumps(snap))),
+        )
+
+    def test_input_survives_missing_take_profit_and_no_candles(self):
+        bare_pair = TradingPair.objects.create(
+            exchange=self.account, symbol='NEW/USDT:USDT',
+            base_asset='NEW', quote_asset='USDT', is_active=True,
+        )
+        proposal = self._proposal(pair=bare_pair, take_profit=None)
+        snap = SignalVerdictService.build_input(proposal)  # свечей по паре нет вообще
+        self.assertIsNone(snap['take_profit'])
+        self.assertIsNone(snap['rr_ratio'])
+        self.assertEqual(snap['indicators']['bars'], 0)
