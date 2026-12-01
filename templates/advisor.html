@@ -581,13 +581,14 @@
                     {% endfor %}
                 </select>
                 <select id="advTf" class="ds-select" style="width:68px;flex-shrink:0;padding:4px 8px;">
-                    <option value="4h" selected>4h</option>
-                    <option value="1h">1h</option>
-                    <option value="12h">12h</option>
-                    <option value="15m">15m</option>
-                    <option value="1d">1d</option>
+                    <option value="4h"{% if advisor_default_tf == '4h' %} selected{% endif %}>4h</option>
+                    <option value="1h"{% if advisor_default_tf == '1h' %} selected{% endif %}>1h</option>
+                    <option value="12h"{% if advisor_default_tf == '12h' %} selected{% endif %}>12h</option>
+                    <option value="15m"{% if advisor_default_tf == '15m' %} selected{% endif %}>15m</option>
+                    <option value="1d"{% if advisor_default_tf == '1d' or not advisor_default_tf %} selected{% endif %}>1d</option>
                 </select>
             </div>
+            {{ advisor_plan_tf|json_script:"advisorPlanTfData" }}
             <div class="d-flex align-items-center gap-2" style="flex-shrink:0;">
                 <button type="button" id="advExportBtn" class="ds-btn ds-btn-sm" title="Экспортировать чат в Markdown" style="white-space:nowrap;">
                     <i class="bi bi-download"></i> Экспорт
@@ -1687,6 +1688,24 @@
             pumpQueue();
         });
     }
+
+    // Таймфрейм следует за рабочим набором: у пары из плана есть свой
+    // горизонт, и совет по нему полезнее, чем по значению по умолчанию.
+    var planTfNode = document.getElementById('advisorPlanTfData');
+    var PLAN_TF_BY_SYMBOL = {};
+    if (planTfNode) {
+        try { PLAN_TF_BY_SYMBOL = JSON.parse(planTfNode.textContent || '{}') || {}; }
+        catch (e) { PLAN_TF_BY_SYMBOL = {}; }
+    }
+    (function () {
+        var symEl = document.getElementById('advSymbol');
+        var tfEl = document.getElementById('advTf');
+        if (!symEl || !tfEl) return;
+        symEl.addEventListener('change', function () {
+            var tf = PLAN_TF_BY_SYMBOL[this.value];
+            if (tf && tfEl.value !== tf) tfEl.value = tf;
+        });
+    })();
 
     function sendMessage(text, force) {
         var q = String(text || '').trim();

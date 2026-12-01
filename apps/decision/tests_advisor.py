@@ -214,6 +214,40 @@ class AdvisorTests(TestCase):
                 fallback_chat = NautilusAdvisorService.delete_chat(c2['id'], user=self.user)
                 self.assertEqual(fallback_chat['id'], c1['id'])
 
+    def test_advisor_timeframe_follows_working_set(self):
+        from apps.strategies.models import SignalPlanLink
+
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='volatility_squeeze', timeframe='12h',
+        )
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                page = self.client.get(f'/advisor/?account_id={self.account.id}')
+
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context['advisor_default_tf'], '12h')
+        self.assertEqual(page.context['advisor_plan_tf'], {self.pair.symbol: '12h'})
+        self.assertContains(page, 'id="advisorPlanTfData"')
+        self.assertContains(page, '<option value="12h" selected>12h</option>')
+
+    def test_advisor_timeframe_defaults_to_daily_without_plan(self):
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch('apps.decision.advisor._history_path', return_value=root / 'advisor_history.json'), \
+                 patch('apps.decision.advisor._config_path', return_value=root / 'advisor_config.json'):
+                page = self.client.get(f'/advisor/?account_id={self.account.id}')
+
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context['advisor_default_tf'], '1d')
+        self.assertEqual(page.context['advisor_plan_tf'], {})
+        self.assertContains(page, '<option value="1d" selected>1d</option>')
+
     def test_advisor_view_and_chat_api_endpoints(self):
         self.client.force_login(self.user)
         with tempfile.TemporaryDirectory() as tmp:

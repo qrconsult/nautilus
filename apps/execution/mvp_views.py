@@ -1406,6 +1406,10 @@ def advisor_view(request):
     requested_chat = str(request.GET.get('chat') or '').strip() or None
     chats = NautilusAdvisorService.list_chats(user=request.user)
     active_chat = NautilusAdvisorService.get_chat(chat_id=requested_chat, limit=50, user=request.user)
+    # Таймфрейм по умолчанию берём из рабочего набора: совет по 4h бесполезен,
+    # если система торгует эту пару на 1d. Без плана — 1d: часовые и
+    # четырёхчасовые связки в наборе не используются.
+    plan_tf_by_symbol, default_tf = _advisor_plan_timeframes(account)
     return render(request, 'advisor.html', {
         'nav_active': 'advisor',
         'accounts': accounts,
@@ -1419,7 +1423,36 @@ def advisor_view(request):
         'advisor_config': NautilusAdvisorService.get_config(mask_secret=True),
         'advisor_config_json': json.dumps(NautilusAdvisorService.get_config(mask_secret=True), ensure_ascii=False),
         'tg_status': RuntimeServiceManager.status().get('telegram_advisor', {}),
+        'advisor_default_tf': default_tf,
+        'advisor_plan_tf': plan_tf_by_symbol,
     })
+
+
+def _advisor_plan_timeframes(account) -> tuple[dict, str]:
+    """Таймфреймы рабочего набора для советника.
+
+    Возвращает словарь «символ → таймфрейм» и значение по умолчанию:
+    самый частый таймфрейм набора, иначе 1d.
+    """
+    from collections import Counter
+
+    from apps.strategies.models import SignalPlanLink
+
+    mapping: dict = {}
+    if account is not None:
+        links = (
+            SignalPlanLink.objects.filter(pair__exchange=account, is_enabled=True)
+            .select_related('pair')
+            .order_by('priority', 'id')
+        )
+        for link in links:
+            # Первая связка пары задаёт таймфрейм: при нескольких стратегиях
+            # на одной паре советнику нужен один горизонт, а не список.
+            mapping.setdefault(link.pair.symbol, link.timeframe)
+    if not mapping:
+        return {}, '1d'
+    most_common = Counter(mapping.values()).most_common(1)[0][0]
+    return mapping, most_common
 
 
 @login_required
