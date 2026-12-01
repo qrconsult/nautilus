@@ -570,6 +570,27 @@ class SignalCoPilotTests(TestCase):
         self.assertContains(resp, "старой версии кода")
         self.assertContains(resp, "deadbeef1234")
 
+    def test_signals_desk_hides_stale_banner_when_process_is_not_running(self):
+        # Процесс остановлен, в базе осталась последняя запись с прежним
+        # коммитом. Экран не должен говорить «работает на старой версии».
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={
+                'last_seen': timezone.now() - timedelta(minutes=40),
+                'details': {
+                    'state': 'running', 'source': 'worker', 'pid': 4242,
+                    'git_commit': 'deadbeef1234', 'workdir': 'D:\\other\\copy',
+                },
+            },
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.context["process_stale"])
+        self.assertNotContains(resp, "старой версии кода")
+
     def test_signals_desk_plan_rows_empty_without_links(self):
         self.client.force_login(self.user)
         resp = self.client.get(f"/signals/?account_id={self.account.id}")

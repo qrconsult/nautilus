@@ -2363,8 +2363,11 @@ def signals_desk_view(request):
 
     # Рассинхрон версий: воркер стартовал на старом коммите. Это главная
     # причина «дефектов», которых в коде уже нет, поэтому предупреждение
-    # ставится выше остальных блоков страницы.
-    process_stale = describe_stale_process(hb_details)
+    # ставится выше остальных блоков страницы. Свежесть heartbeat передаётся
+    # обязательно: у остановленного воркера в базе остаётся последняя запись.
+    process_stale = describe_stale_process(
+        hb_details, heartbeat.last_seen if heartbeat else None,
+    )
 
     btc_div = None
     try:

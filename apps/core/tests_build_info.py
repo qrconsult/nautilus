@@ -1,6 +1,8 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
+from django.utils import timezone
 
 from apps.core import build_info
 
@@ -20,22 +22,49 @@ class BuildInfoTests(SimpleTestCase):
 
     def test_no_warning_when_versions_match(self):
         actual = build_info.current_commit()
-        self.assertIsNone(build_info.describe_stale_process({'git_commit': actual}))
+        self.assertIsNone(
+            build_info.describe_stale_process({'git_commit': actual}, timezone.now())
+        )
 
     def test_warning_when_process_runs_older_commit(self):
-        stale = build_info.describe_stale_process({
-            'git_commit': 'deadbeef1234',
-            'workdir': 'D:\\other\\copy',
-        })
+        stale = build_info.describe_stale_process(
+            {'git_commit': 'deadbeef1234', 'workdir': 'D:\\other\\copy'},
+            timezone.now(),
+        )
         self.assertIsNotNone(stale)
         self.assertEqual(stale['running_commit'], 'deadbeef1234')
         self.assertEqual(stale['repo_commit'], build_info.current_commit())
         self.assertEqual(stale['workdir'], 'D:\\other\\copy')
 
+    def test_no_warning_when_process_is_not_running(self):
+        # Остановленный воркер оставляет последнюю запись с прежним коммитом.
+        # Экран не должен утверждать, что процесс работает на старом коде,
+        # если процесса нет вовсе.
+        stale = build_info.describe_stale_process(
+            {'git_commit': 'deadbeef1234'},
+            timezone.now() - timedelta(minutes=40),
+        )
+        self.assertIsNone(stale)
+
+    def test_no_warning_without_heartbeat_time(self):
+        self.assertIsNone(
+            build_info.describe_stale_process({'git_commit': 'deadbeef1234'}, None)
+        )
+
+    def test_heartbeat_freshness_threshold(self):
+        self.assertTrue(build_info._heartbeat_is_fresh(timezone.now()))
+        self.assertTrue(
+            build_info._heartbeat_is_fresh(timezone.now() - timedelta(minutes=14))
+        )
+        self.assertFalse(
+            build_info._heartbeat_is_fresh(timezone.now() - timedelta(minutes=16))
+        )
+        self.assertFalse(build_info._heartbeat_is_fresh(None))
+
     def test_no_warning_without_recorded_commit(self):
         # Старые heartbeat не знают о коммите: молчим, а не пугаем зря.
-        self.assertIsNone(build_info.describe_stale_process({}))
-        self.assertIsNone(build_info.describe_stale_process(None))
+        self.assertIsNone(build_info.describe_stale_process({}, timezone.now()))
+        self.assertIsNone(build_info.describe_stale_process(None, timezone.now()))
 
     def test_build_details_contains_commit_and_workdir(self):
         details = build_info.build_details()

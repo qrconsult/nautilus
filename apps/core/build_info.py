@@ -108,15 +108,21 @@ def build_details() -> dict:
     }
 
 
-def describe_stale_process(details: dict | None) -> dict | None:
+def describe_stale_process(details: dict | None, last_seen=None) -> dict | None:
     """Сравнивает версию процесса с репозиторием.
 
     Возвращает словарь для предупреждения на экране или None, если версии
-    совпадают (или сравнить нечего — тогда молчим, а не пугаем зря).
+    совпадают, сравнивать нечего или процесс уже не работает.
+
+    Свежесть обязательна: остановленный воркер оставляет в базе последнюю
+    запись с прежним коммитом, и без этой проверки экран сообщал бы
+    «работает на старой версии» при полностью выключенной системе.
     """
     details = details or {}
     running = details.get('git_commit')
     if not running:
+        return None
+    if not _heartbeat_is_fresh(last_seen):
         return None
     actual = current_commit()
     if not actual or actual == running:
@@ -126,3 +132,13 @@ def describe_stale_process(details: dict | None) -> dict | None:
         'repo_commit': actual,
         'workdir': details.get('workdir') or str(Path(settings.BASE_DIR)),
     }
+
+
+def _heartbeat_is_fresh(last_seen, limit_minutes: int = 15) -> bool:
+    """Жив ли процесс по метке heartbeat."""
+    if last_seen is None:
+        return False
+    from django.utils import timezone
+
+    age_minutes = (timezone.now() - last_seen).total_seconds() / 60.0
+    return age_minutes <= limit_minutes
