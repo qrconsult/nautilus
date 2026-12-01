@@ -56,6 +56,39 @@ class SchedulerHeartbeatTests(TestCase):
         self.assertFalse(hb['authoritative'])
         self.assertIsNone(hb['last_seen'])
 
+    def test_scheduler_counts_as_active_by_fresh_heartbeat(self):
+        # Воркер запущен отдельной командой: флаг running в веб-процессе false,
+        # но циклы идут. Страница обязана показывать «работает», а не «пауза».
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={'last_seen': timezone.now(), 'details': {'source': 'in_app'}},
+        )
+        resp = self.client.get('/api/system/services/')
+        data = resp.json()['services']
+        self.assertTrue(data['scheduler_heartbeat']['fresh'])
+        self.assertTrue(data['scheduler']['active'])
+        self.assertFalse(data['scheduler']['running'])
+        self.assertIn('heartbeat', data['scheduler']['last_status'])
+        self.assertIsNotNone(data['scheduler']['last_run'])
+
+    def test_scheduler_stale_heartbeat_is_not_active(self):
+        SystemHeartbeat.objects.update_or_create(
+            name='market_data_scheduler',
+            defaults={
+                'last_seen': timezone.now() - timedelta(minutes=40),
+                'details': {'source': 'in_app'},
+            },
+        )
+        resp = self.client.get('/api/system/services/')
+        data = resp.json()['services']
+        self.assertFalse(data['scheduler_heartbeat']['fresh'])
+        self.assertFalse(data['scheduler']['active'])
+
+    def test_scheduler_without_heartbeat_is_not_active(self):
+        data = self.client.get('/api/system/services/').json()['services']
+        self.assertFalse(data['scheduler']['active'])
+        self.assertFalse(data['scheduler']['heartbeat_fresh'])
+
     def test_worker_heartbeat_is_authoritative_and_reports_source_and_snapshot_status(self):
         SystemHeartbeat.objects.update_or_create(
             name='market_data_scheduler',

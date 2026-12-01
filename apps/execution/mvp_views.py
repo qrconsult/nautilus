@@ -1046,6 +1046,19 @@ def api_system_services(request):
                 'snapshots_stale': snapshots_stale,
             }
         services['scheduler_heartbeat'] = heartbeat
+
+        # Статус планировщика считаем по heartbeat: воркер почти всегда живёт
+        # отдельным процессом, и флаг в памяти веб-сервера для него всегда
+        # false. Без этой правки страница писала «Остановлен» при живом цикле.
+        activity = RuntimeServiceManager.scheduler_activity()
+        scheduler = services.get('scheduler') or {}
+        scheduler['active'] = activity['active']
+        scheduler['heartbeat_fresh'] = activity['heartbeat_fresh']
+        if activity['heartbeat_fresh'] and not scheduler.get('running'):
+            scheduler['last_status'] = 'Работает (подтверждено heartbeat)'
+            scheduler['last_run'] = heartbeat['last_seen']
+        heartbeat['fresh'] = activity['heartbeat_fresh']
+        services['scheduler'] = scheduler
         return JsonResponse({'ok': True, 'services': services})
     if request.method != 'POST':
         return _error("Метод не поддерживается.", 405)

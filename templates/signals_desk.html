@@ -266,7 +266,7 @@
                 {% endif %}
             {% elif worker_active %}
                 <span id="workerBadge" class="ds-badge ds-badge-info">внешний воркер</span>
-            {% elif scheduler_status.running %}
+            {% elif scheduler_status.active %}
                 <span id="workerBadge" class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин</span>
             {% else %}
                 <span id="workerBadge" class="ds-badge ds-badge-warn">Авто-сканер на паузе</span>

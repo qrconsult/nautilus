@@ -348,7 +348,7 @@
     function paint(services) {
         state = services || {};
         var hb = state.scheduler_heartbeat || {};
-        var isExt = schedExternal || !!hb.authoritative;
+        var isExt = schedExternal || !!hb.authoritative || !!hb.fresh;
         var map = [
             { key: 'scheduler', btn: 'btnSvcScheduler', st: 'stSvcScheduler', toggle: true, ext: isExt },
             { key: 'arbitrage_rss', btn: 'btnSvcArb', st: 'stSvcArb', toggle: true },

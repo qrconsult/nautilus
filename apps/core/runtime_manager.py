@@ -20,6 +20,10 @@ def _now_iso() -> str:
 class RuntimeServiceManager:
     """Thread-safe manager for in-process daemon workers (no CLI needed)."""
 
+    # Сколько минут heartbeat считается свежим. Совпадает с порогом
+    # external_scheduler_active: после этого срока цикл считается замолчавшим.
+    HEARTBEAT_FRESH_MINUTES = 15
+
     _lock = threading.Lock()
     _stop_events: dict[str, threading.Event] = {}
     _threads: dict[str, threading.Thread] = {}
@@ -162,7 +166,35 @@ class RuntimeServiceManager:
         if not hb:
             return False
         age_minutes = (timezone.now() - hb.last_seen).total_seconds() / 60.0
-        return (hb.details or {}).get('source') in ('docker', 'worker') and age_minutes <= 15
+        return (hb.details or {}).get('source') in ('docker', 'worker') and age_minutes <= cls.HEARTBEAT_FRESH_MINUTES
+
+    @classmethod
+    def scheduler_activity(cls) -> dict:
+        """Планирует ли система циклы прямо сейчас.
+
+        Главный признак — свежесть heartbeat, а не флаг `running` в памяти
+        веб-процесса. Воркер обычно запущен отдельной командой или в
+        контейнере: флаг остаётся `false`, хотя циклы идут, и интерфейс
+        пишет «Остановлен». Флаг `in_app_running` остаётся вторичным
+        признаком: он нужен кнопкам включения и выключения.
+        """
+        from django.utils import timezone
+
+        from apps.core.models import SystemHeartbeat
+
+        hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
+        age_minutes = None
+        if hb is not None:
+            age_minutes = max(0.0, (timezone.now() - hb.last_seen).total_seconds() / 60.0)
+        fresh = bool(age_minutes is not None and age_minutes <= cls.HEARTBEAT_FRESH_MINUTES)
+        with cls._lock:
+            in_app_running = bool(cls._state['scheduler']['running'])
+        return {
+            'heartbeat_fresh': fresh,
+            'heartbeat_age_minutes': age_minutes,
+            'in_app_running': in_app_running,
+            'active': bool(fresh or in_app_running),
+        }
 
     @classmethod
     def ensure_scheduler_running(cls, interval_min: int = 5) -> bool:

@@ -2335,6 +2335,13 @@ def signals_desk_view(request):
     heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
     scheduler_status = RuntimeServiceManager.status().get('scheduler', {})
     scheduler_external = RuntimeServiceManager.external_scheduler_active()
+    # Работает ли планировщик, решает свежесть heartbeat: внешний воркер не
+    # выставляет флаг `running` в памяти веб-процесса, и без этого страница
+    # показывала «Авто-сканер на паузе» при идущих циклах.
+    scheduler_status = {
+        **scheduler_status,
+        **RuntimeServiceManager.scheduler_activity(),
+    }
     tz_label = _tz_short_label()
 
     # Состояние внешнего воркера берём только из существующих API: PID-файл
