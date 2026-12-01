@@ -936,6 +936,17 @@ class VerdictStatsTests(TestCase):
         )
         summary = shadow_summary(self.account)
         self.assertEqual(summary['per_link'][self.key]['rejected_total'], 2)
+
+    def test_rejected_total_excludes_junk_cards(self):
+        # Дубли, отказы риска и ошибки исполнения не станут сделками никогда.
+        # Если считать их в rejected_total, разница «отклонено − завершено»
+        # перестанет означать «ещё в работе» и смешается с мусором.
+        for reason in ('DUPLICATE', 'INVALID_RISK', 'EXEC_ERROR'):
+            self._finalized(r=0.0, pnl=0, decision='REJECT', final=False,
+                            failure_reason=reason)
+        self._finalized(r=0.0, pnl=0, decision='REJECT', final=False)
+        summary = shadow_summary(self.account)
+        self.assertEqual(summary['per_link'][self.key]['rejected_total'], 1)
 ```
 
 **Два теста обязаны падать при откате реализации — проверь мутацией.** Первый ловит подмену ключа на денормализованные поля вердикта. Второй ловит присваивание вместо накопления в `_rejected_totals`. Без этой проверки правка пройдёт зелёной, будучи неверной: в первом раунде так и случилось — нормализовали `strategy`, тест на битый сигнал проверял только `count_outcomes`, и расхождение ключей осталось незамеченным.
@@ -1015,7 +1026,15 @@ for row in rows:
 
 Защита `isinstance(payload, dict)` здесь так же обязательна, как в `count_outcomes`: карточка с `signal=[]` роняет и этот запрос.
 
-**`rejected` и `rejected_total` — разные числа, и путать их нельзя.** `rejected` — это сделки с завершённым исходом, они идут в профит-фактор. `rejected_total` — все отклонённые карточки, включая те, что ещё не завершились. На экране нужны оба: «отклонено: 50, завершено: 12» читается однозначно, а «отклонено: 12» рядом со строкой «живых сделок: 3» создаёт ложное впечатление, что ИИ отклонил всего двенадцать сигналов. `M` берётся одним запросом: `SignalVerdict.objects.filter(account=account, decision='REJECT').values('pair_symbol', 'strategy', 'timeframe').annotate(n=Count('id'))` — это один запрос по индексу `(pair_symbol, strategy, timeframe)`, а не запрос на связку.
+**`rejected` и `rejected_total` — разные числа, и путать их нельзя.** `rejected` — это сделки с завершённым исходом, они идут в профит-фактор. `rejected_total` — все отклонённые карточки, включая те, что ещё не завершились. На экране нужны оба: «отклонено: 50, завершено: 12» читается однозначно, а «отклонено: 12» рядом со строкой «живых сделок: 3» создаёт ложное впечатление, что ИИ отклонил всего двенадцать сигналов.
+
+**`rejected_total` исключает те же три причины, что и `count_outcomes`.** Разница `M − N` обязана означать ровно «ещё не завершились». Если считать все отклонённые подряд, туда попадут дубли, отказы риска и ошибки исполнения — карточки, которые в профит-фактор не войдут никогда. На рабочей базе таких 68 из 290. Тогда «отклонено 50 · завершено 12» оператор прочитает как «38 в работе», хотя часть из них — мусор, который не закроется. Запрос получает то же исключение:
+
+```python
+.exclude(proposal__outcome_failure_reason__in=('DUPLICATE', 'INVALID_RISK', 'EXEC_ERROR'))
+```
+
+`M` берётся одним запросом, а не на связку.
 - `total` — суммы по всем связкам: `rejected_finished`, `approved_finished`, `rejected_pf`, `approved_pf`, `ready = rejected_finished >= 30`, `verdict_text`, `verdict_tone`, плюс `reject_share` и `alarm` из `verdict_counts(account)`: `decided = APPROVE + REJECT`, `reject_share = round(REJECT / decided, 2)` или `0.0` при `decided == 0`, `alarm = decided >= 10 and reject_share > 0.5`. Порог в 10 решённых карточек нужен, чтобы две отклонённые из двух не поднимали тревогу.
 
 **Сводный профит-фактор складывается по бакетам, а не усредняется по связкам.** `rejected_finished` — сумма `count` по связкам, `rejected_pf = profit_factor(суммарный_бакет)`, где суммарный бакет — почленное сложение `gross_win` и `gross_loss` по всем связкам, и только потом деление. Усреднение готовых PF — грубая ошибка: связка с одной сделкой и PF 300 уравняется в весе со связкой на сто сделок, и сводка покажет прибыльный фильтр там, где он убыточен. Готовые `profit_factor(bucket)` по каждой связке остаются только в `per_link`, для разбора. Бакеты обеих групп берутся из одного прохода по `count_outcomes`: `rejected` и `approved` — уже готовые словари, складывать нужно их значения, а не пересчитывать запрос.
