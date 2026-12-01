@@ -259,10 +259,16 @@ class IndicatorSnapshotTests(TestCase):
             quote_asset='USDT',
             is_active=True,
         )
-        # Свечи ставим позже текущего момента. Тогда снимок по умолчанию
-        # (now=None) не видит ни одной закрытой свечи — это и есть проверка
-        # пустого ряда; а с явным now=cutoff в снимок попадают все 260.
-        anchor = timezone.now().replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)
+        # Пара без истории: снимок по ней обязан вернуть пустой ряд.
+        self.bare_pair = TradingPair.objects.create(
+            symbol='NEW/USDT:USDT',
+            exchange=self.account,
+            base_asset='NEW',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        self.last_ts = timezone.now() - timedelta(hours=3)
+        anchor = self.last_ts - timedelta(hours=259)
         objs = []
         for i in range(260):
             ts = anchor + timedelta(hours=i)
@@ -277,7 +283,6 @@ class IndicatorSnapshotTests(TestCase):
                 volume=1,
             ))
         Candle.objects.bulk_create(objs)
-        self.last_ts = anchor + timedelta(hours=259)
         self.cutoff = self.last_ts + timedelta(hours=1)
 
     def _add_candle(self, close, timestamp):
@@ -302,6 +307,6 @@ class IndicatorSnapshotTests(TestCase):
         self.assertEqual(after['bars'], 260)
 
     def test_snapshot_without_enough_candles_returns_empty(self):
-        snap = indicator_snapshot(self.pair, '1h')
+        snap = indicator_snapshot(self.bare_pair, '1h')
         self.assertIsNone(snap['ema200'])
         self.assertEqual(snap['bars'], 0)
