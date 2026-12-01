@@ -260,6 +260,9 @@
                 <div class="small muted mt-1">
                     {% if plan_rows %}
                         Торгуются только эти связки: радар и автосканер показывают сигналы лишь по ним.
+                    {% elif plan_other_account %}
+                        Для этого счёта план не заполнен. Рабочий набор настроен на счёте
+                        <a href="?account_id={{ plan_other_account.id }}">{{ plan_other_account.name }}</a>.
                     {% else %}
                         План не заполнен. Наполните его командой seed_watchlist.
                     {% endif %}

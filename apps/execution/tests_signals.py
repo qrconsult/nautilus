@@ -462,6 +462,40 @@ class SignalCoPilotTests(TestCase):
         resp = self.client.get(f"/signals/?account_id={self.account.id}")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.context["plan_rows"], [])
+        self.assertIsNone(resp.context["plan_other_account"])
+
+    def test_signals_desk_points_to_account_that_holds_the_plan(self):
+        from apps.strategies.models import SignalPlanLink
+
+        research = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Research Binance",
+            exchange_id="binance",
+            balance_usdt=Decimal("0.00"),
+            is_testnet=False,
+            research_only=True,
+            is_active=True,
+        )
+        research_pair = TradingPair.objects.create(
+            exchange=research,
+            symbol="ETH/USDT:USDT",
+            base_asset="ETH",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        SignalPlanLink.objects.create(
+            pair=research_pair, strategy="trend_breakout", timeframe="1d",
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["plan_rows"], [])
+        self.assertEqual(resp.context["plan_other_account"], research)
+        self.assertContains(resp, "Рабочий набор настроен на счёте")
+        self.assertContains(resp, f"?account_id={research.id}")
 
     def test_signals_desk_view_full_manual_workflow(self):
         self.user.is_staff = True

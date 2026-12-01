@@ -314,7 +314,10 @@ class RadarSnapshotService:
             now = timezone.now()
             oldest = min(timestamps)
             newest = max(timestamps)
-            age_minutes = round(max(0.0, (now - oldest).total_seconds() / 60.0), 2)
+            # Свежесть меряется по последнему обновлению: цикл обновляет пары
+            # порциями, поэтому самая старая пара законно старше интервала.
+            # Иначе на счёте с сотнями пар бейдж «снимки устарели» горит всегда.
+            age_minutes = round(max(0.0, (now - newest).total_seconds() / 60.0), 2)
             is_stale = age_minutes > cls.STALE_AFTER_MINUTES
         else:
             oldest = None
@@ -341,7 +344,13 @@ class RadarSnapshotService:
         global_settings=None,
         strategy_mode: str | None = None,
     ) -> tuple[float | None, bool]:
-        """Return (age_minutes, is_stale) from oldest active RadarSnapshot without recomputation."""
+        """Return (age_minutes, is_stale) from the newest active RadarSnapshot.
+
+        Возраст считается от последнего обновления, а не от самой старой пары:
+        цикл обновляет пары порциями, и на счёте с сотнями пар самая старая
+        пара всегда старше интервала. Бейдж должен отвечать на вопрос «данные
+        обновляются?», а не «есть ли пара, которую обновили давно».
+        """
         if account is None:
             return None, False
         mode = (
@@ -349,29 +358,29 @@ class RadarSnapshotService:
             if strategy_mode is not None
             else cls.effective_strategy_mode(global_settings)
         )
-        oldest_snap_at = (
+        newest_snap_at = (
             RadarSnapshot.objects.filter(
                 account=account,
                 strategy_mode=mode,
                 pair__is_active=True,
             )
-            .order_by('computed_at')
+            .order_by('-computed_at')
             .values_list('computed_at', flat=True)
             .first()
         )
-        if oldest_snap_at is None:
-            oldest_snap_at = (
+        if newest_snap_at is None:
+            newest_snap_at = (
                 RadarSnapshot.objects.filter(
                     account=account,
                     pair__is_active=True,
                 )
-                .order_by('computed_at')
+                .order_by('-computed_at')
                 .values_list('computed_at', flat=True)
                 .first()
             )
-        if oldest_snap_at is None:
+        if newest_snap_at is None:
             return None, False
-        age_minutes = max(0.0, (timezone.now() - oldest_snap_at).total_seconds() / 60.0)
+        age_minutes = max(0.0, (timezone.now() - newest_snap_at).total_seconds() / 60.0)
         return round(age_minutes, 1), age_minutes > cls.STALE_AFTER_MINUTES
 
     @classmethod

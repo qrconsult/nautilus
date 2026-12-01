@@ -2331,6 +2331,22 @@ def signals_desk_view(request):
             'is_enabled': link.is_enabled,
         })
 
+    # План задаётся для конкретного счёта. Если у выбранного счёта его нет,
+    # подсказываем, где он настроен: совет запускать seed_watchlist создал бы
+    # второй план не на том счёте и размыл статистику.
+    plan_other_account = None
+    if not plan_rows:
+        plan_other_account = (
+            ExchangeAccount.objects.filter(
+                user=request.user,
+                pairs__signal_plan_links__is_enabled=True,
+            )
+            .exclude(id=account.id)
+            .distinct()
+            .order_by('id')
+            .first()
+        )
+
     context = {
         'nav_active': 'signals',
         'accounts': accounts,
@@ -2351,6 +2367,7 @@ def signals_desk_view(request):
         'radar_tf_options': radar_tf_options,
         'radar_strategy': radar_strategy,
         'plan_rows': plan_rows,
+        'plan_other_account': plan_other_account,
         'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,
         'fund_snapshot': fund_snapshot,

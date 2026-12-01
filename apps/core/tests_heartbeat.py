@@ -113,7 +113,7 @@ class SchedulerHeartbeatTests(TestCase):
         self.assertIsNotNone(hb['snapshots_age_minutes'])
         self.assertGreaterEqual(hb['snapshots_age_minutes'], 15.0)
 
-    def test_services_endpoint_ignores_deactivated_pairs_and_uses_oldest_active_snapshot(self):
+    def test_services_endpoint_ignores_deactivated_pairs_and_uses_newest_active_snapshot(self):
         account = ExchangeAccount.objects.create(
             user=self.user,
             name='Bybit Freshness Consistency',
@@ -160,11 +160,21 @@ class SchedulerHeartbeatTests(TestCase):
         self.assertIsNotNone(hb_fresh['snapshots_age_minutes'])
         self.assertLess(hb_fresh['snapshots_age_minutes'], 5.0)
 
-        # Adding an active stale snapshot (25 min old) alongside the 2-min fresh one -> must report oldest (stale)
+        # A stale active pair alongside a fresh one is normal for batched refresh:
+        # freshness follows the newest snapshot, so the badge stays fresh.
         snap_active_stale = RadarSnapshot.objects.create(
             account=account, pair=active_stale_pair, strategy_mode='AUTO', action='HOLD', timeframe='4h',
         )
         RadarSnapshot.objects.filter(pk=snap_active_stale.pk).update(computed_at=now - timedelta(minutes=25))
+
+        resp_batched = self.client.get(f'/api/system/services/?account_id={account.id}')
+        self.assertEqual(resp_batched.status_code, 200)
+        hb_batched = resp_batched.json()['services']['scheduler_heartbeat']
+        self.assertFalse(hb_batched['snapshots_stale'])
+        self.assertLess(hb_batched['snapshots_age_minutes'], 5.0)
+
+        # When every active snapshot is old, the pipeline really is stale.
+        RadarSnapshot.objects.filter(pk=snap_fresh.pk).update(computed_at=now - timedelta(minutes=30))
 
         resp_stale = self.client.get(f'/api/system/services/?account_id={account.id}')
         self.assertEqual(resp_stale.status_code, 200)
