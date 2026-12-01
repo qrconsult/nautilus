@@ -661,15 +661,24 @@ def run_verdicts():
     from apps.decision.verdicts import SignalVerdictService
     try:
         result = SignalVerdictService.run()
-        if result.get('evaluated'):
-            logger.info("AI verdicts: %s", result)
-        return result
     except Exception as exc:
         logger.warning("AI verdict pass failed: %s", exc)
         return {}
+
+    if not result.get('enabled'):
+        return result
+    if result.get('evaluated') or result.get('expired'):
+        logger.info("AI verdicts: %s", result)
+    # Молчаливо пустой проход — тоже событие: чаще всего это исчерпанный бюджет
+    # или отсутствие ключа. Без строки в логе проход выглядит как «работает».
+    if result.get('skipped_budget'):
+        logger.warning("AI verdicts: бюджет прохода исчерпан, очередь не пуста: %s", result)
+    return result
 ```
 
 Вызов — в `run_full_cycle` сразу после `count = run_market_data_scheduler()` и `now_mono = time.monotonic()`.
+
+Логируются три состояния, а не одно. Проход, который ничего не сделал из-за бюджета, обязан оставить след: иначе «тишина в логе» одинаково означает и «очередь пуста», и «бюджет кончился на первой карточке».
 
 Команда `run_verdicts.py`: `--limit` (int, по умолчанию `None`), `--account` (int, по умолчанию `None`); в `handle` резолвить аккаунт через `ExchangeAccount.objects.filter(id=...)`, вызывать `SignalVerdictService.run(account=..., limit=...)`, писать в stdout счётчики; при выключенном флаге — сообщение «Теневой проход ИИ выключен в настройках».
 
