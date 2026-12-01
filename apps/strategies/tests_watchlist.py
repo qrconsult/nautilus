@@ -13,6 +13,7 @@ from apps.strategies.models import SignalPlanLink
 from apps.strategies.resolver import (
     evaluate_active_strategy,
     evaluate_active_strategy_multitf,
+    evaluate_plan_links,
     required_candle_timeframes,
 )
 from apps.strategies.watchlist import enabled_links, plan_timeframes
@@ -115,6 +116,30 @@ class WatchlistResolverTests(TestCase):
             stranger, self.account, strategy_mode='WATCHLIST',
         )
         self.assertEqual(res['action'], 'HOLD')
+
+    @patch('apps.strategies.services.TripleSuperTrendStrategy.analyze')
+    @patch('apps.strategies.services.TrendBreakoutStrategy.analyze')
+    def test_plan_links_evaluates_every_link_of_pair(self, mock_breakout, mock_triple):
+        mock_breakout.return_value = {
+            'action': 'HOLD', 'strategy': 'trend_breakout', 'timeframe': '1d',
+            'reason': 'нет пробоя',
+        }
+        mock_triple.return_value = {
+            'action': 'LONG', 'strategy': 'triple_supertrend', 'timeframe': '1d',
+            'entry_price': 100.0, 'stop_loss': 95.0, 'take_profit': 110.0,
+        }
+        res = evaluate_plan_links(self.btc, self.account)
+        self.assertEqual(
+            [item['strategy'] for item in res],
+            ['trend_breakout', 'triple_supertrend'],
+        )
+        self.assertEqual([item['action'] for item in res], ['HOLD', 'LONG'])
+
+    def test_plan_links_returns_nothing_for_pair_outside_plan(self):
+        stranger = TradingPair.objects.create(
+            symbol='XRP/USDT:USDT', exchange=self.account, base_asset='XRP',
+        )
+        self.assertEqual(evaluate_plan_links(stranger, self.account), [])
 
     def test_unknown_strategy_in_plan_is_skipped(self):
         SignalPlanLink.objects.create(

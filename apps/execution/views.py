@@ -57,6 +57,7 @@ from apps.strategies.resolver import (
     VALID_RADAR_TIMEFRAMES,
     evaluate_active_strategy,
     evaluate_active_strategy_multitf,
+    evaluate_plan_links,
 )
 from apps.strategies.snapshots import RadarSnapshotService
 from apps.strategies.studio import StrategyStudioService
@@ -1763,6 +1764,8 @@ def signals_desk_view(request):
 
         if action in ('materialize_radar_signal', 'materialize_all_radar_signals'):
             target_symbol = request.POST.get('symbol', '').strip()
+            target_strategy = request.POST.get('strategy', '').strip()
+            target_timeframe = request.POST.get('timeframe', '').strip()
             target_pairs = pairs.filter(symbol=target_symbol) if action == 'materialize_radar_signal' else pairs
             allowed_sides = ('LONG', 'SHORT') if side_filter_state == 'BOTH' else (side_filter_state,)
             bases = list(pairs.values_list('base_asset', flat=True))
@@ -1771,33 +1774,50 @@ def signals_desk_view(request):
             )
             created = 0
             skipped = 0
-            for p in target_pairs:
+
+            def _signals_for_pair(p):
+                """Сигналы пары: в режиме набора — по одной записи на связку."""
+                if str(radar_strategy or '').upper() == 'WATCHLIST':
+                    return evaluate_plan_links(p, account, global_settings)
                 if radar_tf == 'ALL':
-                    sig = evaluate_active_strategy_multitf(p, account, global_settings, strategy_mode=radar_strategy)
-                else:
-                    sig = evaluate_active_strategy(p, account, global_settings, timeframe=radar_tf, strategy_mode=radar_strategy)
-                if sig.get('action') not in allowed_sides:
-                    continue
-                already_open = (
-                    Position.objects.filter(account=account, pair=p, status='OPEN').exists()
-                    or CarryPosition.objects.filter(account=account, pair=p, status='OPEN').exists()
-                )
-                if already_open:
-                    skipped += 1
-                    continue
-                proposal, size_usd, qty = _create_manual_signal_proposal(
-                    account, p, sig, influencer_ctx=influencer_ctx,
-                )
-                if proposal is not None:
-                    created += 1
-                    TelegramNotifier.send_signal_alert(
-                        sig,
-                        size_usd=size_usd if size_usd > 0 else None,
-                        qty=qty if qty > 0 else None,
-                        influencer_ctx=influencer_ctx,
+                    return [evaluate_active_strategy_multitf(
+                        p, account, global_settings, strategy_mode=radar_strategy,
+                    )]
+                return [evaluate_active_strategy(
+                    p, account, global_settings, timeframe=radar_tf,
+                    strategy_mode=radar_strategy,
+                )]
+
+            for p in target_pairs:
+                for sig in _signals_for_pair(p):
+                    # Кнопка на строке связки должна оформлять именно её, а не
+                    # первую сработавшую связку пары.
+                    if target_strategy and str(sig.get('strategy') or '') != target_strategy:
+                        continue
+                    if target_timeframe and str(sig.get('timeframe') or '') != target_timeframe:
+                        continue
+                    if sig.get('action') not in allowed_sides:
+                        continue
+                    already_open = (
+                        Position.objects.filter(account=account, pair=p, status='OPEN').exists()
+                        or CarryPosition.objects.filter(account=account, pair=p, status='OPEN').exists()
                     )
-                else:
-                    skipped += 1
+                    if already_open:
+                        skipped += 1
+                        continue
+                    proposal, size_usd, qty = _create_manual_signal_proposal(
+                        account, p, sig, influencer_ctx=influencer_ctx,
+                    )
+                    if proposal is not None:
+                        created += 1
+                        TelegramNotifier.send_signal_alert(
+                            sig,
+                            size_usd=size_usd if size_usd > 0 else None,
+                            qty=qty if qty > 0 else None,
+                            influencer_ctx=influencer_ctx,
+                        )
+                    else:
+                        skipped += 1
             if created:
                 messages.success(request, f"Оформлено новых заявок из радара: {created}" + (f" (пропущено уже открытых/дублей: {skipped})." if skipped else "."))
             else:
@@ -2252,20 +2272,25 @@ def signals_desk_view(request):
         global_settings=global_settings,
         metric_by_pair=latest_metrics_by_pair,
     )
-    for p in pair_list:
-        snap = snap_by_pair.get(p.id)
-        multi_scan = dict(snap.scan_payload or {}) if snap else {}
-        if radar_tf == 'ALL':
-            scan = multi_scan
-        else:
-            evals_by_tf = multi_scan.get('evals_by_tf') or {}
-            tf_entry = evals_by_tf.get(radar_tf)
-            scan = dict(tf_entry) if isinstance(tf_entry, dict) else dict(multi_scan)
-            scan['tf_matrix'] = multi_scan.get('tf_matrix') or []
+    is_watchlist = str(radar_strategy or '').upper() == 'WATCHLIST'
 
+    # Заявку сопоставляем со связкой, а не только с парой: у пары может быть
+    # несколько связок, и заявка одной не должна «подсвечивать» другую.
+    pending_by_link: dict[tuple, object] = {}
+    for prop in raw_proposals:
+        prop_signal = prop.signal if isinstance(prop.signal, dict) else {}
+        pending_by_link.setdefault(
+            (
+                prop.pair_id,
+                str(prop_signal.get('strategy') or ''),
+                str(prop_signal.get('timeframe') or ''),
+            ),
+            prop,
+        )
+
+    def _append_live_scan(p, snap, scan, matched_prop, has_open):
+        nonlocal radar_long, radar_short, in_proposals_cnt, open_pos_cnt, radar_only_cnt
         act = str(scan.get('action') or 'HOLD').upper()
-        matched_prop = pending_by_pair_id.get(p.id)
-        has_open = p.id in open_pair_ids
         reconcile_status = ''
         if act in ('LONG', 'SHORT'):
             if act == 'LONG':
@@ -2309,7 +2334,44 @@ def signals_desk_view(request):
             'funding_pct': funding_pct,
             'updated_at': metric.timestamp if metric else (snap.computed_at if snap else None),
         })
-    live_scans.sort(key=lambda r: (0 if r['scan'].get('action') in ('LONG', 'SHORT') else 1, r['pair'].symbol))
+
+    for p in pair_list:
+        snap = snap_by_pair.get(p.id)
+        multi_scan = dict(snap.scan_payload or {}) if snap else {}
+        link_payloads = multi_scan.get('links') if is_watchlist else None
+        if is_watchlist:
+            # В режиме набора радар показывает только связки плана: пары вне
+            # набора не торгуются, и строка «входы отключены» была шумом.
+            if not isinstance(link_payloads, list) or not link_payloads:
+                continue
+            scans = [dict(item) for item in link_payloads if isinstance(item, dict)]
+            if radar_tf != 'ALL':
+                scans = [s for s in scans if str(s.get('timeframe') or '') == radar_tf]
+        elif radar_tf == 'ALL':
+            scans = [multi_scan]
+        else:
+            evals_by_tf = multi_scan.get('evals_by_tf') or {}
+            tf_entry = evals_by_tf.get(radar_tf)
+            scan = dict(tf_entry) if isinstance(tf_entry, dict) else dict(multi_scan)
+            scan['tf_matrix'] = multi_scan.get('tf_matrix') or []
+            scans = [scan]
+
+        has_open = p.id in open_pair_ids
+        for scan in scans:
+            if is_watchlist:
+                matched_prop = pending_by_link.get((
+                    p.id,
+                    str(scan.get('strategy') or ''),
+                    str(scan.get('timeframe') or ''),
+                ))
+            else:
+                matched_prop = pending_by_pair_id.get(p.id)
+            _append_live_scan(p, snap, scan, matched_prop, has_open)
+    live_scans.sort(key=lambda r: (
+        0 if r['scan'].get('action') in ('LONG', 'SHORT') else 1,
+        r['pair'].symbol,
+        str(r['scan'].get('timeframe') or ''),
+    ))
     radar_counts = {
         'total': len(live_scans),
         'signals': radar_long + radar_short,

@@ -262,6 +262,28 @@ def evaluate_active_strategy(
             'rule_votes': [],
         }
 
+    evaluated = _evaluate_candidates(
+        candidates, pair, account, mode, explicit_tf, stop_at_actionable=True,
+    )
+    return evaluated[0]
+
+
+def _evaluate_candidates(
+    candidates,
+    pair,
+    account,
+    mode: str,
+    explicit_tf: str | None,
+    *,
+    stop_at_actionable: bool = True,
+) -> list[dict]:
+    """Прогнать стратегии-кандидаты по паре и вернуть их решения по порядку.
+
+    stop_at_actionable сохраняет прежнее поведение evaluate_active_strategy:
+    первая сработавшая связка считается ответом. Для рабочего набора нужен
+    полный список — у пары бывает несколько связок, и каждая должна быть
+    видна отдельно.
+    """
     evaluated: list[dict] = []
     cache = _active_cache()
     strat_cache = cache.setdefault('strat_results', {}) if cache is not None else None
@@ -304,11 +326,31 @@ def evaluate_active_strategy(
             'metrics': raw.get('metrics') or {},
             'rule_votes': raw.get('rule_votes') or [],
         }
-        if entry['action'] in ('LONG', 'SHORT'):
-            return entry
+        if entry['action'] in ('LONG', 'SHORT') and stop_at_actionable:
+            return [entry]
         evaluated.append(entry)
 
-    return evaluated[0]
+    return evaluated
+
+
+def evaluate_plan_links(
+    pair,
+    account,
+    global_settings=None,
+) -> list[dict]:
+    """Оценить каждую связку рабочего набора по отдельности.
+
+    У пары может быть несколько связок: у BTC — trend_breakout и
+    triple_supertrend на 1d, у DOGE — triple_supertrend 1d и
+    volatility_squeeze 12h. evaluate_active_strategy возвращает только одну
+    из них, поэтому вторая связка не попадала ни в радар, ни в статусы.
+    """
+    candidates = _builtin_strategies('WATCHLIST', pair.symbol, account)
+    if not candidates:
+        return []
+    return _evaluate_candidates(
+        candidates, pair, account, 'WATCHLIST', None, stop_at_actionable=False,
+    )
 
 
 def evaluate_active_strategy_multitf(

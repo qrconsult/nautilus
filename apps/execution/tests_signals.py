@@ -1249,6 +1249,41 @@ class SignalCoPilotTests(TestCase):
         self.assertIn("Архив и ротация сигналов", html)
         self.assertIn("Заменён более свежим сигналом", html)
 
+    def test_watchlist_radar_shows_every_link_of_pair(self):
+        self.client.force_login(self.user)
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = "WATCHLIST"
+        gs.save(update_fields=["strategy_mode"])
+        # Пара вне набора: у неё нет связок, и в радаре набора её быть не должно.
+        TradingPair.objects.create(
+            exchange=self.account, symbol="XRP/USDT:USDT", base_asset="XRP",
+            quote_asset="USDT", is_active=True,
+        )
+        RadarSnapshot.objects.create(
+            account=self.account, pair=self.pair, strategy_mode="WATCHLIST",
+            action="HOLD", timeframe="1d", computed_at=timezone.now(),
+            scan_payload={
+                "action": "HOLD", "timeframe": "1d",
+                "links": [
+                    {"action": "HOLD", "strategy": "trend_breakout", "timeframe": "1d",
+                     "strategy_label": "Пробой канала по тренду (1d)", "reason": "нет пробоя"},
+                    {"action": "LONG", "strategy": "triple_supertrend", "timeframe": "1d",
+                     "strategy_label": "Triple SuperTrend (1d)", "reason": "разворот"},
+                ],
+            },
+        )
+        resp = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_strategy=WATCHLIST&radar_tf=ALL"
+        )
+        self.assertEqual(resp.status_code, 200, resp.get("Location"))
+        scans = [row["scan"] for row in resp.context["live_scans"]]
+        self.assertEqual(
+            sorted(scan["strategy"] for scan in scans),
+            ["trend_breakout", "triple_supertrend"],
+        )
+        self.assertEqual(resp.context["radar_counts"]["total"], 2)
+        self.assertEqual(resp.context["radar_counts"]["signals"], 1)
+
     def test_warm_signals_get_uses_precomputed_snapshots_with_zero_strategy_evals_and_stale_banner(self):
         gs = SystemGlobalSettings.get_settings()
         mode = gs.strategy_mode or "MODERATE_TREND"

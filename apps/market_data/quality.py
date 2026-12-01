@@ -103,6 +103,28 @@ def closed_candle_cutoff(timeframe: str, now=None):
     return now - timeframe_delta(timeframe)
 
 
+def average_true_range_pct(bars, period: int = 14) -> float | None:
+    """Средний истинный диапазон в процентах от цены закрытия.
+
+    Нужен, чтобы отличать нормальный ход цены от битых данных: на 1d между
+    закрытием свечи и текущим моментом проходит до суток, и расхождение
+    mark price со свечой в 2–3% — обычное дело, а не поломка.
+    """
+    if len(bars) < period + 1:
+        return None
+    ranges: list[float] = []
+    for prev, cur in zip(bars[-(period + 1):-1], bars[-period:]):
+        _, _open, high, low, close, _volume = cur
+        prev_close = prev[4]
+        if close <= 0:
+            continue
+        true_range = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        ranges.append(true_range / close * 100.0)
+    if not ranges:
+        return None
+    return sum(ranges) / len(ranges)
+
+
 class DataQualityChecker:
     """
     Проверка данных перед принятием торгового решения.
@@ -198,16 +220,34 @@ class DataQualityChecker:
             issue('EXTREME_RETURN', 'WARN', f'Аномальный бар: {max_abs_return:.1f}% за {timeframe}.')
 
         metric = fetch_latest_metric(pair)
+        atr_pct = average_true_range_pct(bars)
+        metrics['atr_pct'] = round(atr_pct, 3) if atr_pct is not None else None
+        # Порог расхождения mark price с последней закрытой свечой зависит от
+        # волатильности инструмента. Фиксированные 2% годятся для 1h, где между
+        # закрытием свечи и текущим моментом проходит около часа. На 1d и 12h
+        # этот разрыв — до суток, и нормальный тренд легко даёт 2–3%: проверка
+        # блокировала стратегию на ровном месте. На 1h ATR обычно ~1%, поэтому
+        # порог остаётся прежним.
+        deviation_limit = 2.0
+        if atr_pct is not None:
+            deviation_limit = min(15.0, max(2.0, 1.5 * atr_pct))
+        warn_limit = max(0.75, deviation_limit / 2.5)
+        metrics['mark_deviation_limit_pct'] = round(deviation_limit, 2)
         if metric and metric.mark_price and metric.timestamp >= now - timedelta(hours=2) and last_close > 0:
             deviation = abs(float(metric.mark_price) / last_close - 1.0) * 100.0
             metrics['mark_deviation_pct'] = round(deviation, 4)
-            if deviation > 2.0:
+            if deviation > deviation_limit:
                 issue(
                     'MARK_DEVIATION', 'ERROR',
-                    f'Mark price расходится с последней свечой на {deviation:.2f}%.',
+                    f'Mark price расходится с последней свечой на {deviation:.2f}% '
+                    f'(допустимо {deviation_limit:.2f}%).',
                 )
-            elif deviation > 0.75:
-                issue('MARK_DEVIATION', 'WARN', f'Mark price расходится на {deviation:.2f}%.')
+            elif deviation > warn_limit:
+                issue(
+                    'MARK_DEVIATION', 'WARN',
+                    f'Mark price расходится на {deviation:.2f}% '
+                    f'(допустимо {deviation_limit:.2f}%).',
+                )
         else:
             issue('NO_METRIC', 'WARN', 'Нет свежего mark price / funding снимка.')
 

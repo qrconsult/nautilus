@@ -1079,6 +1079,8 @@
                                                     <input type="hidden" name="action" value="materialize_radar_signal">
                                                     <input type="hidden" name="account_id" value="{{ account.id }}">
                                                     <input type="hidden" name="symbol" value="{{ row.pair.symbol }}">
+                                                    <input type="hidden" name="strategy" value="{{ row.scan.strategy }}">
+                                                    <input type="hidden" name="timeframe" value="{{ row.scan.timeframe }}">
                                                     <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
                                                     <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
                                                     <input type="hidden" name="side_filter" value="{{ side_filter }}">

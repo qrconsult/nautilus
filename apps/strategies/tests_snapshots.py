@@ -11,7 +11,7 @@ from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import DerivativesMetric
 from apps.market_data.quality import fetch_latest_metrics_for_pairs
-from apps.strategies.models import RadarSnapshot
+from apps.strategies.models import RadarSnapshot, SignalPlanLink
 from apps.strategies.snapshots import RadarSnapshotService
 from apps.strategies.studio import StrategyStudioService
 
@@ -124,6 +124,56 @@ class RadarSnapshotServiceTests(TestCase):
             self.assertEqual(mock_eval.call_count, 1)
             self.assertEqual(meta2['recomputed_missing_count'], 1)
             self.assertIn(self.pair2.id, by_pair2)
+
+    def test_watchlist_snapshot_keeps_every_link_of_pair(self):
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='trend_breakout', timeframe='1d', priority=0,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='triple_supertrend', timeframe='1d', priority=5,
+        )
+        link_evals = [
+            {'action': 'HOLD', 'strategy': 'trend_breakout', 'timeframe': '1d',
+             'reason': 'нет пробоя'},
+            {'action': 'LONG', 'strategy': 'triple_supertrend', 'timeframe': '1d',
+             'entry_price': 100.0, 'stop_loss': 95.0, 'take_profit': 110.0},
+        ]
+        with patch('apps.strategies.snapshots.evaluate_active_strategy_multitf',
+                   return_value=self._fake_eval()), \
+             patch('apps.strategies.snapshots.evaluate_plan_links',
+                   return_value=link_evals), \
+             patch('apps.strategies.snapshots.get_pair_market_snapshot',
+                   return_value={'mark_price': 95000.0, 'has_candles': True}):
+            snaps = RadarSnapshotService.refresh_for_account(
+                self.account, pairs=[self.pair], strategy_modes={'WATCHLIST'},
+                global_settings=self.gs,
+            )
+        self.assertEqual(len(snaps), 1)
+        links = snaps[0].scan_payload['links']
+        self.assertEqual(
+            [item['strategy'] for item in links],
+            ['trend_breakout', 'triple_supertrend'],
+        )
+        self.assertEqual(links[1]['action'], 'LONG')
+
+    def test_watchlist_snapshot_without_links_is_recomputed(self):
+        RadarSnapshot.objects.create(
+            account=self.account, pair=self.pair, strategy_mode='WATCHLIST',
+            action='HOLD', timeframe='4h', scan_payload={'action': 'HOLD'},
+        )
+        with patch('apps.strategies.snapshots.evaluate_active_strategy_multitf',
+                   return_value=self._fake_eval()), \
+             patch('apps.strategies.snapshots.evaluate_plan_links',
+                   return_value=[{'action': 'HOLD', 'strategy': 'trend_breakout',
+                                  'timeframe': '1d'}]), \
+             patch('apps.strategies.snapshots.get_pair_market_snapshot',
+                   return_value={'mark_price': 95000.0, 'has_candles': True}):
+            by_pair, meta = RadarSnapshotService.get_or_compute_for_account(
+                self.account, [self.pair], strategy_mode='WATCHLIST',
+                global_settings=self.gs,
+            )
+        self.assertEqual(meta['recomputed_missing_count'], 1)
+        self.assertIn('links', by_pair[self.pair.id].scan_payload)
 
     def test_refresh_updates_existing_computed_at_explicitly(self):
         old_ts = timezone.now() - timedelta(minutes=30)

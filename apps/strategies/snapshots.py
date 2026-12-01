@@ -14,7 +14,7 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.bootstrap_pool import get_pair_market_snapshot
 from apps.market_data.quality import evaluation_cache, fetch_latest_metrics_for_pairs
 from apps.strategies.models import RadarSnapshot
-from apps.strategies.resolver import evaluate_active_strategy_multitf
+from apps.strategies.resolver import evaluate_active_strategy_multitf, evaluate_plan_links
 
 _DROP_SEQUENCE_KEYS = frozenset({
     'bars',
@@ -125,6 +125,13 @@ class RadarSnapshotService:
         multi_scan = evaluate_active_strategy_multitf(
             pair, account, global_settings, strategy_mode=strategy_mode,
         )
+        payload = cls.build_scan_payload(multi_scan)
+        if str(strategy_mode or '').upper() == 'WATCHLIST':
+            # У пары может быть несколько связок. Резолвер возвращает одну,
+            # поэтому все решения считаются отдельно и кладутся в снимок:
+            # иначе вторая связка не видна в радаре и в статусах.
+            link_evals = evaluate_plan_links(pair, account, global_settings)
+            payload['links'] = [cls.build_scan_payload(item) for item in link_evals]
         snap = get_pair_market_snapshot(pair) or {}
 
         mark_price = None
@@ -157,7 +164,7 @@ class RadarSnapshotService:
             'volume_24h_usd': _opt_float(snap.get('volume_24h_usd')),
             'open_interest_usd': open_interest_usd,
             'has_candles': bool(snap.get('has_candles', False)),
-            'scan_payload': cls.build_scan_payload(multi_scan),
+            'scan_payload': payload,
         }
 
     @staticmethod
@@ -291,7 +298,23 @@ class RadarSnapshotService:
             ).select_related('pair')
         }
 
-        missing_pairs = [p for p in pair_list if p.id not in by_pair]
+        def _needs_links(pair) -> bool:
+            """Снимок без списка связок бесполезен в режиме набора.
+
+            Снимки, посчитанные до появления `links`, иначе так и остались бы
+            одной строкой на пару: write-through обновляет только отсутствующие
+            записи.
+            """
+            if mode != 'WATCHLIST':
+                return False
+            snap = by_pair.get(pair.id)
+            if snap is None:
+                return False
+            return 'links' not in (snap.scan_payload or {})
+
+        missing_pairs = [
+            p for p in pair_list if p.id not in by_pair or _needs_links(p)
+        ]
         recomputed_missing_count = 0
         if missing_pairs:
             created = cls.refresh_for_account(

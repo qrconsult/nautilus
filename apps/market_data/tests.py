@@ -132,6 +132,54 @@ class DataQualityTests(TestCase):
         self.assertFalse(result['ok'])
         self.assertIn('BAD_OHLC', [i['code'] for i in result['issues']])
 
+    def _seed_timeframe(self, timeframe, bars, step, range_pct, mark_multiplier=1.0):
+        """Свечи нужного таймфрейма с заданным размахом и mark price."""
+        for i in range(bars):
+            ts = self.now - step * (bars - i)
+            price = 100 + i * 0.1
+            high = price * (1 + range_pct / 100.0)
+            low = price * (1 - range_pct / 100.0)
+            Candle.objects.create(
+                pair=self.pair, timeframe=timeframe, timestamp=ts,
+                open=Decimal(str(price)), high=Decimal(str(high)),
+                low=Decimal(str(low)), close=Decimal(str(price)),
+                volume=Decimal('10'),
+            )
+        last_close = 100 + (bars - 1) * 0.1
+        DerivativesMetric.objects.create(
+            pair=self.pair, timestamp=self.now, funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('1'), open_interest_usd=Decimal('1000'),
+            mark_price=Decimal(str(last_close * mark_multiplier)),
+        )
+
+    def test_daily_deviation_within_volatility_passes(self):
+        # На 1d между закрытием свечи и сейчас проходит почти сутки. Размах
+        # свечи 4%, а расхождение 3% — это обычный ход цены, а не поломка.
+        self._seed_timeframe('1d', bars=40, step=timedelta(days=1), range_pct=2.0,
+                             mark_multiplier=1.03)
+        result = DataQualityChecker.check_pair(self.pair, '1d', now=self.now)
+        codes = [i['code'] for i in result['issues'] if i['severity'] == 'ERROR']
+        self.assertNotIn('MARK_DEVIATION', codes, result['issues'])
+        self.assertTrue(result['ok'], result['issues'])
+        self.assertGreater(result['metrics']['mark_deviation_limit_pct'], 3.0)
+
+    def test_hourly_deviation_still_blocks(self):
+        # На 1h размах свечи около 0.5%: расхождение 5% — это уже битые данные.
+        self._seed_timeframe('1h', bars=40, step=timedelta(hours=1), range_pct=0.25,
+                             mark_multiplier=1.05)
+        result = DataQualityChecker.check_pair(self.pair, '1h', now=self.now)
+        self.assertFalse(result['ok'])
+        self.assertIn('MARK_DEVIATION', [i['code'] for i in result['issues']])
+        self.assertEqual(result['metrics']['mark_deviation_limit_pct'], 2.0)
+
+    def test_deviation_limit_follows_volatility(self):
+        self._seed_timeframe('1d', bars=40, step=timedelta(days=1), range_pct=3.0)
+        result = DataQualityChecker.check_pair(self.pair, '1d', now=self.now)
+        atr = result['metrics']['atr_pct']
+        limit = result['metrics']['mark_deviation_limit_pct']
+        self.assertIsNotNone(atr)
+        self.assertAlmostEqual(limit, min(15.0, max(2.0, 1.5 * atr)), places=2)
+
 
 class SchedulerExecutionModeTests(TestCase):
     def setUp(self):
