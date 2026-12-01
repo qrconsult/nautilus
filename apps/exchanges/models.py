@@ -20,6 +20,13 @@ class ExchangeAccount(models.Model):
     api_secret = EncryptedCharField(max_length=512, blank=True)
     api_password = EncryptedCharField(max_length=512, blank=True, help_text="Passphrase (для OKX, KuCoin, Bitget и др.)")
     is_testnet = models.BooleanField(default=True, help_text="Использовать Testnet / Demo")
+    research_only = models.BooleanField(
+        default=False,
+        help_text=(
+            "Исследовательский аккаунт: карточки сигналов создаются без "
+            "research-гейта, исполнение всегда PAPER. LIVE для него запрещён."
+        ),
+    )
     is_active = models.BooleanField(default=True)
     balance_usdt = models.DecimalField(max_digits=16, decimal_places=4, default=0.0)
     created_at = models.DateTimeField(auto_now_add=True)

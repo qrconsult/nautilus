@@ -453,7 +453,6 @@ class ArbScan(models.Model):
 
 class PairRanking(models.Model):
     """Последняя оценка качества пары для автоматической ротации."""
-
     account = models.ForeignKey(
         'exchanges.ExchangeAccount', on_delete=models.CASCADE,
         related_name='pair_rankings', null=True, blank=True,
@@ -476,3 +475,35 @@ class PairRanking(models.Model):
 
     def __str__(self):
         return f"{self.pair.symbol} score={self.score:.2f} selected={self.selected}"
+
+
+class SignalPlanLink(models.Model):
+    """Одна рабочая связка: пара + стратегия + таймфрейм.
+
+    Рабочий набор — это список таких связок, которые прошли массовый
+    walk-forward. Режим WATCHLIST оценивает только их, а не все стратегии
+    на всех парах, иначе статистика размывается по рынку.
+    """
+
+    pair = models.ForeignKey(
+        TradingPair, on_delete=models.CASCADE, related_name='signal_plan_links',
+    )
+    strategy = models.CharField(max_length=64)
+    timeframe = models.CharField(max_length=8)
+    priority = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Меньше — важнее. Решает, чья связка идёт первой по паре.",
+    )
+    is_enabled = models.BooleanField(default=True)
+    note = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Рабочая связка'
+        verbose_name_plural = 'Рабочие связки'
+        ordering = ('priority', 'id')
+        unique_together = ('pair', 'strategy', 'timeframe')
+
+    def __str__(self):
+        return f"{self.pair.symbol} {self.strategy} ({self.timeframe})"

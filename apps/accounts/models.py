@@ -26,6 +26,7 @@ class SystemGlobalSettings(models.Model):
         ('MODERATE_TREND', 'Умеренный тренд (1h/4h, 0–3 сделки в день)'),
         ('FUNDING_SQUEEZE', 'Funding/OI Squeeze (экспериментальный)'),
         ('STUDIO_ACTIVE', 'Активная стратегия из Strategy Studio'),
+        ('WATCHLIST', 'Рабочий набор — только связки из плана'),
         ('CARRY_ONLY', 'Только Carry Radar (без directional-входов)'),
     ]
 

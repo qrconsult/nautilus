@@ -45,7 +45,7 @@ $env:PYTHONPATH=(Get-Location).Path
 - Modify: `apps/exchanges/models.py:22` (рядом с `is_testnet`)
 - Modify: `apps/accounts/models.py:19-30` (`STRATEGY_MODE_CHOICES`)
 - Create: `apps/strategies/migrations/0014_signalplanlink.py`
-- Create: `apps/exchanges/migrations/0004_exchangeaccount_research_only.py`
+- Create: `apps/exchanges/migrations/0008_exchangeaccount_research_only.py`
 - Create: `apps/accounts/migrations/0023_alter_systemglobalsettings_strategy_mode.py`
 - Test: `apps/strategies/tests_watchlist.py`
 
@@ -131,7 +131,7 @@ research_only = models.BooleanField(
 - [ ] **Step 4: Создать миграции**
 
 Run: `manage.py makemigrations strategies exchanges accounts`
-Expected: три новые миграции. Если Django предложит имена с суффиксами — переименовать в `0014_signalplanlink.py`, `0004_exchangeaccount_research_only.py`, `0023_alter_systemglobalsettings_strategy_mode.py`.
+Expected: три новые миграции. Если Django предложит имена с суффиксами — переименовать в `0014_signalplanlink.py`, `0008_exchangeaccount_research_only.py`, `0023_alter_systemglobalsettings_strategy_mode.py`.
 
 - [ ] **Step 5: Прогнать тесты**
 
@@ -143,7 +143,7 @@ Expected: PASS, 3 теста.
 ```bash
 git add apps/strategies/models.py apps/exchanges/models.py apps/accounts/models.py \
   apps/strategies/migrations/0014_signalplanlink.py \
-  apps/exchanges/migrations/0004_exchangeaccount_research_only.py \
+  apps/exchanges/migrations/0008_exchangeaccount_research_only.py \
   apps/accounts/migrations/0023_alter_systemglobalsettings_strategy_mode.py \
   apps/strategies/tests_watchlist.py
 git commit -m "feat(research): модель рабочей связки и флаг исследовательского аккаунта"
@@ -258,7 +258,17 @@ class WatchlistResolverTests(TestCase):
             self.doge, self.account, strategy_mode='WATCHLIST',
         )
         self.assertEqual(res['tf_matrix'], [])
-        self.assertEqual(res['timeframe'], '12h')
+        self.assertEqual(res['evals_by_tf'], {})
+
+    @patch('apps.strategies.resolver.StrategyStudioService.get_active_strategy')
+    def test_watchlist_takes_precedence_over_custom_studio_recipe(self, mock_active):
+        mock_active.return_value = {
+            'id': 'custom_x', 'name': 'Custom', 'builtin': False, 'timeframe': '4h',
+        }
+        res = evaluate_active_strategy(
+            self.btc, self.account, strategy_mode='WATCHLIST',
+        )
+        self.assertNotEqual(res.get('source'), 'studio')
 ```
 
 - [ ] **Step 2: Убедиться, что тесты падают**
@@ -299,9 +309,22 @@ if strategy_mode == 'WATCHLIST':
 
 Важно: `tf = timeframe if timeframe in VALID_RADAR_TIMEFRAMES else '4h'` в начале функции для этой ветки не используется — таймфрейм задаёт связка, а не вызывающий код.
 
-- [ ] **Step 5: Добавить ранний выход в `evaluate_active_strategy_multitf`**
+- [ ] **Step 5: Дать WATCHLIST приоритет над рецептом Studio**
 
-В начале функции, до `with evaluation_cache():`:
+В `evaluate_active_strategy` условие `use_studio` получает первым слагаемым `mode != 'WATCHLIST'`:
+
+```python
+use_studio = mode != 'WATCHLIST' and (
+    mode == 'STUDIO_ACTIVE'
+    or (strategy_mode is None and active_studio and not active_studio.get('builtin', False))
+)
+```
+
+Без этого активный пользовательский рецепт Studio перехватывал бы оценку раньше рабочего набора, и режим `WATCHLIST` молча работал бы как `STUDIO_ACTIVE`.
+
+- [ ] **Step 6: Добавить ранний выход в `evaluate_active_strategy_multitf`**
+
+В начале функции, после `gs = global_settings or SystemGlobalSettings.get_settings():`, до `with evaluation_cache():`:
 
 ```python
 mode = str(strategy_mode or gs.strategy_mode or '').upper()
@@ -314,7 +337,7 @@ if mode == 'WATCHLIST':
     return res
 ```
 
-- [ ] **Step 6: Добавить account в `required_candle_timeframes`**
+- [ ] **Step 7: Добавить account в `required_candle_timeframes`**
 
 Сигнатура: `def required_candle_timeframes(strategy_mode: str | None, account=None) -> tuple[str, ...]`. В начале тела:
 
@@ -325,12 +348,12 @@ if str(strategy_mode or '').upper() == 'WATCHLIST':
     return plan_timeframes(account) if account is not None else ('12h', '1d')
 ```
 
-- [ ] **Step 7: Прогнать тесты**
+- [ ] **Step 8: Прогнать тесты**
 
 Run: `manage.py test apps.strategies.tests_watchlist -v 2`
-Expected: PASS, 11 тестов.
+Expected: PASS, 12 тестов.
 
-- [ ] **Step 8: Коммит**
+- [ ] **Step 9: Коммит**
 
 ```bash
 git add apps/strategies/watchlist.py apps/strategies/resolver.py apps/strategies/tests_watchlist.py
@@ -615,7 +638,10 @@ class WatchlistAdminAndSelectorTests(TestCase):
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(SystemGlobalSettings.get_settings().strategy_mode, 'WATCHLIST')
 
-    def test_signals_desk_keeps_watchlist_when_switching_timeframe(self):
+    def test_signals_desk_renders_watchlist_mode(self):
+        gs = SystemGlobalSettings.get_settings()
+        gs.strategy_mode = 'WATCHLIST'
+        gs.save(update_fields=['strategy_mode'])
         self.client.force_login(self.user)
         resp = self.client.get(
             f'/signals/?account_id={self.account.id}&radar_strategy=WATCHLIST',
