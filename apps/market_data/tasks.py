@@ -156,6 +156,17 @@ def _signal_gate_strategy(signal: dict, global_settings) -> str:
     return signal_strategy
 
 
+def _signal_gate_timeframe(signal: dict, global_settings) -> str | None:
+    """Таймфрейм для гейта. Он определён только у связки рабочего набора.
+
+    В остальных режимах таймфрейм задаёт вызывающий код, и фильтр по нему
+    изменил бы смысл существующих проверок.
+    """
+    if str(getattr(global_settings, 'strategy_mode', '') or '').upper() != 'WATCHLIST':
+        return None
+    return str(signal.get('timeframe') or '') or None
+
+
 def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: dict | None = None):
     """Создаёт карточку ручного сигнала (без API-ключей) с риск-сайзингом, ротацией и дедупликацией."""
     # Единая точка проверки для всех путей создания карточек: планировщик,
@@ -164,10 +175,16 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     # Research gate — предохранитель для реальных денег. На Testnet / демо
     # карточки создаются без бэктеста: иначе пары без walk-forward никогда
     # не дадут ни одной сделки, и статистику собрать невозможно.
-    if not getattr(account, 'is_testnet', True):
+    # research_only — аккаунт для сбора статистики: гейт на создание карточки
+    # для него не применяется, LIVE всё равно закрыт отдельно.
+    if (
+        not getattr(account, 'is_testnet', True)
+        and not getattr(account, 'research_only', False)
+    ):
         gate = ResearchGate.evaluate(
             pair, global_settings,
             strategy=_signal_gate_strategy(signal, global_settings),
+            timeframe=_signal_gate_timeframe(signal, global_settings),
         )
         if not gate.allowed:
             logger.info(
@@ -475,7 +492,7 @@ def run_market_data_scheduler():
         from apps.market_data.models import Candle
         from apps.market_data.quality import closed_candle_cutoff, evaluation_cache
 
-        needed_tfs = list(required_candle_timeframes(strategy_mode))
+        needed_tfs = list(required_candle_timeframes(strategy_mode, account=acc))
         if strategy_mode != 'CARRY_ONLY':
             for tf_extra in ('1h', '4h', '12h', '1d'):
                 if tf_extra not in needed_tfs:
@@ -677,10 +694,18 @@ def run_market_data_scheduler():
                         )
                         trade_mode = 'PAPER'
 
+                    if trade_mode == 'LIVE' and getattr(acc, 'research_only', False):
+                        logger.warning(
+                            f"Аккаунт {acc.name} помечен как исследовательский: "
+                            f"LIVE запрещён, сделка исполнена в PAPER."
+                        )
+                        trade_mode = 'PAPER'
+
                     if trade_mode == 'LIVE':
                         gate = ResearchGate.evaluate(
                             pair, global_settings,
                             strategy=ResearchGate.strategy_for_mode(strategy_mode),
+                            timeframe=_signal_gate_timeframe(signal, global_settings),
                         )
                         if not gate.allowed:
                             logger.warning(

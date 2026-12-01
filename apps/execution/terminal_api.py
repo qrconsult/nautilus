@@ -894,7 +894,7 @@ def _scan_pairs(account, pairs, global_settings) -> dict:
     except Exception as exc:
         return {'ok': False, 'error': f"Биржа недоступна: {exc}"}
 
-    needed_tfs = list(required_candle_timeframes(global_settings.strategy_mode))
+    needed_tfs = list(required_candle_timeframes(global_settings.strategy_mode, account=account))
     if '4h' not in needed_tfs:
         needed_tfs.append('4h')
 

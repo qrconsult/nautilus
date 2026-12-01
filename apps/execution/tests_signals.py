@@ -290,6 +290,152 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(TradeProposal.objects.count(), 0)
         mock_tg.assert_not_called()
 
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
+    @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_research_only_account_creates_card_without_gate(
+        self, mock_collector_cls, mock_tg, mock_gate,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "SIGNALS"
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.save()
+        self.account.research_only = True
+        self.account.save(update_fields=["research_only"])
+
+        self._seed_4h_uptrend_with_fresh_flip()
+        metric = DerivativesMetric.objects.filter(pair=self.pair).first()
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = metric
+        mock_collector.fetch_and_save_candles.return_value = 0
+        mock_gate.return_value = SimpleNamespace(
+            allowed=False, reason="Нет ни одного бэктеста для этой пары.",
+        )
+
+        run_market_data_scheduler()
+
+        self.assertEqual(TradeProposal.objects.count(), 1)
+        mock_gate.assert_not_called()
+
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_non_research_account_still_goes_through_gate(
+        self, mock_collector_cls, mock_gate,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "SIGNALS"
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.save()
+        self.account.research_only = False
+        self.account.save(update_fields=["research_only"])
+
+        self._seed_4h_uptrend_with_fresh_flip()
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = (
+            DerivativesMetric.objects.filter(pair=self.pair).first()
+        )
+        mock_collector.fetch_and_save_candles.return_value = 0
+        mock_gate.return_value = SimpleNamespace(
+            allowed=False, reason="Нет ни одного бэктеста для этой пары.",
+        )
+
+        run_market_data_scheduler()
+
+        self.assertEqual(TradeProposal.objects.count(), 0)
+        mock_gate.assert_called()
+
+    @patch("apps.market_data.tasks.Orchestrator.evaluate")
+    @patch("apps.market_data.tasks.LLMSanityChecker.evaluate_signal")
+    @patch("apps.market_data.tasks.evaluate_active_strategy")
+    @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_research_only_account_is_forced_to_paper_in_autopilot(
+        self, mock_collector_cls, mock_tg, mock_eval, mock_llm, mock_orch,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "HYBRID"
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.allow_live_trading = True
+        gs.save()
+        self.account.research_only = True
+        self.account.save(update_fields=["research_only"])
+        profile = UserTradingProfile.objects.get(user=self.user)
+        profile.trading_mode = "LIVE"
+        profile.is_autopilot_enabled = True
+        profile.save(update_fields=["trading_mode", "is_autopilot_enabled"])
+
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = (
+            DerivativesMetric.objects.filter(pair=self.pair).first()
+        )
+        mock_collector.fetch_and_save_candles.return_value = 0
+        mock_orch.return_value = {
+            "paths": [{
+                "path": "DIRECTIONAL", "status": "READY", "allocation_pct": 25.0,
+                "reason": "тест",
+            }],
+            "allocated_pct": 25.0, "cash_pct": 75.0, "regime": "TREND",
+        }
+        mock_eval.return_value = {
+            "action": "LONG", "strategy": "triple_supertrend", "timeframe": "4h",
+            "entry_price": 50000.0, "stop_loss": 49000.0, "take_profit": 52000.0,
+            "reason": "тест", "signal_at": "2026-12-01T00:00:00+00:00",
+        }
+        mock_llm.return_value = SimpleNamespace(is_approved=True, available=True)
+
+        run_market_data_scheduler()
+
+        proposal = TradeProposal.objects.filter(account=self.account).first()
+        self.assertIsNotNone(proposal)
+        self.assertEqual(proposal.mode, "PAPER")
+
+    @patch("apps.market_data.tasks.ResearchGate.evaluate")
+    @patch("apps.market_data.tasks.Orchestrator.evaluate")
+    @patch("apps.market_data.tasks.LLMSanityChecker.evaluate_signal")
+    @patch("apps.market_data.tasks.evaluate_active_strategy")
+    @patch("apps.market_data.tasks.TelegramNotifier.send_signal_alert", return_value=True)
+    @patch("apps.market_data.tasks.CryptoCollector")
+    def test_regular_account_keeps_live_mode_in_autopilot(
+        self, mock_collector_cls, mock_tg, mock_eval, mock_llm, mock_orch, mock_gate,
+    ):
+        gs = SystemGlobalSettings.get_settings()
+        gs.execution_mode = "HYBRID"
+        gs.strategy_mode = "TRIPLE_SUPERTREND"
+        gs.allow_live_trading = True
+        gs.save()
+        self.account.research_only = False
+        self.account.save(update_fields=["research_only"])
+        profile = UserTradingProfile.objects.get(user=self.user)
+        profile.trading_mode = "LIVE"
+        profile.is_autopilot_enabled = True
+        profile.save(update_fields=["trading_mode", "is_autopilot_enabled"])
+
+        mock_collector = mock_collector_cls.return_value
+        mock_collector.fetch_and_save_derivatives.return_value = (
+            DerivativesMetric.objects.filter(pair=self.pair).first()
+        )
+        mock_collector.fetch_and_save_candles.return_value = 0
+        mock_orch.return_value = {
+            "paths": [{
+                "path": "DIRECTIONAL", "status": "READY", "allocation_pct": 25.0,
+                "reason": "тест",
+            }],
+            "allocated_pct": 25.0, "cash_pct": 75.0, "regime": "TREND",
+        }
+        mock_eval.return_value = {
+            "action": "LONG", "strategy": "triple_supertrend", "timeframe": "4h",
+            "entry_price": 50000.0, "stop_loss": 49000.0, "take_profit": 52000.0,
+            "reason": "тест", "signal_at": "2026-12-01T00:00:00+00:00",
+        }
+        mock_llm.return_value = SimpleNamespace(is_approved=True, available=True)
+        mock_gate.return_value = SimpleNamespace(allowed=True, reason="бэктест пройден")
+
+        run_market_data_scheduler()
+
+        proposal = TradeProposal.objects.filter(account=self.account).first()
+        self.assertIsNotNone(proposal)
+        self.assertEqual(proposal.mode, "LIVE")
+
     def test_signals_desk_view_full_manual_workflow(self):
         self.user.is_staff = True
         self.user.save(update_fields=["is_staff"])

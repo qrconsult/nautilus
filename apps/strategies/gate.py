@@ -51,6 +51,7 @@ class ResearchGate:
         'MODERATE_TREND': 'moderate_trend',
         'FUNDING_SQUEEZE': 'funding_squeeze',
         'STUDIO_ACTIVE': 'studio_rules',
+        'WATCHLIST': 'trend_breakout',
         'CARRY_ONLY': 'funding_squeeze',
     }
 
@@ -60,7 +61,8 @@ class ResearchGate:
 
     @classmethod
     def evaluate(cls, pair, settings: SystemGlobalSettings | None = None,
-                 now=None, strategy: str = 'funding_squeeze') -> GateDecision:
+                 now=None, strategy: str = 'funding_squeeze',
+                 timeframe: str | None = None) -> GateDecision:
         settings = settings or SystemGlobalSettings.get_settings()
         if not settings.require_research_approval:
             return GateDecision(True, "Research gate отключён администратором.")
@@ -68,7 +70,7 @@ class ResearchGate:
         if strategy == 'all':
             return cls._evaluate_all(pair, settings=settings, now=now)
 
-        result = cls._latest_result(pair, strategy)
+        result = cls._latest_result(pair, strategy, timeframe=timeframe)
         if result is None:
             if strategy == 'studio_rules':
                 return GateDecision(
@@ -80,13 +82,13 @@ class ResearchGate:
         return cls.evaluate_result(result, settings=settings, now=now)
 
     @classmethod
-    def _latest_result(cls, pair, strategy: str):
-        return (
-            BacktestResult.objects
-            .filter(pair=pair, strategy=strategy)
-            .order_by('-created_at')
-            .first()
-        )
+    def _latest_result(cls, pair, strategy: str, timeframe: str | None = None):
+        qs = BacktestResult.objects.filter(pair=pair, strategy=strategy)
+        if timeframe:
+            # Связка рабочего набора живёт на своём таймфрейме: результат
+            # другого ТФ не должен ни одобрять её, ни блокировать.
+            qs = qs.filter(timeframe=timeframe)
+        return qs.order_by('-created_at').first()
 
     @classmethod
     def _evaluate_all(cls, pair, settings: SystemGlobalSettings, now=None) -> GateDecision:

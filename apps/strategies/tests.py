@@ -334,6 +334,33 @@ class ResearchGateTests(ResearchTestBase):
         )
         self.assertFalse(funding.allowed)
 
+    def test_selects_backtest_for_requested_timeframe(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.require_research_approval = True
+        settings.min_oos_trades = 3
+        settings.max_oos_drawdown_pct = Decimal('25')
+        settings.min_deflated_sharpe = Decimal('0')
+        settings.research_max_age_days = 180
+        settings.save()
+
+        self._result(strategy='volatility_squeeze', timeframe='12h')
+        # Провал на 1h создан позже и без фильтра по ТФ перекрыл бы 12h.
+        self._result(
+            strategy='volatility_squeeze', timeframe='1h', status='FAILED',
+            oos_net_return_pct=Decimal('-1'), is_oos_positive=False,
+        )
+
+        passed = ResearchGate.evaluate(
+            self.pair, settings, strategy='volatility_squeeze', timeframe='12h',
+        )
+        self.assertTrue(passed.allowed, passed.reason)
+        self.assertEqual(passed.result.timeframe, '12h')
+
+        blocked = ResearchGate.evaluate(
+            self.pair, settings, strategy='volatility_squeeze', timeframe='1h',
+        )
+        self.assertFalse(blocked.allowed)
+
     def test_blocks_stale_or_thin_result(self):
         settings = SystemGlobalSettings.get_settings()
         settings.require_research_approval = True
