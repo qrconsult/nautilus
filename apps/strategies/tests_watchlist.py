@@ -1,6 +1,8 @@
 from decimal import Decimal
+from io import StringIO
 from unittest.mock import patch
 
+from django.core.management import call_command
 from django.db import IntegrityError
 from django.test import TestCase
 
@@ -137,3 +139,38 @@ class WatchlistResolverTests(TestCase):
             self.btc, self.account, strategy_mode='WATCHLIST',
         )
         self.assertNotEqual(res.get('source'), 'studio')
+
+
+class SeedWatchlistCommandTests(TestCase):
+    def setUp(self):
+        self.account = ExchangeAccount.objects.create(
+            name='Research BINANCE_VISION', exchange_id='binance',
+            balance_usdt=Decimal('0'), is_testnet=False,
+        )
+        for symbol in (
+            'BTC/USDT:USDT', 'ETH/USDT:USDT', 'BNB/USDT:USDT', 'DOGE/USDT:USDT',
+            'AVAX/USDT:USDT', 'SOL/USDT:USDT', 'XLM/USDT:USDT', 'AAVE/USDT:USDT',
+        ):
+            TradingPair.objects.create(
+                symbol=symbol, exchange=self.account, base_asset=symbol.split('/')[0],
+            )
+
+    def test_seed_creates_twelve_links(self):
+        call_command('seed_watchlist', stdout=StringIO())
+        self.assertEqual(SignalPlanLink.objects.count(), 12)
+
+    def test_seed_is_idempotent(self):
+        call_command('seed_watchlist', stdout=StringIO())
+        call_command('seed_watchlist', stdout=StringIO())
+        self.assertEqual(SignalPlanLink.objects.count(), 12)
+
+    def test_seed_skips_missing_pairs_without_failing(self):
+        TradingPair.objects.filter(symbol='AAVE/USDT:USDT').delete()
+        out = StringIO()
+        call_command('seed_watchlist', stdout=out)
+        self.assertEqual(SignalPlanLink.objects.count(), 11)
+        self.assertIn('AAVE', out.getvalue())
+
+    def test_dry_run_creates_nothing(self):
+        call_command('seed_watchlist', '--dry-run', stdout=StringIO())
+        self.assertEqual(SignalPlanLink.objects.count(), 0)
