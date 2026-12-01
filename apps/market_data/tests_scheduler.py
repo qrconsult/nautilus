@@ -51,17 +51,34 @@ class SchedulerTasksTests(SimpleTestCase):
              patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
              patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
-            call_command('run_scheduler', once=True, verbosity=0)
+            run_scheduler_cmd.run_full_cycle(force_secondary=True)
         verdicts.assert_called_once()
 
     def test_verdict_failure_does_not_break_cycle(self):
-        # сбой внутри прохода ловится в run_verdicts, поэтому рвём сервис, а не обёртку
+        # Сантехника ловится в run_verdicts, поэтому рвём сервис, а не обёртку.
+        # Вызов идёт напрямую в run_full_cycle, а не через call_command: в
+        # Command.handle весь цикл обёрнут в try/except, и тест через него
+        # проходил бы даже при полностью сломанной обработке ошибки.
         with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
              patch('apps.decision.verdicts.SignalVerdictService.run', side_effect=RuntimeError('сбой')), \
-             patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss, \
+             patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+            run_scheduler_cmd.run_full_cycle(force_secondary=True)  # не бросает
+        rss.assert_called_once()
+        funding.assert_called_once()
+
+    def test_verdict_pass_runs_before_rss(self):
+        # Порядок «данные -> вердикт -> RSS» осознан, но без теста съедет
+        # при первой же правке функции.
+        order = []
+        with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+             patch('apps.market_data.management.commands.run_scheduler.run_verdicts', side_effect=lambda: order.append('verdicts')), \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss', side_effect=lambda: order.append('rss')), \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
              patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
-            call_command('run_scheduler', once=True, verbosity=0)  # не бросает
+            run_scheduler_cmd.run_full_cycle(force_secondary=True)
+        self.assertEqual(order, ['verdicts', 'rss'])
 
     def test_run_full_cycle_throttles_funding_backfill_and_rss_sync(self):
         now_box = {'t': 1000.0}

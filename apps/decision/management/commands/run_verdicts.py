@@ -24,6 +24,12 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        limit = options.get('limit')
+        # Проверка идёт до run(): при выключенном флаге run вернёт нули раньше
+        # валидации, и --limit -1 выглядел бы как пустая очередь.
+        if limit is not None and limit < 0:
+            raise CommandError("Лимит не может быть отрицательным.")
+
         account_id = options.get('account')
         account = None
         if account_id is not None:
@@ -33,9 +39,7 @@ class Command(BaseCommand):
             if account is None:
                 raise CommandError(f"Аккаунт #{account_id} не найден.")
 
-        result = SignalVerdictService.run(
-            account=account, limit=options.get('limit'),
-        )
+        result = SignalVerdictService.run(account=account, limit=limit)
 
         if not result.get('enabled'):
             self.stdout.write("Теневой проход ИИ выключен в настройках.")

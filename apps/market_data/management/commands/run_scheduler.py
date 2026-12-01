@@ -101,7 +101,7 @@ def run_verdicts():
     # Молчаливо пустой проход — тоже событие: чаще всего это исчерпанный бюджет
     # или отсутствие ключа. Без строки в логе проход выглядит как «работает».
     if result.get('skipped_budget'):
-        logger.warning("AI verdicts: бюджет прохода исчерпан, очередь не пуста: %s", result)
+        logger.warning("AI verdicts: budget exhausted, queue is not empty: %s", result)
     return result
 
 
