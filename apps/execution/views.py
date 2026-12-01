@@ -2319,6 +2319,7 @@ def signals_desk_view(request):
             'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
             'has_open_position': has_open,
             'ai': ai_row,
+            'has_card': matched_prop is not None,
             'mark_price': mark_price,
             'mark_price_fmt': _fmt_price(mark_price) if mark_price else None,
             'funding_pct': funding_pct,

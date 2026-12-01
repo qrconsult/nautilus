@@ -2738,6 +2738,32 @@ class RadarVerdictColumnTests(TestCase):
         self.assertTrue(all(r["ai"] is None for r in response.context["live_scans"]))
         self.assertContains(response, "нет карточки")
 
+    def test_card_without_verdict_is_not_reported_as_missing_card(self):
+        # Карточка есть, вердикта ещё нет: проход ИИ идёт после торгового
+        # цикла. Колонка не имеет права говорить «нет карточки» в строке,
+        # где первая колонка показывает «Заявка #N» — это противоречие
+        # в одном предложении.
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            status="PENDING",
+            side="LONG",
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=110,
+            size_usd=1000,
+            expires_at=timezone.now() + timedelta(hours=4),
+            signal={"strategy": "triple_supertrend", "timeframe": "1d"},
+        )
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        row = next(r for r in response.context["live_scans"] if r["pair"].id == self.pair.id)
+        self.assertIsNone(row["ai"])
+        self.assertTrue(row["has_card"])
+        self.assertNotContains(response, "нет карточки")
+        self.assertContains(response, "нет вердикта")
+
     def test_verdict_title_keeps_order_and_rounds_confidence(self):
         # Подсказка собирается из непустых частей: причина, затем уверенность
         # целым процентом. Порядок и округление проверяются явно, иначе

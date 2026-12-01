@@ -1183,6 +1183,8 @@
                                     <td style="vertical-align:top;">
                                         {% if row.ai %}
                                             <span class="ds-badge {% if row.ai.state == 'approve' %}ds-badge-long{% elif row.ai.state == 'reject' %}ds-badge-short{% else %}ds-badge-warn{% endif %}"{% if row.ai.title %} title="{{ row.ai.title }}"{% endif %}>{{ row.ai.label }}</span>
+                                        {% elif row.has_card %}
+                                            <span class="muted" style="font-size:0.78rem;" title="Карточка создана, вердикт ещё не проставлен: проход ИИ идёт после торгового цикла.">нет вердикта</span>
                                         {% else %}
                                             <span class="muted" style="font-size:0.78rem;">нет карточки</span>
                                         {% endif %}
