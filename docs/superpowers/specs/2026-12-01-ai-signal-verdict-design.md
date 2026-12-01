@@ -78,7 +78,7 @@
 ### 2. `SignalVerdictService` (`apps/decision/verdicts.py`)
 
 - `PROMPT_VERSION = 'v1'` — константа в коде. Меняется вместе с промптом, попадает в каждую запись.
-- `build_input(proposal)` — собирает нормализованный словарь: пара, сторона, стратегия, ТФ, вход, стоп, тейк, `stop_pct`, `rr_ratio`, причина правил, метрики (`funding_rate_pct`, `oi_change_24h_pct`, `atr_pct`, `mark_deviation_pct`, отношение цены к EMA200, RSI14, голоса SuperTrend), рыночный снимок, базовые ставки из `HistoricalStatsService`, если доступны.
+- `build_input(proposal)` — собирает нормализованный словарь: пара, сторона, стратегия, ТФ, вход, стоп, тейк, `stop_pct`, `rr_ratio`, причина правил, метрики деривативов (`funding_rate_pct`, `oi_change_24h_pct`), индикаторы на момент сигнала (`atr_pct`, `mark_deviation_pct`, отношение цены к EMA200, RSI14, голоса SuperTrend), рыночный снимок, базовые ставки из `HistoricalStatsService`, если доступны.
 - `input_digest` — SHA-256 от сохранённого `input_snapshot`, а не от свежего расчёта: иначе отпечаток менялся бы со временем.
 - `evaluate(proposal, force=False)` — вызывает провайдера, сохраняет вердикт.
 - `run(account=None, limit=None)` — выбирает карточки без вердикта, оценивает, возвращает счётчики.
