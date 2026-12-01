@@ -575,6 +575,10 @@ class SchedulerBatchCollectionTests(TestCase):
             client.save_candles.return_value = 0
 
             def rows(symbol, timeframe, limit):
+                # Задержка держит поток занятым, пока пул не поднимет остальные:
+                # иначе одна быстрая задача успевает забрать все пары, и тест
+                # падает не из-за ошибки в коде, а из-за планировщика потоков.
+                time.sleep(0.05)
                 name = threading.current_thread().name
                 used.setdefault(name, set()).add(id(client))
                 return [{'timestamp': timezone.now(), 'open': Decimal('1'),
