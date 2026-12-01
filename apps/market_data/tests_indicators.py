@@ -268,6 +268,8 @@ class IndicatorSnapshotTests(TestCase):
             is_active=True,
         )
         self.last_ts = timezone.now() - timedelta(hours=3)
+        # Отсечка now - 1h приходится ровно на последнюю свечу.
+        self.now = self.last_ts + timedelta(hours=1)
         anchor = self.last_ts - timedelta(hours=259)
         objs = []
         for i in range(260):
@@ -283,7 +285,6 @@ class IndicatorSnapshotTests(TestCase):
                 volume=1,
             ))
         Candle.objects.bulk_create(objs)
-        self.cutoff = self.last_ts + timedelta(hours=1)
 
     def _add_candle(self, close, timestamp):
         return Candle.objects.create(
@@ -298,15 +299,53 @@ class IndicatorSnapshotTests(TestCase):
         )
 
     def test_snapshot_ignores_candles_after_cutoff(self):
-        before = indicator_snapshot(self.pair, '1h', now=self.cutoff)
-        self._add_candle(close=9999, timestamp=self.cutoff)
-        after = indicator_snapshot(self.pair, '1h', now=self.cutoff)
+        before = indicator_snapshot(self.pair, '1h', now=self.now)
+        self._add_candle(close=9999, timestamp=self.now)
+        after = indicator_snapshot(self.pair, '1h', now=self.now)
         self.assertEqual(before, after)
         self.assertEqual(after['close'], 150.0)
         self.assertIsNotNone(after['ema200'])
         self.assertEqual(after['bars'], 260)
 
+    def test_candle_exactly_at_cutoff_is_included(self):
+        # Свеча ровно на closed_candle_cutoff уже закрыта и входит в выборку.
+        later = self.last_ts + timedelta(hours=2)
+        self._add_candle(close=777, timestamp=self.last_ts + timedelta(hours=1))
+        snap = indicator_snapshot(self.pair, '1h', now=later)
+        self.assertEqual(snap['bars'], 261)
+        self.assertEqual(snap['close'], 777.0)
+
     def test_snapshot_without_enough_candles_returns_empty(self):
         snap = indicator_snapshot(self.bare_pair, '1h')
+        self.assertEqual(snap, {
+            'close': None, 'ema200': None, 'ema50': None, 'rsi14': None,
+            'supertrend': [None, None, None], 'atr_pct': None,
+            'bars': 0, 'last_candle_at': None,
+        })
+
+    def test_short_history_leaves_long_periods_empty(self):
+        short_pair = TradingPair.objects.create(
+            symbol='SHORT/USDT:USDT',
+            exchange=self.account,
+            base_asset='SHORT',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        anchor = self.last_ts - timedelta(hours=99)
+        objs = []
+        for i in range(100):
+            objs.append(Candle(
+                pair=short_pair,
+                timeframe='1h',
+                timestamp=anchor + timedelta(hours=i),
+                open=100,
+                high=101,
+                low=99,
+                close=100,
+                volume=1,
+            ))
+        Candle.objects.bulk_create(objs)
+        snap = indicator_snapshot(short_pair, '1h', now=self.now)
+        self.assertIsNotNone(snap['ema50'])
         self.assertIsNone(snap['ema200'])
-        self.assertEqual(snap['bars'], 0)
+        self.assertEqual(snap['bars'], 100)

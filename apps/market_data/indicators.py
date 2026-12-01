@@ -275,7 +275,7 @@ def compute_chart_payload(
     }
 
 
-def _last_value(series: list[float | None]):
+def _last_value(series: list[float | int | None]) -> float | int | None:
     """Последнее непустое значение ряда или None."""
     for value in reversed(series):
         if value is not None:
@@ -333,13 +333,15 @@ def indicator_snapshot(pair: TradingPair, timeframe: str = '4h', now=None) -> di
         _band, direction = _supertrend(bars, period, multiplier)
         supertrend.append(_last_value(direction))
 
+    atr_pct = average_true_range_pct(bar_tuples)
+
     return {
         'close': closes[-1],
         'ema200': _last_value(_ema(closes, 200)),
         'ema50': _last_value(_ema(closes, 50)),
         'rsi14': _last_value(_rsi(closes, 14)),
         'supertrend': supertrend,
-        'atr_pct': average_true_range_pct(bar_tuples),
+        'atr_pct': round(atr_pct, 3) if atr_pct is not None else None,
         'bars': len(bars),
         'last_candle_at': bars[-1].ts.isoformat(),
     }
