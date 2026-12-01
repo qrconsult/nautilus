@@ -361,8 +361,38 @@
         }
     }
 
+    /**
+     * Заполняет список «Мои тикеры» активными парами счёта.
+     * Контрол скрыт, если пар нет: пустой селект только мешает.
+     */
+    function renderMyTickers() {
+        var wrap = $('#myTickersWrap');
+        var sel = $('#myTickersSelect');
+        if (!wrap || !sel) return;
+        var items = toArray((state.bootstrap || {}).watchlist)
+            .slice()
+            .sort(function (a, b) {
+                return String(a.symbol || '').localeCompare(String(b.symbol || ''));
+            });
+        if (!items.length) {
+            sel.innerHTML = '';
+            wrap.classList.add('hidden');
+            return;
+        }
+        var html = '';
+        items.forEach(function (p) {
+            var sym = String(p.symbol || '');
+            var selected = sym === state.symbol ? ' selected' : '';
+            html += '<option value="' + escapeHtml(sym) + '"' + selected + '>' + escapeHtml(sym) + '</option>';
+        });
+        sel.innerHTML = html;
+        if (!sel.value && items.length) sel.value = String(items[0].symbol || '');
+        wrap.classList.remove('hidden');
+    }
+
     function renderWatchlist() {
         renderSnapshotStaleBadge();
+        renderMyTickers();
         var host = $('#watchList');
         if (!host) return;
         var allItems = toArray((state.bootstrap || {}).watchlist);
@@ -408,6 +438,10 @@
         host.innerHTML = html || emptyBlock;
         var count = $('#railCount');
         if (count) count.textContent = String(allItems.length);
+        var activeRow = host.querySelector('.watch-row.active');
+        if (activeRow && typeof activeRow.scrollIntoView === 'function') {
+            activeRow.scrollIntoView({ block: 'nearest' });
+        }
     }
 
     function hideMarketResults() {
@@ -1359,6 +1393,13 @@
                 if (window.NautilusNav) window.NautilusNav.syncAccountLinks(state.accountId);
                 updateUrl();
                 loadBootstrap();
+            });
+        }
+
+        var myTickers = $('#myTickersSelect');
+        if (myTickers) {
+            myTickers.addEventListener('change', function () {
+                focusSymbol(this.value);
             });
         }
 

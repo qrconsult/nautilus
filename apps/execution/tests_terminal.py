@@ -524,6 +524,27 @@ class TerminalApiTests(TestCase):
         self.assertContains(resp, 'id="myTickersSelect"')
         self.assertContains(resp, 'Мои тикеры')
 
+    def test_terminal_bootstrap_lists_all_active_pairs_for_my_tickers(self):
+        second = TradingPair.objects.create(
+            symbol='ETH/USDT:USDT',
+            exchange=self.account,
+            base_asset='ETH',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        inactive = TradingPair.objects.create(
+            symbol='SOL/USDT:USDT',
+            exchange=self.account,
+            base_asset='SOL',
+            quote_asset='USDT',
+            is_active=False,
+        )
+        data = self.client.get(f'/api/terminal/bootstrap/?account_id={self.account.id}').json()
+        symbols = [row['symbol'] for row in data['watchlist']]
+        self.assertIn(self.pair.symbol, symbols)
+        self.assertIn(second.symbol, symbols)
+        self.assertNotIn(inactive.symbol, symbols)
+
     def test_saas_shell_pages_render_cleanly(self):
         UserTradingProfile.objects.update_or_create(
             user=self.user, defaults={'has_completed_onboarding': True},
@@ -600,7 +621,7 @@ class TerminalApiTests(TestCase):
         page = self.client.get(f'/terminal/?account_id={self.account.id}')
         self.assertEqual(page.status_code, 200)
         self.assertContains(page, 'id="radarStaleBadge"')
-        self.assertContains(page, 'terminal/app.js?v=20261127h')
+        self.assertContains(page, 'terminal/app.js?v=20261201a')
 
         js_text = Path(settings.BASE_DIR, 'static', 'js', 'terminal', 'app.js').read_text(encoding='utf-8')
         self.assertIn('snapshots_stale', js_text)
