@@ -3,12 +3,26 @@ from unittest.mock import patch
 from django.test import SimpleTestCase
 
 from apps.strategies.arbitrage import (
+    DEFAULT_ARB_EXCHANGES,
     CrossExchangeArbitrageScanner,
     _fetch_exchange_snapshot,
 )
 
 
 class ArbitrageScannerTests(SimpleTestCase):
+    def test_default_exchanges_all_exist_in_ccxt(self):
+        # Идентификатор, которого нет в ccxt, молча выпадает из сравнения цен:
+        # скан «успешен», но биржа не участвует. Так выпал gateio после
+        # переименования в gate.
+        import ccxt
+
+        from apps.execution.mvp_views import POPULAR_EXCHANGES
+
+        for exchange_id in DEFAULT_ARB_EXCHANGES:
+            self.assertIn(exchange_id, ccxt.exchanges, f'{exchange_id} отсутствует в ccxt')
+        for exchange_id in POPULAR_EXCHANGES:
+            self.assertIn(exchange_id, ccxt.exchanges, f'{exchange_id} отсутствует в ccxt')
+
     def test_scan_computes_price_and_funding_spreads(self):
         mock_snaps = {
             'bybit': {

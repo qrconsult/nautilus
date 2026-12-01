@@ -46,7 +46,9 @@ from apps.strategies.studio import (
 )
 
 POPULAR_EXCHANGES = (
-    'bybit', 'binance', 'okx', 'bitget', 'gateio',
+    # В ccxt биржа Gate называется `gate`; идентификатор `gateio` удалён в 4.x,
+    # и старый вариант молча выпадал из сканирования как ненайденный.
+    'bybit', 'binance', 'okx', 'bitget', 'gate',
     'kucoin', 'mexc', 'htx', 'bingx', 'kraken',
 )
 

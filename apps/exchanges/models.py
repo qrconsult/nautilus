@@ -14,7 +14,7 @@ class ExchangeAccount(models.Model):
     exchange_id = models.CharField(
         max_length=64,
         default='bybit',
-        help_text="Идентификатор биржи CCXT (bybit, binance, okx, bitget, kucoin, gateio, kraken, bingx, hyperliquid, dydx и т.д.)"
+        help_text="Идентификатор биржи CCXT (bybit, binance, okx, bitget, kucoin, gate, kraken, bingx, hyperliquid, dydx и т.д.)"
     )
     api_key = EncryptedCharField(max_length=512, blank=True)
     api_secret = EncryptedCharField(max_length=512, blank=True)

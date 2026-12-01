@@ -11,7 +11,10 @@ import ccxt
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ARB_EXCHANGES = ('bybit', 'binance', 'okx', 'bitget', 'gateio', 'mexc')
+DEFAULT_ARB_EXCHANGES = (
+    # `gate` — актуальный идентификатор Gate в ccxt (прежний `gateio` удалён).
+    'bybit', 'binance', 'okx', 'bitget', 'gate', 'mexc',
+)
 DEFAULT_ARB_SYMBOLS = (
     'BTC/USDT:USDT',
     'ETH/USDT:USDT',
