@@ -85,6 +85,26 @@ def maybe_rotate_pairs(force: bool = False) -> int:
     return updated
 
 
+def run_verdicts():
+    """Теневой проход ИИ по карточкам сигналов. Сбой не роняет цикл."""
+    from apps.decision.verdicts import SignalVerdictService
+    try:
+        result = SignalVerdictService.run()
+    except Exception as exc:
+        logger.warning("AI verdict pass failed: %s", exc)
+        return {}
+
+    if not result.get('enabled'):
+        return result
+    if result.get('evaluated') or result.get('expired'):
+        logger.info("AI verdicts: %s", result)
+    # Молчаливо пустой проход — тоже событие: чаще всего это исчерпанный бюджет
+    # или отсутствие ключа. Без строки в логе проход выглядит как «работает».
+    if result.get('skipped_budget'):
+        logger.warning("AI verdicts: бюджет прохода исчерпан, очередь не пуста: %s", result)
+    return result
+
+
 def run_full_cycle(force_secondary: bool = False):
     """Один цикл: данные, RSS, funding и ротация пар по расписанию."""
     global _LAST_FUNDING_BACKFILL_TS, _LAST_RSS_SYNC_TS, _LAST_ROTATION_TS
@@ -96,6 +116,10 @@ def run_full_cycle(force_secondary: bool = False):
 
     count = run_market_data_scheduler()
     now_mono = time.monotonic()
+
+    # Теневой проход идёт сразу после сбора данных и до RSS: сбор первичен,
+    # вердикт вторичен и не должен задерживать обновление знаний.
+    run_verdicts()
 
     if _LAST_RSS_SYNC_TS is None or (now_mono - _LAST_RSS_SYNC_TS) >= RSS_SYNC_INTERVAL_SEC:
         sync_rss()

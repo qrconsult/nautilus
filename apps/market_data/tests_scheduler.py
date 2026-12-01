@@ -37,12 +37,31 @@ class SchedulerTasksTests(SimpleTestCase):
              patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
              patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss, \
+             patch('apps.market_data.management.commands.run_scheduler.run_verdicts'), \
              patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
             os.environ.pop('NAUTILUS_SCHEDULER_SOURCE', None)
             call_command('run_scheduler', once=True, verbosity=0)
             self.assertEqual(os.environ.get('NAUTILUS_SCHEDULER_SOURCE'), 'worker')
         funding.assert_called_once()
         rss.assert_called_once()
+
+    def test_run_full_cycle_calls_verdict_pass(self):
+        with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+             patch('apps.market_data.management.commands.run_scheduler.run_verdicts') as verdicts, \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+             patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+            call_command('run_scheduler', once=True, verbosity=0)
+        verdicts.assert_called_once()
+
+    def test_verdict_failure_does_not_break_cycle(self):
+        # сбой внутри прохода ловится в run_verdicts, поэтому рвём сервис, а не обёртку
+        with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+             patch('apps.decision.verdicts.SignalVerdictService.run', side_effect=RuntimeError('сбой')), \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+             patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+            call_command('run_scheduler', once=True, verbosity=0)  # не бросает
 
     def test_run_full_cycle_throttles_funding_backfill_and_rss_sync(self):
         now_box = {'t': 1000.0}
@@ -56,6 +75,7 @@ class SchedulerTasksTests(SimpleTestCase):
              patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=1) as sched, \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding', return_value=0) as funding, \
              patch('apps.market_data.management.commands.run_scheduler.sync_rss', return_value={}) as rss, \
+             patch('apps.market_data.management.commands.run_scheduler.run_verdicts'), \
              patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
             run_scheduler_cmd.run_full_cycle()
             now_box['t'] += 300.0
