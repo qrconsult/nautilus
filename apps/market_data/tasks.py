@@ -276,13 +276,19 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
     return proposal, size_usd, qty
 
 
-def _pairs_that_must_stay(account, limit: int = 0) -> tuple[set[int], int] | None:
+def _pairs_that_must_stay(
+    account, limit: int = 0, strategy_mode: str = '',
+) -> tuple[set[int], int] | None:
     """
     Пары, которые нельзя выкинуть из цикла ради ликвидности.
 
     По ним открыта позиция, висит карточка или ещё не посчитан исход. Цена
     такой пары обязана обновляться каждый цикл: иначе трейлинг-стоп, проверка
     стопа и учёт PnL по открытой сделке молча перестают работать.
+
+    В режиме рабочего набора сюда же попадают все пары плана: если связка
+    выпадет из отбора по ликвидности, её сигнал не посчитается, и набор молча
+    перестанет торговать.
 
     Возвращает (пары, сколько карточек не поместилось) либо None, если список
     определить не удалось. None — это сигнал «не отбирай пары вовсе»: ошибка
@@ -299,6 +305,17 @@ def _pairs_that_must_stay(account, limit: int = 0) -> tuple[set[int], int] | Non
     except Exception as exc:
         logger.warning("Не удалось прочитать открытые позиции: %s", exc)
         return None
+    if str(strategy_mode or '').upper() == 'WATCHLIST':
+        try:
+            from apps.strategies.models import SignalPlanLink
+
+            must_stay.update(
+                SignalPlanLink.objects.filter(pair__exchange=account, is_enabled=True)
+                .values_list('pair_id', flat=True)
+            )
+        except Exception as exc:
+            logger.warning("Не удалось прочитать рабочий набор: %s", exc)
+            return None
     try:
         must_stay.update(
             CarryPosition.objects.filter(account=account, status='OPEN')
@@ -437,7 +454,9 @@ def run_market_data_scheduler():
             # Пары, которые нельзя терять из цикла: по ним открыты позиции,
             # висят карточки или ещё считается исход. Без их цены трейлинг-стоп,
             # проверка стопа и учёт PnL по открытой сделке просто не выполняются.
-            protected = _pairs_that_must_stay(acc, limit=liquidity_limit)
+            protected = _pairs_that_must_stay(
+                acc, limit=liquidity_limit, strategy_mode=strategy_mode,
+            )
             if protected is None:
                 # Список определить не удалось. Отбирать пары без защиты
                 # нельзя: это ровно та ошибка, от которой он и защищает.

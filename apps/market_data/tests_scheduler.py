@@ -748,6 +748,41 @@ class ProtectedPairsTests(TestCase):
         self.assertNotIn(pair.id, protected)
         self.assertEqual(truncated, 0)
 
+    def test_watchlist_plan_pairs_are_protected(self):
+        """Связка рабочего набора не должна выпадать из цикла по ликвидности.
+
+        Если её пара окажется за пределами отбора, сигнал по ней просто не
+        посчитается — и рабочий набор молча перестанет торговать.
+        """
+        from apps.strategies.models import SignalPlanLink
+
+        pair = self.pairs['AAA/USDT:USDT']
+        SignalPlanLink.objects.create(
+            pair=pair, strategy='trend_breakout', timeframe='1d',
+        )
+
+        protected, truncated = _pairs_that_must_stay(
+            self.account, strategy_mode='WATCHLIST',
+        )
+
+        self.assertIn(pair.id, protected)
+        self.assertEqual(truncated, 0)
+
+    def test_plan_pairs_are_not_protected_in_other_modes(self):
+        """В остальных режимах план не влияет на отбор пар."""
+        from apps.strategies.models import SignalPlanLink
+
+        pair = self.pairs['AAA/USDT:USDT']
+        SignalPlanLink.objects.create(
+            pair=pair, strategy='trend_breakout', timeframe='1d',
+        )
+
+        protected, _truncated = _pairs_that_must_stay(
+            self.account, strategy_mode='AUTO',
+        )
+
+        self.assertNotIn(pair.id, protected)
+
     def test_truncation_keeps_cards_with_nearest_deadline(self):
         """РЈСЃРµС‡РµРЅРёРµ РЅРµ РґРѕР»Р¶РЅРѕ РЅР°РІСЃРµРіРґР° РѕСЃС‚Р°РІР»СЏС‚СЊ РІ С†РёРєР»Рµ РѕРґРЅРё Рё С‚Рµ Р¶Рµ РєР°СЂС‚РѕС‡РєРё."""
         self._proposal('AAA/USDT:USDT', 5)
