@@ -515,6 +515,15 @@ class TerminalApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['account']['id'], other_account.id)
 
+    def test_terminal_rail_has_my_tickers_select(self):
+        UserTradingProfile.objects.update_or_create(
+            user=self.user, defaults={'has_completed_onboarding': True},
+        )
+        resp = self.client.get(f'/terminal/?account_id={self.account.id}')
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'id="myTickersSelect"')
+        self.assertContains(resp, 'Мои тикеры')
+
     def test_saas_shell_pages_render_cleanly(self):
         UserTradingProfile.objects.update_or_create(
             user=self.user, defaults={'has_completed_onboarding': True},
