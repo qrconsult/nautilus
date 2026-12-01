@@ -884,8 +884,16 @@ Expected: OK, ни одного FAIL.
 - [ ] **Step 2: Включить флаг на рабочей базе и прогнать проход без ключа**
 
 Run: `& ".venv\Scripts\python.exe" manage.py shell -c "from apps.accounts.models import SystemGlobalSettings as S; s=S.get_settings(); s.ai_verdict_enabled=True; s.save()"`
-Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --limit 5`
-Expected: `unavailable > 0`, карточки получили вердикт `UNAVAILABLE` с текстом про ключ, исключений нет.
+Run: `& ".venv\Scripts\python.exe" manage.py run_verdicts --limit 1`
+Expected: `unavailable == 1`, карточка получила вердикт `UNAVAILABLE` с текстом про ключ, исключений нет.
+
+**Затем флаг обязательно выключить обратно:**
+
+Run: `& ".venv\Scripts\python.exe" manage.py shell -c "from apps.accounts.models import SystemGlobalSettings as S; s=S.get_settings(); s.ai_verdict_enabled=False; s.save()"`
+
+Причина строгая. По проекту `UNAVAILABLE` после трёх попыток терминален: карточка уходит из очереди навсегда. Если оставить флаг включённым без ключа, каждый цикл будет штамповать `UNAVAILABLE` по всем карточкам, и к моменту появления ключа вся история окажется испорченной — оценённых карточек не будет ни одной, а теневую статистику собирать будет не на чем. Поэтому проверка идёт с `--limit 1` (одна карточка, не пять), и флаг возвращается в `False`. Включать его — отдельное решение в момент, когда ключ появится.
+
+Ту же мысль записать в проектном документе рядом с настройками: `ai_verdict_enabled` остаётся `False` до появления ключа, проверка исправности не является основанием включать проход.
 
 - [ ] **Step 3: Проверить страницу в браузере Orca**
 
