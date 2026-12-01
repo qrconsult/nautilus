@@ -30,6 +30,10 @@ from apps.market_data.models import DerivativesMetric
 from apps.market_data.services import CryptoCollector
 from apps.execution.models import Position, Order, TradeProposal
 from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutcomeEvaluator
+from apps.execution.verdict_stats import (
+    count_outcomes as _plan_live_counts,
+    profit_factor as _live_profit_factor,
+)
 from apps.risk.services import RiskManager
 from apps.execution.services import ExecutionEngine
 from apps.strategies.services import (
@@ -1488,66 +1492,6 @@ def _analog_plain_cached(pair) -> str:
         _ANALOG_PLAIN_CACHE.clear()
     _ANALOG_PLAIN_CACHE[key] = (now_mono, text)
     return text
-
-
-def _plan_live_counts(account) -> dict:
-    """Считает оценённые живые сделки по связкам счёта.
-
-    Ключ — (символ пары, стратегия, таймфрейм), значения — число сделок и
-    разбивка по исходам. Дубли карточек, отказы риска и ошибки исполнения
-    не считаются: это не сделки, а мусор в архиве. Прогресс набора нужно
-    считать по сделкам, иначе оператор увидит «100 сделок» там, где их 40.
-    """
-    counts: dict = {}
-    rows = (
-        TradeProposal.objects.filter(
-            account=account,
-            outcome_is_final=True,
-            outcome_status__in=FINAL_OUTCOME_STATUSES,
-            outcome_pnl_usd__isnull=False,
-        )
-        .exclude(outcome_failure_reason__in=('DUPLICATE', 'INVALID_RISK', 'EXEC_ERROR'))
-        .values_list('pair__symbol', 'signal', 'outcome_pnl_usd', 'outcome_r')
-    )
-    for symbol, sig, pnl, r_value in rows:
-        payload = sig if isinstance(sig, dict) else {}
-        strategy = str(payload.get('strategy') or 'unknown')
-        timeframe = str(payload.get('timeframe') or '')
-        bucket = counts.setdefault(
-            (symbol, strategy, timeframe),
-            {
-                'count': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
-                'total_pnl': 0.0, 'total_r': 0.0,
-                'gross_win': 0.0, 'gross_loss': 0.0,
-            },
-        )
-        bucket['count'] += 1
-        value = float(pnl or 0)
-        bucket['total_pnl'] += value
-        bucket['total_r'] += float(r_value or 0)
-        if (r_value or 0) > 0:
-            bucket['wins'] += 1
-        elif (r_value or 0) < 0:
-            bucket['losses'] += 1
-        else:
-            bucket['breakeven'] += 1
-        if value > 0:
-            bucket['gross_win'] += value
-        elif value < 0:
-            bucket['gross_loss'] += abs(value)
-    return counts
-
-
-def _live_profit_factor(bucket: dict):
-    """Профит-фактор по живым сделкам. None, если убытков ещё не было.
-
-    Пока убытков нет, делить не на что: «бесконечность» на экране читалась
-    бы как отличный результат по одной-двум сделкам.
-    """
-    gross_loss = float(bucket.get('gross_loss') or 0)
-    if gross_loss <= 0:
-        return None
-    return round(float(bucket.get('gross_win') or 0) / gross_loss, 2)
 
 
 @login_required
