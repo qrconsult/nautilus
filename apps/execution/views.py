@@ -2396,12 +2396,15 @@ def signals_desk_view(request):
     # страница обязана отрисоваться всё равно: отсюда try/except и False/0.
     ai_configured = False
     ai_pending = 0
+    # Отдельный флаг для случая, когда «нет ключа» — неправда: сломан импорт
+    # или упал is_configured. Оператор читает экран, а не лог, и бейдж не
+    # должен приписывать поломку кода отсутствию ключа.
+    ai_status_error = False
     try:
         from apps.decision.verdicts import SignalVerdictService
     except Exception as exc:
-        # Без импорта страница всё равно отрисуется, но бейдж скажет «нет
-        # ключа провайдера» — и это будет неправдой. Причину оставляем в логе.
         logger.warning("AI verdict service недоступен: %s", exc)
+        ai_status_error = True
         SignalVerdictService = None
     if SignalVerdictService is not None:
         try:
@@ -2409,6 +2412,7 @@ def signals_desk_view(request):
         except Exception as exc:
             logger.warning("AI is_configured упал: %s", exc)
             ai_configured = False
+            ai_status_error = True
         try:
             ai_pending = int(SignalVerdictService.pending_count(account))
         except Exception as exc:
@@ -2499,6 +2503,7 @@ def signals_desk_view(request):
         'plan_other_account': plan_other_account,
         'ai_shadow': ai_shadow,
         'ai_configured': ai_configured,
+        'ai_status_error': ai_status_error,
         'ai_pending': ai_pending,
         'process_stale': process_stale,
         'side_filter': side_filter_state,

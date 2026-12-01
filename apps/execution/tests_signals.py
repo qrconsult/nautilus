@@ -2485,6 +2485,33 @@ class PlanShadowStatsTests(TestCase):
         )
         return proposal
 
+    def _shadow_badge_tag(self, html):
+        """Открывающий тег бейджа теневого прогона: класс проверяется по нему.
+
+        `ds-badge-short` и другие классы встречаются в разных блоках страницы,
+        поэтому assertContains по всей странице прошёл бы при любом тоне.
+        """
+        marker = html.find('title="Теневой прогон')
+        self.assertGreaterEqual(marker, 0, "бейдж теневого прогона не найден")
+        tag_start = html.rfind("<span", 0, marker)
+        return html[tag_start:html.find(">", marker) + 1]
+
+    def _ai_column_cell(self, html):
+        """Ячейка колонки «ИИ отклонил» в первой строке рабочего набора.
+
+        Проверять по всей странице нельзя: « · PF » печатается и в колонке
+        живых сделок, и совпадение нашлось бы в чужой ячейке.
+        """
+        box = html.find('id="workingSetBox"')
+        self.assertGreaterEqual(box, 0, "блок рабочего набора не найден")
+        table = html.find('<table class="ds-table">', box)
+        self.assertGreaterEqual(table, 0, "таблица рабочего набора не найдена")
+        body = html.find("<tbody>", table)
+        row = html[body:html.find("</tr>", body)]
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+        self.assertGreaterEqual(len(cells), 8, "в строке меньше восьми ячеек")
+        return re.sub(r"\s+", " ", cells[7]).strip()
+
     @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
     def test_plan_block_shows_shadow_counters(self, _configured):
         self._seed_rejected_card()
@@ -2495,6 +2522,9 @@ class PlanShadowStatsTests(TestCase):
         row = response.context["plan_rows"][0]
         self.assertEqual(row["ai_rejected"], 1)
         self.assertEqual(row["ai_rejected_total"], 1)
+        # rejected_finished=1 < 30 — тон базовый. Без этой проверки замена
+        # всей цепочки на безусловный класс прошла бы незамеченной.
+        self.assertIn("ds-badge-muted", self._shadow_badge_tag(response.content.decode()))
 
     @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
     def test_plan_block_says_ai_not_configured(self, _configured):
@@ -2503,16 +2533,20 @@ class PlanShadowStatsTests(TestCase):
         self.assertFalse(response.context["ai_configured"])
 
     def test_plan_table_header_matches_body_columns(self):
-        # Пропажа одного <th> сдвигает все заголовки на ячейку вправо, и
-        # таблица продолжает рендериться. Поэтому число и порядок колонок
-        # проверяются явно, а не на глаз.
+        # Пропажа одного <th> сдвигает все заголовки влево относительно их
+        # колонок, и таблица продолжает рендериться. Поэтому число и порядок
+        # колонок проверяются явно, а не на глаз.
         response = self.client.get("/signals/", {"account_id": self.account.id})
         html = response.content.decode()
-        start = html.find('<table class="ds-table">')
+        box = html.find('id="workingSetBox"')
+        self.assertGreaterEqual(box, 0, "блок рабочего набора не найден")
+        start = html.find('<table class="ds-table">', box)
         self.assertGreaterEqual(start, 0, "таблица рабочего набора не найдена")
         table = html[start:]
         thead = table[:table.find("</thead>")]
-        headers = [h.strip() for h in re.findall(r"<th>(.*?)</th>", thead, re.S)]
+        headers = [
+            h.strip() for h in re.findall(r"<th\b[^>]*>(.*?)</th>", thead, re.S)
+        ]
         self.assertEqual(headers, [
             "Пара", "Стратегия", "ТФ", "Сделок", "PF", "Просадка",
             "Живых сделок", "ИИ отклонил", "Гейт",
@@ -2542,11 +2576,7 @@ class PlanShadowStatsTests(TestCase):
         # `ds-badge-short` есть и в других блоках страницы (макро-режим, стоп-лоссы),
         # поэтому проверяется именно бейдж теневого прогона: берётся его
         # открывающий тег по title, а не вся страница.
-        marker = html.find('title="Теневой прогон')
-        self.assertGreaterEqual(marker, 0, "бейдж теневого прогона не найден")
-        tag_start = html.rfind("<span", 0, marker)
-        tag = html[tag_start:html.find(">", marker) + 1]
-        self.assertIn("ds-badge-short", tag)
+        self.assertIn("ds-badge-short", self._shadow_badge_tag(html))
 
     @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
     def test_shadow_cell_shows_zero_profit_factor(self, _configured):
@@ -2556,5 +2586,19 @@ class PlanShadowStatsTests(TestCase):
         self._seed_rejected_card()
         response = self.client.get("/signals/", {"account_id": self.account.id})
         # LANGUAGE_CODE='ru-ru' — Django локализует дробную часть в запятую.
-        self.assertContains(response, "PF 0,0")
+        cell = self._ai_column_cell(response.content.decode())
+        self.assertIn("PF 0,0", cell)
         self.assertEqual(response.context["plan_rows"][0]["ai_rejected_pf"], 0.0)
+
+    @patch(
+        "apps.decision.verdicts.SignalVerdictService.is_configured",
+        side_effect=RuntimeError("sdk сломан"),
+    )
+    def test_ai_crash_is_not_reported_as_missing_key(self, _configured):
+        # Сломанный провайдер и отсутствие ключа — разные диагнозы. Если
+        # показать «нет ключа», оператор пойдёт искать ключ, которого не
+        # потерял, вместо того чтобы идти в лог.
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ошибка конфигурации")
+        self.assertNotContains(response, "нет ключа провайдера")
+        self.assertTrue(response.context["ai_status_error"])
