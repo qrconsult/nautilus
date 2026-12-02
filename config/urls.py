@@ -46,6 +46,9 @@ from apps.execution.mvp_views import (
     advisor_view,
     api_advisor_ask,
     api_advisor_config,
+    api_advisor_profiles,
+    api_advisor_profiles_models,
+    api_advisor_profiles_test,
 )
 from apps.market_data.views import api_candles_view
 from apps.strategies.lab_api import api_lab_jobs
@@ -96,6 +99,17 @@ urlpatterns = [
     path('advisor/', advisor_view, name='advisor'),
     path('api/advisor/ask/', api_advisor_ask, name='api_advisor_ask'),
     path('api/advisor/config/', api_advisor_config, name='api_advisor_config'),
+    path('api/advisor/profiles/', api_advisor_profiles, name='api_advisor_profiles'),
+    path(
+        'api/advisor/profiles/models/',
+        api_advisor_profiles_models,
+        name='api_advisor_profiles_models',
+    ),
+    path(
+        'api/advisor/profiles/test/',
+        api_advisor_profiles_test,
+        name='api_advisor_profiles_test',
+    ),
     path('signals/', signals_desk_view, name='signals_desk'),
     path('api/signals/live/', api_signals_live_view, name='api_signals_live'),
     path('carry/', carry_radar_view, name='carry_radar'),

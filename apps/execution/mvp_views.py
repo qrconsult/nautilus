@@ -24,6 +24,8 @@ from apps.decision.advisor import (
     get_advisor_status,
 )
 from apps.decision.influencer_context import InfluencerContextService
+from apps.decision.models import LLMProviderProfile
+from apps.decision.provider_probe import probe_full, probe_quick
 from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService
 from apps.execution.terminal_api import (
@@ -1494,6 +1496,267 @@ def api_advisor_config(request):
         return JsonResponse({'ok': result['ok'], 'check': result})
     saved = NautilusAdvisorService.save_config(data)
     return JsonResponse({'ok': True, 'config': saved})
+
+
+# Профили, которые можно сделать активными: остальные виды провайдера
+# советник обслуживать не умеет.
+_LLM_ACTIVATABLE_KINDS = ('openai_compat', 'google', 'anthropic')
+_LLM_PROFILE_KINDS = tuple(kind for kind, _label in LLMProviderProfile.KIND_CHOICES)
+
+
+def _clear_active_llm_profile(profile: LLMProviderProfile) -> None:
+    """Отключённый профиль не должен остаться системным.
+
+    Иначе советник продолжал бы брать ключ из профиля, который считают
+    удалённым: `get_config` смотрит только на FK, без признака `is_active`.
+    """
+    settings_obj = SystemGlobalSettings.get_settings()
+    if settings_obj.active_llm_profile_id == profile.pk:
+        settings_obj.active_llm_profile = None
+        settings_obj.save()
+
+
+def _llm_profile_payload(profile: LLMProviderProfile) -> dict:
+    """Публичное представление профиля.
+
+    Ключ наружу не отдаётся ни в каком виде — только признак `has_api_key`:
+    секрет не должен попасть ни в JSON, ни в шаблон, ни в лог.
+    """
+    return {
+        'id': profile.pk,
+        'name': profile.name,
+        'kind': profile.kind,
+        'base_url': profile.base_url,
+        'default_model': profile.default_model,
+        'max_tokens': profile.max_tokens,
+        'timeout_sec': profile.timeout_sec,
+        'is_active': profile.is_active,
+        'has_api_key': profile.has_key,
+    }
+
+
+def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = None):
+    """Создать или обновить профиль из тела запроса.
+
+    Пустой `api_key` при обновлении сохраняет действующий ключ: форма приходит
+    с пустым полем, чтобы не показывать секрет, и затирать его нельзя.
+    """
+    name = str(data.get('name') or '').strip()[:64]
+    if not name:
+        return None, _error("Укажите название профиля.", 400)
+    kind = str(data.get('kind') or '').strip() or (profile.kind if profile else 'openai_compat')
+    if kind not in _LLM_PROFILE_KINDS:
+        return None, _error("Неизвестный тип провайдера.", 400)
+
+    if profile is None:
+        profile = LLMProviderProfile()
+    profile.name = name
+    profile.kind = kind
+    if 'base_url' in data:
+        profile.base_url = str(data.get('base_url') or '').strip()[:240]
+    if 'default_model' in data:
+        profile.default_model = str(data.get('default_model') or '').strip()[:120]
+    if 'max_tokens' in data:
+        max_tokens = safe_int(data.get('max_tokens'))
+        if max_tokens is not None and max_tokens > 0:
+            profile.max_tokens = max_tokens
+    if 'timeout_sec' in data:
+        timeout_sec = safe_int(data.get('timeout_sec'))
+        if timeout_sec is not None and timeout_sec > 0:
+            profile.timeout_sec = timeout_sec
+    if isinstance(data.get('is_active'), bool):
+        profile.is_active = data['is_active']
+    if isinstance(data.get('extra_headers'), dict):
+        profile.extra_headers = data['extra_headers']
+    if data.get('clear_api_key'):
+        profile.api_key = ''
+    else:
+        new_key = str(data.get('api_key') or '').strip()
+        if new_key:
+            profile.api_key = new_key
+    profile.save()
+    if not profile.is_active:
+        _clear_active_llm_profile(profile)
+    return profile, None
+
+
+def _llm_probe_spec(data: dict, profile: LLMProviderProfile | None = None) -> dict:
+    """Собрать spec для теста провайдера: тело поверх сохранённого профиля.
+
+    Черновой адрес разрешает ключ только из тела. Иначе сохранённый секрет
+    ушёл бы на хост, который выбрала вызывающая сторона, — то же правило,
+    что и в `NautilusAdvisorService.list_models`.
+    """
+    draft_base_url = data.get('base_url')
+    spec: dict = {}
+    if profile is not None:
+        spec = {
+            'kind': profile.kind,
+            'base_url': profile.base_url,
+            'api_key': profile.api_key,
+            'default_model': profile.default_model,
+            'max_tokens': profile.max_tokens,
+            'timeout_sec': profile.timeout_sec,
+            'extra_headers': dict(profile.extra_headers or {}),
+        }
+    spec.setdefault('kind', 'openai_compat')
+    spec.setdefault('base_url', '')
+    spec.setdefault('api_key', '')
+    spec.setdefault('default_model', '')
+    spec.setdefault('max_tokens', 0)
+    spec.setdefault('timeout_sec', 0)
+    spec.setdefault('extra_headers', {})
+
+    kind = str(data.get('kind') or '').strip()
+    if kind:
+        spec['kind'] = kind
+    if draft_base_url is not None:
+        spec['base_url'] = str(draft_base_url).strip()
+        spec['api_key'] = str(data.get('api_key') or '').strip()
+    else:
+        draft_key = str(data.get('api_key') or '').strip()
+        if draft_key:
+            spec['api_key'] = draft_key
+    model = str(data.get('default_model') or '').strip()
+    if model:
+        spec['default_model'] = model
+    max_tokens = safe_int(data.get('max_tokens'))
+    if max_tokens is not None and max_tokens > 0:
+        spec['max_tokens'] = max_tokens
+    timeout_sec = safe_int(data.get('timeout_sec'))
+    if timeout_sec is not None and timeout_sec > 0:
+        spec['timeout_sec'] = timeout_sec
+    if isinstance(data.get('extra_headers'), dict):
+        spec['extra_headers'] = data['extra_headers']
+    return spec
+
+
+@login_required
+def api_advisor_profiles(request):
+    """Реестр LLM-провайдеров: список, создание, правка, отключение, активация.
+
+    Чтение тоже только для staff: профиль содержит адрес и ключ, а список
+    открывает путь к системным настройкам советника.
+    """
+    if not request.user.is_staff:
+        return _error(
+            "Управление профилями провайдеров доступно только администратору (staff).",
+            403,
+        )
+    if request.method == 'GET':
+        return JsonResponse({
+            'ok': True,
+            'profiles': [_llm_profile_payload(p) for p in LLMProviderProfile.objects.all()],
+            'active_profile_id': SystemGlobalSettings.get_settings().active_llm_profile_id,
+        })
+    if request.method != 'POST':
+        return _error("Метод не поддерживается.", 405)
+    try:
+        data = _parse_json_body(request)
+    except (ValueError, RuntimeError) as exc:
+        return _error(exc, 400)
+
+    action = str(data.get('action') or '').strip().lower()
+    if action in ('create', 'update'):
+        profile = None
+        if action == 'update':
+            profile = LLMProviderProfile.objects.filter(
+                pk=safe_int(data.get('profile_id')),
+            ).first()
+            if profile is None:
+                return _error("Профиль не найден.", 404)
+        profile, failure = _llm_profile_from_request(data, profile)
+        if failure is not None:
+            return failure
+        return JsonResponse({'ok': True, 'profile': _llm_profile_payload(profile)})
+
+    if action not in ('delete', 'activate'):
+        return _error(f"Неизвестное действие: {action or 'пустое'}", 400)
+
+    profile = LLMProviderProfile.objects.filter(
+        pk=safe_int(data.get('profile_id')),
+    ).first()
+    if profile is None:
+        return _error("Профиль не найден.", 404)
+
+    if action == 'delete':
+        profile.is_active = False
+        profile.save()
+        _clear_active_llm_profile(profile)
+        return JsonResponse({'ok': True, 'profile': _llm_profile_payload(profile)})
+
+    if not profile.has_key:
+        return _error("Нельзя активировать профиль без API-ключа.", 400)
+    if profile.kind not in _LLM_ACTIVATABLE_KINDS:
+        return _error("Этот тип провайдера нельзя сделать активным.", 400)
+    # Активация возвращает профиль в работу, даже если он был отключён.
+    profile.is_active = True
+    profile.save()
+    settings_obj = SystemGlobalSettings.get_settings()
+    settings_obj.active_llm_profile = profile
+    settings_obj.save()
+    return JsonResponse({'ok': True, 'profile': _llm_profile_payload(profile)})
+
+
+@login_required
+@require_GET
+def api_advisor_profiles_models(request):
+    """Список моделей провайдера для сохранённого профиля или черновика.
+
+    Не-админу недоступен: список может дотянуться до системного ключа.
+    """
+    if not request.user.is_staff:
+        return _error("Список моделей доступен только администратору (staff).", 403)
+    profile = None
+    profile_id = safe_int(request.GET.get('profile_id'))
+    if profile_id is not None:
+        profile = LLMProviderProfile.objects.filter(pk=profile_id).first()
+        if profile is None:
+            return _error("Профиль не найден.", 404)
+    kind = str(request.GET.get('kind') or '').strip()
+    draft_base_url = request.GET.get('base_url')
+    if draft_base_url is not None:
+        # Черновой адрес: ключ только из черновика, сохранённый не подставляем.
+        base_url = str(draft_base_url).strip()
+        api_key = str(request.GET.get('api_key') or '').strip() or None
+        if profile is not None and not kind:
+            kind = profile.kind
+    elif profile is not None:
+        base_url = profile.base_url
+        api_key = profile.api_key or None
+        kind = kind or profile.kind
+    else:
+        base_url = None
+        api_key = str(request.GET.get('api_key') or '').strip() or None
+    wants_refresh = str(request.GET.get('refresh') or '').strip() in ('1', 'true', 'yes')
+    result = NautilusAdvisorService.list_models(
+        kind, refresh=wants_refresh, base_url=base_url, api_key=api_key,
+    )
+    return JsonResponse(result)
+
+
+@login_required
+@require_POST
+def api_advisor_profiles_test(request):
+    """Быстрый или полный тест провайдера без сохранения профиля."""
+    if not request.user.is_staff:
+        return _error("Тест провайдера доступен только администратору (staff).", 403)
+    try:
+        data = _parse_json_body(request)
+    except (ValueError, RuntimeError) as exc:
+        return _error(exc, 400)
+    profile = None
+    profile_id = safe_int(data.get('profile_id'))
+    if profile_id is not None:
+        profile = LLMProviderProfile.objects.filter(pk=profile_id).first()
+        if profile is None:
+            return _error("Профиль не найден.", 404)
+    mode = str(data.get('mode') or 'quick').strip().lower()
+    if mode not in ('quick', 'full'):
+        return _error("Неизвестный режим проверки.", 400)
+    spec = _llm_probe_spec(data, profile)
+    result = probe_full(spec) if mode == 'full' else probe_quick(spec)
+    return JsonResponse({**result, 'ok': bool(result.get('ok'))})
 
 
 @login_required
