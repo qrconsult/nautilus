@@ -151,7 +151,8 @@ class LLMProviderProfileAdmin(admin.ModelAdmin):
 
 - [ ] **Step 4: Create migrations**
 
-Run: `manage.py makemigrations decision accounts`
+Run: `manage.py makemigrations decision --name llmproviderprofile`
+Run: `manage.py makemigrations accounts --name active_llm_profile`
 Expected: `0005_llmproviderprofile.py` и `0025_active_llm_profile.py`.
 
 - [ ] **Step 5: Run test to verify it passes**
@@ -330,8 +331,10 @@ class ListModelsDraftTests(TestCase):
         NautilusAdvisorService.list_models(
             'openai_compat', refresh=True, base_url='https://a.example/v1', api_key='k1',
         )
+        # Второй вызов без refresh: при кэше по одному backend он вернул бы
+        # список первого адреса и не сходил бы на второй.
         NautilusAdvisorService.list_models(
-            'openai_compat', refresh=True, base_url='https://b.example/v1', api_key='k2',
+            'openai_compat', refresh=False, base_url='https://b.example/v1', api_key='k2',
         )
         urls = [c[0][0] for c in mock_get.call_args_list]
         self.assertEqual(urls, ['https://a.example/v1/models', 'https://b.example/v1/models'])
@@ -523,7 +526,9 @@ class AdvisorProfilesApiTests(TestCase):
         self.assertNotIn('nvapi-secret', resp.content.decode('utf-8'))
 
     def test_activate_sets_settings(self):
-        profile = LLMProviderProfile.objects.create(name='P', kind='openai_compat')
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='sk-test',
+        )
         resp = self.client.post(
             '/api/advisor/profiles/',
             data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
@@ -659,6 +664,17 @@ git commit -m "fix(advisor): max_tokens и таймаут берутся из п
 - [ ] **Step 1: Write the failing test**
 
 ```python
+from types import SimpleNamespace
+
+from django.test import TestCase
+
+from apps.accounts.models import SystemGlobalSettings
+from apps.decision.models import LLMProviderProfile
+from apps.decision.verdicts import (
+    SignalVerdictService, VerdictConfigError, _call_provider,
+)
+
+
 class VerdictCallConfigTests(TestCase):
     def test_profile_supplies_openai_compat_config(self):
         profile = LLMProviderProfile.objects.create(
@@ -680,7 +696,9 @@ class VerdictCallConfigTests(TestCase):
         self.assertEqual(cfg['max_tokens'], 4000)
         self.assertTrue(SignalVerdictService.is_configured())
 
-    @patch('apps.decision.verdicts.OpenAI')
+    # Патчится openai.OpenAI: _call_provider импортирует SDK внутри функции,
+    # поэтому имени на уровне модуля verdicts нет.
+    @patch('openai.OpenAI')
     def test_openai_compat_branch_uses_base_url_and_max_tokens(self, mock_openai):
         mock_client = mock_openai.return_value
         mock_client.chat.completions.create.return_value.choices = [
@@ -754,35 +772,48 @@ git commit -m "feat(verdicts): профиль провайдера и ветка
 ### Task 8: Миграция данных — профиль из старых настроек и новые таймауты
 
 **Files:**
+- Create: `apps/decision/provider_registry.py`
+- Modify: `apps/accounts/models.py:183-194`
 - Create: `apps/decision/migrations/0006_seed_profile_from_settings.py`
 - Create: `apps/accounts/migrations/0026_raise_verdict_limits.py`
 - Test: `apps/decision/tests_provider_profiles.py`
 
 **Interfaces:**
 - Consumes: `LLMProviderProfile`, `AdvisorCredential`, `SystemGlobalSettings`.
-- Produces: профиль из старых настроек; значения `ai_verdict_timeout_sec=120`, `ai_verdict_budget_sec=300`, `ai_verdict_batch_size=5`.
+- Produces: `seed_profile_from_settings() -> LLMProviderProfile | None`; профиль из старых настроек; дефолты `ai_verdict_timeout_sec=120`, `ai_verdict_budget_sec=300`, `ai_verdict_batch_size=5`.
 
 - [ ] **Step 1: Write the failing test**
 
 ```python
-class SeedProfileMigrationTests(TestCase):
+class SeedProfileTests(TestCase):
     def test_profile_without_key_is_not_activated(self):
-        from apps.decision.migrations import _seed_profile_if_missing
-
         settings = SystemGlobalSettings.get_settings()
         settings.default_llm_provider = 'google'
         settings.default_model_name = 'gemini-2.5-flash'
         settings.save()
         AdvisorCredential.set_key('')
 
-        _seed_profile_if_missing(apps.get_app_config('decision'), None)
+        seed_profile_from_settings()
 
         profile = LLMProviderProfile.objects.filter(kind='google').first()
         self.assertIsNotNone(profile)
         settings.refresh_from_db()
         self.assertIsNone(settings.active_llm_profile_id)
 
-    def test_verdict_limits_are_raised(self):
+    def test_profile_with_key_is_activated(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'anthropic'
+        settings.default_model_name = 'claude-3-5-haiku-20241022'
+        settings.save()
+        AdvisorCredential.set_key('sk-ant-test')
+
+        seed_profile_from_settings()
+
+        settings.refresh_from_db()
+        self.assertIsNotNone(settings.active_llm_profile_id)
+        self.assertEqual(settings.active_llm_profile.kind, 'anthropic')
+
+    def test_verdict_limits_have_new_defaults(self):
         settings = SystemGlobalSettings.get_settings()
         self.assertEqual(settings.ai_verdict_timeout_sec, 120)
         self.assertEqual(settings.ai_verdict_budget_sec, 300)
@@ -791,25 +822,45 @@ class SeedProfileMigrationTests(TestCase):
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `manage.py test apps.decision.tests_provider_profiles.SeedProfileMigrationTests --parallel 1`
-Expected: FAIL — `_seed_profile_if_missing` отсутствует; значения остались 20/60/10.
+Run: `manage.py test apps.decision.tests_provider_profiles.SeedProfileTests --parallel 1`
+Expected: FAIL — `seed_profile_from_settings` отсутствует; значения остались 20/60/10.
 
-- [ ] **Step 3: Implement migrations**
+- [ ] **Step 3: Implement `provider_registry.py`**
 
-`0006_seed_profile_from_settings.py` содержит функцию `_seed_profile_if_missing(apps, schema_editor)` и `RunPython` в `migrations.RunPython.noop` для отката. Логика: если `active_llm_profile` уже задан — выход; если `default_llm_provider` не входит в `('google', 'anthropic', 'openai')` — выход; создать профиль с `kind` (для `openai` — `openai_compat`, `base_url=''`), `default_model`, ключом из `AdvisorCredential`; активировать только при непустом ключе.
+```python
+def seed_profile_from_settings():
+    """Создать профиль из старых настроек, если реестр ещё пуст.
 
-`0026_raise_verdict_limits.py` обновляет единственную строку настроек: `ai_verdict_timeout_sec=120`, `ai_verdict_budget_sec=300`, `ai_verdict_batch_size=5`. Откат — прежние значения.
+    Профиль без ключа создаётся, но не активируется: иначе система
+    решит, что провайдер настроен, и вердикты начнут падать.
+    """
+```
 
-- [ ] **Step 4: Run migrations and tests**
+Функция: если `active_llm_profile` уже задан — вернуть `None`; если `default_llm_provider` не входит в `('google', 'anthropic', 'openai')` — вернуть `None`; иначе создать `LLMProviderProfile` с `kind` (`openai` → `openai_compat`, `base_url=''`), `default_model` из настроек, ключом из `AdvisorCredential`; активировать только при непустом ключе.
+
+- [ ] **Step 4: Change model defaults**
+
+В `apps/accounts/models.py` заменить дефолты: `ai_verdict_batch_size` 10 → 5, `ai_verdict_timeout_sec` 20 → 120, `ai_verdict_budget_sec` 60 → 300. Help-тексты не менять.
+
+- [ ] **Step 5: Create the two migrations**
+
+`0006_seed_profile_from_settings.py` — `RunPython` вызывает `seed_profile_from_settings()`; откат `migrations.RunPython.noop`.
+
+`0026_raise_verdict_limits.py` — обновляет существующую строку `SystemGlobalSettings` значениями 120/300/5; откат — 20/60/10.
+
+Run: `manage.py makemigrations accounts --name raise_verdict_limits`
+(миграцию `0006` создать вручную по образцу `0005`).
+
+- [ ] **Step 6: Run migrations and tests**
 
 Run: `manage.py migrate`
-Run: `manage.py test apps.decision.tests_provider_profiles.SeedProfileMigrationTests --parallel 1`
-Expected: PASS, 2 tests.
+Run: `manage.py test apps.decision.tests_provider_profiles.SeedProfileTests --parallel 1`
+Expected: PASS, 3 tests.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
-git add apps/decision/migrations/0006_seed_profile_from_settings.py apps/accounts/migrations/0026_raise_verdict_limits.py apps/decision/tests_provider_profiles.py
+git add apps/decision/provider_registry.py apps/accounts/models.py apps/decision/migrations/0006_seed_profile_from_settings.py apps/accounts/migrations/0026_raise_verdict_limits.py apps/decision/tests_provider_profiles.py
 git commit -m "feat(decision): миграция профиля из старых настроек и новые лимиты вердиктов"
 ```
 
