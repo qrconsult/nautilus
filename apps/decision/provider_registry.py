@@ -1,6 +1,8 @@
 """Перенос старых настроек провайдера в реестр профилей."""
 
-from apps.decision.models import AdvisorCredential, LLMProviderProfile
+# Импорт нужен только для аннотации возврата: сама работа идёт с моделями,
+# которые передаёт вызывающая сторона (миграция — исторические).
+from apps.decision.models import LLMProviderProfile
 
 _PROVIDER_KINDS = {
     'openai': 'openai_compat',
@@ -8,16 +10,52 @@ _PROVIDER_KINDS = {
     'anthropic': 'anthropic',
 }
 
-_KIND_NAMES = dict(LLMProviderProfile.KIND_CHOICES)
+
+def _resolve_models(models):
+    """Вернуть тройку моделей и признак «настоящие, а не исторические».
+
+    Миграция передаёт `apps` реестра, чтобы читать схему своего места в
+    графе, а не текущую. Обычный вызов работает с настоящими моделями.
+    """
+    if models is None:
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.decision.models import AdvisorCredential
+
+        return SystemGlobalSettings, AdvisorCredential, LLMProviderProfile, True
+    return (
+        models.get_model('accounts', 'SystemGlobalSettings'),
+        models.get_model('decision', 'AdvisorCredential'),
+        models.get_model('decision', 'LLMProviderProfile'),
+        False,
+    )
 
 
-def seed_profile_from_settings():
+def _read_legacy_key(credential_model, is_real):
+    """Прочитать старый ключ провайдера; на нечитаемом секрете вернуть пусто.
+
+    Перехват намеренно широкий: при смене FERNET_KEY/SECRET_KEY расшифровка
+    бросает InvalidToken, и миграция упала бы так же при каждом повторе,
+    заблокировав все остальные миграции. Нечитаемый ключ не должен мешать
+    переносу профиля: профиль просто останется неактивированным. Сам секрет
+    не логируется и в текст ошибки не попадает.
+    """
+    try:
+        if is_real:
+            return (credential_model.get_key() or '').strip()
+        row = credential_model.objects.first()
+        value = row.api_key if row is not None else ''
+        return (value or '').strip()
+    except Exception:
+        return ''
+
+
+def seed_profile_from_settings(models=None) -> LLMProviderProfile | None:
     """Создать профиль из старых настроек, если реестр ещё пуст.
 
     Профиль без ключа создаётся, но не активируется: иначе система
     решит, что провайдер настроен, и вердикты начнут падать.
     """
-    from apps.accounts.models import SystemGlobalSettings
+    SystemGlobalSettings, Credential, Profile, is_real = _resolve_models(models)
 
     settings = SystemGlobalSettings.objects.first()
     if settings is None:
@@ -31,15 +69,13 @@ def seed_profile_from_settings():
         return None
 
     model = str(settings.default_model_name or '').strip()
-    existing = LLMProviderProfile.objects.filter(
-        kind=kind, default_model=model,
-    ).first()
+    existing = Profile.objects.filter(kind=kind, default_model=model).first()
     if existing is not None:
         return existing
 
-    key = (AdvisorCredential.get_key() or '').strip()
-    profile = LLMProviderProfile.objects.create(
-        name=_KIND_NAMES[kind],
+    key = _read_legacy_key(Credential, is_real)
+    profile = Profile.objects.create(
+        name=dict(Profile.KIND_CHOICES)[kind],
         kind=kind,
         base_url='',
         api_key=key,

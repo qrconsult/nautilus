@@ -16,6 +16,7 @@ def raise_verdict_limits(apps, schema_editor):
         'ai_verdict_timeout_sec',
         'ai_verdict_budget_sec',
         'ai_verdict_batch_size',
+        'updated_at',
     ])
 
 
@@ -32,6 +33,7 @@ def lower_verdict_limits(apps, schema_editor):
         'ai_verdict_timeout_sec',
         'ai_verdict_budget_sec',
         'ai_verdict_batch_size',
+        'updated_at',
     ])
 
 

@@ -1,3 +1,4 @@
+import importlib
 import json
 import os
 import shutil
@@ -7,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
+from cryptography.fernet import InvalidToken
+from django.apps import apps as django_apps
 from django.db import connection
 from django.test import TestCase
 
@@ -910,4 +913,98 @@ class SeedProfileTests(TestCase):
         self.assertEqual(settings.ai_verdict_timeout_sec, 120)
         self.assertEqual(settings.ai_verdict_budget_sec, 300)
         self.assertEqual(settings.ai_verdict_batch_size, 5)
+
+    def test_unreadable_key_does_not_break_seed(self):
+        """Нечитаемый старый секрет не роняет перенос: профиль без ключа."""
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'google'
+        settings.default_model_name = 'gemini-2.5-flash'
+        settings.save()
+
+        with patch(
+            'apps.decision.models.AdvisorCredential.get_key',
+            side_effect=InvalidToken,
+        ):
+            profile = seed_profile_from_settings()
+
+        self.assertIsNotNone(profile)
+        self.assertFalse(profile.has_key)
+        settings.refresh_from_db()
+        self.assertIsNone(settings.active_llm_profile_id)
+
+    def test_seed_works_with_historical_models(self):
+        """Путь миграции: исторические модели дают то же поведение."""
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'google'
+        settings.default_model_name = 'gemini-2.5-flash'
+        settings.save()
+        AdvisorCredential.set_key('')
+
+        profile = seed_profile_from_settings(django_apps)
+
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.kind, 'google')
+        self.assertEqual(profile.name, 'Google Gemini')
+        self.assertFalse(profile.has_key)
+        settings.refresh_from_db()
+        self.assertIsNone(settings.active_llm_profile_id)
+
+    def test_seed_with_historical_models_activates_profile_with_key(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'anthropic'
+        settings.default_model_name = 'claude-3-5-haiku-20241022'
+        settings.save()
+        AdvisorCredential.set_key('sk-ant-test')
+
+        seed_profile_from_settings(django_apps)
+
+        settings.refresh_from_db()
+        self.assertIsNotNone(settings.active_llm_profile_id)
+        self.assertEqual(settings.active_llm_profile.kind, 'anthropic')
+
+
+class VerdictLimitsMigrationTests(TestCase):
+    """Данные обновляет только RunPython миграции 0026 — проверяем его напрямую."""
+
+    @staticmethod
+    def _migration():
+        return importlib.import_module(
+            'apps.accounts.migrations.0026_raise_verdict_limits',
+        )
+
+    def _row_with_old_limits(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.ai_verdict_timeout_sec = 20
+        settings.ai_verdict_budget_sec = 60
+        settings.ai_verdict_batch_size = 10
+        settings.save()
+        return settings
+
+    def test_forward_raises_limits_of_existing_row(self):
+        settings = self._row_with_old_limits()
+
+        self._migration().raise_verdict_limits(django_apps, None)
+
+        settings.refresh_from_db()
+        self.assertEqual(settings.ai_verdict_timeout_sec, 120)
+        self.assertEqual(settings.ai_verdict_budget_sec, 300)
+        self.assertEqual(settings.ai_verdict_batch_size, 5)
+
+    def test_reverse_restores_old_limits(self):
+        settings = SystemGlobalSettings.get_settings()
+
+        self._migration().lower_verdict_limits(django_apps, None)
+
+        settings.refresh_from_db()
+        self.assertEqual(settings.ai_verdict_timeout_sec, 20)
+        self.assertEqual(settings.ai_verdict_budget_sec, 60)
+        self.assertEqual(settings.ai_verdict_batch_size, 10)
+
+    def test_no_row_is_not_created(self):
+        SystemGlobalSettings.objects.all().delete()
+
+        self._migration().raise_verdict_limits(django_apps, None)
+
+        self.assertEqual(SystemGlobalSettings.objects.count(), 0)
+
 
