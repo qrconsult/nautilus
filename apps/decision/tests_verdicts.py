@@ -17,6 +17,7 @@ from apps.decision.verdicts import (
     VerdictProviderError,
     _call_provider,
     _parse_payload,
+    _pending_queryset,
 )
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import TradeProposal
@@ -80,6 +81,15 @@ class VerdictTestBase(TestCase):
             user=self.user, name='Bybit', exchange_id='bybit',
             balance_usdt=5000, is_testnet=False, is_active=True,
         )
+        # Проход отказывается работать без готового провайдера (I-1в), а ключа
+        # в тестах нет по определению. Подмена одна на весь базовый класс:
+        # сами проверки is_configured живут в VerdictProviderConfigTests и
+        # этой подмены не получают.
+        configured = patch.object(
+            SignalVerdictService, 'is_configured', return_value=True,
+        )
+        configured.start()
+        self.addCleanup(configured.stop)
         self.pair = TradingPair.objects.create(
             exchange=self.account, symbol='BTC/USDT:USDT',
             base_asset='BTC', quote_asset='USDT', is_active=True,
@@ -471,6 +481,48 @@ class VerdictRunTests(VerdictTestBase):
         self._make_card(mode='PAPER')
         self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
 
+    def test_run_without_provider_is_skipped_and_writes_nothing(self):
+        # Без ключа проход не должен трогать очередь: иначе каждая карточка
+        # получила бы «нет ответа» и выгорела бы до появления ключа.
+        self._make_card()
+        with patch.object(SignalVerdictService, 'is_configured', return_value=False):
+            result = SignalVerdictService.run(account=self.account)
+        self.assertTrue(result['skipped_not_configured'])
+        self.assertEqual(result['evaluated'], 0)
+        self.assertEqual(result['expired'], 0)
+        self.assertFalse(SignalVerdict.objects.exists())
+
+    @patch(
+        'apps.decision.verdicts._call_provider',
+        return_value='{"is_approved": true, "confidence": 0.7, "risk_level": "LOW", "reasoning": "Ок"}',
+    )
+    def test_result_reports_skipped_not_configured_false_when_ready(self, _call):
+        # Вызывающий код читает ключ без проверок: он обязан быть всегда.
+        self._make_card()
+        result = SignalVerdictService.run(account=self.account, limit=1)
+        self.assertFalse(result['skipped_not_configured'])
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_force_requeues_exhausted_card(self, call):
+        card = self._make_card()
+        for _ in range(3):
+            SignalVerdictService.run(account=self.account, limit=1)
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+        call.side_effect = None
+        call.return_value = (
+            '{"is_approved": false, "confidence": 0.8, "risk_level": "HIGH", '
+            '"reasoning": "Против тренда"}'
+        )
+        result = SignalVerdictService.run(
+            account=self.account, limit=1, force=True,
+        )
+        self.assertEqual(result['evaluated'], 1)
+        verdict = SignalVerdict.objects.get(proposal=card)
+        self.assertEqual(verdict.decision, 'REJECT')
+        self.assertEqual(verdict.attempts, 4)
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
 
 class VerdictPayloadTests(SimpleTestCase):
     """Контракт разбора ответа: мусор не должен превращаться в вердикт."""
@@ -538,3 +590,80 @@ class VerdictProviderConfigTests(TestCase):
         self.settings_row.save()
         with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value='sk-deepseek'):
             self.assertFalse(SignalVerdictService.is_configured())
+
+
+class VerdictConfigFailureTests(VerdictTestBase):
+    """Конфигурационный сбой не расходует попытки: очередь не выгорает.
+
+    До правки три «ключа нет» превращали карточку в терминальный UNAVAILABLE,
+    и к моменту появления ключа оценивать было нечего.
+    """
+
+    NO_KEY_ENV = {'GEMINI_API_KEY': '', 'OPENAI_API_KEY': '', 'ANTHROPIC_API_KEY': ''}
+
+    def setUp(self):
+        super().setUp()
+        self.settings_row = SystemGlobalSettings.get_settings()
+        self.settings_row.default_llm_provider = 'google'
+        self.settings_row.default_model_name = 'gemini-2.5-flash'
+        self.settings_row.save()
+
+    def test_missing_key_does_not_burn_attempts(self):
+        with patch.dict(os.environ, self.NO_KEY_ENV), \
+                patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value=''):
+            for _ in range(3):
+                verdict = SignalVerdictService.evaluate(self.proposal)
+                self.assertEqual(verdict.decision, 'UNAVAILABLE')
+                self.assertEqual(verdict.attempts, 0)
+                self.assertIn('Ключ провайдера не задан', verdict.error)
+            self.assertEqual(SignalVerdictService.pending_count(self.account), 1)
+
+    def test_unsupported_provider_does_not_burn_attempts(self):
+        # deepseek есть в PROVIDER_CHOICES, но ветки вызова у него нет:
+        # это дефект настройки, а не сбой вызова.
+        self.settings_row.default_llm_provider = 'deepseek'
+        self.settings_row.default_model_name = 'deepseek-chat'
+        self.settings_row.save()
+        with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value='sk-deepseek'):
+            for _ in range(3):
+                verdict = SignalVerdictService.evaluate(self.proposal)
+                self.assertEqual(verdict.decision, 'UNAVAILABLE')
+                self.assertEqual(verdict.attempts, 0)
+                self.assertIn('не поддерживается', verdict.error)
+            self.assertEqual(SignalVerdictService.pending_count(self.account), 1)
+
+    @patch('apps.decision.verdicts._call_provider', side_effect=VerdictProviderError('сбой'))
+    def test_real_provider_failure_still_burns_attempts(self, _call):
+        # Защита от отмены штатного предела: настоящий сбой вызова по-прежнему
+        # считается попыткой и выводит карточку из очереди после третьей.
+        for _ in range(3):
+            verdict = SignalVerdictService.evaluate(self.proposal)
+        self.assertEqual(verdict.attempts, 3)
+        self.assertEqual(verdict.decision, 'UNAVAILABLE')
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+
+class VerdictPendingQuerysetTests(VerdictTestBase):
+    """Очередь по умолчанию не отдаёт выгоревшие карточки, --force отдаёт."""
+
+    def _exhausted(self, error='сбой'):
+        SignalVerdict.objects.create(
+            proposal=self.proposal, account=self.account, decision='UNAVAILABLE',
+            attempts=3, error=error, pair_symbol='BTC/USDT:USDT',
+        )
+
+    def test_exhausted_card_is_hidden_without_force(self):
+        self._exhausted()
+        self.assertEqual(list(_pending_queryset(self.account)), [])
+        self.assertEqual(
+            list(_pending_queryset(self.account, include_exhausted=True)),
+            [self.proposal],
+        )
+
+    def test_too_old_card_stays_terminal_even_with_force(self):
+        # Возраст есть возраст: force не воскрешает карточку, у которой
+        # свечей для честного входа уже не собрать.
+        self._exhausted(error='TOO_OLD')
+        self.assertEqual(
+            list(_pending_queryset(self.account, include_exhausted=True)), [],
+        )

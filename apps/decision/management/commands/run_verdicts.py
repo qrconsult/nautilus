@@ -22,6 +22,10 @@ class Command(BaseCommand):
             '--account', type=int, default=None,
             help='ID ExchangeAccount; без флага обрабатываются все аккаунты',
         )
+        parser.add_argument(
+            '--force', action='store_true',
+            help='Переоценить карточки с исчерпанными попытками',
+        )
 
     def handle(self, *args, **options):
         limit = options.get('limit')
@@ -39,10 +43,19 @@ class Command(BaseCommand):
             if account is None:
                 raise CommandError(f"Аккаунт #{account_id} не найден.")
 
-        result = SignalVerdictService.run(account=account, limit=limit)
+        result = SignalVerdictService.run(
+            account=account, limit=limit, force=bool(options.get('force')),
+        )
 
         if not result.get('enabled'):
             self.stdout.write("Теневой проход ИИ выключен в настройках.")
+            return
+
+        if result.get('skipped_not_configured'):
+            self.stdout.write(
+                "Проход пропущен: провайдер не настроен (нет ключа или "
+                "выбранный провайдер не поддерживается). Очередь не тронута."
+            )
             return
 
         self.stdout.write(

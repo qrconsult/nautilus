@@ -49,3 +49,21 @@ class RunVerdictsCommandTests(TestCase):
             with self.assertRaises(CommandError):
                 call_command('run_verdicts', limit=-1, stdout=StringIO())
         run.assert_not_called()
+
+    def test_force_flag_is_passed_to_run(self):
+        # Путь восстановления после выгоревшей очереди: без проброса флага
+        # команда не умеет вернуть карточки с attempts >= 3.
+        with patch(
+            'apps.decision.management.commands.run_verdicts.SignalVerdictService.run',
+            return_value={'enabled': True, 'skipped_not_configured': False},
+        ) as run:
+            call_command('run_verdicts', force=True, stdout=StringIO())
+        self.assertTrue(run.call_args.kwargs.get('force'))
+
+    def test_force_is_off_by_default(self):
+        with patch(
+            'apps.decision.management.commands.run_verdicts.SignalVerdictService.run',
+            return_value={'enabled': True, 'skipped_not_configured': False},
+        ) as run:
+            call_command('run_verdicts', stdout=StringIO())
+        self.assertFalse(run.call_args.kwargs.get('force'))

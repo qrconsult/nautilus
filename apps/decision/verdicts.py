@@ -89,6 +89,15 @@ class VerdictProviderError(Exception):
     """Единственный сбой, который теневой проход превращает в UNAVAILABLE."""
 
 
+class VerdictConfigError(VerdictProviderError):
+    """Сбой настройки, а не вызова: ключа нет или провайдер не поддержан.
+
+    Отдельный класс нужен, чтобы не расходовать попытки: три «ключа нет»
+    не должны превращать карточку в терминальный UNAVAILABLE — иначе к
+    моменту, когда ключ появится, оценивать будет нечего.
+    """
+
+
 class VerdictPayload(BaseModel):
     """Ровно четыре ключа, которые обязана вернуть модель."""
 
@@ -206,9 +215,9 @@ def _call_provider(
     provider = str(provider or '').strip().lower()
 
     if provider == 'local':
-        raise VerdictProviderError('Провайдер local не поддерживается теневым проходом')
+        raise VerdictConfigError('Провайдер local не поддерживается теневым проходом')
     if not api_key:
-        raise VerdictProviderError('Ключ провайдера не задан')
+        raise VerdictConfigError('Ключ провайдера не задан')
 
     try:
         timeout = max(1, int(timeout_sec or 20))
@@ -263,7 +272,7 @@ def _call_provider(
     except Exception as exc:
         raise VerdictProviderError(str(exc)) from exc
 
-    raise VerdictProviderError(
+    raise VerdictConfigError(
         f'Провайдер {provider} не поддерживается теневым проходом',
     )
 
@@ -278,16 +287,21 @@ def _empty_run_result(enabled: bool) -> dict:
         'unavailable': 0,
         'skipped_budget': False,
         'expired': 0,
+        'skipped_not_configured': False,
     }
 
 
-def _pending_queryset(account=None):
+def _pending_queryset(account=None, include_exhausted: bool = False):
     """Карточки, которым ещё нужен вердикт, в порядке создания.
 
     Фильтра по `status` здесь нет осознанно: завершённые сделки по определению
     уже не PENDING, и с таким фильтром теневая статистика осталась бы на нуле
     навсегда. Вход собирается из свечей, обрезанных на `created_at`, поэтому
     поздняя оценка не заглядывает в будущее.
+
+    `include_exhausted` — путь восстановления: после выгоревшей очереди карточки
+    с `attempts >= MAX_ATTEMPTS` возвращаются в работу. Возраст не сбрасывается:
+    `TOO_OLD` остаётся терминальным при любом флаге.
     """
     queryset = TradeProposal.objects.filter(mode='MANUAL').select_related(
         'pair', 'account',
@@ -295,13 +309,14 @@ def _pending_queryset(account=None):
     if account is not None:
         queryset = queryset.filter(account=account)
 
-    queryset = queryset.filter(
-        Q(ai_verdict__isnull=True)
-        | Q(
-            ai_verdict__decision='UNAVAILABLE',
-            ai_verdict__attempts__lt=MAX_ATTEMPTS,
-        ),
-    )
+    if not include_exhausted:
+        queryset = queryset.filter(
+            Q(ai_verdict__isnull=True)
+            | Q(
+                ai_verdict__decision='UNAVAILABLE',
+                ai_verdict__attempts__lt=MAX_ATTEMPTS,
+            ),
+        )
     # TOO_OLD — терминальный вердикт: попыток больше не будет.
     return queryset.exclude(ai_verdict__error='TOO_OLD').order_by('created_at')
 
@@ -424,6 +439,8 @@ class SignalVerdictService:
         # с записью, а не необработанным исключением внутри build_input.
         snapshot = {}
         digest = ''
+        # Признак «провайдера не спрашивали»: попытка не потрачена.
+        config_failed = False
         # Один запрос настроек на сигнал: тот же объект уходит в resolve_provider.
         settings = SystemGlobalSettings.get_settings()
         provider, model_name, api_key = SignalVerdictService.resolve_provider(settings)
@@ -449,6 +466,15 @@ class SignalVerdictService:
                 settings.ai_verdict_timeout_sec,
             )
             payload = _parse_payload(raw)
+        except VerdictConfigError as exc:
+            decision = 'UNAVAILABLE'
+            confidence = None
+            risk_level = ''
+            reasoning = ''
+            error = str(exc)
+            # Попытка не потрачена: провайдер не спрашивали. Счётчик остаётся
+            # прежним, и карточка не выгорит из очереди.
+            config_failed = True
         except VerdictProviderError as exc:
             decision = 'UNAVAILABLE'
             confidence = None
@@ -464,6 +490,9 @@ class SignalVerdictService:
 
         latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
 
+        previous_attempts = existing.attempts if existing is not None else 0
+        attempts_value = previous_attempts if config_failed else previous_attempts + 1
+
         verdict, _ = SignalVerdict.objects.update_or_create(
             proposal=proposal,
             defaults={
@@ -477,7 +506,7 @@ class SignalVerdictService:
                 'prompt_version': PROMPT_VERSION,
                 'latency_ms': latency_ms,
                 # Монотонный счётчик вызовов: сбой не обнуляет историю попыток.
-                'attempts': (existing.attempts if existing is not None else 0) + 1,
+                'attempts': attempts_value,
                 'error': error,
                 # Провенанс пишется и при сбое, иначе повтор затрёт вход неудачи.
                 'input_digest': digest,
@@ -497,15 +526,31 @@ class SignalVerdictService:
         return _pending_queryset(account).count()
 
     @staticmethod
-    def run(account=None, limit: int | None = None, budget_sec: int | None = None) -> dict:
+    def run(
+        account=None,
+        limit: int | None = None,
+        budget_sec: int | None = None,
+        force: bool = False,
+    ) -> dict:
         """Один проход по очереди: просрочка, лимит карточек и бюджет по часам.
 
         Возвращает полный набор счётчиков даже при выключенном флаге: вызывающий
-        код читает ключи без проверок.
+        код читает ключи без проверок. `force` возвращает в очередь карточки с
+        исчерпанными попытками — путь восстановления после выгоревшей очереди.
         """
         settings = SystemGlobalSettings.get_settings()
         if not settings.ai_verdict_enabled:
             return _empty_run_result(False)
+
+        if not SignalVerdictService.is_configured():
+            # Проход без ключа бессмысленен и опасен: каждая карточка
+            # получила бы «нет ответа». Отказываемся целиком, не трогая очередь.
+            logger.warning(
+                "AI verdicts: провайдер не настроен, проход пропущен",
+            )
+            result = _empty_run_result(True)
+            result['skipped_not_configured'] = True
+            return result
 
         result = _empty_run_result(True)
 
@@ -521,7 +566,7 @@ class SignalVerdictService:
             or DEFAULT_VERDICT_BUDGET_SEC
         )
 
-        cards = list(_pending_queryset(account))
+        cards = list(_pending_queryset(account, include_exhausted=force))
 
         # Бюджет покрывает весь проход, а не только вызовы провайдера: deadline
         # считается до первой записи, включая проход по просроченным карточкам.
@@ -597,7 +642,7 @@ class SignalVerdictService:
             # заслонять остальные: очередь отсортирована по created_at, и такая
             # карточка встала бы в ту же позицию при каждом прогоне.
             try:
-                verdict = SignalVerdictService.evaluate(proposal)
+                verdict = SignalVerdictService.evaluate(proposal, force=force)
             except Exception as exc:
                 logger.warning(
                     "Теневой вердикт не записан для карточки %s: %s",
