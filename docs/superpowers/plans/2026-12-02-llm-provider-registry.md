@@ -551,6 +551,16 @@ class AdvisorProfilesApiTests(TestCase):
         self.client.force_login(User.objects.create_user('plain', password='pass'))
         resp = self.client.get('/api/advisor/profiles/')
         self.assertEqual(resp.status_code, 403)
+
+    def test_models_endpoint_requires_staff(self):
+        # Список моделей может дотянуться до системного ключа, поэтому
+        # не-админ не должен иметь к нему доступа.
+        self.client.force_login(User.objects.create_user('plain2', password='pass'))
+        resp = self.client.get(
+            '/api/advisor/profiles/models/',
+            {'kind': 'openai_compat', 'base_url': 'https://attacker.example/v1'},
+        )
+        self.assertEqual(resp.status_code, 403)
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -566,7 +576,7 @@ Expected: FAIL — 404 на `/api/advisor/profiles/`.
   - `create`/`update` — валидирует `name`, `kind` из `KIND_CHOICES`, сохраняет; пустой `api_key` при `update` не затирает существующий;
   - `delete` — `is_active=False`;
   - `activate` — `400`, если `not profile.has_key` или `kind` не входит в `('openai_compat', 'google', 'anthropic')`; иначе пишет FK в `SystemGlobalSettings`.
-- `api_advisor_profiles_models`: `@login_required`; берёт `profile_id` или черновик из query (`base_url`, `kind`), ключ — из query, иначе из профиля; возвращает `NautilusAdvisorService.list_models(...)`.
+- `api_advisor_profiles_models`: `@login_required` + `is_staff` (список моделей может дотянуться до системного ключа, поэтому не-админам недоступен); берёт `profile_id` или черновик из query (`base_url`, `kind`), ключ — из query, иначе из профиля; возвращает `NautilusAdvisorService.list_models(...)`. **Черновой `base_url` без чернового ключа — запрос без `Authorization`; сохранённый ключ к чужому адресу не подставляется (см. правило в Task 3).**
 - `api_advisor_profiles_test`: `@login_required` + `is_staff`; `mode` из тела (`quick` по умолчанию); собирает `spec` из тела, подставляя недостающее из профиля; возвращает результат `probe_quick` / `probe_full`.
 
 В `config/urls.py` добавить три маршрута рядом с `api_advisor_config`.
