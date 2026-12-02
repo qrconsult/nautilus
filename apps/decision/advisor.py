@@ -169,6 +169,8 @@ DEFAULT_ADVISOR_CONFIG = {
     'api_key': '',
     'reasoning_effort': 'medium',
     'show_reasoning': True,
+    'max_tokens': 4000,
+    'timeout_sec': 180,
     'system_prompt': (
         'Ты — персональный квантовый трейдинг-ассистент Nautilus. '
         'Опирайся строго на переданные живые свечи, индикаторы, стратегию, позиции и материалы RAG. '
@@ -192,6 +194,14 @@ def _chats_path(user=None) -> Path:
 
 def _config_path() -> Path:
     return Path(settings.BASE_DIR) / 'memory' / 'knowledge' / 'advisor_config.json'
+
+
+def _active_llm_profile():
+    """Активный профиль провайдера или None, если реестр не используется."""
+    from apps.accounts.models import SystemGlobalSettings
+
+    settings = SystemGlobalSettings.get_settings()
+    return settings.active_llm_profile
 
 
 def _detect_pair_from_question(
@@ -639,6 +649,19 @@ class NautilusAdvisorService:
                             cfg[k] = raw[k]
             except Exception:
                 pass
+        cfg['profile_id'] = None
+        cfg['profile_name'] = None
+        profile = _active_llm_profile()
+        if profile is not None:
+            cfg['backend'] = profile.kind
+            cfg['model'] = profile.default_model
+            cfg['base_url'] = profile.base_url
+            cfg['max_tokens'] = profile.max_tokens
+            cfg['timeout_sec'] = profile.timeout_sec
+            cfg['profile_id'] = profile.pk
+            cfg['profile_name'] = profile.name
+            if profile.api_key:
+                cfg['api_key'] = profile.api_key
         if cfg['backend'] not in ALLOWED_BACKENDS:
             cfg['backend'] = 'quant_local'
         if not cfg.get('api_key'):
