@@ -7,10 +7,19 @@ from .models import (
     EventImpact,
     KnowledgeChunk,
     KnowledgeSyncJob,
+    LLMProviderProfile,
     NarrativeCluster,
     SourceCredibility,
     TimelineEvent,
 )
+
+
+@admin.register(LLMProviderProfile)
+class LLMProviderProfileAdmin(admin.ModelAdmin):
+    list_display = ('name', 'kind', 'default_model', 'base_url', 'is_active', 'updated_at')
+    list_filter = ('kind', 'is_active')
+    search_fields = ('name', 'default_model', 'base_url')
+    exclude = ('api_key',)
 
 
 @admin.register(KnowledgeChunk)

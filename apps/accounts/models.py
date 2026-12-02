@@ -192,6 +192,11 @@ class SystemGlobalSettings(models.Model):
         default=60,
         help_text="Бюджет прохода по настенным часам, секунды",
     )
+    active_llm_profile = models.ForeignKey(
+        'decision.LLMProviderProfile', null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='+',
+        help_text='Действующий провайдер ИИ для чата и теневых вердиктов',
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

@@ -29,6 +29,40 @@ class AdvisorCredential(models.Model):
         row.save()
 
 
+class LLMProviderProfile(models.Model):
+    """Сохранённый провайдер: адрес, ключ, модель и лимиты вызова."""
+
+    KIND_CHOICES = [
+        ('openai_compat', 'OpenAI-совместимый'),
+        ('google', 'Google Gemini'),
+        ('anthropic', 'Anthropic'),
+    ]
+
+    name = models.CharField(max_length=64)
+    kind = models.CharField(max_length=24, choices=KIND_CHOICES, default='openai_compat')
+    base_url = models.CharField(max_length=240, blank=True)
+    api_key = EncryptedCharField(max_length=512, blank=True)
+    default_model = models.CharField(max_length=120, blank=True)
+    max_tokens = models.PositiveIntegerField(default=4000)
+    timeout_sec = models.PositiveSmallIntegerField(default=180)
+    extra_headers = models.JSONField(default=dict, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+        verbose_name = 'Профиль LLM-провайдера'
+        verbose_name_plural = 'Профили LLM-провайдеров'
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def has_key(self) -> bool:
+        return bool(self.api_key)
+
+
 class KnowledgeChunk(models.Model):
     """Индексированный фрагмент базы знаний для гибридного RAG с защитой от look-ahead."""
 
