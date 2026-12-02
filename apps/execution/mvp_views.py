@@ -1575,6 +1575,12 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
         if new_key:
             profile.api_key = new_key
     profile.save()
+    if profile.pk is not None and not profile.api_key:
+        # Активный профиль без ключа перестаёт быть системным: `get_config`
+        # тогда откатывается к AdvisorCredential/переменной окружения и
+        # отправляет чужой ключ на адрес этого профиля. Стереть ключ при этом
+        # разрешено — профиль просто выходит из работы.
+        _clear_active_llm_profile(profile)
     if not profile.is_active:
         _clear_active_llm_profile(profile)
     return profile, None
@@ -1613,6 +1619,10 @@ def _llm_probe_spec(data: dict, profile: LLMProviderProfile | None = None) -> di
     if draft_base_url is not None:
         spec['base_url'] = str(draft_base_url).strip()
         spec['api_key'] = str(data.get('api_key') or '').strip()
+        # Дополнительные заголовки могут нести учётные данные. Черновой адрес
+        # выбирает вызывающая сторона, поэтому сохранённые заголовки туда не
+        # уходят: остаются только присланные в теле.
+        spec['extra_headers'] = {}
     else:
         draft_key = str(data.get('api_key') or '').strip()
         if draft_key:
@@ -1687,6 +1697,10 @@ def api_advisor_profiles(request):
 
     if not profile.has_key:
         return _error("Нельзя активировать профиль без API-ключа.", 400)
+    if not str(profile.base_url or '').strip():
+        # С ключом и пустым адресом советник отправил бы этот ключ на публичный
+        # адрес OpenAI — тот же случай, который `probe` отказывается проверять.
+        return _error("Укажите адрес API (base_url) перед активацией.", 400)
     if profile.kind not in _LLM_ACTIVATABLE_KINDS:
         return _error("Этот тип провайдера нельзя сделать активным.", 400)
     # Активация возвращает профиль в работу, даже если он был отключён.

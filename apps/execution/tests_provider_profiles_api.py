@@ -5,7 +5,9 @@ from django.contrib.auth.models import User
 from django.test import TestCase
 
 from apps.accounts.models import SystemGlobalSettings
+from apps.decision.advisor import NautilusAdvisorService
 from apps.decision.models import LLMProviderProfile
+from apps.execution.mvp_views import _llm_probe_spec
 
 
 class AdvisorProfilesApiTests(TestCase):
@@ -33,6 +35,7 @@ class AdvisorProfilesApiTests(TestCase):
     def test_activate_sets_settings(self):
         profile = LLMProviderProfile.objects.create(
             name='P', kind='openai_compat', api_key='test-key-value',
+            base_url='https://provider.example/v1',
         )
         resp = self.client.post(
             '/api/advisor/profiles/',
@@ -115,7 +118,7 @@ class AdvisorProfilesApiTests(TestCase):
     def test_models_draft_address_does_not_get_saved_key(self):
         # Черновой адрес без чернового ключа — запрос без Authorization:
         # сохранённый ключ на чужой хост не подставляется.
-        LLMProviderProfile.objects.create(
+        profile = LLMProviderProfile.objects.create(
             name='P', kind='openai_compat', api_key='stored-key-value',
             base_url='https://saved.example/v1',
         )
@@ -125,11 +128,34 @@ class AdvisorProfilesApiTests(TestCase):
         ) as patched:
             resp = self.client.get(
                 '/api/advisor/profiles/models/',
+                {
+                    'profile_id': profile.pk,
+                    'kind': 'openai_compat',
+                    'base_url': 'https://attacker.example/v1',
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            patched.call_args.kwargs['base_url'], 'https://attacker.example/v1',
+        )
+        self.assertIsNone(patched.call_args.kwargs['api_key'])
+        self.assertNotIn('stored-key-value', resp.content.decode('utf-8'))
+
+    def test_models_draft_address_without_profile_has_no_key(self):
+        # Тот же случай без profile_id: ключ взять неоткуда, кроме query.
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'openai_compat', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.get(
+                '/api/advisor/profiles/models/',
                 {'kind': 'openai_compat', 'base_url': 'https://attacker.example/v1'},
             )
         self.assertEqual(resp.status_code, 200)
-        self.assertNotIn('stored-key-value', resp.content.decode('utf-8'))
-        self.assertIsNone(patched.call_args.kwargs.get('api_key'))
+        self.assertEqual(
+            patched.call_args.kwargs['base_url'], 'https://attacker.example/v1',
+        )
+        self.assertIsNone(patched.call_args.kwargs['api_key'])
 
     def test_test_endpoint_requires_staff(self):
         self.client.force_login(User.objects.create_user('plain3', password='pass'))
@@ -232,3 +258,113 @@ class AdvisorProfilesApiTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(resp.status_code, 400)
+
+    def test_clearing_key_of_active_profile_clears_settings(self):
+        # Активный профиль без ключа перестаёт быть системным: иначе советник
+        # подставит чужой ключ из AdvisorCredential на адрес этого профиля.
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://provider.example/v1',
+        )
+        activate = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(activate.status_code, 200)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
+        )
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update', 'profile_id': profile.pk,
+                'name': 'P', 'clear_api_key': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()['profile']['has_api_key'])
+        profile.refresh_from_db()
+        self.assertFalse(profile.has_key)
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+        self.assertIsNone(
+            NautilusAdvisorService.get_config(mask_secret=False)['profile_id'],
+        )
+
+    def test_activate_rejects_key_without_base_url(self):
+        profile = LLMProviderProfile.objects.create(
+            name='NVIDIA', kind='openai_compat', api_key='stored-key-value',
+        )
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(
+            resp.json()['error'], 'Укажите адрес API (base_url) перед активацией.',
+        )
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+        profile.base_url = 'https://provider.example/v1'
+        profile.save()
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
+        )
+
+    def test_activate_restores_soft_deleted_profile(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://provider.example/v1',
+        )
+        self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        deleted = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'delete', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(deleted.status_code, 200)
+        profile.refresh_from_db()
+        self.assertFalse(profile.is_active)
+
+        restored = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(restored.status_code, 200)
+        profile.refresh_from_db()
+        self.assertTrue(profile.is_active)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
+        )
+        self.assertEqual(
+            NautilusAdvisorService.get_config(mask_secret=False)['profile_id'],
+            profile.pk,
+        )
+
+    def test_probe_spec_drops_stored_headers_for_draft_address(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat',
+            base_url='https://saved.example/v1',
+            extra_headers={'x-api-key': 'header-secret-value'},
+        )
+        draft = _llm_probe_spec({'base_url': 'https://attacker.example/v1'}, profile)
+        self.assertEqual(draft['base_url'], 'https://attacker.example/v1')
+        self.assertEqual(draft['extra_headers'], {})
+
+        # Без чернового адреса заголовки профиля остаются в силе.
+        saved = _llm_probe_spec({}, profile)
+        self.assertEqual(saved['extra_headers'], {'x-api-key': 'header-secret-value'})
