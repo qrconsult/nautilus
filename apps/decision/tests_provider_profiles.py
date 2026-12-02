@@ -373,3 +373,146 @@ class ProviderProbeTests(TestCase):
         self.assertEqual(body['max_tokens'], 200)
         self.assertEqual(body['model'], 'm1')
         self.assertEqual(body['messages'], [{'role': 'user', 'content': 'Ответь ровно: ok'}])
+
+    @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_refuses_non_openai_kind(self, mock_get):
+        """Gemini/Anthropic: запрос не отправляем, честно сообщаем об ограничении."""
+        for kind in ('google', 'anthropic'):
+            with self.subTest(kind=kind):
+                result = probe_quick({
+                    'kind': kind, 'base_url': 'https://x.example/v1',
+                    'api_key': 'k', 'timeout_sec': 5,
+                })
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['mode'], 'quick')
+                self.assertEqual(result['models'], [])
+                self.assertEqual(result['elapsed_sec'], 0.0)
+                self.assertEqual(
+                    result['detail'],
+                    'Тест подключения поддерживает только OpenAI-совместимые провайдеры.',
+                )
+        mock_get.assert_not_called()
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_refuses_non_openai_kind(self, mock_post):
+        for kind in ('google', 'anthropic'):
+            with self.subTest(kind=kind):
+                result = probe_full({
+                    'kind': kind, 'base_url': 'https://x.example/v1',
+                    'api_key': 'k', 'default_model': 'm1', 'timeout_sec': 5,
+                })
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['mode'], 'full')
+                self.assertEqual(result['answer'], '')
+                self.assertFalse(result['reasoning_only'])
+                self.assertEqual(result['elapsed_sec'], 0.0)
+                self.assertEqual(
+                    result['detail'],
+                    'Тест подключения поддерживает только OpenAI-совместимые провайдеры.',
+                )
+        mock_post.assert_not_called()
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_scrubs_key_from_answer(self, mock_post):
+        """Ответ модели может содержать ключ — в интерфейс он уходить не должен."""
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {
+            'choices': [{'message': {'content': 'ключ nvapi-secret принят, ответ: ok'}}],
+        }
+
+        result = probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'nvapi-secret', 'default_model': 'm1', 'timeout_sec': 5,
+        })
+
+        self.assertTrue(result['ok'])
+        self.assertNotIn('nvapi-secret', result['answer'])
+        self.assertIn('ответ: ok', result['answer'])
+        for value in result.values():
+            self.assertNotIn('nvapi-secret', str(value))
+
+    @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_timeout_is_capped_by_profile(self, mock_get):
+        """Сохранённый профиль несёт timeout_sec=180 — быстрый режим не должен ждать столько."""
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {'data': [{'id': 'm1'}]}
+
+        probe_quick({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'timeout_sec': 180,
+        })
+
+        self.assertEqual(mock_get.call_args[1]['timeout'], 15)
+
+    @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_refuses_key_without_base_url(self, mock_get):
+        """Ключ без адреса не должен уехать на публичный адрес OpenAI."""
+        result = probe_quick({'kind': 'openai_compat', 'api_key': 'nvapi-secret', 'base_url': ''})
+
+        self.assertFalse(result['ok'])
+        self.assertIn('base_url', result['detail'])
+        mock_get.assert_not_called()
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_refuses_key_without_base_url(self, mock_post):
+        result = probe_full({
+            'kind': 'openai_compat', 'api_key': 'nvapi-secret', 'base_url': '   ',
+            'default_model': 'm1', 'timeout_sec': 5,
+        })
+
+        self.assertFalse(result['ok'])
+        self.assertIn('base_url', result['detail'])
+        self.assertFalse(result['reasoning_only'])
+        mock_post.assert_not_called()
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_flags_finish_reason_length(self, mock_post):
+        """Обрыв по лимиту без reasoning_content — тоже отдельный исход."""
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {
+            'choices': [{'message': {'content': ''}, 'finish_reason': 'length'}],
+        }
+
+        result = probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'default_model': 'm1', 'max_tokens': 4000, 'timeout_sec': 5,
+        })
+
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['reasoning_only'])
+        self.assertIn('лимит', result['detail'].lower())
+
+    @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_reports_timeout(self, mock_get):
+        import requests as real_requests
+
+        mock_get.side_effect = real_requests.Timeout('connect timed out')
+
+        result = probe_quick({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'timeout_sec': 5,
+        })
+
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['detail'].startswith('Таймаут'))
+        self.assertEqual(result['models'], [])
+
+    @patch('apps.decision.provider_probe.requests.get')
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_empty_spec_does_not_raise(self, mock_post, mock_get):
+        """Спецификация без ключей: обе функции обязаны вернуть результат, не упасть."""
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {'data': []}
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {'choices': []}
+
+        quick = probe_quick({})
+        full = probe_full({})
+
+        self.assertTrue(quick['ok'])
+        self.assertEqual(quick['mode'], 'quick')
+        self.assertEqual(quick['models'], [])
+        self.assertFalse(full['ok'])
+        self.assertEqual(full['mode'], 'full')
+        self.assertEqual(full['answer'], '')
+        self.assertFalse(full['reasoning_only'])

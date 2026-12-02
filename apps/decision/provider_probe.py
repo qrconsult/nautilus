@@ -20,7 +20,17 @@
 уходит с `max_tokens` не меньше `_PROBE_MAX_TOKENS_FLOOR`.
 
 Ключ провайдера не попадает ни в `detail`, ни в текст исключения, ни в лог:
-любой текст перед выдачей проходит через `_redact`.
+любой текст перед выдачей проходит через `_redact`, а `answer` — через
+`_scrub_key` (замена ключа без обрезки: настоящий ответ портить нельзя).
+
+Ограничение: оба режима работают только с OpenAI-совместимым протоколом
+(`kind='openai_compat'`). У профилей Gemini и Anthropic другой протокол, поэтому
+тест для них не делает запрос вовсе и честно сообщает об ограничении — иначе
+4xx от чужого эндпоинта выглядел бы как сломанный провайдер.
+
+Пустой `base_url` при заданном ключе — тоже отказ (`Не задан base_url.`):
+подставлять публичный адрес OpenAI нельзя, иначе ключ другого провайдера уедет
+на чужой хост.
 """
 
 import logging
@@ -41,6 +51,35 @@ _PROBE_MAX_TOKENS_FLOOR = 200
 _PROBE_PROMPT = 'Ответь ровно: ok'
 _DEFAULT_BASE_URL = 'https://api.openai.com/v1'
 _DETAIL_TEXT_LIMIT = 160
+_SUPPORTED_KIND = 'openai_compat'
+_UNSUPPORTED_KIND_DETAIL = (
+    'Тест подключения поддерживает только OpenAI-совместимые провайдеры.'
+)
+_MISSING_BASE_URL_DETAIL = 'Не задан base_url.'
+# Ключ короче этого порога не может быть настоящим секретом провайдера; замена
+# такого значения в тексте ответа только испортила бы его (см. `_scrub_key`).
+_SCRUB_MIN_KEY_LEN = 8
+
+
+def _kind(spec: dict) -> str:
+    """Вид провайдера; отсутствующее значение считаем OpenAI-совместимым."""
+    return str((spec or {}).get('kind') or _SUPPORTED_KIND).strip() or _SUPPORTED_KIND
+
+
+def _preflight_problem(spec: dict) -> str:
+    """Причина, по которой запрос делать нельзя, или пустая строка.
+
+    Проверки стоят до любого сетевого вызова: тест существует ради честного
+    вердикта, а запрос заведомо не туда даёт ложный отказ.
+    """
+    if _kind(spec) != _SUPPORTED_KIND:
+        return _UNSUPPORTED_KIND_DETAIL
+    has_base_url = bool(str((spec or {}).get('base_url') or '').strip())
+    if not has_base_url and _api_key(spec):
+        # Публичный адрес OpenAI здесь не подстановка по умолчанию, а утечка:
+        # ключ другого провайдера ушёл бы на чужой хост.
+        return _MISSING_BASE_URL_DETAIL
+    return ''
 
 
 def _base_url(spec: dict) -> str:
@@ -84,13 +123,22 @@ def _format_seconds(seconds: float) -> str:
     return f'{seconds:.1f}'
 
 
+def _scrub_key(text: object, spec: dict) -> str:
+    """Текст без ключа провайдера, но без обрезки: настоящий ответ портить нельзя."""
+    cleaned = str(text or '')
+    key = _api_key(spec)
+    # Замена идёт только для правдоподобных ключей. Короткое значение — не
+    # секрет, а заглушка (в тестах и формах это 'k'), и его замена калечит сам
+    # текст: при api_key='k' ответ «ok» превратился бы в «o***».
+    if len(key) >= _SCRUB_MIN_KEY_LEN and key in cleaned:
+        cleaned = cleaned.replace(key, '***')
+    return cleaned
+
+
 def _redact(text: object, spec: dict) -> str:
     """Однострочный обрезанный текст без ключа провайдера."""
     cleaned = ' '.join(str(text or '').split())
-    key = _api_key(spec)
-    if key and key in cleaned:
-        cleaned = cleaned.replace(key, '***')
-    return cleaned[:_DETAIL_TEXT_LIMIT]
+    return _scrub_key(cleaned, spec)[:_DETAIL_TEXT_LIMIT]
 
 
 def _response_excerpt(response, spec: dict) -> str:
@@ -122,8 +170,19 @@ def probe_quick(spec: dict) -> dict:
     идентификаторы) и `detail` — предложение по-русски.
     """
     spec = spec or {}
+    problem = _preflight_problem(spec)
+    if problem:
+        return {
+            'ok': False,
+            'mode': 'quick',
+            'elapsed_sec': 0.0,
+            'models': [],
+            'detail': problem,
+        }
     started = time.monotonic()
-    timeout = _timeout_sec(spec, _QUICK_TIMEOUT_SEC)
+    # Быстрый режим ограничен сверху, а не растянут профилем: у сохранённого
+    # профиля timeout_sec=180, и кнопка «Проверить» висела бы три минуты.
+    timeout = min(_timeout_sec(spec, _QUICK_TIMEOUT_SEC), _QUICK_TIMEOUT_SEC)
     try:
         response = requests.get(
             f'{_base_url(spec)}/models',
@@ -203,6 +262,16 @@ def probe_full(spec: dict) -> dict:
     результат — лимит токенов мал, а не провайдер сломан.
     """
     spec = spec or {}
+    problem = _preflight_problem(spec)
+    if problem:
+        return {
+            'ok': False,
+            'mode': 'full',
+            'elapsed_sec': 0.0,
+            'answer': '',
+            'detail': problem,
+            'reasoning_only': False,
+        }
     started = time.monotonic()
     timeout = _timeout_sec(spec, _FULL_TIMEOUT_SEC)
     try:
@@ -280,9 +349,11 @@ def probe_full(spec: dict) -> dict:
         payload = {}
 
     message = {}
+    finish_reason = ''
     choices = payload.get('choices') or []
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get('message') or {}
+        finish_reason = str(choices[0].get('finish_reason') or '')
     if not isinstance(message, dict):
         message = {}
 
@@ -298,21 +369,33 @@ def probe_full(spec: dict) -> dict:
             'ok': True,
             'mode': 'full',
             'elapsed_sec': elapsed,
-            'answer': content,
+            # Ключ мог вернуться в самом ответе (эхо промпта, отладка провайдера):
+            # вырезаем его, не обрезая текст ответа.
+            'answer': _scrub_key(content, spec),
             'detail': f'Модель ответила за {_format_seconds(elapsed)} с.',
             'reasoning_only': False,
         }
 
-    if reasoning.strip():
+    # Обрыв по бюджету провайдер может сообщить двумя способами: текстом
+    # рассуждений или finish_reason='length'. Это один и тот же исход —
+    # лимит кончился раньше, чем модель дошла до ответа.
+    if reasoning.strip() or finish_reason == 'length':
+        if reasoning.strip():
+            detail = (
+                f'Модель потратила весь лимит на рассуждения и не вернула ответ '
+                f'за {_format_seconds(elapsed)} с. Увеличьте max_tokens в профиле.'
+            )
+        else:
+            detail = (
+                f'Провайдер оборвал ответ по лимиту токенов за '
+                f'{_format_seconds(elapsed)} с. Увеличьте max_tokens в профиле.'
+            )
         return {
             'ok': False,
             'mode': 'full',
             'elapsed_sec': elapsed,
             'answer': '',
-            'detail': (
-                f'Модель потратила весь лимит на рассуждения и не вернула ответ '
-                f'за {_format_seconds(elapsed)} с. Увеличьте max_tokens в профиле.'
-            ),
+            'detail': detail,
             'reasoning_only': True,
         }
 
