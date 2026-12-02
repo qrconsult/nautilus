@@ -18,6 +18,7 @@ from apps.decision.advisor import (
 )
 from apps.decision.models import AdvisorCredential, LLMProviderProfile
 from apps.decision.provider_probe import _redact, probe_full, probe_quick
+from apps.decision.provider_registry import seed_profile_from_settings
 from apps.decision.verdicts import (
     SignalVerdictService, VerdictConfigError, _call_provider,
 )
@@ -874,3 +875,39 @@ class VerdictCallConfigTests(TestCase):
         kwargs = mock_openai.return_value.chat.completions.create.call_args[1]
         self.assertEqual(kwargs['model'], 'gpt-4o-mini')
         self.assertEqual(kwargs['model'], cfg['model'])
+
+
+class SeedProfileTests(TestCase):
+    def test_profile_without_key_is_not_activated(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'google'
+        settings.default_model_name = 'gemini-2.5-flash'
+        settings.save()
+        AdvisorCredential.set_key('')
+
+        seed_profile_from_settings()
+
+        profile = LLMProviderProfile.objects.filter(kind='google').first()
+        self.assertIsNotNone(profile)
+        settings.refresh_from_db()
+        self.assertIsNone(settings.active_llm_profile_id)
+
+    def test_profile_with_key_is_activated(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'anthropic'
+        settings.default_model_name = 'claude-3-5-haiku-20241022'
+        settings.save()
+        AdvisorCredential.set_key('sk-ant-test')
+
+        seed_profile_from_settings()
+
+        settings.refresh_from_db()
+        self.assertIsNotNone(settings.active_llm_profile_id)
+        self.assertEqual(settings.active_llm_profile.kind, 'anthropic')
+
+    def test_verdict_limits_have_new_defaults(self):
+        settings = SystemGlobalSettings.get_settings()
+        self.assertEqual(settings.ai_verdict_timeout_sec, 120)
+        self.assertEqual(settings.ai_verdict_budget_sec, 300)
+        self.assertEqual(settings.ai_verdict_batch_size, 5)
+
