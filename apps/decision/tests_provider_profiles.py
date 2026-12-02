@@ -620,3 +620,44 @@ class OpenAiCompatLimitsTests(TestCase):
         )
 
         self.assertEqual(mock_urlopen.call_args[1]['timeout'], 240)
+
+    @patch('urllib.request.urlopen')
+    def test_max_tokens_infinite_is_omitted(self, mock_urlopen):
+        """Бесконечность из JSON (1e400) не должна ронять вызов: ключ не уходит."""
+        self._prepare(mock_urlopen)
+
+        _call_openai_compat(
+            'https://x.example/v1', 'k', 'm1',
+            [{'role': 'user', 'content': 'hi'}],
+            max_tokens=float('inf'), timeout_sec=180,
+        )
+
+        body = json.loads(mock_urlopen.call_args[0][0].data.decode('utf-8'))
+        self.assertNotIn('max_tokens', body)
+
+    @patch('urllib.request.urlopen')
+    def test_max_tokens_float_is_truncated(self, mock_urlopen):
+        """Дробное значение усекается до целого, а не отбрасывается."""
+        self._prepare(mock_urlopen)
+
+        _call_openai_compat(
+            'https://x.example/v1', 'k', 'm1',
+            [{'role': 'user', 'content': 'hi'}],
+            max_tokens=4000.7, timeout_sec=180,
+        )
+
+        body = json.loads(mock_urlopen.call_args[0][0].data.decode('utf-8'))
+        self.assertEqual(body['max_tokens'], 4000)
+
+    @patch('urllib.request.urlopen')
+    def test_timeout_bool_falls_back_to_180(self, mock_urlopen):
+        """bool — не таймаут: True не должен стать таймаутом в одну секунду."""
+        for value in (True, False):
+            with self.subTest(timeout_sec=value):
+                self._prepare(mock_urlopen)
+                _call_openai_compat(
+                    'https://x.example/v1', 'k', 'm1',
+                    [{'role': 'user', 'content': 'hi'}],
+                    max_tokens=4000, timeout_sec=value,
+                )
+                self.assertEqual(mock_urlopen.call_args[1]['timeout'], 180)

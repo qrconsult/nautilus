@@ -275,17 +275,21 @@ def _call_openai_compat(
     # OpenAI-совместимых шлюзов отвергает вместе со всем запросом.
     try:
         max_tokens_int = 0 if isinstance(max_tokens, bool) else int(max_tokens)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_tokens_int = 0
     if max_tokens_int > 0:
         payload_data['max_tokens'] = max_tokens_int
     payload = json.dumps(payload_data).encode('utf-8')
     # timeout=0 у urlopen означал бы неблокирующий вызов, поэтому только > 0.
-    try:
-        timeout_value = float(timeout_sec)
-    except (TypeError, ValueError):
+    # bool и нечисловые значения тоже отбрасываются: float(True) — это 1 с.
+    if isinstance(timeout_sec, bool):
         timeout_value = 0.0
-    if not timeout_value > 0:
+    else:
+        try:
+            timeout_value = float(timeout_sec)
+        except (TypeError, ValueError, OverflowError):
+            timeout_value = 0.0
+    if not 0 < timeout_value < float('inf'):
         timeout_value = 180.0
     headers = {'Content-Type': 'application/json'}
     if api_key:
