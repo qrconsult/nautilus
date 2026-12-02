@@ -48,6 +48,10 @@ MAX_ATTEMPTS = 3
 # у бюджета означают «брать это значение».
 DEFAULT_VERDICT_BUDGET_SEC = 60
 
+# Меньше этого остатка бюджета вызов не начинаем: таймаут съел бы попытку и
+# не дал ответа, а карточка выгорела бы из очереди впустую.
+MIN_CALL_SECONDS = 5
+
 SYSTEM_PROMPT = (
     'Ты — второй фильтр по уже сформированному сигналу правил. '
     'Правила решили, что сетап достоин входа; твоя задача — согласиться или отказать. '
@@ -71,13 +75,17 @@ _ENV_KEYS = {
 
 # Единственные провайдеры, у которых есть ветка вызова в _call_provider.
 # Настройка может выбрать и deepseek, но вызывать его теневым проходом нечем.
-_SUPPORTED_PROVIDERS = ('google', 'openai', 'anthropic')
+# `openai_compat` приходит не из настроек, а из профиля: у него есть адрес.
+_SUPPORTED_PROVIDERS = ('google', 'openai', 'anthropic', 'openai_compat')
 
 # Действующая модель по умолчанию: используется и в вызове, и в провенансе.
+# `openai_compat` — ключ профильного вида: у него нет отдельного умолчания,
+# но резолвер обязан назвать модель так же, как её назовёт вызов.
 _DEFAULT_MODELS = {
     'google': 'gemini-2.5-flash',
     'openai': 'gpt-4o-mini',
     'anthropic': 'claude-3-5-haiku-20241022',
+    'openai_compat': 'gpt-4o-mini',
 }
 
 _RISK_LEVELS = ('LOW', 'MEDIUM', 'HIGH')
@@ -204,13 +212,51 @@ def _parse_payload(raw: str) -> VerdictPayload:
     return payload
 
 
+def _redact_key(text: object, api_key: str) -> str:
+    """Текст без ключа провайдера.
+
+    Длина текста сохраняется: ошибка шлюза нужна целиком как диагностика, её
+    нельзя обрезать. Заменяется только непустой ключ — `str.replace('')`
+    вставил бы маску между каждым символом и превратил текст в мусор.
+    """
+    cleaned = str(text or '')
+    key = str(api_key or '')
+    if key:
+        cleaned = cleaned.replace(key, '***')
+    return cleaned
+
+
+def _capped_timeout(timeout_sec, time_cap: float | None):
+    """Таймаут вызова, урезанный до остатка бюджета прохода.
+
+    `time_cap=None` — бюджета нет, остаётся настроенный таймаут. Меньше
+    секунды ждать бессмысленно: такой вызов всё равно не успеет, а нулевой
+    таймаут в SDK ведёт себя как неблокирующий.
+    """
+    if time_cap is None:
+        return timeout_sec
+    try:
+        remaining = float(time_cap)
+    except (TypeError, ValueError):
+        remaining = 1.0
+    try:
+        configured = float(timeout_sec)
+    except (TypeError, ValueError):
+        configured = remaining
+    return max(1.0, min(configured, remaining))
+
+
 def _call_provider(
     provider, model_name, api_key, system_prompt, user_content, timeout_sec,
+    *, base_url='', max_tokens=None,
 ) -> str:
     """Один синхронный вызов провайдера. Возвращает сырой текст ответа.
 
     SDK импортируются внутри функции: отсутствие одного пакета не должно
     ломать импорт модуля. Любое исключение SDK — VerdictProviderError.
+
+    `base_url` и `max_tokens` — только по имени: прежние позиционные вызовы
+    (google/openai/anthropic) продолжают работать без изменений.
     """
     provider = str(provider or '').strip().lower()
 
@@ -253,6 +299,34 @@ def _call_provider(
                     {'role': 'user', 'content': user_content},
                 ],
                 response_format={'type': 'json_object'},
+            )
+            return completion.choices[0].message.content or ''
+
+        if provider == 'openai_compat':
+            base_url = str(base_url or '').strip()
+            if not base_url:
+                # `None` в OpenAI(...) означает публичный api.openai.com, то есть
+                # ключ чужого шлюза уехал бы не туда. Отказываемся до сети.
+                raise VerdictConfigError(
+                    'Не задан адрес API (base_url) для профиля провайдера.',
+                )
+            from openai import OpenAI
+
+            client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+            # None в теле запроса — это "max_tokens": null, а SDK такой ключ не
+            # выбрасывает: часть шлюзов отвергает запрос с null. Поэтому либо
+            # число, либо параметра нет вовсе.
+            limits = {'max_tokens': max_tokens} if max_tokens else {}
+            completion = client.chat.completions.create(
+                # Модель берётся как есть: умолчание подставляет резолвер,
+                # иначе запись вердикта разошлась бы с настоящим вызовом.
+                model=model_name,
+                messages=[
+                    {'role': 'system', 'content': system_prompt},
+                    {'role': 'user', 'content': user_content},
+                ],
+                temperature=0.2,
+                **limits,
             )
             return completion.choices[0].message.content or ''
 
@@ -394,15 +468,13 @@ class SignalVerdictService:
         return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
     @staticmethod
-    def resolve_provider(settings=None) -> tuple[str, str, str]:
-        """Провайдер, действующая модель и ключ теневого прохода.
+    def _legacy_call_config(settings) -> dict:
+        """Прежний резолв: провайдер, модель и ключ из глобальных настроек.
 
         Модель резолвится здесь один раз: если настройка пуста, берётся
         умолчание провайдера, и запись вердикта хранит ту же модель, что
         реально уходит в вызов.
         """
-        if settings is None:
-            settings = SystemGlobalSettings.get_settings()
         provider = str(settings.default_llm_provider or '').strip().lower()
         model_name = (
             str(settings.default_model_name or '').strip()
@@ -411,23 +483,85 @@ class SignalVerdictService:
 
         # Локальная LLM теневому проходу недоступна: ключа у неё нет.
         if provider == 'local':
-            return provider, model_name, ''
+            api_key = ''
+        else:
+            api_key = (AdvisorCredential.get_key() or '').strip()
+            if not api_key:
+                env_name = _ENV_KEYS.get(provider)
+                api_key = (os.getenv(env_name) or '').strip() if env_name else ''
 
-        api_key = (AdvisorCredential.get_key() or '').strip()
-        if not api_key:
-            env_name = _ENV_KEYS.get(provider)
-            api_key = (os.getenv(env_name) or '').strip() if env_name else ''
-        return provider, model_name, api_key
+        return {
+            'provider': provider,
+            'model': model_name,
+            'api_key': api_key,
+            'base_url': '',
+            'max_tokens': None,
+            'timeout_sec': settings.ai_verdict_timeout_sec,
+            'profile_id': None,
+        }
+
+    @staticmethod
+    def resolve_call_config(settings=None) -> dict:
+        """Полная конфигурация одного вызова: провайдер, модель, ключ и лимиты.
+
+        Активный профиль главнее глобальных настроек: адрес, ключ и лимиты
+        берутся из него целиком, а не смешиваются с файлом Советника. Без
+        профиля остаётся прежний резолв, а `base_url`/`max_tokens` пусты:
+        ветки google/openai/anthropic их не используют.
+        """
+        if settings is None:
+            settings = SystemGlobalSettings.get_settings()
+        profile = settings.active_llm_profile
+        if profile is None:
+            return SignalVerdictService._legacy_call_config(settings)
+        kind = str(profile.kind or '').strip().lower()
+        model = str(profile.default_model or '').strip()
+        if not model:
+            # Пустая модель профиля: умолчание подставляется один раз здесь,
+            # чтобы запись вердикта хранила ту же модель, что уходит в вызов.
+            # Иначе две разные профильные записи выглядели бы одинаково.
+            model = _DEFAULT_MODELS.get(kind) or _DEFAULT_MODELS['openai']
+        return {
+            'provider': kind,
+            'model': model,
+            'api_key': (profile.api_key or '').strip(),
+            'base_url': str(profile.base_url or '').strip(),
+            'max_tokens': profile.max_tokens,
+            'timeout_sec': profile.timeout_sec,
+            'profile_id': profile.pk,
+        }
+
+    @staticmethod
+    def resolve_provider(settings=None) -> tuple[str, str, str]:
+        """Провайдер, действующая модель и ключ теневого прохода.
+
+        Считается через `resolve_call_config`, поэтому профиль и настройки не
+        могут разойтись между вызовом провайдера и записью вердикта.
+        """
+        config = SignalVerdictService.resolve_call_config(settings)
+        return config['provider'], config['model'], config['api_key']
 
     @staticmethod
     def is_configured() -> bool:
         """Готов ли выбранный провайдер к вызову. Для экрана, не для evaluate."""
-        provider, _model_name, api_key = SignalVerdictService.resolve_provider()
-        return bool(api_key) and provider in _SUPPORTED_PROVIDERS
+        config = SignalVerdictService.resolve_call_config()
+        if not config['api_key'] or config['provider'] not in _SUPPORTED_PROVIDERS:
+            return False
+        # Профиль без адреса _call_provider отвергнет: экран не должен
+        # обещать вызов, которого не будет.
+        if config['provider'] == 'openai_compat' and not config['base_url']:
+            return False
+        return True
 
     @staticmethod
-    def evaluate(proposal, force: bool = False) -> SignalVerdict:
-        """Спросить провайдера и записать вердикт в ту же строку при повторе."""
+    def evaluate(
+        proposal, force: bool = False, *, time_cap: float | None = None,
+    ) -> SignalVerdict:
+        """Спросить провайдера и записать вердикт в ту же строку при повторе.
+
+        `time_cap` — остаток бюджета прохода в секундах: одиночный вызов не
+        должен пережить бюджет, поэтому таймаут урезается до остатка.
+        """
         # Читаем из базы, а не через обратную связь: update_or_create обновляет
         # только строку вердикта и кэш `proposal.ai_verdict` не сбрасывает.
         existing = SignalVerdict.objects.filter(proposal=proposal).first()
@@ -441,9 +575,13 @@ class SignalVerdictService:
         digest = ''
         # Признак «провайдера не спрашивали»: попытка не потрачена.
         config_failed = False
-        # Один запрос настроек на сигнал: тот же объект уходит в resolve_provider.
+        # Один запрос настроек на сигнал: тот же объект уходит в резолвер.
         settings = SystemGlobalSettings.get_settings()
-        provider, model_name, api_key = SignalVerdictService.resolve_provider(settings)
+        call_config = SignalVerdictService.resolve_call_config(settings)
+        provider = call_config['provider']
+        model_name = call_config['model']
+        api_key = call_config['api_key']
+        timeout_sec = _capped_timeout(call_config['timeout_sec'], time_cap)
 
         started = time.monotonic()
         raw = ''
@@ -463,7 +601,9 @@ class SignalVerdictService:
                 api_key,
                 SYSTEM_PROMPT,
                 user_content,
-                settings.ai_verdict_timeout_sec,
+                timeout_sec,
+                base_url=call_config['base_url'],
+                max_tokens=call_config['max_tokens'],
             )
             payload = _parse_payload(raw)
         except VerdictConfigError as exc:
@@ -471,7 +611,7 @@ class SignalVerdictService:
             confidence = None
             risk_level = ''
             reasoning = ''
-            error = str(exc)
+            error = _redact_key(exc, api_key)
             # Попытка не потрачена: провайдер не спрашивали. Счётчик остаётся
             # прежним, и карточка не выгорит из очереди.
             config_failed = True
@@ -480,7 +620,9 @@ class SignalVerdictService:
             confidence = None
             risk_level = ''
             reasoning = ''
-            error = str(exc)
+            # Шлюз может отразить заголовок Authorization в теле ошибки:
+            # ключ не должен попасть ни в запись вердикта, ни в экран.
+            error = _redact_key(exc, api_key)
         else:
             decision = 'APPROVE' if payload.is_approved else 'REJECT'
             confidence = payload.confidence
@@ -637,12 +779,20 @@ class SignalVerdictService:
             if _monotonic() >= deadline:
                 result['skipped_budget'] = True
                 break
+            # Остаток бюджета — потолок для одного вызова. Слишком короткий
+            # остаток не начинаем: кончится таймаутом, а он тратит попытку.
+            remaining = deadline - _monotonic()
+            if remaining < MIN_CALL_SECONDS:
+                result['skipped_budget'] = True
+                break
 
             # Одна битая карточка не должна ронять проход и не должна навсегда
             # заслонять остальные: очередь отсортирована по created_at, и такая
             # карточка встала бы в ту же позицию при каждом прогоне.
             try:
-                verdict = SignalVerdictService.evaluate(proposal, force=force)
+                verdict = SignalVerdictService.evaluate(
+                    proposal, force=force, time_cap=remaining,
+                )
             except Exception as exc:
                 logger.warning(
                     "Теневой вердикт не записан для карточки %s: %s",

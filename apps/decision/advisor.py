@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
 from django.conf import settings
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
@@ -39,6 +40,10 @@ ALLOWED_BACKENDS = (
 )
 
 ALLOWED_EFFORT_LEVELS = ('low', 'medium', 'high')
+
+# Движки, которым нужен API-ключ. Ключ в AdvisorCredential один на все
+# движки, поэтому переносить его между этими движками нельзя.
+KEY_BEARING_BACKENDS = ('openai_compat', 'google', 'anthropic')
 
 # Прогресс активных запросов советника (стадия/отмена), доступен из разных потоков.
 _advisor_requests: dict[str, dict] = {}
@@ -169,6 +174,8 @@ DEFAULT_ADVISOR_CONFIG = {
     'api_key': '',
     'reasoning_effort': 'medium',
     'show_reasoning': True,
+    'max_tokens': 4000,
+    'timeout_sec': 180,
     'system_prompt': (
         'Ты — персональный квантовый трейдинг-ассистент Nautilus. '
         'Опирайся строго на переданные живые свечи, индикаторы, стратегию, позиции и материалы RAG. '
@@ -176,6 +183,19 @@ DEFAULT_ADVISOR_CONFIG = {
     ),
     'attach_market_context': True,
 }
+
+# Ключи, которые `save_config` вправе записывать в JSON-файл. Конфигурация
+# активного профиля (max_tokens, timeout_sec, profile_id, profile_name) сюда не
+# входит, поэтому не может просочиться в файл даже при будущих доработках.
+ADVISOR_FILE_KEYS = (
+    'backend',
+    'model',
+    'base_url',
+    'system_prompt',
+    'reasoning_effort',
+    'show_reasoning',
+    'attach_market_context',
+)
 
 
 def _history_path() -> Path:
@@ -192,6 +212,26 @@ def _chats_path(user=None) -> Path:
 
 def _config_path() -> Path:
     return Path(settings.BASE_DIR) / 'memory' / 'knowledge' / 'advisor_config.json'
+
+
+def _read_config_file() -> dict:
+    """Сырое содержимое JSON-файла конфигурации; пустой dict, если файла нет."""
+    path = _config_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _active_llm_profile():
+    """Активный профиль провайдера или None, если реестр не используется."""
+    from apps.accounts.models import SystemGlobalSettings
+
+    global_settings = SystemGlobalSettings.get_settings()
+    return global_settings.active_llm_profile
 
 
 def _detect_pair_from_question(
@@ -227,19 +267,39 @@ def _fmt_price(val: float | None) -> str:
 
 def _call_openai_compat(
     base_url: str, api_key: str, model: str, messages: list[dict],
-    usage_out: dict | None = None,
+    usage_out: dict | None = None, *, max_tokens=None, timeout_sec=180,
 ) -> str:
     url = base_url.rstrip('/') + '/chat/completions'
-    payload = json.dumps({
+    payload_data = {
         'model': model or 'gpt-4o-mini',
         'messages': messages,
         'temperature': 0.3,
-    }).encode('utf-8')
+    }
+    # max_tokens уходит только положительным целым: None, 0 и строки часть
+    # OpenAI-совместимых шлюзов отвергает вместе со всем запросом.
+    try:
+        max_tokens_int = 0 if isinstance(max_tokens, bool) else int(max_tokens)
+    except (TypeError, ValueError, OverflowError):
+        max_tokens_int = 0
+    if max_tokens_int > 0:
+        payload_data['max_tokens'] = max_tokens_int
+    payload = json.dumps(payload_data).encode('utf-8')
+    # timeout=0 у urlopen означал бы неблокирующий вызов, поэтому только > 0.
+    # bool и нечисловые значения тоже отбрасываются: float(True) — это 1 с.
+    if isinstance(timeout_sec, bool):
+        timeout_value = 0.0
+    else:
+        try:
+            timeout_value = float(timeout_sec)
+        except (TypeError, ValueError, OverflowError):
+            timeout_value = 0.0
+    if not 0 < timeout_value < float('inf'):
+        timeout_value = 180.0
     headers = {'Content-Type': 'application/json'}
     if api_key:
         headers['Authorization'] = f'Bearer {api_key}'
     req = urllib.request.Request(url, data=payload, headers=headers, method='POST')
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_value) as resp:
         data = json.loads(resp.read().decode('utf-8'))
     if usage_out is not None and isinstance(data.get('usage'), dict):
         u = data['usage']
@@ -579,7 +639,7 @@ def _describe_provider_error(exc: Exception) -> str:
 
 # Список моделей у CLI-провайдеров запрашивается через дочерний процесс, поэтому
 # кэшируем результат, чтобы открытие настроек не запускало CLI каждый раз.
-_MODELS_CACHE: dict[str, tuple[float, dict]] = {}
+_MODELS_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 _MODELS_CACHE_TTL_SEC = 300
 _MODELS_CMD_TIMEOUT_SEC = 25
 
@@ -629,16 +689,23 @@ class NautilusAdvisorService:
     @classmethod
     def get_config(cls, mask_secret: bool = False) -> dict:
         cfg = dict(DEFAULT_ADVISOR_CONFIG)
-        path = _config_path()
-        if path.exists():
-            try:
-                raw = json.loads(path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict):
-                    for k in DEFAULT_ADVISOR_CONFIG:
-                        if k in raw:
-                            cfg[k] = raw[k]
-            except Exception:
-                pass
+        raw = _read_config_file()
+        for k in DEFAULT_ADVISOR_CONFIG:
+            if k in raw:
+                cfg[k] = raw[k]
+        cfg['profile_id'] = None
+        cfg['profile_name'] = None
+        profile = _active_llm_profile()
+        if profile is not None:
+            cfg['backend'] = profile.kind
+            cfg['model'] = profile.default_model
+            cfg['base_url'] = profile.base_url
+            cfg['max_tokens'] = profile.max_tokens
+            cfg['timeout_sec'] = profile.timeout_sec
+            cfg['profile_id'] = profile.pk
+            cfg['profile_name'] = profile.name
+            if profile.api_key:
+                cfg['api_key'] = profile.api_key
         if cfg['backend'] not in ALLOWED_BACKENDS:
             cfg['backend'] = 'quant_local'
         if not cfg.get('api_key'):
@@ -659,36 +726,59 @@ class NautilusAdvisorService:
 
     @classmethod
     def save_config(cls, patch: dict) -> dict:
-        cur = cls.get_config(mask_secret=False)
+        # Источник истины для файла — его собственное содержимое, а не результат
+        # get_config(): иначе настройки активного профиля попали бы в файл и
+        # пережили его отключение.
+        file_cfg = _read_config_file()
+        previous_backend = file_cfg.get('backend')
+        new_backend = previous_backend
         if 'backend' in patch and patch['backend'] in ALLOWED_BACKENDS:
-            cur['backend'] = patch['backend']
+            new_backend = patch['backend']
+            file_cfg['backend'] = new_backend
+        backend_changed = new_backend != previous_backend
         if 'model' in patch:
-            cur['model'] = str(patch['model'] or '').strip()[:120]
+            file_cfg['model'] = str(patch['model'] or '').strip()[:120]
         if 'base_url' in patch:
-            cur['base_url'] = str(patch['base_url'] or '').strip()[:240]
+            file_cfg['base_url'] = str(patch['base_url'] or '').strip()[:240]
         if 'system_prompt' in patch:
-            cur['system_prompt'] = str(patch['system_prompt'] or '').strip()[:2000]
+            file_cfg['system_prompt'] = str(patch['system_prompt'] or '').strip()[:2000]
         if 'reasoning_effort' in patch:
             eff = str(patch.get('reasoning_effort') or 'medium').strip().lower()
-            cur['reasoning_effort'] = eff if eff in ALLOWED_EFFORT_LEVELS else 'medium'
+            file_cfg['reasoning_effort'] = eff if eff in ALLOWED_EFFORT_LEVELS else 'medium'
         if 'show_reasoning' in patch:
-            cur['show_reasoning'] = bool(patch['show_reasoning'])
+            file_cfg['show_reasoning'] = bool(patch['show_reasoning'])
         if 'attach_market_context' in patch:
-            cur['attach_market_context'] = bool(patch['attach_market_context'])
-        if 'api_key' in patch and str(patch['api_key'] or '').strip():
-            cur['api_key'] = str(patch['api_key']).strip()
-        if patch.get('clear_api_key'):
-            cur['api_key'] = ''
+            file_cfg['attach_market_context'] = bool(patch['attach_market_context'])
 
+        # Ключ провайдера живёт только в AdvisorCredential и в файл не пишется.
+        # Пустой api_key в патче сохраняет уже действующий ключ, а не затирает
+        # его. Исключение — смена движка между двумя ключевыми провайдерами:
+        # AdvisorCredential один на все движки, поэтому ключ Google ушёл бы на
+        # адрес OpenAI. Смена на бесключевой движок и обратно ключ сохраняет:
+        # там он не нужен, и терять его на временном переключении незачем.
         if 'api_key' in patch or patch.get('clear_api_key'):
             from apps.decision.models import AdvisorCredential
 
-            AdvisorCredential.set_key(cur.get('api_key', ''))
+            if patch.get('clear_api_key'):
+                new_api_key = ''
+            else:
+                new_api_key = str(patch.get('api_key') or '').strip()
+                if not new_api_key:
+                    if (
+                        backend_changed
+                        and previous_backend in KEY_BEARING_BACKENDS
+                        and new_backend in KEY_BEARING_BACKENDS
+                    ):
+                        new_api_key = ''
+                    else:
+                        new_api_key = str(
+                            cls.get_config(mask_secret=False).get('api_key') or ''
+                        )
+            AdvisorCredential.set_key(new_api_key)
 
         path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        file_cfg = dict(cur)
-        file_cfg['api_key'] = ''
+        file_cfg = {k: file_cfg[k] for k in ADVISOR_FILE_KEYS if k in file_cfg}
         path.write_text(json.dumps(file_cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         return cls.get_config(mask_secret=True)
 
@@ -717,14 +807,35 @@ class NautilusAdvisorService:
         return {'ok': True, 'detail': 'Проверка не требует ключа.'}
 
     @classmethod
-    def list_models(cls, backend: str = '', refresh: bool = False) -> dict:
+    def list_models(
+        cls,
+        backend: str = '',
+        refresh: bool = False,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict:
         """Вернуть список моделей, доступных у выбранного провайдера.
 
         Источник — сам провайдер: `opencode models` для CLI, `/models` для
         OpenAI-совместимых API, SDK-листинг для Gemini/Anthropic. Результат
         кэшируется на 5 минут, чтобы открытие настроек не дёргало CLI каждый раз.
+
+        `base_url` и `api_key` — черновик из формы: пока профиль не сохранён,
+        список моделей нужен для ещё не записанного адреса и ключа.
+
+        Пара «адрес + ключ» разрешается асимметрично. Если `base_url` передан
+        (не `None`), ключ берётся только из `api_key`, без отката к сохранённому:
+        иначе действующий ключ ушёл бы на чужой хост, выбранный вызывающей
+        стороной. Сохранённый адрес при черновом ключе, наоборот, разрешён —
+        это обычное «исправил ключ». `None` в обоих аргументах означает работу
+        по сохранённой конфигурации, как раньше.
         """
-        backend = (backend or '').strip() or str(cls.get_config().get('backend') or '')
+        # mask_secret=True: здесь нужен только backend, а сохранённый секрет при
+        # вызове с черновиком не должен даже расшифровываться.
+        backend = (backend or '').strip() or str(
+            cls.get_config(mask_secret=True).get('backend') or ''
+        )
         if backend not in ALLOWED_BACKENDS:
             return {
                 'ok': False,
@@ -733,11 +844,18 @@ class NautilusAdvisorService:
                 'detail': f'Неизвестный бэкенд: {backend}',
             }
         now = time.monotonic()
-        cached = _MODELS_CACHE.get(backend)
+        # Кэш ключуется адресом: у двух OpenAI-совместимых провайдеров разный
+        # набор моделей, и общий ключ по backend отдавал список первого из них.
+        # Адрес для ключа берётся из аргумента, а не из конфигурации: иначе
+        # вызов без черновика расшифровывал бы секрет. Из-за этого `base_url=None`
+        # и явно переданный сохранённый адрес дают две записи на один хост —
+        # осознанная плата за правило, а не недосмотр.
+        cache_key = (backend, (base_url or '').rstrip('/'))
+        cached = _MODELS_CACHE.get(cache_key)
         if cached and not refresh and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
             return {**cached[1], 'cached': True}
         try:
-            models, detail = cls._fetch_models(backend)
+            models, detail = cls._fetch_models(backend, base_url=base_url, api_key=api_key)
         except Exception as exc:  # noqa: BLE001 - показываем причину в интерфейсе
             logger.warning("Advisor model list failed for %s: %s", backend, exc)
             return {
@@ -747,11 +865,17 @@ class NautilusAdvisorService:
                 'detail': _describe_provider_error(exc),
             }
         result = {'ok': True, 'backend': backend, 'models': models, 'detail': detail}
-        _MODELS_CACHE[backend] = (now, result)
+        _MODELS_CACHE[cache_key] = (now, result)
         return {**result, 'cached': False}
 
     @classmethod
-    def _fetch_models(cls, backend: str) -> tuple[list[str], str]:
+    def _fetch_models(
+        cls,
+        backend: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> tuple[list[str], str]:
         if backend == 'quant_local':
             return [], 'Локальному разбору внешняя модель не нужна.'
         if backend == 'opencode_cli':
@@ -766,11 +890,20 @@ class NautilusAdvisorService:
                 raise RuntimeError('CLI hermes не найден в PATH.')
             return [], 'Hermes CLI не умеет перечислять модели — укажите имя вручную.'
         if backend == 'openai_compat':
-            import requests
-
-            cfg = cls.get_config(mask_secret=False)
-            base = (cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
-            key = cfg.get('api_key') or ''
+            # Асимметричное правило пары «адрес + ключ». Если адрес пришёл
+            # черновиком, ключ берётся только из черновика: иначе сохранённый
+            # ключ уехал бы на хост, который выбрала вызывающая сторона.
+            # Запрос без ключа допустим — так работают vLLM, LM Studio, Ollama,
+            # а 401 честно всплывёт через _describe_provider_error.
+            if base_url is not None:
+                base = base_url.strip().rstrip('/') or 'https://api.openai.com/v1'
+                key = api_key or ''
+            else:
+                # Обратное направление не блокируем: черновой ключ при
+                # сохранённом адресе — обычный путь «исправил ключ».
+                cfg = cls.get_config(mask_secret=False)
+                base = (cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
+                key = api_key or cfg.get('api_key') or ''
             headers = {'Authorization': f'Bearer {key}'} if key else {}
             resp = requests.get(f'{base}/models', headers=headers, timeout=15)
             resp.raise_for_status()
@@ -1767,6 +1900,8 @@ class NautilusAdvisorService:
                     cfg.get('model') or 'gpt-4o-mini',
                     messages,
                     usage_out=provider_usage,
+                    max_tokens=cfg.get('max_tokens'),
+                    timeout_sec=cfg.get('timeout_sec') or 180,
                 )
             elif backend == 'google':
                 from google import genai

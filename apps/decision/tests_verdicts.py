@@ -1,6 +1,7 @@
 import json
 import os
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
@@ -10,7 +11,7 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.historical_stats import HistoricalStatsService
-from apps.decision.models import SignalVerdict
+from apps.decision.models import LLMProviderProfile, SignalVerdict
 from apps.decision.verdicts import (
     SYSTEM_PROMPT,
     SignalVerdictService,
@@ -481,6 +482,30 @@ class VerdictRunTests(VerdictTestBase):
         self._make_card(mode='PAPER')
         self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
 
+    def test_run_skips_call_when_budget_is_exhausted(self):
+        """Бюджет исчерпан: вызов не начинаем, попытка не тратится."""
+        self._make_card()
+        # Первый вызов задаёт deadline (0 + 60), дальше часы уже за ним.
+        ticks = iter([0.0] + [999.0] * 10)
+        with patch('apps.decision.verdicts._monotonic', side_effect=lambda: next(ticks)), \
+                patch.object(SignalVerdictService, 'evaluate') as evaluate:
+            result = SignalVerdictService.run(account=self.account, budget_sec=60)
+        self.assertTrue(result['skipped_budget'])
+        evaluate.assert_not_called()
+        self.assertEqual(result['evaluated'], 0)
+
+    def test_run_skips_call_when_remaining_budget_is_too_short(self):
+        """Остаток меньше MIN_CALL_SECONDS: таймаут съел бы попытку впустую."""
+        self._make_card()
+        # 57 < 60 — карточка ещё «в бюджете», но на вызов остаётся 3 с.
+        ticks = iter([0.0, 57.0] + [57.0] * 10)
+        with patch('apps.decision.verdicts._monotonic', side_effect=lambda: next(ticks)), \
+                patch.object(SignalVerdictService, 'evaluate') as evaluate:
+            result = SignalVerdictService.run(account=self.account, budget_sec=60)
+        self.assertTrue(result['skipped_budget'])
+        evaluate.assert_not_called()
+        self.assertEqual(SignalVerdictService.pending_count(self.account), 1)
+
     def test_run_without_provider_is_skipped_and_writes_nothing(self):
         # Без ключа проход не должен трогать очередь: иначе каждая карточка
         # получила бы «нет ответа» и выгорела бы до появления ключа.
@@ -522,6 +547,105 @@ class VerdictRunTests(VerdictTestBase):
         self.assertEqual(verdict.decision, 'REJECT')
         self.assertEqual(verdict.attempts, 4)
         self.assertEqual(SignalVerdictService.pending_count(self.account), 0)
+
+
+class VerdictErrorRedactionTests(VerdictTestBase):
+    """Ключ шлюза не должен попадать в запись вердикта через текст ошибки."""
+
+    def test_api_key_is_redacted_from_stored_error(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Шлюз', kind='openai_compat',
+            base_url='https://x.example/v1', api_key='nvapi-secret',
+            default_model='m1',
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+
+        with patch(
+            'apps.decision.verdicts._call_provider',
+            side_effect=VerdictProviderError(
+                'Ошибка запроса: неверный заголовок Authorization: Bearer nvapi-secret'
+            ),
+        ):
+            verdict = SignalVerdictService.evaluate(self.proposal)
+
+        self.assertIn('***', verdict.error)
+        self.assertNotIn('nvapi-secret', verdict.error)
+        # Диагностика не обрезается: остальной текст ошибки остаётся целиком.
+        self.assertIn('неверный заголовок Authorization', verdict.error)
+
+    def test_empty_api_key_leaves_error_text_intact(self):
+        """Пустой ключ не заменяется: str.replace('') вставил бы маску везде."""
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'google'
+        settings.default_model_name = 'gemini-2.5-flash'
+        settings.save()
+        message = 'Провайдер вернул пустой ответ'
+
+        with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value=''), \
+                patch.dict(os.environ, {'GEMINI_API_KEY': ''}), \
+                patch(
+                    'apps.decision.verdicts._call_provider',
+                    side_effect=VerdictProviderError(message),
+                ):
+            verdict = SignalVerdictService.evaluate(self.proposal)
+
+        self.assertEqual(verdict.error, message)
+        self.assertNotIn('***', verdict.error)
+
+
+class VerdictTimeCapTests(VerdictTestBase):
+    """Один вызов не переживает бюджет прохода."""
+
+    @patch('openai.OpenAI')
+    def test_evaluate_caps_timeout_by_budget(self, mock_openai):
+        profile = LLMProviderProfile.objects.create(
+            name='Шлюз', kind='openai_compat',
+            base_url='https://x.example/v1', api_key='nvapi-secret',
+            default_model='m1', timeout_sec=180,
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+        mock_openai.return_value.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(
+                content=(
+                    '{"is_approved": true, "confidence": 0.7, '
+                    '"risk_level": "LOW", "reasoning": "Ок"}'
+                ),
+            )),
+        ]
+
+        verdict = SignalVerdictService.evaluate(self.proposal, time_cap=7)
+
+        self.assertEqual(verdict.decision, 'APPROVE')
+        client_timeout = mock_openai.call_args[1]['timeout']
+        self.assertLessEqual(client_timeout, 7)
+        self.assertGreaterEqual(client_timeout, 1)
+
+    @patch('openai.OpenAI')
+    def test_evaluate_without_time_cap_keeps_profile_timeout(self, mock_openai):
+        profile = LLMProviderProfile.objects.create(
+            name='Шлюз', kind='openai_compat',
+            base_url='https://x.example/v1', api_key='nvapi-secret',
+            default_model='m1', timeout_sec=180,
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+        mock_openai.return_value.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(
+                content=(
+                    '{"is_approved": true, "confidence": 0.7, '
+                    '"risk_level": "LOW", "reasoning": "Ок"}'
+                ),
+            )),
+        ]
+
+        SignalVerdictService.evaluate(self.proposal)
+
+        self.assertEqual(mock_openai.call_args[1]['timeout'], 180)
 
 
 class VerdictPayloadTests(SimpleTestCase):

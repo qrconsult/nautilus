@@ -1042,3 +1042,64 @@ class AdvisorChatOverridesTests(TestCase):
                 msgs = NautilusAdvisorService.get_history(chat_id=chat['id'], user=self.user)
                 ids = {m['id'] for m in msgs}
                 self.assertEqual(len(ids), 10, f'потеряны сообщения: {sorted(ids)}')
+
+class AdvisorLegacyKeyPortabilityTests(TestCase):
+    """Ключ одного вендора не должен переезжать на хост другого.
+
+    Легаси-движок хранит единственный ключ в AdvisorCredential, без привязки
+    к движку. Поэтому смена движка между двумя ключевыми провайдерами обязана
+    стереть сохранённый ключ, если новый не задан.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        patcher = patch(
+            'apps.decision.advisor._config_path',
+            return_value=root / 'advisor_config.json',
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from apps.decision.models import AdvisorCredential
+
+        self.credential = AdvisorCredential
+        self.credential.objects.all().delete()
+
+    def test_backend_change_between_key_engines_clears_stored_key(self):
+        NautilusAdvisorService.save_config({'backend': 'google', 'api_key': 'google-key'})
+        self.assertEqual(self.credential.get_key(), 'google-key')
+
+        NautilusAdvisorService.save_config({'backend': 'openai_compat', 'api_key': ''})
+
+        self.assertEqual(self.credential.get_key(), '')
+
+    def test_backend_change_with_typed_key_stores_typed_key(self):
+        NautilusAdvisorService.save_config({'backend': 'google', 'api_key': 'google-key'})
+
+        NautilusAdvisorService.save_config({'backend': 'openai_compat', 'api_key': 'openai-key'})
+
+        self.assertEqual(self.credential.get_key(), 'openai-key')
+
+    def test_switch_to_keyless_engine_keeps_stored_key(self):
+        NautilusAdvisorService.save_config({'backend': 'openai_compat', 'api_key': 'openai-key'})
+
+        NautilusAdvisorService.save_config({'backend': 'quant_local', 'api_key': ''})
+
+        self.assertEqual(self.credential.get_key(), 'openai-key')
+
+    def test_same_engine_with_empty_key_keeps_stored_key(self):
+        NautilusAdvisorService.save_config({'backend': 'openai_compat', 'api_key': 'openai-key'})
+
+        NautilusAdvisorService.save_config({'backend': 'openai_compat', 'api_key': ''})
+
+        self.assertEqual(self.credential.get_key(), 'openai-key')
+
+    def test_switch_from_keyless_engine_does_not_invent_key(self):
+        # Из бесключевого движка в ключевой: сохранённого ключа нет, и
+        # придумывать его из ниоткуда нельзя.
+        NautilusAdvisorService.save_config({'backend': 'quant_local', 'api_key': ''})
+
+        NautilusAdvisorService.save_config({'backend': 'google', 'api_key': ''})
+
+        self.assertEqual(self.credential.get_key(), '')

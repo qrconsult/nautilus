@@ -774,43 +774,83 @@
         </div>
         {% if request.user.is_staff %}
         <div>
-            <div class="adv-sec-title">Провайдер / Внешний агент</div>
+            <div class="adv-sec-title">Реестр провайдеров</div>
             <div class="d-flex flex-column gap-2">
                 <div>
-                    <label class="small text-muted-ds mb-1 d-block">Движок ответа</label>
-                    <select id="cfgBackend" class="ds-select">
-                        <option value="quant_local">Quant Local (без ключей)</option>
-                        <option value="hermes_cli">Hermes Agent (локальный CLI){% if advisor_config.hermes_installed %} ✓{% endif %}</option>
-                        <option value="opencode_cli">OpenCode (локальный CLI / Free){% if advisor_config.opencode_installed %} ✓{% endif %}</option>
-                        <option value="openai_compat">OpenAI-совм. / Ollama / OpenRouter / DeepSeek</option>
-                        <option value="google">Google Gemini API</option>
-                        <option value="anthropic">Anthropic Claude API</option>
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgProfileSelect">Сохранённый профиль</label>
+                    <select id="cfgProfileSelect" class="ds-select">
+                        <option value="">Добавить провайдера…</option>
+                    </select>
+                    <div id="cfgProfileState" class="small text-muted-ds mt-1"></div>
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgProfileName">Название</label>
+                    <input type="text" id="cfgProfileName" class="ds-input" placeholder="Например, NVIDIA NIM">
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgProfileKind">Тип провайдера</label>
+                    <select id="cfgProfileKind" class="ds-select">
+                        <option value="openai_compat">OpenAI-совместимый</option>
+                        <option value="google">Google Gemini</option>
+                        <option value="anthropic">Anthropic</option>
                     </select>
                 </div>
+                <div id="cfgProfileBaseUrlRow">
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgProfileBaseUrl">Адрес API (base_url)</label>
+                    <input type="text" id="cfgProfileBaseUrl" class="ds-input" placeholder="https://integrate.api.nvidia.com/v1">
+                </div>
+                <div id="cfgProfileBaseUrlHint" class="small text-muted-ds"></div>
                 <div>
-                    <label class="small text-muted-ds mb-1 d-block">Модель</label>
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgProfileKey">API-ключ <span id="cfgProfileKeyState" class="text-muted-ds"></span></label>
+                    <input type="password" id="cfgProfileKey" class="ds-input" autocomplete="new-password" placeholder="Оставьте пустым, чтобы не менять">
+                    <label class="d-flex align-items-center gap-2 small mt-1">
+                        <input type="checkbox" id="cfgProfileClearKey">
+                        <span>Стереть сохранённый ключ</span>
+                    </label>
+                </div>
+                <div>
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgProfileModel">Модель</label>
                     <div class="d-flex gap-2">
-                        <input type="text" id="cfgModel" class="ds-input" list="cfgModelOptions" autocomplete="off" placeholder="Нажмите «Загрузить», чтобы увидеть модели провайдера">
-                        <datalist id="cfgModelOptions"></datalist>
-                        <button type="button" id="cfgModelRefresh" class="ds-btn ds-btn-sm" title="Запросить список моделей у провайдера">Загрузить</button>
+                        <input type="text" id="cfgProfileModel" class="ds-input" list="cfgProfileModelOptions" autocomplete="off" placeholder="Имя модели">
+                        <datalist id="cfgProfileModelOptions"></datalist>
+                        <button type="button" id="cfgProfileModels" class="ds-btn ds-btn-sm">Загрузить модели</button>
                     </div>
-                    <div id="cfgModelHint" class="small text-muted-ds mt-1"></div>
+                    <div id="cfgProfileModelHint" class="small text-muted-ds mt-1"></div>
                 </div>
-                <div>
-                    <label class="small text-muted-ds mb-1 d-block">Base URL (для Ollama / OpenRouter / Hermes)</label>
-                    <input type="text" id="cfgBaseUrl" class="ds-input" placeholder="http://127.0.0.1:11434/v1">
+                <div class="d-flex gap-2">
+                    <div style="flex:1;">
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgProfileMaxTokens">Максимум токенов</label>
+                        <input type="number" id="cfgProfileMaxTokens" class="ds-input" min="1" placeholder="4000">
+                    </div>
+                    <div style="flex:1;">
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgProfileTimeout">Таймаут, с</label>
+                        <input type="number" id="cfgProfileTimeout" class="ds-input" min="1" placeholder="180">
+                    </div>
                 </div>
-                <div>
-                    <label class="small text-muted-ds mb-1 d-block">API Key <span id="cfgKeyHint" class="text-muted-ds"></span></label>
-                    <input type="password" id="cfgApiKey" class="ds-input" placeholder="Оставьте пустым, чтобы не менять">
+                <div class="d-flex gap-2 flex-wrap">
+                    <button type="button" id="cfgProfileSave" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить профиль</button>
+                    <button type="button" id="cfgProfileActivate" class="ds-btn ds-btn-sm">Сделать системным</button>
+                    <button type="button" id="cfgProfileDeactivate" class="ds-btn ds-btn-sm">Отключить профиль</button>
+                    <button type="button" id="cfgProfileDelete" class="ds-btn ds-btn-danger ds-btn-sm">Удалить</button>
                 </div>
+                <div class="d-flex gap-2 flex-wrap">
+                    <button type="button" id="cfgProfileTestQuick" class="ds-btn ds-btn-sm">Тест: список моделей</button>
+                    <button type="button" id="cfgProfileTestFull" class="ds-btn ds-btn-sm">Тест: реальный ответ</button>
+                </div>
+                <div id="cfgProfileStatus" class="small text-muted-ds"></div>
+            </div>
+        </div>
+
+        <div class="pt-3 border-top" style="border-color:var(--border) !important;">
+            <div class="adv-sec-title">Поведение Советника</div>
+            <div class="d-flex flex-column gap-2">
                 <div>
-                    <label class="small text-muted-ds mb-1 d-block">Системный промпт</label>
+                    <label class="small text-muted-ds mb-1 d-block" for="cfgPrompt">Системный промпт</label>
                     <textarea id="cfgPrompt" rows="3" class="ds-textarea"></textarea>
                 </div>
                 <div class="d-flex align-items-center gap-2">
                     <div style="flex:1;">
-                        <label class="small text-muted-ds mb-1 d-block">Усилие по умолч.</label>
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgEffort">Усилие по умолч.</label>
                         <select id="cfgEffort" class="ds-select">
                             <option value="low">Low (кратко)</option>
                             <option value="medium">Medium (баланс)</option>
@@ -826,11 +866,49 @@
                     <input type="checkbox" id="cfgAttachCtx">
                     <span>Подмешивать свечи, стратегию и RAG</span>
                 </label>
-                <div class="d-flex gap-2">
-                    <button type="button" id="cfgSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить провайдера</button>
-                    <button type="button" id="cfgTestBtn" class="ds-btn ds-btn-sm">Проверить подключение</button>
-                </div>
+                <button type="button" id="cfgSaveBtn" class="ds-btn ds-btn-primary ds-btn-sm">Сохранить поведение</button>
                 <div id="cfgStatus" class="small text-muted-ds"></div>
+            </div>
+        </div>
+
+        <div class="pt-3 border-top" style="border-color:var(--border) !important;">
+            <div class="adv-sec-title">Локальный движок</div>
+            <p id="cfgLegacyNote" class="small text-muted-ds mb-2"{% if not advisor_config.profile_id %} style="display:none;"{% endif %}>{% if advisor_config.profile_id %}Действует профиль {{ advisor_config.profile_name }}. Поля ниже не применяются, пока профиль активен — отключите профиль, чтобы вернуться к локальному движку.{% endif %}</p>
+            <div id="cfgLegacyProvider"{% if advisor_config.profile_id %} style="display:none;"{% endif %}>
+                <p class="small text-muted-ds mb-2">Движок, адрес и ключ сохраняются кнопкой «Сохранить поведение» в блоке выше.</p>
+                <div class="d-flex flex-column gap-2">
+                    <div>
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgBackend">Движок ответа</label>
+                        <select id="cfgBackend" class="ds-select">
+                            <option value="quant_local">Quant Local (без ключей)</option>
+                            <option value="hermes_cli">Hermes Agent (локальный CLI){% if advisor_config.hermes_installed %} ✓{% endif %}</option>
+                            <option value="opencode_cli">OpenCode (локальный CLI / Free){% if advisor_config.opencode_installed %} ✓{% endif %}</option>
+                            <option value="openai_compat">OpenAI-совм. / Ollama / OpenRouter / DeepSeek</option>
+                            <option value="google">Google Gemini API</option>
+                            <option value="anthropic">Anthropic Claude API</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgModel">Модель</label>
+                        <div class="d-flex gap-2">
+                            <input type="text" id="cfgModel" class="ds-input" list="cfgModelOptions" autocomplete="off" placeholder="Нажмите «Загрузить», чтобы увидеть модели провайдера">
+                            <datalist id="cfgModelOptions"></datalist>
+                            <button type="button" id="cfgModelRefresh" class="ds-btn ds-btn-sm" title="Запросить список моделей у провайдера">Загрузить</button>
+                        </div>
+                        <div id="cfgModelHint" class="small text-muted-ds mt-1"></div>
+                    </div>
+                    <div>
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgBaseUrl">Base URL (для Ollama / OpenRouter / Hermes)</label>
+                        <input type="text" id="cfgBaseUrl" class="ds-input" placeholder="http://127.0.0.1:11434/v1">
+                    </div>
+                    <div>
+                        <label class="small text-muted-ds mb-1 d-block" for="cfgApiKey">API Key <span id="cfgKeyHint" class="text-muted-ds"></span></label>
+                        <input type="password" id="cfgApiKey" class="ds-input" autocomplete="new-password" placeholder="Оставьте пустым, чтобы не менять">
+                    </div>
+                    <div class="d-flex gap-2">
+                        <button type="button" id="cfgTestBtn" class="ds-btn ds-btn-sm">Проверить подключение</button>
+                    </div>
+                </div>
             </div>
         </div>
         {% endif %}
@@ -1240,7 +1318,457 @@
             }
             document.getElementById('cfgKeyHint').textContent = cfg.has_api_key ? '(задан)' : '(не задан)';
         }
+        syncLegacyProviderVisibility();
         document.getElementById('advActiveBackendBadge').textContent = cfg.backend || 'quant_local';
+    }
+
+    // --- Реестр провайдеров ------------------------------------------------
+
+    var profilesList = [];
+    var activeProfileId = null;
+
+    function setProfileStatus(text) {
+        var el = document.getElementById('cfgProfileStatus');
+        if (el) el.textContent = text || '';
+    }
+
+    function setProfileField(id, value) {
+        var el = document.getElementById(id);
+        if (el) el.value = value == null ? '' : value;
+    }
+
+    function setBtnBusy(id, busy, busyText, idleText) {
+        var btn = document.getElementById(id);
+        if (!btn) return;
+        btn.disabled = !!busy;
+        btn.textContent = busy ? busyText : idleText;
+    }
+
+    function fmtSeconds(value) {
+        var num = Number(value || 0);
+        if (!isFinite(num) || num < 0) num = 0;
+        return String(Math.round(num * 10) / 10);
+    }
+
+    function profileKindLabel(kind) {
+        if (kind === 'google') return 'Google Gemini';
+        if (kind === 'anthropic') return 'Anthropic';
+        return 'OpenAI-совместимый';
+    }
+
+    function findProfile(id) {
+        if (id === null || id === undefined || id === '') return null;
+        for (var i = 0; i < profilesList.length; i++) {
+            if (String(profilesList[i].id) === String(id)) return profilesList[i];
+        }
+        return null;
+    }
+
+    function renderProfileState(profile) {
+        var stateEl = document.getElementById('cfgProfileState');
+        var keyEl = document.getElementById('cfgProfileKeyState');
+        if (!profile) {
+            if (stateEl) stateEl.textContent = 'Новый профиль: заполните поля и нажмите «Сохранить профиль».';
+            if (keyEl) keyEl.textContent = '(ключ не задан)';
+            return;
+        }
+        // «Системный» — только признак активного профиля из настроек.
+        // is_active сам по себе ничего не значит: профиль без ключа остаётся
+        // включённым, но системным не является.
+        var state = (activeProfileId !== null && String(profile.id) === String(activeProfileId))
+            ? 'системный'
+            : (profile.has_api_key ? 'ключ сохранён' : 'без ключа');
+        if (stateEl) {
+            stateEl.textContent = 'Профиль: ' + profile.name + ' — ' + profileKindLabel(profile.kind)
+                + '. Состояние: ' + state + '.';
+        }
+        if (keyEl) keyEl.textContent = profile.has_api_key ? '(ключ сохранён)' : '(ключ не задан)';
+    }
+
+    function syncProfileKindUi() {
+        var kindEl = document.getElementById('cfgProfileKind');
+        var row = document.getElementById('cfgProfileBaseUrlRow');
+        var hint = document.getElementById('cfgProfileBaseUrlHint');
+        if (!kindEl || !row) return;
+        var isCompat = kindEl.value === 'openai_compat';
+        // Адрес прячем, но не стираем: при возврате к OpenAI-совместимому
+        // типу сохранённое значение должно остаться на месте.
+        row.style.display = isCompat ? '' : 'none';
+        if (hint) {
+            hint.textContent = isCompat
+                ? 'Адрес нужен для Ollama, OpenRouter, NVIDIA NIM и других OpenAI-совместимых сервисов.'
+                : 'Для этого типа провайдера адрес API не используется: важны только ключ и модель.';
+        }
+    }
+
+    function syncLegacyProviderVisibility() {
+        var block = document.getElementById('cfgLegacyProvider');
+        if (!block) return;
+        var note = document.getElementById('cfgLegacyNote');
+        var profileId = cfg ? cfg.profile_id : null;
+        block.style.display = profileId ? 'none' : '';
+        if (note) {
+            if (profileId) {
+                note.textContent = 'Действует профиль ' + (cfg.profile_name || '')
+                    + '. Поля ниже не применяются, пока профиль активен — отключите профиль, чтобы вернуться к локальному движку.';
+                note.style.display = '';
+            } else {
+                note.textContent = '';
+                note.style.display = 'none';
+            }
+        }
+    }
+
+    function clearProfileForm() {
+        ['cfgProfileName', 'cfgProfileBaseUrl', 'cfgProfileModel', 'cfgProfileMaxTokens', 'cfgProfileTimeout'].forEach(function (id) {
+            setProfileField(id, '');
+        });
+        setProfileField('cfgProfileKind', 'openai_compat');
+        var keyEl = document.getElementById('cfgProfileKey');
+        if (keyEl) keyEl.value = '';
+        var clearEl = document.getElementById('cfgProfileClearKey');
+        if (clearEl) clearEl.checked = false;
+        var list = document.getElementById('cfgProfileModelOptions');
+        if (list) list.innerHTML = '';
+        var hint = document.getElementById('cfgProfileModelHint');
+        if (hint) hint.textContent = 'Модель не выбрана. Загрузите список и выберите, либо введите имя вручную.';
+        renderProfileState(null);
+        syncProfileKindUi();
+    }
+
+    function fillProfileForm(profile) {
+        if (!profile) { clearProfileForm(); return; }
+        setProfileField('cfgProfileName', profile.name || '');
+        setProfileField('cfgProfileKind', profile.kind || 'openai_compat');
+        setProfileField('cfgProfileBaseUrl', profile.base_url || '');
+        setProfileField('cfgProfileModel', profile.default_model || '');
+        setProfileField('cfgProfileMaxTokens', profile.max_tokens || '');
+        setProfileField('cfgProfileTimeout', profile.timeout_sec || '');
+        var keyEl = document.getElementById('cfgProfileKey');
+        if (keyEl) keyEl.value = '';
+        var clearEl = document.getElementById('cfgProfileClearKey');
+        if (clearEl) clearEl.checked = false;
+        var list = document.getElementById('cfgProfileModelOptions');
+        if (list) list.innerHTML = '';
+        var hint = document.getElementById('cfgProfileModelHint');
+        if (hint) {
+            hint.textContent = profile.default_model
+                ? ''
+                : 'Модель не выбрана. Загрузите список и выберите, либо введите имя вручную.';
+        }
+        renderProfileState(profile);
+        syncProfileKindUi();
+    }
+
+    function readProfileForm() {
+        var out = {};
+        var nameEl = document.getElementById('cfgProfileName');
+        if (nameEl) out.name = nameEl.value.trim();
+        var kindEl = document.getElementById('cfgProfileKind');
+        if (kindEl) out.kind = kindEl.value;
+        var baseEl = document.getElementById('cfgProfileBaseUrl');
+        if (baseEl) out.base_url = baseEl.value.trim();
+        var modelEl = document.getElementById('cfgProfileModel');
+        if (modelEl) out.default_model = modelEl.value.trim();
+        var maxEl = document.getElementById('cfgProfileMaxTokens');
+        if (maxEl && maxEl.value !== '') out.max_tokens = maxEl.value;
+        var timeoutEl = document.getElementById('cfgProfileTimeout');
+        if (timeoutEl && timeoutEl.value !== '') out.timeout_sec = timeoutEl.value;
+        var keyEl = document.getElementById('cfgProfileKey');
+        var keyValue = keyEl ? keyEl.value.trim() : '';
+        // Пустой ключ не отправляем вовсе: сервер сохранит действующий.
+        if (keyValue) out.api_key = keyValue;
+        var clearEl = document.getElementById('cfgProfileClearKey');
+        if (clearEl && clearEl.checked) out.clear_api_key = true;
+        var sel = document.getElementById('cfgProfileSelect');
+        if (sel && sel.value) out.profile_id = Number(sel.value);
+        return out;
+    }
+
+    function profileDraftFields(form) {
+        // Сохранённому профилю черновой адрес уходит, только если его правили:
+        // иначе сервер перестал бы брать сохранённый ключ.
+        var out = { kind: form.kind || 'openai_compat' };
+        var saved = findProfile(form.profile_id);
+        if (saved) out.profile_id = saved.id;
+        if (!saved || (form.base_url || '') !== (saved.base_url || '')) {
+            out.base_url = form.base_url || '';
+        }
+        if (form.api_key) out.api_key = form.api_key;
+        return out;
+    }
+
+    function refreshAdvisorConfig() {
+        return window.NautilusHTTP.fetchJson('/api/advisor/config/').then(function (d) {
+            applyConfigToForm(d.config || null);
+        }).catch(function (err) {
+            setProfileStatus('Не удалось обновить состояние советника: ' + err.message);
+        });
+    }
+
+    function loadProfiles(selectId) {
+        var sel = document.getElementById('cfgProfileSelect');
+        if (!sel) return Promise.resolve();
+        return window.NautilusHTTP.fetchJson('/api/advisor/profiles/').then(function (d) {
+            profilesList = d.profiles || [];
+            activeProfileId = (d.active_profile_id === null || d.active_profile_id === undefined)
+                ? null
+                : d.active_profile_id;
+            var wanted = selectId;
+            if (wanted === undefined || wanted === null) wanted = sel.value;
+            sel.innerHTML = '';
+            var addOpt = document.createElement('option');
+            addOpt.value = '';
+            addOpt.textContent = 'Добавить провайдера…';
+            sel.appendChild(addOpt);
+            profilesList.forEach(function (p) {
+                var opt = document.createElement('option');
+                opt.value = String(p.id);
+                var state = (activeProfileId !== null && String(p.id) === String(activeProfileId))
+                    ? 'системный'
+                    : (p.has_api_key ? 'ключ сохранён' : 'без ключа');
+                opt.textContent = p.name + ' — ' + profileKindLabel(p.kind) + ' · ' + state;
+                sel.appendChild(opt);
+            });
+            var found = findProfile(wanted);
+            sel.value = found ? String(found.id) : '';
+            fillProfileForm(found);
+            syncLegacyProviderVisibility();
+        }).catch(function (err) {
+            setProfileStatus('Не удалось загрузить список профилей: ' + err.message);
+        });
+    }
+
+    function saveProfile() {
+        var form = readProfileForm();
+        if (!form.name) {
+            setProfileStatus('Укажите название профиля.');
+            return;
+        }
+        var previous = findProfile(form.profile_id);
+        // Смена типа без нового ключа стирает сохранённый: ключ одного
+        // вендора нельзя перенести на хост другого. Об этом надо сказать,
+        // иначе пропажа ключа выглядит как сбой.
+        var kindChangedNoKey = !!(previous
+            && (previous.kind || '') !== (form.kind || '')
+            && !form.api_key);
+        form.action = form.profile_id ? 'update' : 'create';
+        setBtnBusy('cfgProfileSave', true, 'Сохраняю…', 'Сохранить профиль');
+        setProfileStatus('Сохраняю профиль…');
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/', { method: 'POST', body: form }).then(function (d) {
+            var saved = d.profile || null;
+            return refreshAdvisorConfig().then(function () {
+                return loadProfiles(saved ? saved.id : null);
+            }).then(function () {
+                if (!saved) {
+                    setProfileStatus('Профиль сохранён.');
+                } else if (kindChangedNoKey) {
+                    setProfileStatus('Профиль «' + saved.name + '» сохранён. '
+                        + 'Ключ прежнего типа стёрт: введите ключ для нового типа.');
+                } else {
+                    setProfileStatus('Профиль «' + saved.name + '» сохранён.');
+                }
+            });
+        }).catch(function (err) {
+            setProfileStatus('Не удалось сохранить профиль: ' + err.message);
+        }).then(function () {
+            setBtnBusy('cfgProfileSave', false, 'Сохраняю…', 'Сохранить профиль');
+        });
+    }
+
+    function activateProfile() {
+        var form = readProfileForm();
+        if (!form.profile_id) {
+            setProfileStatus('Сначала сохраните профиль: сделать системным можно только сохранённый.');
+            return;
+        }
+        setProfileStatus('Делаю профиль системным…');
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/', {
+            method: 'POST',
+            body: { action: 'activate', profile_id: form.profile_id }
+        }).then(function (d) {
+            var saved = d.profile || null;
+            return refreshAdvisorConfig().then(function () {
+                return loadProfiles(saved ? saved.id : form.profile_id);
+            }).then(function () {
+                setProfileStatus(saved
+                    ? 'Профиль «' + saved.name + '» сделан системным: Советник использует его для всех ответов.'
+                    : 'Профиль сделан системным.');
+            });
+        }).catch(function (err) {
+            setProfileStatus('Не удалось сделать профиль системным: ' + err.message);
+        });
+    }
+
+    function deactivateProfile() {
+        var form = readProfileForm();
+        if (!form.profile_id) {
+            setProfileStatus('Выберите сохранённый профиль, чтобы отключить его.');
+            return;
+        }
+        setBtnBusy('cfgProfileDeactivate', true, 'Отключаю…', 'Отключить профиль');
+        setProfileStatus('Отключаю профиль…');
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/', {
+            method: 'POST',
+            body: { action: 'deactivate', profile_id: form.profile_id }
+        }).then(function (d) {
+            var saved = d.profile || null;
+            return refreshAdvisorConfig().then(function () {
+                return loadProfiles(saved ? saved.id : form.profile_id);
+            }).then(function () {
+                setProfileStatus(saved
+                    ? 'Профиль «' + saved.name + '» отключён: Советник вернулся к локальному движку.'
+                    : 'Профиль отключён.');
+            });
+        }).catch(function (err) {
+            setProfileStatus('Не удалось отключить профиль: ' + err.message);
+        }).then(function () {
+            setBtnBusy('cfgProfileDeactivate', false, 'Отключаю…', 'Отключить профиль');
+        });
+    }
+
+    function deleteProfile() {
+        var form = readProfileForm();
+        if (!form.profile_id) {
+            setProfileStatus('Выберите сохранённый профиль, чтобы удалить его.');
+            return;
+        }
+        var saved = findProfile(form.profile_id);
+        var name = (saved && saved.name) || form.name || 'без названия';
+        if (!window.confirm('Удалить профиль «' + name + '»? Действие необратимо: сохранённый ключ будет стёрт.')) {
+            return;
+        }
+        // Удаление жёсткое, поэтому двойной клик — реальный риск: второй
+        // запрос получил бы 404 и затёр бы сообщение об успехе.
+        setBtnBusy('cfgProfileDelete', true, 'Удаляю…', 'Удалить');
+        setProfileStatus('Удаляю профиль…');
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/', {
+            method: 'POST',
+            body: { action: 'delete', profile_id: form.profile_id }
+        }).then(function () {
+            return refreshAdvisorConfig().then(function () {
+                return loadProfiles('');
+            }).then(function () {
+                setProfileStatus('Профиль «' + name + '» удалён вместе с сохранённым ключом.');
+            });
+        }).catch(function (err) {
+            setProfileStatus('Не удалось удалить профиль: ' + err.message);
+        }).then(function () {
+            setBtnBusy('cfgProfileDelete', false, 'Удаляю…', 'Удалить');
+        });
+    }
+
+    function savedKindChanged(form) {
+        // Сохранённый профиль, у которого в форме сменили тип: пока изменение
+        // не сохранено, сервер работает с прежним типом профиля и его ключом.
+        // Набранный в форме ключ запрет не снимает: сначала сохраните профиль
+        // (тогда ключ запишется вместе с новым типом), затем повторяйте
+        // запрос — иначе секрет одного вендора ушёл бы на хост другого.
+        var saved = findProfile(form.profile_id);
+        if (!saved) return false;
+        return (form.kind || 'openai_compat') !== (saved.kind || 'openai_compat');
+    }
+
+    var PROFILE_KIND_CHANGED_MSG = 'Тип провайдера изменён, но профиль не сохранён. '
+        + 'Сохраните профиль, затем повторите.';
+
+    function renderModelOptions(models) {
+        var list = document.getElementById('cfgProfileModelOptions');
+        if (!list) return;
+        list.innerHTML = '';
+        (models || []).forEach(function (name) {
+            var opt = document.createElement('option');
+            opt.value = name;
+            list.appendChild(opt);
+        });
+    }
+
+    function loadProfileModels() {
+        var list = document.getElementById('cfgProfileModelOptions');
+        var hint = document.getElementById('cfgProfileModelHint');
+        if (!list) return;
+        var form = readProfileForm();
+        if (savedKindChanged(form)) {
+            if (hint) hint.textContent = PROFILE_KIND_CHANGED_MSG;
+            return;
+        }
+        var draft = profileDraftFields(form);
+        if (!draft.profile_id && draft.kind === 'openai_compat' && !draft.base_url) {
+            if (hint) hint.textContent = 'Укажите адрес API, чтобы запросить список моделей у провайдера.';
+            return;
+        }
+        draft.refresh = 1;
+        setBtnBusy('cfgProfileModels', true, 'Загружаю…', 'Загрузить модели');
+        if (hint) hint.textContent = 'Запрашиваю список моделей у провайдера…';
+        // POST, а не GET: черновой ключ в строке запроса попал бы в журналы
+        // доступа сервера.
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/models/', {
+            method: 'POST',
+            body: draft
+        }).then(function (d) {
+            var models = d.models || [];
+            renderModelOptions(models);
+            var note = (d.detail || '') || ('Найдено моделей: ' + models.length + '.');
+            var suspicious = models.filter(function (name) {
+                return /embed|clip|detector|guard|pii|translate/i.test(name);
+            });
+            if (suspicious.length) {
+                note += ' Похоже, не чат-модели: ' + suspicious.join(', ') + '.';
+            }
+            var modelEl = document.getElementById('cfgProfileModel');
+            if (modelEl && !modelEl.value.trim()) {
+                note += ' Модель не выбрана. Загрузите список и выберите, либо введите имя вручную.';
+            }
+            if (hint) hint.textContent = note;
+        }).catch(function (err) {
+            renderModelOptions([]);
+            if (hint) hint.textContent = 'Список моделей недоступен: ' + err.message;
+        }).then(function () {
+            setBtnBusy('cfgProfileModels', false, 'Загружаю…', 'Загрузить модели');
+        });
+    }
+
+    function runProfileTest(mode) {
+        var form = readProfileForm();
+        if (savedKindChanged(form)) {
+            setProfileStatus(PROFILE_KIND_CHANGED_MSG);
+            return;
+        }
+        if (!form.profile_id && (form.kind || 'openai_compat') === 'openai_compat'
+                && !(form.base_url || '').trim()) {
+            // Без адреса и без сохранённого профиля тестировать нечего: запрос
+            // ушёл бы на публичный адрес OpenAI без ключа.
+            setProfileStatus('Укажите адрес API или сохраните профиль — тестировать пока нечего.');
+            return;
+        }
+        var body = profileDraftFields(form);
+        body.mode = mode;
+        if (form.default_model) body.default_model = form.default_model;
+        if (form.max_tokens) body.max_tokens = form.max_tokens;
+        if (form.timeout_sec) body.timeout_sec = form.timeout_sec;
+        var btnId = mode === 'full' ? 'cfgProfileTestFull' : 'cfgProfileTestQuick';
+        var idleText = mode === 'full' ? 'Тест: реальный ответ' : 'Тест: список моделей';
+        setBtnBusy(btnId, true, 'Проверяю…', idleText);
+        setProfileStatus(mode === 'full'
+            ? 'Отправляю реальный запрос провайдеру — это может занять до минуты…'
+            : 'Запрашиваю список моделей…');
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/test/', { method: 'POST', body: body }).then(function (d) {
+            if (mode === 'full') {
+                var answer = String(d.answer || '').trim();
+                if (answer.length > 300) answer = answer.slice(0, 300) + '…';
+                setProfileStatus('Полный тест пройден: ответ «' + (answer || 'пустой') + '» за '
+                    + fmtSeconds(d.elapsed_sec) + ' с.');
+            } else {
+                var models = d.models || [];
+                setProfileStatus('Быстрый тест пройден: моделей — ' + models.length + ', время — '
+                    + fmtSeconds(d.elapsed_sec) + ' с.');
+            }
+        }).catch(function (err) {
+            setProfileStatus((mode === 'full' ? 'Полный тест не пройден: ' : 'Быстрый тест не пройден: ')
+                + err.message);
+        }).then(function () {
+            setBtnBusy(btnId, false, 'Проверяю…', idleText);
+        });
     }
 
     var currentEffort = localStorage.getItem('nautilus_adv_effort') || cfg.reasoning_effort || 'medium';
@@ -2050,9 +2578,14 @@
         var st = document.getElementById('cfgStatus');
         var nextEffort = document.getElementById('cfgEffort') ? document.getElementById('cfgEffort').value : currentEffort;
         var nextShow = document.getElementById('cfgShowReasoning') ? document.getElementById('cfgShowReasoning').checked : showReasoning;
+        // Страница заявляет, что считает профиль активным. Если профиль
+        // отключили в другой вкладке, скрытые легаси-поля всё ещё держат его
+        // адрес и модель, и сервер вырежет их по этой заявке.
+        var claimedProfileId = (cfg && cfg.profile_id) ? cfg.profile_id : null;
         window.NautilusHTTP.fetchJson('/api/advisor/config/', {
             method: 'POST',
             body: {
+                active_profile_id: claimedProfileId,
                 backend: document.getElementById('cfgBackend').value,
                 model: document.getElementById('cfgModel').value,
                 base_url: document.getElementById('cfgBaseUrl').value,
@@ -2073,7 +2606,12 @@
                 localStorage.setItem('nautilus_adv_show_reasoning', showReasoning ? '1' : '0');
             } catch (e) {}
             syncReasoningControls();
-            st.textContent = 'Настройки провайдера сохранены.';
+            // Провайдерские поля сервер вырезал, если профиль активен по его
+            // данным или по заявке страницы: обещать «настройки провайдера
+            // сохранены» здесь нельзя.
+            st.textContent = (claimedProfileId || (d.config && d.config.profile_id))
+                ? 'Поведение сохранено. Провайдер берётся из профиля.'
+                : 'Настройки провайдера сохранены.';
         }).catch(function (err) { st.textContent = err.message; });
     });
 
@@ -2086,6 +2624,45 @@
         }).then(function (d) {
             st.textContent = (d.check && d.check.detail) || 'Проверка выполнена.';
         }).catch(function (err) { st.textContent = err.message; });
+    });
+
+    // --- Реестр провайдеров: обработчики -----------------------------------
+
+    var cfgProfileSelect = document.getElementById('cfgProfileSelect');
+    if (cfgProfileSelect) cfgProfileSelect.addEventListener('change', function () {
+        var picked = findProfile(this.value);
+        if (picked) fillProfileForm(picked); else clearProfileForm();
+        setProfileStatus('');
+    });
+
+    var cfgProfileKindEl = document.getElementById('cfgProfileKind');
+    if (cfgProfileKindEl) cfgProfileKindEl.addEventListener('change', function () {
+        syncProfileKindUi();
+    });
+
+    var cfgProfileSaveBtn = document.getElementById('cfgProfileSave');
+    if (cfgProfileSaveBtn) cfgProfileSaveBtn.addEventListener('click', saveProfile);
+
+    var cfgProfileActivateBtn = document.getElementById('cfgProfileActivate');
+    if (cfgProfileActivateBtn) cfgProfileActivateBtn.addEventListener('click', activateProfile);
+
+    var cfgProfileDeactivateBtn = document.getElementById('cfgProfileDeactivate');
+    if (cfgProfileDeactivateBtn) cfgProfileDeactivateBtn.addEventListener('click', deactivateProfile);
+
+    var cfgProfileDeleteBtn = document.getElementById('cfgProfileDelete');
+    if (cfgProfileDeleteBtn) cfgProfileDeleteBtn.addEventListener('click', deleteProfile);
+
+    var cfgProfileModelsBtn = document.getElementById('cfgProfileModels');
+    if (cfgProfileModelsBtn) cfgProfileModelsBtn.addEventListener('click', loadProfileModels);
+
+    var cfgProfileTestQuickBtn = document.getElementById('cfgProfileTestQuick');
+    if (cfgProfileTestQuickBtn) cfgProfileTestQuickBtn.addEventListener('click', function () {
+        runProfileTest('quick');
+    });
+
+    var cfgProfileTestFullBtn = document.getElementById('cfgProfileTestFull');
+    if (cfgProfileTestFullBtn) cfgProfileTestFullBtn.addEventListener('click', function () {
+        runProfileTest('full');
     });
 
     var tgAdvToggleBtn = document.getElementById('tgAdvToggleBtn');
@@ -2220,6 +2797,7 @@
     refreshTelegramStatus();
 
     applyConfigToForm(cfg);
+    loadProfiles(cfg.profile_id ? String(cfg.profile_id) : '');
     loadProviderModels(cfg.backend || 'quant_local', false);
     syncReasoningControls();
     renderQueuePanel();

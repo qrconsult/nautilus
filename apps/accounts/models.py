@@ -181,16 +181,21 @@ class SystemGlobalSettings(models.Model):
         help_text="Оценивать карточки сигналов теневым вердиктом ИИ",
     )
     ai_verdict_batch_size = models.PositiveSmallIntegerField(
-        default=10,
+        default=5,
         help_text="Сколько карточек оценивать за один проход",
     )
     ai_verdict_timeout_sec = models.PositiveSmallIntegerField(
-        default=20,
+        default=120,
         help_text="Таймаут одного вызова провайдера, секунды",
     )
     ai_verdict_budget_sec = models.PositiveSmallIntegerField(
-        default=60,
+        default=300,
         help_text="Бюджет прохода по настенным часам, секунды",
+    )
+    active_llm_profile = models.ForeignKey(
+        'decision.LLMProviderProfile', null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='+',
+        help_text='Действующий провайдер ИИ для чата и теневых вердиктов',
     )
     updated_at = models.DateTimeField(auto_now=True)
 

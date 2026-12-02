@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.db import transaction
 
 from .models import (
     AssetClaim,
@@ -7,10 +8,35 @@ from .models import (
     EventImpact,
     KnowledgeChunk,
     KnowledgeSyncJob,
+    LLMProviderProfile,
     NarrativeCluster,
     SourceCredibility,
     TimelineEvent,
 )
+from .provider_registry import clear_active_profile
+
+
+@admin.register(LLMProviderProfile)
+class LLMProviderProfileAdmin(admin.ModelAdmin):
+    list_display = ('name', 'kind', 'default_model', 'base_url', 'is_active', 'updated_at')
+    list_filter = ('kind', 'is_active')
+    search_fields = ('name', 'default_model', 'base_url')
+    exclude = ('api_key',)
+
+    def save_model(self, request, obj, form, change):
+        # Ключ одного вендора не переносится на хост другого. В админке поле
+        # ключа скрыто, поэтому при смене типа сохранённый секрет стирается:
+        # иначе он ушёл бы на фиксированный адрес нового провайдера.
+        kind_changed = change and 'kind' in form.changed_data
+        if kind_changed:
+            obj.api_key = ''
+        # Оба шага в одной транзакции: иначе сбой между ними оставил бы
+        # профиль без ключа, но по-прежнему системным — ровно то состояние,
+        # от которого защищает сброс FK.
+        with transaction.atomic():
+            super().save_model(request, obj, form, change)
+            if kind_changed:
+                clear_active_profile(obj)
 
 
 @admin.register(KnowledgeChunk)
