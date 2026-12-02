@@ -179,6 +179,19 @@ DEFAULT_ADVISOR_CONFIG = {
     'attach_market_context': True,
 }
 
+# Ключи, которые `save_config` вправе записывать в JSON-файл. Конфигурация
+# активного профиля (max_tokens, timeout_sec, profile_id, profile_name) сюда не
+# входит, поэтому не может просочиться в файл даже при будущих доработках.
+ADVISOR_FILE_KEYS = (
+    'backend',
+    'model',
+    'base_url',
+    'system_prompt',
+    'reasoning_effort',
+    'show_reasoning',
+    'attach_market_context',
+)
+
 
 def _history_path() -> Path:
     return Path(settings.BASE_DIR) / 'memory' / 'knowledge' / 'advisor_history.json'
@@ -196,12 +209,24 @@ def _config_path() -> Path:
     return Path(settings.BASE_DIR) / 'memory' / 'knowledge' / 'advisor_config.json'
 
 
+def _read_config_file() -> dict:
+    """Сырое содержимое JSON-файла конфигурации; пустой dict, если файла нет."""
+    path = _config_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
 def _active_llm_profile():
     """Активный профиль провайдера или None, если реестр не используется."""
     from apps.accounts.models import SystemGlobalSettings
 
-    settings = SystemGlobalSettings.get_settings()
-    return settings.active_llm_profile
+    global_settings = SystemGlobalSettings.get_settings()
+    return global_settings.active_llm_profile
 
 
 def _detect_pair_from_question(
@@ -639,16 +664,10 @@ class NautilusAdvisorService:
     @classmethod
     def get_config(cls, mask_secret: bool = False) -> dict:
         cfg = dict(DEFAULT_ADVISOR_CONFIG)
-        path = _config_path()
-        if path.exists():
-            try:
-                raw = json.loads(path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict):
-                    for k in DEFAULT_ADVISOR_CONFIG:
-                        if k in raw:
-                            cfg[k] = raw[k]
-            except Exception:
-                pass
+        raw = _read_config_file()
+        for k in DEFAULT_ADVISOR_CONFIG:
+            if k in raw:
+                cfg[k] = raw[k]
         cfg['profile_id'] = None
         cfg['profile_name'] = None
         profile = _active_llm_profile()
@@ -682,36 +701,43 @@ class NautilusAdvisorService:
 
     @classmethod
     def save_config(cls, patch: dict) -> dict:
-        cur = cls.get_config(mask_secret=False)
+        # Источник истины для файла — его собственное содержимое, а не результат
+        # get_config(): иначе настройки активного профиля попали бы в файл и
+        # пережили его отключение.
+        file_cfg = _read_config_file()
         if 'backend' in patch and patch['backend'] in ALLOWED_BACKENDS:
-            cur['backend'] = patch['backend']
+            file_cfg['backend'] = patch['backend']
         if 'model' in patch:
-            cur['model'] = str(patch['model'] or '').strip()[:120]
+            file_cfg['model'] = str(patch['model'] or '').strip()[:120]
         if 'base_url' in patch:
-            cur['base_url'] = str(patch['base_url'] or '').strip()[:240]
+            file_cfg['base_url'] = str(patch['base_url'] or '').strip()[:240]
         if 'system_prompt' in patch:
-            cur['system_prompt'] = str(patch['system_prompt'] or '').strip()[:2000]
+            file_cfg['system_prompt'] = str(patch['system_prompt'] or '').strip()[:2000]
         if 'reasoning_effort' in patch:
             eff = str(patch.get('reasoning_effort') or 'medium').strip().lower()
-            cur['reasoning_effort'] = eff if eff in ALLOWED_EFFORT_LEVELS else 'medium'
+            file_cfg['reasoning_effort'] = eff if eff in ALLOWED_EFFORT_LEVELS else 'medium'
         if 'show_reasoning' in patch:
-            cur['show_reasoning'] = bool(patch['show_reasoning'])
+            file_cfg['show_reasoning'] = bool(patch['show_reasoning'])
         if 'attach_market_context' in patch:
-            cur['attach_market_context'] = bool(patch['attach_market_context'])
-        if 'api_key' in patch and str(patch['api_key'] or '').strip():
-            cur['api_key'] = str(patch['api_key']).strip()
-        if patch.get('clear_api_key'):
-            cur['api_key'] = ''
+            file_cfg['attach_market_context'] = bool(patch['attach_market_context'])
 
+        # Ключ провайдера живёт только в AdvisorCredential и в файл не пишется.
+        # Условие и источник значения — как раньше: пустой api_key в патче
+        # сохраняет уже действующий ключ, а не затирает его.
         if 'api_key' in patch or patch.get('clear_api_key'):
             from apps.decision.models import AdvisorCredential
 
-            AdvisorCredential.set_key(cur.get('api_key', ''))
+            if patch.get('clear_api_key'):
+                new_api_key = ''
+            else:
+                new_api_key = str(patch.get('api_key') or '').strip() or str(
+                    cls.get_config(mask_secret=False).get('api_key') or ''
+                )
+            AdvisorCredential.set_key(new_api_key)
 
         path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        file_cfg = dict(cur)
-        file_cfg['api_key'] = ''
+        file_cfg = {k: file_cfg[k] for k in ADVISOR_FILE_KEYS if k in file_cfg}
         path.write_text(json.dumps(file_cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         return cls.get_config(mask_secret=True)
 
