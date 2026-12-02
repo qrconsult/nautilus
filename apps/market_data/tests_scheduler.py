@@ -1,4 +1,5 @@
 ﻿import os
+import sys
 import time
 import threading
 from datetime import timedelta
@@ -79,6 +80,39 @@ class SchedulerTasksTests(SimpleTestCase):
              patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
             run_scheduler_cmd.run_full_cycle(force_secondary=True)
         self.assertEqual(order, ['verdicts', 'rss'])
+
+    def test_verdict_import_failure_does_not_break_cycle(self):
+        # Импорт стоит внутри try: иначе ошибка импорта уносит sync_rss,
+        # backfill_funding и ротацию пар каждый цикл.
+        with patch.dict(sys.modules, {'apps.decision.verdicts': None}), \
+             patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss, \
+             patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+            run_scheduler_cmd.run_full_cycle(force_secondary=True)  # не бросает
+        rss.assert_called_once()
+        funding.assert_called_once()
+
+    def test_verdict_skipped_without_provider_is_logged(self):
+        # Пропуск без строки в логе выглядит как «работает».
+        with patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
+             patch('apps.decision.verdicts.SignalVerdictService.run', return_value={
+                 'enabled': True, 'evaluated': 0, 'approved': 0, 'rejected': 0,
+                 'unavailable': 0, 'skipped_budget': False, 'expired': 0,
+                 'skipped_not_configured': True,
+             }), \
+             patch('apps.market_data.management.commands.run_scheduler.sync_rss'), \
+             patch('apps.market_data.management.commands.run_scheduler.backfill_funding'), \
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+            with self.assertLogs(
+                'apps.market_data.management.commands.run_scheduler',
+                level='WARNING',
+            ) as logs:
+                run_scheduler_cmd.run_full_cycle(force_secondary=True)
+        self.assertTrue(
+            any('не настроен' in line for line in logs.output),
+            logs.output,
+        )
 
     def test_run_full_cycle_throttles_funding_backfill_and_rss_sync(self):
         now_box = {'t': 1000.0}

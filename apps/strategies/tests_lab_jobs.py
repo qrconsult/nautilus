@@ -182,3 +182,30 @@ class LabJobsApiTests(TestCase):
         response = self._post_scheduler_once()
         self.assertEqual(response.status_code, 403)
         self.assertFalse(json.loads(response.content)['ok'])
+
+
+class SchedulerOnceVerdictHookTests(TestCase):
+    """Разовый цикл из лаборатории тоже зовёт теневой проход вердиктов."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='lab-verdict-user', password='pw')
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Lab Verdict', exchange_id='bybit',
+        )
+
+    def test_scheduler_once_calls_verdict_pass(self):
+        job = LabJob.objects.create(
+            kind='scheduler_once', account=self.account, status='RUNNING',
+            params_json='{}', created_by_id=self.user.id,
+        )
+        with patch(
+            'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
+            return_value=False,
+        ), patch(
+            'apps.market_data.tasks.run_market_data_scheduler', return_value=0,
+        ), patch(
+            'apps.market_data.management.commands.run_scheduler.run_verdicts',
+        ) as verdicts:
+            result = LabJobManager._execute_scheduler_once(job)
+        verdicts.assert_called_once()
+        self.assertTrue(result['ok'])

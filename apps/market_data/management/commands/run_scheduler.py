@@ -87,8 +87,11 @@ def maybe_rotate_pairs(force: bool = False) -> int:
 
 def run_verdicts():
     """Теневой проход ИИ по карточкам сигналов. Сбой не роняет цикл."""
-    from apps.decision.verdicts import SignalVerdictService
     try:
+        # Импорт внутри try: ошибка импорта не должна уносить sync_rss,
+        # backfill_funding и ротацию пар каждый цикл.
+        from apps.decision.verdicts import SignalVerdictService
+
         result = SignalVerdictService.run()
     except Exception as exc:
         logger.warning("AI verdict pass failed: %s", exc)
@@ -100,6 +103,8 @@ def run_verdicts():
         logger.info("AI verdicts: %s", result)
     # Молчаливо пустой проход — тоже событие: чаще всего это исчерпанный бюджет
     # или отсутствие ключа. Без строки в логе проход выглядит как «работает».
+    if result.get('skipped_not_configured'):
+        logger.warning("AI verdicts: провайдер не настроен, проход пропущен")
     if result.get('skipped_budget'):
         logger.warning("AI verdicts: budget exhausted, queue is not empty: %s", result)
     return result
