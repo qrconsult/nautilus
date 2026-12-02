@@ -1,5 +1,7 @@
 from django.contrib import admin
 
+from apps.accounts.models import SystemGlobalSettings
+
 from .models import (
     AssetClaim,
     CascadeEdge,
@@ -20,6 +22,23 @@ class LLMProviderProfileAdmin(admin.ModelAdmin):
     list_filter = ('kind', 'is_active')
     search_fields = ('name', 'default_model', 'base_url')
     exclude = ('api_key',)
+
+    def save_model(self, request, obj, form, change):
+        # Ключ одного вендора не переносится на хост другого. В админке поле
+        # ключа скрыто, поэтому при смене типа сохранённый секрет стирается:
+        # иначе он ушёл бы на фиксированный адрес нового провайдера.
+        kind_changed = change and 'kind' in form.changed_data
+        if kind_changed:
+            obj.api_key = ''
+        super().save_model(request, obj, form, change)
+        if kind_changed:
+            # Профиль без ключа не может оставаться системным: `get_config`
+            # откатился бы к AdvisorCredential и отправил чужой ключ на адрес
+            # этого профиля.
+            settings_obj = SystemGlobalSettings.get_settings()
+            if settings_obj.active_llm_profile_id == obj.pk:
+                settings_obj.active_llm_profile = None
+                settings_obj.save()
 
 
 @admin.register(KnowledgeChunk)

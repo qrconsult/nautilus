@@ -10,8 +10,9 @@ from unittest.mock import patch
 import requests
 from cryptography.fernet import InvalidToken
 from django.apps import apps as django_apps
+from django.contrib.auth.models import User
 from django.db import connection
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.advisor import (
@@ -1008,3 +1009,43 @@ class VerdictLimitsMigrationTests(TestCase):
         self.assertEqual(SystemGlobalSettings.objects.count(), 0)
 
 
+
+class LLMProviderProfileAdminTests(TestCase):
+    """Смена типа профиля в админке не должна переносить ключ между вендорами."""
+
+    def setUp(self):
+        from django.contrib import admin as django_admin
+        self.user = User.objects.create_superuser('root', 'root@example.com', 'pass')
+        self.model_admin = django_admin.site._registry[LLMProviderProfile]
+
+    def _save(self, profile, changed_data):
+        request = RequestFactory().post('/admin/')
+        request.user = self.user
+        form = SimpleNamespace(changed_data=changed_data)
+        self.model_admin.save_model(request, profile, form, change=True)
+
+    def test_kind_change_clears_key_and_active_profile(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        profile.kind = 'openai_compat'
+        self._save(profile, ['kind'])
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.api_key, '')
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+    def test_rename_keeps_key(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+
+        profile.name = 'Gemini 2'
+        self._save(profile, ['name'])
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.api_key, 'stored-google-key')

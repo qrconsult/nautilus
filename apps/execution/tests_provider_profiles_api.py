@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.test import TestCase
 
@@ -259,6 +260,223 @@ class AdvisorProfilesApiTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(resp.status_code, 405)
+
+    def test_models_post_coerces_boolean_refresh(self):
+        # JSON `true` приходит как bool: str(True) — 'True', и без приведения
+        # к нижнему регистру флаг молча терялся.
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'openai_compat', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/models/',
+                data=json.dumps({
+                    'kind': 'openai_compat',
+                    'base_url': 'https://draft.example/v1',
+                    'refresh': True,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(patched.call_args.kwargs['refresh'])
+
+    def test_models_saved_kind_change_without_key_is_rejected(self):
+        # Сохранённый профиль google, тип в теле переключён на openai_compat,
+        # нового ключа нет и адрес не передан: сервер взял бы сохранённый
+        # ключ Google и отправил его на публичный адрес OpenAI.
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'openai_compat', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/models/',
+                data=json.dumps({
+                    'kind': 'openai_compat',
+                    'profile_id': profile.pk,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(
+            resp.json()['error'],
+            'Тип провайдера изменён, но профиль не сохранён. '
+            'Сохраните профиль, затем повторите.',
+        )
+        self.assertFalse(patched.called)
+        self.assertNotIn('stored-google-key', resp.content.decode('utf-8'))
+
+    def test_models_saved_kind_change_with_draft_base_url_is_allowed(self):
+        # С черновым адресом сохранённый ключ не используется вообще,
+        # поэтому «бесключевой» сценарий остаётся разрешённым.
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'openai_compat', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/models/',
+                data=json.dumps({
+                    'kind': 'openai_compat',
+                    'profile_id': profile.pk,
+                    'base_url': 'https://ollama.example/v1',
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            patched.call_args.kwargs['base_url'], 'https://ollama.example/v1',
+        )
+        self.assertIsNone(patched.call_args.kwargs['api_key'])
+        self.assertNotIn('stored-google-key', resp.content.decode('utf-8'))
+
+    def test_models_typed_key_replaces_saved_key_without_draft_address(self):
+        # Ключ из тела заменяет сохранённый и без чернового адреса. Иначе
+        # набранный ключ молча игнорировался бы, а к провайдеру ушёл бы
+        # прежний секрет — тот же перенос ключа между вендорами.
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'google', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/models/',
+                data=json.dumps({
+                    'kind': 'google', 'profile_id': profile.pk,
+                    'api_key': 'typed-key-value',
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(patched.call_args.kwargs['api_key'], 'typed-key-value')
+        self.assertNotIn('stored-google-key', resp.content.decode('utf-8'))
+
+    def test_test_endpoint_saved_kind_change_without_key_is_rejected(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        with mock.patch('apps.execution.mvp_views.probe_quick') as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/test/',
+                data=json.dumps({
+                    'mode': 'quick', 'kind': 'openai_compat',
+                    'profile_id': profile.pk,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(patched.called)
+        self.assertNotIn('stored-google-key', resp.content.decode('utf-8'))
+
+    def test_update_kind_change_without_key_clears_stored_key(self):
+        # Ключ одного вендора не переносится на хост другого: при смене типа
+        # без нового ключа сохранённый стирается.
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update', 'profile_id': profile.pk,
+                'name': 'Gemini', 'kind': 'openai_compat',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()['profile']['has_api_key'])
+        profile.refresh_from_db()
+        self.assertEqual(profile.api_key, '')
+        self.assertEqual(profile.kind, 'openai_compat')
+
+    def test_update_kind_change_with_new_key_stores_it(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update', 'profile_id': profile.pk,
+                'name': 'Gemini', 'kind': 'openai_compat',
+                'api_key': 'new-openai-key',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()['profile']['has_api_key'])
+        profile.refresh_from_db()
+        self.assertEqual(profile.api_key, 'new-openai-key')
+
+    def test_update_kind_change_without_key_on_active_profile_clears_active(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update', 'profile_id': profile.pk,
+                'name': 'Gemini', 'kind': 'openai_compat',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+        self.assertIsNone(
+            NautilusAdvisorService.get_config(mask_secret=False)['profile_id'],
+        )
+
+    def test_update_without_kind_change_keeps_stored_key(self):
+        # Контроль: смена одного названия ключ не трогает.
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-google-key',
+        )
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update', 'profile_id': profile.pk,
+                'name': 'Gemini 2', 'kind': 'google',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        profile.refresh_from_db()
+        self.assertEqual(profile.api_key, 'stored-google-key')
+
+    def test_template_kind_change_guard_ignores_typed_key(self):
+        # Пин на шаблон: набранный ключ не должен снимать запрет — сервер его
+        # в этой ветке игнорирует, поэтому «ввёл ключ» ничего не разрешает.
+        source = Path(settings.BASE_DIR, 'templates', 'advisor.html').read_text(encoding='utf-8')
+        start = source.index('function savedKindChanged')
+        body = source[start:start + 600]
+        self.assertNotIn('form.api_key', body)
+        # Текст константы разбит на две JS-строки, поэтому проверяем половины.
+        self.assertIn('Тип провайдера изменён, но профиль не сохранён. ', source)
+        self.assertIn('Сохраните профиль, затем повторите.', source)
+        self.assertNotIn('Сохраните профиль или введите ключ для нового типа', source)
+
+    def test_config_post_with_action_test_consumes_active_profile_id(self):
+        # Заявка страницы вынимается из тела до ветки `test`, поэтому не
+        # может протечь ни в ответ, ни в проверку подключения.
+        resp = self.client.post(
+            '/api/advisor/config/',
+            data=json.dumps({
+                'action': 'test',
+                'backend': 'quant_local',
+                'active_profile_id': 42,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn('active_profile_id', resp.json())
 
     def test_test_endpoint_requires_staff(self):
         self.client.force_login(User.objects.create_user('plain3', password='pass'))

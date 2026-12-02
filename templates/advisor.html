@@ -1545,6 +1545,13 @@
             setProfileStatus('Укажите название профиля.');
             return;
         }
+        var previous = findProfile(form.profile_id);
+        // Смена типа без нового ключа стирает сохранённый: ключ одного
+        // вендора нельзя перенести на хост другого. Об этом надо сказать,
+        // иначе пропажа ключа выглядит как сбой.
+        var kindChangedNoKey = !!(previous
+            && (previous.kind || '') !== (form.kind || '')
+            && !form.api_key);
         form.action = form.profile_id ? 'update' : 'create';
         setBtnBusy('cfgProfileSave', true, 'Сохраняю…', 'Сохранить профиль');
         setProfileStatus('Сохраняю профиль…');
@@ -1553,9 +1560,14 @@
             return refreshAdvisorConfig().then(function () {
                 return loadProfiles(saved ? saved.id : null);
             }).then(function () {
-                setProfileStatus(saved
-                    ? 'Профиль «' + saved.name + '» сохранён.'
-                    : 'Профиль сохранён.');
+                if (!saved) {
+                    setProfileStatus('Профиль сохранён.');
+                } else if (kindChangedNoKey) {
+                    setProfileStatus('Профиль «' + saved.name + '» сохранён. '
+                        + 'Ключ прежнего типа стёрт: введите ключ для нового типа.');
+                } else {
+                    setProfileStatus('Профиль «' + saved.name + '» сохранён.');
+                }
             });
         }).catch(function (err) {
             setProfileStatus('Не удалось сохранить профиль: ' + err.message);
@@ -1647,16 +1659,18 @@
     }
 
     function savedKindChanged(form) {
-        // Сохранённый профиль, у которого в форме сменили тип, но ключ не
-        // ввели заново: сервер взял бы сохранённый ключ и адрес под новый
-        // протокол, то есть отправил бы секрет одного вендора на хост другого.
+        // Сохранённый профиль, у которого в форме сменили тип: пока изменение
+        // не сохранено, сервер работает с прежним типом профиля и его ключом.
+        // Набранный в форме ключ запрет не снимает: сначала сохраните профиль
+        // (тогда ключ запишется вместе с новым типом), затем повторяйте
+        // запрос — иначе секрет одного вендора ушёл бы на хост другого.
         var saved = findProfile(form.profile_id);
         if (!saved) return false;
-        return (form.kind || 'openai_compat') !== (saved.kind || 'openai_compat') && !form.api_key;
+        return (form.kind || 'openai_compat') !== (saved.kind || 'openai_compat');
     }
 
     var PROFILE_KIND_CHANGED_MSG = 'Тип провайдера изменён, но профиль не сохранён. '
-        + 'Сохраните профиль или введите ключ для нового типа.';
+        + 'Сохраните профиль, затем повторите.';
 
     function renderModelOptions(models) {
         var list = document.getElementById('cfgProfileModelOptions');
@@ -2592,9 +2606,10 @@
                 localStorage.setItem('nautilus_adv_show_reasoning', showReasoning ? '1' : '0');
             } catch (e) {}
             syncReasoningControls();
-            // Провайдерские поля сервер вырезал, пока действует профиль:
-            // обещать «настройки провайдера сохранены» здесь нельзя.
-            st.textContent = (d.config && d.config.profile_id)
+            // Провайдерские поля сервер вырезал, если профиль активен по его
+            // данным или по заявке страницы: обещать «настройки провайдера
+            // сохранены» здесь нельзя.
+            st.textContent = (claimedProfileId || (d.config && d.config.profile_id))
                 ? 'Поведение сохранено. Провайдер берётся из профиля.'
                 : 'Настройки провайдера сохранены.';
         }).catch(function (err) { st.textContent = err.message; });

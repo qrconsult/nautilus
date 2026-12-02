@@ -1491,10 +1491,12 @@ def api_advisor_config(request):
         data = _parse_json_body(request)
     except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
+    # Заявка страницы вынимается из тела до любой ветки: она не должна
+    # просочиться ни в ответ, ни в проверку подключения, ни в файл.
+    page_profile_id = data.pop('active_profile_id', None)
     if str(data.get('action') or '').strip().lower() == 'test':
         result = NautilusAdvisorService.check_connection(str(data.get('backend') or ''))
         return JsonResponse({'ok': result['ok'], 'check': result})
-    page_profile_id = data.pop('active_profile_id', None)
     if SystemGlobalSettings.get_settings().active_llm_profile_id or page_profile_id:
         # Пока профиль активен, он и есть источник истины. Если записать его
         # backend/model/base_url в файл, эти значения переживут отключение
@@ -1570,6 +1572,7 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
 
     if profile is None:
         profile = LLMProviderProfile()
+    previous_kind = profile.kind if profile.pk is not None else None
     profile.name = name
     profile.kind = kind
     if 'base_url' in data:
@@ -1594,6 +1597,12 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
         new_key = str(data.get('api_key') or '').strip()
         if new_key:
             profile.api_key = new_key
+        elif previous_kind is not None and previous_kind != kind:
+            # Ключ одного вендора не переносится на хост другого: профиль с
+            # прежним ключом и новым типом отправил бы секрет Google на
+            # Anthropic и наоборот. Смена типа без нового ключа стирает
+            # сохранённый — ниже профиль без ключа выйдет из работы.
+            profile.api_key = ''
     profile.save()
     if not profile.api_key or not profile.is_active:
         # Активный профиль без ключа или с признаком «отключён» перестаёт быть
@@ -1602,6 +1611,31 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
         # Стереть ключ при этом разрешено — профиль просто выходит из работы.
         _clear_active_llm_profile(profile)
     return profile, None
+
+
+def _profile_kind_conflict(data: dict, profile) -> JsonResponse | None:
+    """Смена типа у сохранённого профиля, при которой взялся бы старый ключ.
+
+    Черновой адрес в теле снимает проблему: тогда ни один эндпоинт не берёт
+    сохранённый ключ (`_profiles_models_response`, `_llm_probe_spec`), и
+    «бесключевой» сценарий вроде Ollama остаётся разрешённым. Новый ключ в
+    теле тоже снимает: он заменит сохранённый. Во всех остальных случаях
+    сохранённый ключ одного вендора ушёл бы на хост другого.
+    """
+    if profile is None:
+        return None
+    kind = str(data.get('kind') or '').strip()
+    if not kind or kind == profile.kind:
+        return None
+    if str(data.get('api_key') or '').strip():
+        return None
+    if data.get('base_url') is not None:
+        return None
+    return _error(
+        "Тип провайдера изменён, но профиль не сохранён. "
+        "Сохраните профиль, затем повторите.",
+        400,
+    )
 
 
 def _llm_probe_spec(data: dict, profile: LLMProviderProfile | None = None) -> dict:
@@ -1757,6 +1791,9 @@ def _profiles_models_response(data: dict) -> JsonResponse:
         profile = LLMProviderProfile.objects.filter(pk=profile_id).first()
         if profile is None:
             return _error("Профиль не найден.", 404)
+    conflict = _profile_kind_conflict(data, profile)
+    if conflict is not None:
+        return conflict
     kind = str(data.get('kind') or '').strip()
     draft_base_url = data.get('base_url')
     if draft_base_url is not None:
@@ -1767,12 +1804,14 @@ def _profiles_models_response(data: dict) -> JsonResponse:
             kind = profile.kind
     elif profile is not None:
         base_url = profile.base_url
-        api_key = profile.api_key or None
+        # Ключ из тела заменяет сохранённый: иначе набранный ключ молча
+        # игнорировался бы, а к провайдеру ушёл бы прежний секрет.
+        api_key = str(data.get('api_key') or '').strip() or profile.api_key or None
         kind = kind or profile.kind
     else:
         base_url = None
         api_key = str(data.get('api_key') or '').strip() or None
-    wants_refresh = str(data.get('refresh') or '').strip() in ('1', 'true', 'yes')
+    wants_refresh = str(data.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
     result = NautilusAdvisorService.list_models(
         kind, refresh=wants_refresh, base_url=base_url, api_key=api_key,
     )
@@ -1825,6 +1864,9 @@ def api_advisor_profiles_test(request):
         profile = LLMProviderProfile.objects.filter(pk=profile_id).first()
         if profile is None:
             return _error("Профиль не найден.", 404)
+    conflict = _profile_kind_conflict(data, profile)
+    if conflict is not None:
+        return conflict
     mode = str(data.get('mode') or 'quick').strip().lower()
     if mode not in ('quick', 'full'):
         return _error("Неизвестный режим проверки.", 400)
