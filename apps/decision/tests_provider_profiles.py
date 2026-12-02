@@ -3,6 +3,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
@@ -17,6 +18,9 @@ from apps.decision.advisor import (
 )
 from apps.decision.models import AdvisorCredential, LLMProviderProfile
 from apps.decision.provider_probe import _redact, probe_full, probe_quick
+from apps.decision.verdicts import (
+    SignalVerdictService, VerdictConfigError, _call_provider,
+)
 
 
 class LLMProviderProfileModelTests(TestCase):
@@ -661,3 +665,168 @@ class OpenAiCompatLimitsTests(TestCase):
                     max_tokens=4000, timeout_sec=value,
                 )
                 self.assertEqual(mock_urlopen.call_args[1]['timeout'], 180)
+
+
+class VerdictCallConfigTests(TestCase):
+    def test_profile_supplies_openai_compat_config(self):
+        profile = LLMProviderProfile.objects.create(
+            name='NVIDIA NIM', kind='openai_compat',
+            base_url='https://integrate.api.nvidia.com/v1',
+            api_key='nvapi-secret',
+            default_model='minimaxai/minimax-m3.1-flash',
+            max_tokens=4000, timeout_sec=180,
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+
+        cfg = SignalVerdictService.resolve_call_config(settings)
+        self.assertEqual(cfg['provider'], 'openai_compat')
+        self.assertEqual(cfg['base_url'], 'https://integrate.api.nvidia.com/v1')
+        self.assertEqual(cfg['api_key'], 'nvapi-secret')
+        self.assertEqual(cfg['model'], 'minimaxai/minimax-m3.1-flash')
+        self.assertEqual(cfg['max_tokens'], 4000)
+        self.assertTrue(SignalVerdictService.is_configured())
+
+    # Патчится openai.OpenAI: _call_provider импортирует SDK внутри функции,
+    # поэтому имени на уровне модуля verdicts нет.
+    @patch('openai.OpenAI')
+    def test_openai_compat_branch_uses_base_url_and_max_tokens(self, mock_openai):
+        mock_client = mock_openai.return_value
+        mock_client.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(content='{"is_approved":true}')),
+        ]
+
+        text = _call_provider(
+            'openai_compat', 'm1', 'k', 'sys', 'user', 120,
+            base_url='https://x.example/v1', max_tokens=4000,
+        )
+
+        self.assertEqual(text, '{"is_approved":true}')
+        self.assertEqual(mock_openai.call_args[1]['base_url'], 'https://x.example/v1')
+        kwargs = mock_client.chat.completions.create.call_args[1]
+        self.assertEqual(kwargs['max_tokens'], 4000)
+
+    def test_unsupported_provider_still_raises_config_error(self):
+        with self.assertRaises(VerdictConfigError):
+            _call_provider('local', 'm', 'k', 's', 'u', 20)
+
+    def test_no_profile_keeps_legacy_config(self):
+        """Без профиля резолвер отдаёт прежние значения и пустой адрес."""
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'openai'
+        settings.default_model_name = 'gpt-4o-mini'
+        settings.ai_verdict_timeout_sec = 25
+        settings.save()
+        with patch('apps.decision.verdicts.AdvisorCredential.get_key', return_value=''):
+            cfg = SignalVerdictService.resolve_call_config(settings)
+            self.assertEqual(cfg['provider'], 'openai')
+            self.assertEqual(cfg['model'], 'gpt-4o-mini')
+            self.assertEqual(cfg['api_key'], '')
+            self.assertEqual(cfg['base_url'], '')
+            self.assertIsNone(cfg['max_tokens'])
+            self.assertEqual(cfg['timeout_sec'], 25)
+            self.assertIsNone(cfg['profile_id'])
+            # resolve_provider обязан отдавать ровно первые три значения.
+            self.assertEqual(
+                SignalVerdictService.resolve_provider(settings),
+                (cfg['provider'], cfg['model'], cfg['api_key']),
+            )
+
+    def test_profile_is_used_by_resolve_provider(self):
+        """resolve_provider строится на resolve_call_config: расхождению неоткуда взяться."""
+        profile = LLMProviderProfile.objects.create(
+            name='OpenRouter', kind='openai_compat',
+            base_url='https://openrouter.ai/api/v1', api_key='cret',
+            default_model='z-ai/glm-5.3-flash',
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.default_llm_provider = 'google'
+        settings.default_model_name = 'gemini-2.5-flash'
+        settings.active_llm_profile = profile
+        settings.save()
+
+        cfg = SignalVerdictService.resolve_call_config(settings)
+        self.assertEqual(
+            SignalVerdictService.resolve_provider(settings),
+            ('openai_compat', 'z-ai/glm-5.3-flash', 'cret'),
+        )
+        self.assertEqual(
+            SignalVerdictService.resolve_provider(settings),
+            (cfg['provider'], cfg['model'], cfg['api_key']),
+        )
+
+    @patch('openai.OpenAI')
+    def test_openai_compat_without_base_url_refuses_to_call(self, mock_openai):
+        """Пустой адрес — не повод уйти на публичный api.openai.com с чужим ключом."""
+        profile = LLMProviderProfile.objects.create(
+            name='Без адреса', kind='openai_compat', base_url='',
+            api_key='nvapi-secret', default_model='m1',
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+
+        cfg = SignalVerdictService.resolve_call_config(settings)
+        self.assertEqual(cfg['base_url'], '')
+        self.assertFalse(SignalVerdictService.is_configured())
+        with self.assertRaises(VerdictConfigError) as ctx:
+            _call_provider(
+                cfg['provider'], cfg['model'], cfg['api_key'], 'sys', 'user',
+                cfg['timeout_sec'], base_url=cfg['base_url'], max_tokens=cfg['max_tokens'],
+            )
+        self.assertEqual(
+            str(ctx.exception),
+            'Не задан адрес API (base_url) для профиля провайдера.',
+        )
+        mock_openai.assert_not_called()
+
+    @patch('openai.OpenAI')
+    def test_openai_compat_omits_max_tokens_when_none(self, mock_openai):
+        """None не должен уходить как "max_tokens": null — SDK такой ключ не выкидывает."""
+        mock_client = mock_openai.return_value
+        mock_client.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(content='ok')),
+        ]
+
+        _call_provider(
+            'openai_compat', 'm1', 'k', 'sys', 'user', 120,
+            base_url='https://x.example/v1', max_tokens=None,
+        )
+
+        kwargs = mock_client.chat.completions.create.call_args[1]
+        self.assertNotIn('max_tokens', kwargs)
+
+    def test_openai_compat_omits_max_tokens_on_the_wire(self):
+        """Проверка на настоящей сериализации SDK: в теле запроса ключа нет."""
+        import httpx
+        from openai import OpenAI as real_openai_client
+
+        bodies = []
+
+        def handler(request):
+            bodies.append(json.loads(request.content.decode('utf-8')))
+            return httpx.Response(200, json={
+                'id': 'chatcmpl-test', 'object': 'chat.completion', 'created': 0,
+                'model': 'm1',
+                'choices': [{
+                    'index': 0,
+                    'message': {'role': 'assistant', 'content': '{"is_approved":true}'},
+                    'finish_reason': 'stop',
+                }],
+            })
+
+        def factory(**kwargs):
+            kwargs['http_client'] = httpx.Client(transport=httpx.MockTransport(handler))
+            return real_openai_client(**kwargs)
+
+        with patch('openai.OpenAI', side_effect=factory):
+            text = _call_provider(
+                'openai_compat', 'm1', 'k', 'sys', 'user', 120,
+                base_url='https://x.example/v1', max_tokens=None,
+            )
+
+        self.assertEqual(text, '{"is_approved":true}')
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn('max_tokens', bodies[0])
+        self.assertEqual(bodies[0]['temperature'], 0.2)
