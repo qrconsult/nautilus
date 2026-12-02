@@ -830,3 +830,47 @@ class VerdictCallConfigTests(TestCase):
         self.assertEqual(len(bodies), 1)
         self.assertNotIn('max_tokens', bodies[0])
         self.assertEqual(bodies[0]['temperature'], 0.2)
+
+    def test_blank_profile_model_resolves_to_default(self):
+        """Пустая модель профиля: резолвер называет умолчание, а не пустую строку."""
+        profile = LLMProviderProfile.objects.create(
+            name='Шлюз без модели', kind='openai_compat',
+            base_url='https://x.example/v1', api_key='nvapi-secret',
+            default_model='',
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+
+        cfg = SignalVerdictService.resolve_call_config(settings)
+        self.assertEqual(cfg['model'], 'gpt-4o-mini')
+        # Запись вердикта берёт модель отсюда же: расхождения с вызовом нет.
+        self.assertEqual(
+            SignalVerdictService.resolve_provider(settings),
+            ('openai_compat', 'gpt-4o-mini', 'nvapi-secret'),
+        )
+
+    @patch('openai.OpenAI')
+    def test_openai_compat_sends_the_resolved_model(self, mock_openai):
+        """В вызов уходит ровно та модель, которую назвал резолвер."""
+        profile = LLMProviderProfile.objects.create(
+            name='Шлюз без модели', kind='openai_compat',
+            base_url='https://x.example/v1', api_key='nvapi-secret',
+            default_model='',
+        )
+        settings = SystemGlobalSettings.get_settings()
+        settings.active_llm_profile = profile
+        settings.save()
+        cfg = SignalVerdictService.resolve_call_config(settings)
+
+        mock_openai.return_value.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(content='ok')),
+        ]
+        _call_provider(
+            cfg['provider'], cfg['model'], cfg['api_key'], 'sys', 'user',
+            cfg['timeout_sec'], base_url=cfg['base_url'], max_tokens=cfg['max_tokens'],
+        )
+
+        kwargs = mock_openai.return_value.chat.completions.create.call_args[1]
+        self.assertEqual(kwargs['model'], 'gpt-4o-mini')
+        self.assertEqual(kwargs['model'], cfg['model'])

@@ -48,6 +48,10 @@ MAX_ATTEMPTS = 3
 # у бюджета означают «брать это значение».
 DEFAULT_VERDICT_BUDGET_SEC = 60
 
+# Меньше этого остатка бюджета вызов не начинаем: таймаут съел бы попытку и
+# не дал ответа, а карточка выгорела бы из очереди впустую.
+MIN_CALL_SECONDS = 5
+
 SYSTEM_PROMPT = (
     'Ты — второй фильтр по уже сформированному сигналу правил. '
     'Правила решили, что сетап достоин входа; твоя задача — согласиться или отказать. '
@@ -75,10 +79,13 @@ _ENV_KEYS = {
 _SUPPORTED_PROVIDERS = ('google', 'openai', 'anthropic', 'openai_compat')
 
 # Действующая модель по умолчанию: используется и в вызове, и в провенансе.
+# `openai_compat` — ключ профильного вида: у него нет отдельного умолчания,
+# но резолвер обязан назвать модель так же, как её назовёт вызов.
 _DEFAULT_MODELS = {
     'google': 'gemini-2.5-flash',
     'openai': 'gpt-4o-mini',
     'anthropic': 'claude-3-5-haiku-20241022',
+    'openai_compat': 'gpt-4o-mini',
 }
 
 _RISK_LEVELS = ('LOW', 'MEDIUM', 'HIGH')
@@ -205,6 +212,40 @@ def _parse_payload(raw: str) -> VerdictPayload:
     return payload
 
 
+def _redact_key(text: object, api_key: str) -> str:
+    """Текст без ключа провайдера.
+
+    Длина текста сохраняется: ошибка шлюза нужна целиком как диагностика, её
+    нельзя обрезать. Заменяется только непустой ключ — `str.replace('')`
+    вставил бы маску между каждым символом и превратил текст в мусор.
+    """
+    cleaned = str(text or '')
+    key = str(api_key or '')
+    if key:
+        cleaned = cleaned.replace(key, '***')
+    return cleaned
+
+
+def _capped_timeout(timeout_sec, time_cap: float | None):
+    """Таймаут вызова, урезанный до остатка бюджета прохода.
+
+    `time_cap=None` — бюджета нет, остаётся настроенный таймаут. Меньше
+    секунды ждать бессмысленно: такой вызов всё равно не успеет, а нулевой
+    таймаут в SDK ведёт себя как неблокирующий.
+    """
+    if time_cap is None:
+        return timeout_sec
+    try:
+        remaining = float(time_cap)
+    except (TypeError, ValueError):
+        remaining = 1.0
+    try:
+        configured = float(timeout_sec)
+    except (TypeError, ValueError):
+        configured = remaining
+    return max(1.0, min(configured, remaining))
+
+
 def _call_provider(
     provider, model_name, api_key, system_prompt, user_content, timeout_sec,
     *, base_url='', max_tokens=None,
@@ -277,7 +318,9 @@ def _call_provider(
             # число, либо параметра нет вовсе.
             limits = {'max_tokens': max_tokens} if max_tokens else {}
             completion = client.chat.completions.create(
-                model=model_name or _DEFAULT_MODELS['openai'],
+                # Модель берётся как есть: умолчание подставляет резолвер,
+                # иначе запись вердикта разошлась бы с настоящим вызовом.
+                model=model_name,
                 messages=[
                     {'role': 'system', 'content': system_prompt},
                     {'role': 'user', 'content': user_content},
@@ -471,9 +514,16 @@ class SignalVerdictService:
         profile = settings.active_llm_profile
         if profile is None:
             return SignalVerdictService._legacy_call_config(settings)
+        kind = str(profile.kind or '').strip().lower()
+        model = str(profile.default_model or '').strip()
+        if not model:
+            # Пустая модель профиля: умолчание подставляется один раз здесь,
+            # чтобы запись вердикта хранила ту же модель, что уходит в вызов.
+            # Иначе две разные профильные записи выглядели бы одинаково.
+            model = _DEFAULT_MODELS.get(kind) or _DEFAULT_MODELS['openai']
         return {
-            'provider': str(profile.kind or '').strip().lower(),
-            'model': str(profile.default_model or '').strip(),
+            'provider': kind,
+            'model': model,
             'api_key': (profile.api_key or '').strip(),
             'base_url': str(profile.base_url or '').strip(),
             'max_tokens': profile.max_tokens,
@@ -504,8 +554,14 @@ class SignalVerdictService:
         return True
 
     @staticmethod
-    def evaluate(proposal, force: bool = False) -> SignalVerdict:
-        """Спросить провайдера и записать вердикт в ту же строку при повторе."""
+    def evaluate(
+        proposal, force: bool = False, *, time_cap: float | None = None,
+    ) -> SignalVerdict:
+        """Спросить провайдера и записать вердикт в ту же строку при повторе.
+
+        `time_cap` — остаток бюджета прохода в секундах: одиночный вызов не
+        должен пережить бюджет, поэтому таймаут урезается до остатка.
+        """
         # Читаем из базы, а не через обратную связь: update_or_create обновляет
         # только строку вердикта и кэш `proposal.ai_verdict` не сбрасывает.
         existing = SignalVerdict.objects.filter(proposal=proposal).first()
@@ -525,6 +581,7 @@ class SignalVerdictService:
         provider = call_config['provider']
         model_name = call_config['model']
         api_key = call_config['api_key']
+        timeout_sec = _capped_timeout(call_config['timeout_sec'], time_cap)
 
         started = time.monotonic()
         raw = ''
@@ -544,7 +601,7 @@ class SignalVerdictService:
                 api_key,
                 SYSTEM_PROMPT,
                 user_content,
-                call_config['timeout_sec'],
+                timeout_sec,
                 base_url=call_config['base_url'],
                 max_tokens=call_config['max_tokens'],
             )
@@ -554,7 +611,7 @@ class SignalVerdictService:
             confidence = None
             risk_level = ''
             reasoning = ''
-            error = str(exc)
+            error = _redact_key(exc, api_key)
             # Попытка не потрачена: провайдер не спрашивали. Счётчик остаётся
             # прежним, и карточка не выгорит из очереди.
             config_failed = True
@@ -563,7 +620,9 @@ class SignalVerdictService:
             confidence = None
             risk_level = ''
             reasoning = ''
-            error = str(exc)
+            # Шлюз может отразить заголовок Authorization в теле ошибки:
+            # ключ не должен попасть ни в запись вердикта, ни в экран.
+            error = _redact_key(exc, api_key)
         else:
             decision = 'APPROVE' if payload.is_approved else 'REJECT'
             confidence = payload.confidence
@@ -720,12 +779,20 @@ class SignalVerdictService:
             if _monotonic() >= deadline:
                 result['skipped_budget'] = True
                 break
+            # Остаток бюджета — потолок для одного вызова. Слишком короткий
+            # остаток не начинаем: кончится таймаутом, а он тратит попытку.
+            remaining = deadline - _monotonic()
+            if remaining < MIN_CALL_SECONDS:
+                result['skipped_budget'] = True
+                break
 
             # Одна битая карточка не должна ронять проход и не должна навсегда
             # заслонять остальные: очередь отсортирована по created_at, и такая
             # карточка встала бы в ту же позицию при каждом прогоне.
             try:
-                verdict = SignalVerdictService.evaluate(proposal, force=force)
+                verdict = SignalVerdictService.evaluate(
+                    proposal, force=force, time_cap=remaining,
+                )
             except Exception as exc:
                 logger.warning(
                     "Теневой вердикт не записан для карточки %s: %s",
