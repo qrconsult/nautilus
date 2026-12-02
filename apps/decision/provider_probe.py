@@ -136,9 +136,17 @@ def _scrub_key(text: object, spec: dict) -> str:
 
 
 def _redact(text: object, spec: dict) -> str:
-    """Однострочный обрезанный текст без ключа провайдера."""
+    """Однострочный обрезанный текст без ключа провайдера.
+
+    Здесь ключ вырезается безусловно, при любой длине: это путь для `detail`,
+    выдержек из тела ответа и логов, где маскировка важнее читаемости. Порог
+    `_SCRUB_MIN_KEY_LEN` относится только к `_scrub_key` (поле `answer`).
+    """
     cleaned = ' '.join(str(text or '').split())
-    return _scrub_key(cleaned, spec)[:_DETAIL_TEXT_LIMIT]
+    key = _api_key(spec)
+    if key and key in cleaned:
+        cleaned = cleaned.replace(key, '***')
+    return cleaned[:_DETAIL_TEXT_LIMIT]
 
 
 def _response_excerpt(response, spec: dict) -> str:

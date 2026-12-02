@@ -12,7 +12,7 @@ from django.test import TestCase
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.advisor import NautilusAdvisorService, _MODELS_CACHE
 from apps.decision.models import AdvisorCredential, LLMProviderProfile
-from apps.decision.provider_probe import probe_full, probe_quick
+from apps.decision.provider_probe import _redact, probe_full, probe_quick
 
 
 class LLMProviderProfileModelTests(TestCase):
@@ -445,12 +445,32 @@ class ProviderProbeTests(TestCase):
         self.assertEqual(mock_get.call_args[1]['timeout'], 15)
 
     @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_timeout_respects_shorter_profile(self, mock_get):
+        """Короткий таймаут профиля применяется как есть, а не поднимается до 15 с."""
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {'data': [{'id': 'm1'}]}
+
+        probe_quick({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'timeout_sec': 5,
+        })
+
+        self.assertEqual(mock_get.call_args[1]['timeout'], 5)
+
+    def test_redact_masks_short_key(self):
+        """detail и логи маскируют ключ любой длины: 7-символьный токен шлюза тоже."""
+        result = _redact('ошибка: неверный mytoken', {'api_key': 'mytoken'})
+
+        self.assertIn('***', result)
+        self.assertNotIn('mytoken', result)
+
+    @patch('apps.decision.provider_probe.requests.get')
     def test_quick_refuses_key_without_base_url(self, mock_get):
         """Ключ без адреса не должен уехать на публичный адрес OpenAI."""
         result = probe_quick({'kind': 'openai_compat', 'api_key': 'nvapi-secret', 'base_url': ''})
 
         self.assertFalse(result['ok'])
-        self.assertIn('base_url', result['detail'])
+        self.assertEqual(result['detail'], 'Не задан base_url.')
         mock_get.assert_not_called()
 
     @patch('apps.decision.provider_probe.requests.post')
@@ -461,7 +481,7 @@ class ProviderProbeTests(TestCase):
         })
 
         self.assertFalse(result['ok'])
-        self.assertIn('base_url', result['detail'])
+        self.assertEqual(result['detail'], 'Не задан base_url.')
         self.assertFalse(result['reasoning_only'])
         mock_post.assert_not_called()
 
@@ -512,7 +532,10 @@ class ProviderProbeTests(TestCase):
         self.assertTrue(quick['ok'])
         self.assertEqual(quick['mode'], 'quick')
         self.assertEqual(quick['models'], [])
+        # Пустая спецификация — не отказ: запрос уходит, провайдер отвечает пустотой.
+        mock_post.assert_called_once()
         self.assertFalse(full['ok'])
         self.assertEqual(full['mode'], 'full')
         self.assertEqual(full['answer'], '')
         self.assertFalse(full['reasoning_only'])
+        self.assertIn('Провайдер вернул пустой ответ', full['detail'])
