@@ -1,6 +1,5 @@
 from django.contrib import admin
-
-from apps.accounts.models import SystemGlobalSettings
+from django.db import transaction
 
 from .models import (
     AssetClaim,
@@ -14,6 +13,7 @@ from .models import (
     SourceCredibility,
     TimelineEvent,
 )
+from .provider_registry import clear_active_profile
 
 
 @admin.register(LLMProviderProfile)
@@ -30,15 +30,13 @@ class LLMProviderProfileAdmin(admin.ModelAdmin):
         kind_changed = change and 'kind' in form.changed_data
         if kind_changed:
             obj.api_key = ''
-        super().save_model(request, obj, form, change)
-        if kind_changed:
-            # Профиль без ключа не может оставаться системным: `get_config`
-            # откатился бы к AdvisorCredential и отправил чужой ключ на адрес
-            # этого профиля.
-            settings_obj = SystemGlobalSettings.get_settings()
-            if settings_obj.active_llm_profile_id == obj.pk:
-                settings_obj.active_llm_profile = None
-                settings_obj.save()
+        # Оба шага в одной транзакции: иначе сбой между ними оставил бы
+        # профиль без ключа, но по-прежнему системным — ровно то состояние,
+        # от которого защищает сброс FK.
+        with transaction.atomic():
+            super().save_model(request, obj, form, change)
+            if kind_changed:
+                clear_active_profile(obj)
 
 
 @admin.register(KnowledgeChunk)

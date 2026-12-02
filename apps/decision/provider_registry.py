@@ -49,6 +49,23 @@ def _read_legacy_key(credential_model, is_real):
         return ''
 
 
+def clear_active_profile(profile) -> bool:
+    """Отключённый профиль не должен остаться системным.
+
+    Иначе советник продолжал бы брать ключ из профиля, который считают
+    удалённым: `get_config` смотрит только на FK, без признака `is_active`.
+    Возвращает True, если FK действительно был снят.
+    """
+    from apps.accounts.models import SystemGlobalSettings
+
+    settings_obj = SystemGlobalSettings.get_settings()
+    if settings_obj.active_llm_profile_id == profile.pk:
+        settings_obj.active_llm_profile = None
+        settings_obj.save(update_fields=['active_llm_profile'])
+        return True
+    return False
+
+
 def seed_profile_from_settings(models=None) -> LLMProviderProfile | None:
     """Создать профиль из старых настроек, если реестр ещё пуст.
 

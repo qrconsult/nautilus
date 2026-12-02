@@ -26,6 +26,7 @@ from apps.decision.advisor import (
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.models import LLMProviderProfile
 from apps.decision.provider_probe import probe_full, probe_quick
+from apps.decision.provider_registry import clear_active_profile
 from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService
 from apps.execution.terminal_api import (
@@ -1529,13 +1530,10 @@ _LLM_PROFILE_KINDS = tuple(kind for kind, _label in LLMProviderProfile.KIND_CHOI
 def _clear_active_llm_profile(profile: LLMProviderProfile) -> None:
     """Отключённый профиль не должен остаться системным.
 
-    Иначе советник продолжал бы брать ключ из профиля, который считают
-    удалённым: `get_config` смотрит только на FK, без признака `is_active`.
+    Тело живёт в реестре провайдеров: тот же сброс нужен админке, а
+    `apps.decision` не должен зависеть от `apps.execution`.
     """
-    settings_obj = SystemGlobalSettings.get_settings()
-    if settings_obj.active_llm_profile_id == profile.pk:
-        settings_obj.active_llm_profile = None
-        settings_obj.save()
+    clear_active_profile(profile)
 
 
 def _llm_profile_payload(profile: LLMProviderProfile) -> dict:
@@ -1623,6 +1621,10 @@ def _profile_kind_conflict(data: dict, profile) -> JsonResponse | None:
     сохранённый ключ одного вендора ушёл бы на хост другого.
     """
     if profile is None:
+        return None
+    if not profile.api_key:
+        # Переносить нечего: у профиля нет сохранённого секрета, значит
+        # запрещать нечего — пусть работает бесключевой сценарий вроде Ollama.
         return None
     kind = str(data.get('kind') or '').strip()
     if not kind or kind == profile.kind:

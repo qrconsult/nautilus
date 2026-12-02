@@ -41,6 +41,10 @@ ALLOWED_BACKENDS = (
 
 ALLOWED_EFFORT_LEVELS = ('low', 'medium', 'high')
 
+# Движки, которым нужен API-ключ. Ключ в AdvisorCredential один на все
+# движки, поэтому переносить его между этими движками нельзя.
+KEY_BEARING_BACKENDS = ('openai_compat', 'google', 'anthropic')
+
 # Прогресс активных запросов советника (стадия/отмена), доступен из разных потоков.
 _advisor_requests: dict[str, dict] = {}
 _advisor_requests_lock = threading.Lock()
@@ -726,8 +730,12 @@ class NautilusAdvisorService:
         # get_config(): иначе настройки активного профиля попали бы в файл и
         # пережили его отключение.
         file_cfg = _read_config_file()
+        previous_backend = file_cfg.get('backend')
+        new_backend = previous_backend
         if 'backend' in patch and patch['backend'] in ALLOWED_BACKENDS:
-            file_cfg['backend'] = patch['backend']
+            new_backend = patch['backend']
+            file_cfg['backend'] = new_backend
+        backend_changed = new_backend != previous_backend
         if 'model' in patch:
             file_cfg['model'] = str(patch['model'] or '').strip()[:120]
         if 'base_url' in patch:
@@ -743,17 +751,29 @@ class NautilusAdvisorService:
             file_cfg['attach_market_context'] = bool(patch['attach_market_context'])
 
         # Ключ провайдера живёт только в AdvisorCredential и в файл не пишется.
-        # Условие и источник значения — как раньше: пустой api_key в патче
-        # сохраняет уже действующий ключ, а не затирает его.
+        # Пустой api_key в патче сохраняет уже действующий ключ, а не затирает
+        # его. Исключение — смена движка между двумя ключевыми провайдерами:
+        # AdvisorCredential один на все движки, поэтому ключ Google ушёл бы на
+        # адрес OpenAI. Смена на бесключевой движок и обратно ключ сохраняет:
+        # там он не нужен, и терять его на временном переключении незачем.
         if 'api_key' in patch or patch.get('clear_api_key'):
             from apps.decision.models import AdvisorCredential
 
             if patch.get('clear_api_key'):
                 new_api_key = ''
             else:
-                new_api_key = str(patch.get('api_key') or '').strip() or str(
-                    cls.get_config(mask_secret=False).get('api_key') or ''
-                )
+                new_api_key = str(patch.get('api_key') or '').strip()
+                if not new_api_key:
+                    if (
+                        backend_changed
+                        and previous_backend in KEY_BEARING_BACKENDS
+                        and new_backend in KEY_BEARING_BACKENDS
+                    ):
+                        new_api_key = ''
+                    else:
+                        new_api_key = str(
+                            cls.get_config(mask_secret=False).get('api_key') or ''
+                        )
             AdvisorCredential.set_key(new_api_key)
 
         path = _config_path()

@@ -1049,3 +1049,34 @@ class LLMProviderProfileAdminTests(TestCase):
 
         profile.refresh_from_db()
         self.assertEqual(profile.api_key, 'stored-google-key')
+
+    def test_clear_active_profile_is_noop_for_inactive_profile(self):
+        from apps.decision.provider_registry import clear_active_profile
+
+        active = LLMProviderProfile.objects.create(
+            name='A', kind='openai_compat', api_key='stored-key-value',
+        )
+        other = LLMProviderProfile.objects.create(
+            name='B', kind='openai_compat', api_key='stored-key-value',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = active
+        settings_obj.save()
+
+        self.assertFalse(clear_active_profile(other))
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, active.pk,
+        )
+
+    def test_clear_active_profile_returns_true_for_active_profile(self):
+        from apps.decision.provider_registry import clear_active_profile
+
+        active = LLMProviderProfile.objects.create(
+            name='A', kind='openai_compat', api_key='stored-key-value',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = active
+        settings_obj.save()
+
+        self.assertTrue(clear_active_profile(active))
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)

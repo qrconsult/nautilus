@@ -334,12 +334,44 @@ class AdvisorProfilesApiTests(TestCase):
         self.assertIsNone(patched.call_args.kwargs['api_key'])
         self.assertNotIn('stored-google-key', resp.content.decode('utf-8'))
 
-    def test_models_typed_key_replaces_saved_key_without_draft_address(self):
-        # Ключ из тела заменяет сохранённый и без чернового адреса. Иначе
-        # набранный ключ молча игнорировался бы, а к провайдеру ушёл бы
-        # прежний секрет — тот же перенос ключа между вендорами.
+    def test_models_typed_key_reaches_outbound_authorization_header(self):
+        # Ключ из тела заменяет сохранённый и без чернового адреса. Проверяем
+        # именно исходящий запрос: у google/anthropic список моделей берёт ключ
+        # из конфигурации, а не из аргумента, поэтому перенос ключа виден
+        # только у openai_compat — там ключ действительно уходит в заголовок.
         profile = LLMProviderProfile.objects.create(
-            name='Gemini', kind='google', api_key='stored-google-key',
+            name='NVIDIA', kind='openai_compat', api_key='stored-nvidia-key',
+            base_url='https://provider.example/v1',
+        )
+        reply = mock.MagicMock()
+        reply.raise_for_status.return_value = None
+        reply.json.return_value = {'data': [{'id': 'model-one'}]}
+        with mock.patch(
+            'apps.decision.advisor.requests.get', return_value=reply,
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/models/',
+                data=json.dumps({
+                    'kind': 'openai_compat', 'profile_id': profile.pk,
+                    'api_key': 'typed-key-value', 'refresh': 1,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            patched.call_args.args[0], 'https://provider.example/v1/models',
+        )
+        self.assertEqual(
+            patched.call_args.kwargs['headers'],
+            {'Authorization': 'Bearer typed-key-value'},
+        )
+        self.assertEqual(resp.json()['models'], ['model-one'])
+        self.assertNotIn('stored-nvidia-key', resp.content.decode('utf-8'))
+
+    def test_models_keyless_profile_kind_change_is_allowed(self):
+        # У профиля нет ключа — переносить нечего, и запрет не нужен.
+        profile = LLMProviderProfile.objects.create(
+            name='Local', kind='openai_compat',
         )
         with mock.patch(
             'apps.execution.mvp_views.NautilusAdvisorService.list_models',
@@ -347,15 +379,11 @@ class AdvisorProfilesApiTests(TestCase):
         ) as patched:
             resp = self.client.post(
                 '/api/advisor/profiles/models/',
-                data=json.dumps({
-                    'kind': 'google', 'profile_id': profile.pk,
-                    'api_key': 'typed-key-value',
-                }),
+                data=json.dumps({'kind': 'google', 'profile_id': profile.pk}),
                 content_type='application/json',
             )
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(patched.call_args.kwargs['api_key'], 'typed-key-value')
-        self.assertNotIn('stored-google-key', resp.content.decode('utf-8'))
+        self.assertTrue(patched.called)
 
     def test_test_endpoint_saved_kind_change_without_key_is_rejected(self):
         profile = LLMProviderProfile.objects.create(
