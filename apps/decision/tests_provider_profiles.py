@@ -5,11 +5,12 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
 from django.db import connection
 from django.test import TestCase
 
 from apps.accounts.models import SystemGlobalSettings
-from apps.decision.advisor import NautilusAdvisorService
+from apps.decision.advisor import NautilusAdvisorService, _MODELS_CACHE
 from apps.decision.models import AdvisorCredential, LLMProviderProfile
 
 
@@ -159,9 +160,28 @@ class AdvisorConfigFromProfileTests(TestCase):
 
 
 class ListModelsDraftTests(TestCase):
+    def setUp(self):
+        # Сохранённая конфигурация: адрес и ключ, которые не должны уехать на
+        # черновой адрес, выбранный вызывающей стороной.
+        config_patcher = patch(
+            'apps.decision.advisor._read_config_file',
+            return_value={
+                'backend': 'openai_compat',
+                'base_url': 'https://saved.example/v1',
+            },
+        )
+        config_patcher.start()
+        self.addCleanup(config_patcher.stop)
+        self.env_patcher = patch.dict(os.environ, {'NAUTILUS_ADVISOR_API_KEY': ''})
+        self.env_patcher.start()
+        self.addCleanup(self.env_patcher.stop)
+        AdvisorCredential.set_key('saved-secret')
+        cache_patcher = patch.dict(_MODELS_CACHE, {}, clear=True)
+        cache_patcher.start()
+        self.addCleanup(cache_patcher.stop)
+
     @patch('apps.decision.advisor.requests.get')
     def test_draft_base_url_and_key_are_used(self, mock_get):
-        mock_get.return_value.status_code = 200
         mock_get.return_value.json.return_value = {
             'data': [{'id': 'minimaxai/minimax-m3.1-flash'}, {'id': 'z-ai/glm-5.3-flash'}],
         }
@@ -181,16 +201,72 @@ class ListModelsDraftTests(TestCase):
         )
 
     @patch('apps.decision.advisor.requests.get')
+    def test_draft_base_url_does_not_send_saved_key(self, mock_get):
+        """Черновой адрес без ключа: сохранённый ключ не уходит на чужой хост."""
+        mock_get.return_value.json.return_value = {'data': [{'id': 'model-a'}]}
+
+        with patch.object(
+            NautilusAdvisorService, 'get_config',
+            side_effect=AssertionError('черновой вызов не должен читать конфигурацию'),
+        ):
+            result = NautilusAdvisorService.list_models(
+                'openai_compat', refresh=True, base_url='https://draft.example/v1',
+            )
+
+        self.assertTrue(result['ok'])
+        self.assertEqual(mock_get.call_args[0][0], 'https://draft.example/v1/models')
+        self.assertNotIn('Authorization', mock_get.call_args[1]['headers'])
+
+    @patch('apps.decision.advisor.requests.get')
+    def test_draft_key_with_saved_base_url_keeps_working(self, mock_get):
+        """Обратное направление: «исправил ключ» при сохранённом адресе."""
+        mock_get.return_value.json.return_value = {'data': [{'id': 'model-a'}]}
+
+        result = NautilusAdvisorService.list_models(
+            'openai_compat', refresh=True, api_key='draft-secret',
+        )
+
+        self.assertTrue(result['ok'])
+        self.assertEqual(mock_get.call_args[0][0], 'https://saved.example/v1/models')
+        self.assertEqual(
+            mock_get.call_args[1]['headers']['Authorization'], 'Bearer draft-secret',
+        )
+
+    @patch('apps.decision.advisor.requests.get')
     def test_cache_is_keyed_by_base_url(self, mock_get):
-        mock_get.return_value.status_code = 200
         mock_get.return_value.json.return_value = {'data': [{'id': 'model-a'}]}
         NautilusAdvisorService.list_models(
             'openai_compat', refresh=True, base_url='https://a.example/v1', api_key='k1',
         )
         # Второй вызов без refresh: при кэше по одному backend он вернул бы
         # список первого адреса и не сходил бы на второй.
-        NautilusAdvisorService.list_models(
+        second = NautilusAdvisorService.list_models(
             'openai_compat', refresh=False, base_url='https://b.example/v1', api_key='k2',
+        )
+        # Третий — повтор первого адреса: без кэша он снова сходил бы в сеть,
+        # поэтому проверяем ещё и попадание в кэш.
+        third = NautilusAdvisorService.list_models(
+            'openai_compat', refresh=False, base_url='https://a.example/v1', api_key='k1',
         )
         urls = [c[0][0] for c in mock_get.call_args_list]
         self.assertEqual(urls, ['https://a.example/v1/models', 'https://b.example/v1/models'])
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertFalse(second['cached'])
+        self.assertTrue(third['cached'])
+
+    @patch('apps.decision.advisor.requests.get')
+    def test_http_error_reports_reason_without_key(self, mock_get):
+        mock_get.return_value.raise_for_status.side_effect = requests.HTTPError(
+            '401 Client Error: Unauthorized for url: https://draft.example/v1/models'
+        )
+
+        result = NautilusAdvisorService.list_models(
+            'openai_compat', refresh=True,
+            base_url='https://draft.example/v1', api_key='draft-secret',
+        )
+
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['models'], [])
+        self.assertIn('401', result['detail'])
+        self.assertNotIn('draft-secret', result['detail'])
+        self.assertNotIn('saved-secret', result['detail'])

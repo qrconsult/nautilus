@@ -782,10 +782,20 @@ class NautilusAdvisorService:
         кэшируется на 5 минут, чтобы открытие настроек не дёргало CLI каждый раз.
 
         `base_url` и `api_key` — черновик из формы: пока профиль не сохранён,
-        список моделей нужен для ещё не записанного адреса и ключа. Они важнее
-        сохранённой конфигурации; `None` — брать значения из конфигурации.
+        список моделей нужен для ещё не записанного адреса и ключа.
+
+        Пара «адрес + ключ» разрешается асимметрично. Если `base_url` передан
+        (не `None`), ключ берётся только из `api_key`, без отката к сохранённому:
+        иначе действующий ключ ушёл бы на чужой хост, выбранный вызывающей
+        стороной. Сохранённый адрес при черновом ключе, наоборот, разрешён —
+        это обычное «исправил ключ». `None` в обоих аргументах означает работу
+        по сохранённой конфигурации, как раньше.
         """
-        backend = (backend or '').strip() or str(cls.get_config().get('backend') or '')
+        # mask_secret=True: здесь нужен только backend, а сохранённый секрет при
+        # вызове с черновиком не должен даже расшифровываться.
+        backend = (backend or '').strip() or str(
+            cls.get_config(mask_secret=True).get('backend') or ''
+        )
         if backend not in ALLOWED_BACKENDS:
             return {
                 'ok': False,
@@ -796,6 +806,10 @@ class NautilusAdvisorService:
         now = time.monotonic()
         # Кэш ключуется адресом: у двух OpenAI-совместимых провайдеров разный
         # набор моделей, и общий ключ по backend отдавал список первого из них.
+        # Адрес для ключа берётся из аргумента, а не из конфигурации: иначе
+        # вызов без черновика расшифровывал бы секрет. Из-за этого `base_url=None`
+        # и явно переданный сохранённый адрес дают две записи на один хост —
+        # осознанная плата за правило, а не недосмотр.
         cache_key = (backend, (base_url or '').rstrip('/'))
         cached = _MODELS_CACHE.get(cache_key)
         if cached and not refresh and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
@@ -836,9 +850,20 @@ class NautilusAdvisorService:
                 raise RuntimeError('CLI hermes не найден в PATH.')
             return [], 'Hermes CLI не умеет перечислять модели — укажите имя вручную.'
         if backend == 'openai_compat':
-            cfg = cls.get_config(mask_secret=False)
-            base = (base_url or cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
-            key = api_key or cfg.get('api_key') or ''
+            # Асимметричное правило пары «адрес + ключ». Если адрес пришёл
+            # черновиком, ключ берётся только из черновика: иначе сохранённый
+            # ключ уехал бы на хост, который выбрала вызывающая сторона.
+            # Запрос без ключа допустим — так работают vLLM, LM Studio, Ollama,
+            # а 401 честно всплывёт через _describe_provider_error.
+            if base_url is not None:
+                base = base_url.strip().rstrip('/') or 'https://api.openai.com/v1'
+                key = api_key or ''
+            else:
+                # Обратное направление не блокируем: черновой ключ при
+                # сохранённом адресе — обычный путь «исправил ключ».
+                cfg = cls.get_config(mask_secret=False)
+                base = (cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
+                key = api_key or cfg.get('api_key') or ''
             headers = {'Authorization': f'Bearer {key}'} if key else {}
             resp = requests.get(f'{base}/models', headers=headers, timeout=15)
             resp.raise_for_status()
