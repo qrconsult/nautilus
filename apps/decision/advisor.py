@@ -263,19 +263,35 @@ def _fmt_price(val: float | None) -> str:
 
 def _call_openai_compat(
     base_url: str, api_key: str, model: str, messages: list[dict],
-    usage_out: dict | None = None,
+    usage_out: dict | None = None, *, max_tokens=None, timeout_sec=180,
 ) -> str:
     url = base_url.rstrip('/') + '/chat/completions'
-    payload = json.dumps({
+    payload_data = {
         'model': model or 'gpt-4o-mini',
         'messages': messages,
         'temperature': 0.3,
-    }).encode('utf-8')
+    }
+    # max_tokens уходит только положительным целым: None, 0 и строки часть
+    # OpenAI-совместимых шлюзов отвергает вместе со всем запросом.
+    try:
+        max_tokens_int = 0 if isinstance(max_tokens, bool) else int(max_tokens)
+    except (TypeError, ValueError):
+        max_tokens_int = 0
+    if max_tokens_int > 0:
+        payload_data['max_tokens'] = max_tokens_int
+    payload = json.dumps(payload_data).encode('utf-8')
+    # timeout=0 у urlopen означал бы неблокирующий вызов, поэтому только > 0.
+    try:
+        timeout_value = float(timeout_sec)
+    except (TypeError, ValueError):
+        timeout_value = 0.0
+    if not timeout_value > 0:
+        timeout_value = 180.0
     headers = {'Content-Type': 'application/json'}
     if api_key:
         headers['Authorization'] = f'Bearer {api_key}'
     req = urllib.request.Request(url, data=payload, headers=headers, method='POST')
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_value) as resp:
         data = json.loads(resp.read().decode('utf-8'))
     if usage_out is not None and isinstance(data.get('usage'), dict):
         u = data['usage']
@@ -1860,6 +1876,8 @@ class NautilusAdvisorService:
                     cfg.get('model') or 'gpt-4o-mini',
                     messages,
                     usage_out=provider_usage,
+                    max_tokens=cfg.get('max_tokens'),
+                    timeout_sec=cfg.get('timeout_sec') or 180,
                 )
             elif backend == 'google':
                 from google import genai

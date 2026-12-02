@@ -10,7 +10,11 @@ from django.db import connection
 from django.test import TestCase
 
 from apps.accounts.models import SystemGlobalSettings
-from apps.decision.advisor import NautilusAdvisorService, _MODELS_CACHE
+from apps.decision.advisor import (
+    NautilusAdvisorService,
+    _MODELS_CACHE,
+    _call_openai_compat,
+)
 from apps.decision.models import AdvisorCredential, LLMProviderProfile
 from apps.decision.provider_probe import _redact, probe_full, probe_quick
 
@@ -539,3 +543,80 @@ class ProviderProbeTests(TestCase):
         self.assertEqual(full['answer'], '')
         self.assertFalse(full['reasoning_only'])
         self.assertIn('Провайдер вернул пустой ответ', full['detail'])
+
+
+class OpenAiCompatLimitsTests(TestCase):
+    def _prepare(self, mock_urlopen):
+        mock_resp = mock_urlopen.return_value.__enter__.return_value
+        mock_resp.read.return_value = json.dumps({
+            'choices': [{'message': {'content': 'ok'}}],
+        }).encode('utf-8')
+        return mock_resp
+
+    @patch('urllib.request.urlopen')
+    def test_max_tokens_and_timeout_are_forwarded(self, mock_urlopen):
+        self._prepare(mock_urlopen)
+
+        _call_openai_compat(
+            'https://x.example/v1', 'k', 'm1',
+            [{'role': 'user', 'content': 'hi'}],
+            max_tokens=4000, timeout_sec=180,
+        )
+
+        request_obj = mock_urlopen.call_args[0][0]
+        body = json.loads(request_obj.data.decode('utf-8'))
+        self.assertEqual(body['max_tokens'], 4000)
+        self.assertEqual(mock_urlopen.call_args[1]['timeout'], 180)
+
+    @patch('urllib.request.urlopen')
+    def test_max_tokens_none_is_omitted(self, mock_urlopen):
+        self._prepare(mock_urlopen)
+
+        _call_openai_compat(
+            'https://x.example/v1', 'k', 'm1',
+            [{'role': 'user', 'content': 'hi'}],
+            max_tokens=None, timeout_sec=180,
+        )
+
+        body = json.loads(mock_urlopen.call_args[0][0].data.decode('utf-8'))
+        self.assertNotIn('max_tokens', body)
+
+    @patch('urllib.request.urlopen')
+    def test_max_tokens_zero_is_omitted(self, mock_urlopen):
+        """0 и '0' не должны уезжать шлюзу: часть из них отвергает такой запрос."""
+        for value in (0, '0', '-5', 'abc'):
+            with self.subTest(max_tokens=value):
+                self._prepare(mock_urlopen)
+                _call_openai_compat(
+                    'https://x.example/v1', 'k', 'm1',
+                    [{'role': 'user', 'content': 'hi'}],
+                    max_tokens=value, timeout_sec=180,
+                )
+                body = json.loads(mock_urlopen.call_args[0][0].data.decode('utf-8'))
+                self.assertNotIn('max_tokens', body)
+
+    @patch('urllib.request.urlopen')
+    def test_timeout_none_falls_back_to_180(self, mock_urlopen):
+        """timeout=None не должен превращаться в timeout=0 (неблокирующий вызов)."""
+        self._prepare(mock_urlopen)
+
+        _call_openai_compat(
+            'https://x.example/v1', 'k', 'm1',
+            [{'role': 'user', 'content': 'hi'}],
+            max_tokens=4000, timeout_sec=None,
+        )
+
+        self.assertEqual(mock_urlopen.call_args[1]['timeout'], 180)
+
+    @patch('urllib.request.urlopen')
+    def test_timeout_string_is_coerced(self, mock_urlopen):
+        """Файл конфигурации может отдать timeout_sec строкой."""
+        self._prepare(mock_urlopen)
+
+        _call_openai_compat(
+            'https://x.example/v1', 'k', 'm1',
+            [{'role': 'user', 'content': 'hi'}],
+            max_tokens=4000, timeout_sec='240',
+        )
+
+        self.assertEqual(mock_urlopen.call_args[1]['timeout'], 240)
