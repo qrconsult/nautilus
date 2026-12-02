@@ -76,3 +76,45 @@ class SQLitePragmaTests(TestCase):
         from apps.core.crypto import decrypt_value
 
         self.assertEqual(decrypt_value('legacy-plaintext'), 'legacy-plaintext')
+
+
+class SchedulerVerdictHookTests(TestCase):
+    """In-app цикл (кнопка запуска) зовёт теневой проход, как и внешний воркер.
+
+    Без этого карточки в этом режиме создаются, а вердиктов нет: тень молча
+    не наполняется.
+    """
+
+    def test_run_scheduler_once_calls_verdict_pass(self):
+        from unittest.mock import patch
+
+        from apps.core.runtime_manager import RuntimeServiceManager
+
+        with patch(
+            'apps.market_data.tasks.run_market_data_scheduler', return_value=0,
+        ), patch(
+            'apps.market_data.management.commands.run_scheduler.run_verdicts',
+        ) as verdicts:
+            message = RuntimeServiceManager._run_scheduler_once()
+        verdicts.assert_called_once()
+        self.assertIn('выполнен', message)
+
+    def test_verdict_pass_runs_after_market_data(self):
+        from unittest.mock import patch
+
+        from apps.core.runtime_manager import RuntimeServiceManager
+
+        order = []
+
+        def collect():
+            order.append('data')
+            return 0
+
+        with patch(
+            'apps.market_data.tasks.run_market_data_scheduler', side_effect=collect,
+        ), patch(
+            'apps.market_data.management.commands.run_scheduler.run_verdicts',
+            side_effect=lambda: order.append('verdicts'),
+        ):
+            RuntimeServiceManager._run_scheduler_once()
+        self.assertEqual(order, ['data', 'verdicts'])

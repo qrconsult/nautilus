@@ -369,3 +369,53 @@ class CascadeEdge(models.Model):
     def __str__(self):
         return f"{self.leader_key} -> {self.follower_asset} (+{self.lag_hours}h) hit={self.hit_rate_pct:.1f}%"
 
+
+class SignalVerdict(models.Model):
+    """Теневой вердикт ИИ по карточке сигнала (торговлю не блокирует)."""
+
+    DECISION_CHOICES = [
+        ('APPROVE', 'Одобрить'),
+        ('REJECT', 'Отклонить'),
+        ('UNAVAILABLE', 'Недоступно'),
+    ]
+
+    proposal = models.OneToOneField(
+        'execution.TradeProposal',
+        on_delete=models.CASCADE,
+        related_name='ai_verdict',
+    )
+    account = models.ForeignKey(
+        'exchanges.ExchangeAccount',
+        on_delete=models.CASCADE,
+        related_name='ai_verdicts',
+    )
+    decision = models.CharField(max_length=16, choices=DECISION_CHOICES, db_index=True)
+    confidence = models.FloatField(null=True, blank=True)
+    risk_level = models.CharField(max_length=8, blank=True, default='')
+    reasoning = models.TextField(blank=True)
+    provider = models.CharField(max_length=32, blank=True, default='')
+    model_name = models.CharField(max_length=64, blank=True, default='')
+    prompt_version = models.CharField(max_length=16, blank=True, default='')
+    latency_ms = models.PositiveIntegerField(null=True, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=1)
+    error = models.TextField(blank=True, default='')
+    input_digest = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    input_snapshot = models.JSONField(default=dict, blank=True)
+    raw_response = models.TextField(blank=True, default='')
+    pair_symbol = models.CharField(max_length=64, blank=True, default='')
+    strategy = models.CharField(max_length=64, blank=True, default='')
+    timeframe = models.CharField(max_length=8, blank=True, default='')
+    side = models.CharField(max_length=8, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Вердикт ИИ по сигналу'
+        verbose_name_plural = 'Вердикты ИИ по сигналам'
+        indexes = [
+            models.Index(fields=['account', 'decision']),
+            models.Index(fields=['pair_symbol', 'strategy', 'timeframe']),
+        ]
+
+    def __str__(self):
+        return f"{self.pair_symbol or '?'} {self.strategy or '?'} -> {self.decision}"

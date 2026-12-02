@@ -4,7 +4,7 @@ from typing import Iterable
 
 from apps.exchanges.models import TradingPair
 from apps.market_data.models import Candle, DerivativesMetric
-from apps.market_data.quality import closed_candle_cutoff
+from apps.market_data.quality import average_true_range_pct, closed_candle_cutoff
 from apps.market_data.services import CryptoCollector
 from apps.strategies.backtest import Bar, _ema, _rsi, _supertrend, _wavetrend
 
@@ -272,4 +272,76 @@ def compute_chart_payload(
         'forecast_cone': forecast_cone,
         'macro_forecast_cone': macro_forecast_cone,
         'last_bar_ts': last_ts,
+    }
+
+
+def _last_value(series: list[float | int | None]) -> float | int | None:
+    """Последнее непустое значение ряда или None."""
+    for value in reversed(series):
+        if value is not None:
+            return value
+    return None
+
+
+def indicator_snapshot(pair: TradingPair, timeframe: str = '4h', now=None) -> dict:
+    """Последние значения индикаторов на закрытых свечах. now — точка отсечения."""
+    cutoff = closed_candle_cutoff(timeframe, now=now)
+    rows = list(
+        Candle.objects.filter(
+            pair=pair,
+            timeframe=timeframe,
+            timestamp__lte=cutoff,
+        ).order_by('-timestamp')[:350]
+    )
+    rows.reverse()
+
+    bars: list[Bar] = []
+    last_ts: int | None = None
+    for c in rows:
+        ts = int(c.timestamp.timestamp())
+        if last_ts is not None and ts <= last_ts:
+            continue
+        bars.append(Bar(
+            c.timestamp,
+            float(c.open),
+            float(c.high),
+            float(c.low),
+            float(c.close),
+            float(c.volume),
+        ))
+        last_ts = ts
+
+    if not bars:
+        return {
+            'close': None,
+            'ema200': None,
+            'ema50': None,
+            'rsi14': None,
+            'supertrend': [None, None, None],
+            'atr_pct': None,
+            'bars': 0,
+            'last_candle_at': None,
+        }
+
+    closes = [b.close for b in bars]
+    # average_true_range_pct принимает кортежи (ts, open, high, low, close, volume),
+    # а не Bar: она распаковывает бар и обращается к prev[4].
+    bar_tuples = [(b.ts, b.open, b.high, b.low, b.close, b.volume) for b in bars]
+
+    supertrend = []
+    for period, multiplier in ((10, 1.0), (11, 2.0), (12, 3.0)):
+        _band, direction = _supertrend(bars, period, multiplier)
+        supertrend.append(_last_value(direction))
+
+    atr_pct = average_true_range_pct(bar_tuples)
+
+    return {
+        'close': closes[-1],
+        'ema200': _last_value(_ema(closes, 200)),
+        'ema50': _last_value(_ema(closes, 50)),
+        'rsi14': _last_value(_rsi(closes, 14)),
+        'supertrend': supertrend,
+        'atr_pct': round(atr_pct, 3) if atr_pct is not None else None,
+        'bars': len(bars),
+        'last_candle_at': bars[-1].ts.isoformat(),
     }

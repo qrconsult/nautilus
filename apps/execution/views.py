@@ -5,6 +5,7 @@ from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 import ccxt
 from django.conf import settings as django_settings
+from django.core.exceptions import ObjectDoesNotExist
 from django.core.management import call_command
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
@@ -30,6 +31,12 @@ from apps.market_data.models import DerivativesMetric
 from apps.market_data.services import CryptoCollector
 from apps.execution.models import Position, Order, TradeProposal
 from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutcomeEvaluator
+from apps.execution.verdict_stats import (
+    count_outcomes as _plan_live_counts,
+    empty_shadow_summary as _empty_shadow_summary,
+    profit_factor as _live_profit_factor,
+    shadow_summary as _plan_shadow_summary,
+)
 from apps.risk.services import RiskManager
 from apps.execution.services import ExecutionEngine
 from apps.strategies.services import (
@@ -1136,6 +1143,39 @@ _OUTCOME_LABEL_HINT = (
     'не учитываются.'
 )
 
+_AI_VERDICT_LABELS = {
+    'APPROVE': 'входи',
+    'REJECT': 'не входи',
+    'UNAVAILABLE': 'нет ответа',
+}
+
+
+def _ai_verdict_row(verdict) -> dict:
+    """Вердикт для колонки ИИ: код остаётся хранимым значением, на экран идёт метка.
+
+    `title` собирается из непустых частей: пустая причина не должна оставлять
+    разделитель в начале подсказки.
+    """
+    decision = str(verdict.decision or '').strip().upper()
+    parts = []
+    reasoning = (verdict.reasoning or '').strip()
+    if reasoning:
+        parts.append(reasoning)
+    if verdict.confidence is not None:
+        parts.append(f'Уверенность: {round(verdict.confidence * 100)}%')
+    error = (verdict.error or '').strip()
+    if decision == 'UNAVAILABLE' and error:
+        parts.append(error)
+    return {
+        'state': decision.lower(),
+        # Неизвестный код не должен давать пустую цветную пилюлю: лучше
+        # честное «неизвестно», чем бейдж без текста.
+        'label': _AI_VERDICT_LABELS.get(decision) or 'неизвестно',
+        'reasoning': verdict.reasoning or '',
+        'confidence': verdict.confidence,
+        'title': ' · '.join(parts),
+    }
+
 
 def _format_outcome_fields(proposal: TradeProposal) -> dict:
     """Format persisted TradeProposal outcome metrics into UI-ready Russian labels and numeric flags."""
@@ -1488,66 +1528,6 @@ def _analog_plain_cached(pair) -> str:
         _ANALOG_PLAIN_CACHE.clear()
     _ANALOG_PLAIN_CACHE[key] = (now_mono, text)
     return text
-
-
-def _plan_live_counts(account) -> dict:
-    """Считает оценённые живые сделки по связкам счёта.
-
-    Ключ — (символ пары, стратегия, таймфрейм), значения — число сделок и
-    разбивка по исходам. Дубли карточек, отказы риска и ошибки исполнения
-    не считаются: это не сделки, а мусор в архиве. Прогресс набора нужно
-    считать по сделкам, иначе оператор увидит «100 сделок» там, где их 40.
-    """
-    counts: dict = {}
-    rows = (
-        TradeProposal.objects.filter(
-            account=account,
-            outcome_is_final=True,
-            outcome_status__in=FINAL_OUTCOME_STATUSES,
-            outcome_pnl_usd__isnull=False,
-        )
-        .exclude(outcome_failure_reason__in=('DUPLICATE', 'INVALID_RISK', 'EXEC_ERROR'))
-        .values_list('pair__symbol', 'signal', 'outcome_pnl_usd', 'outcome_r')
-    )
-    for symbol, sig, pnl, r_value in rows:
-        payload = sig if isinstance(sig, dict) else {}
-        strategy = str(payload.get('strategy') or 'unknown')
-        timeframe = str(payload.get('timeframe') or '')
-        bucket = counts.setdefault(
-            (symbol, strategy, timeframe),
-            {
-                'count': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
-                'total_pnl': 0.0, 'total_r': 0.0,
-                'gross_win': 0.0, 'gross_loss': 0.0,
-            },
-        )
-        bucket['count'] += 1
-        value = float(pnl or 0)
-        bucket['total_pnl'] += value
-        bucket['total_r'] += float(r_value or 0)
-        if (r_value or 0) > 0:
-            bucket['wins'] += 1
-        elif (r_value or 0) < 0:
-            bucket['losses'] += 1
-        else:
-            bucket['breakeven'] += 1
-        if value > 0:
-            bucket['gross_win'] += value
-        elif value < 0:
-            bucket['gross_loss'] += abs(value)
-    return counts
-
-
-def _live_profit_factor(bucket: dict):
-    """Профит-фактор по живым сделкам. None, если убытков ещё не было.
-
-    Пока убытков нет, делить не на что: «бесконечность» на экране читалась
-    бы как отличный результат по одной-двум сделкам.
-    """
-    gross_loss = float(bucket.get('gross_loss') or 0)
-    if gross_loss <= 0:
-        return None
-    return round(float(bucket.get('gross_win') or 0) / gross_loss, 2)
 
 
 @login_required
@@ -2134,7 +2114,7 @@ def signals_desk_view(request):
         TradeProposal.objects.filter(
             account=account, account__user=request.user, status='PENDING', expires_at__gt=now,
         )
-        .select_related('pair')
+        .select_related('pair', 'ai_verdict')
         .order_by('-created_at')
     )
 
@@ -2319,6 +2299,18 @@ def signals_desk_view(request):
             funding_pct = float(snap.funding_rate * 100)
         else:
             funding_pct = None
+
+        ai_row = None
+        if matched_prop is not None:
+            # Обратный OneToOne без связанной строки бросает исключение, а не
+            # возвращает None: отсутствие вердикта — норма, а не ошибка.
+            try:
+                verdict = matched_prop.ai_verdict
+            except ObjectDoesNotExist:
+                verdict = None
+            if verdict is not None:
+                ai_row = _ai_verdict_row(verdict)
+
         live_scans.append({
             'pair': p,
             'display_symbol': _display_symbol(p.symbol)[0],
@@ -2329,6 +2321,8 @@ def signals_desk_view(request):
             'proposal_id': matched_prop.id if matched_prop else None,
             'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
             'has_open_position': has_open,
+            'ai': ai_row,
+            'has_card': matched_prop is not None,
             'mark_price': mark_price,
             'mark_price_fmt': _fmt_price(mark_price) if mark_price else None,
             'funding_pct': funding_pct,
@@ -2443,6 +2437,54 @@ def signals_desk_view(request):
     # работа сейчас — набрать 30 сделок для промежуточного среза и 100 для
     # решения о стратегии. Оператор не должен складывать это вручную.
     live_counts = _plan_live_counts(account)
+    # Теневая сводка считается один раз на страницу: в строках связок — только
+    # выборка по ключу. Отдельный запрос по отклонённым не нужен.
+    # Падение сводки не должно ронять /signals/ в 500: это страница, по которой
+    # оператор смотрит карточки. Пустая сводка — честный ноль, а не прочерк.
+    try:
+        ai_shadow = _plan_shadow_summary(account)
+    except Exception as exc:
+        logger.warning("Теневая сводка ИИ не посчиталась: %s", exc)
+        ai_shadow = _empty_shadow_summary()
+    # Состояние ИИ — свойство счёта, а не связки: ключ и очередь одни на всех.
+    # Конфигурация бывает битой (провайдер без ключа, кривые настройки), и
+    # страница обязана отрисоваться всё равно: отсюда try/except и False/0.
+    ai_configured = False
+    ai_pending = 0
+    # Отдельный флаг для случая, когда «нет ключа» — неправда: сломан импорт
+    # или упал is_configured. Оператор читает экран, а не лог, и бейдж не
+    # должен приписывать поломку кода отсутствию ключа.
+    ai_status_error = False
+    # Ключ есть, а проход выключен флагом: карточки копятся без вердикта, и
+    # без бейджа «Без вердикта ИИ: N» растёт вечно и читается как поломка.
+    ai_pass_disabled = False
+    try:
+        from apps.decision.verdicts import SignalVerdictService
+    except Exception as exc:
+        logger.warning("AI verdict service недоступен: %s", exc)
+        ai_status_error = True
+        SignalVerdictService = None
+    if SignalVerdictService is not None:
+        try:
+            ai_configured = bool(SignalVerdictService.is_configured())
+        except Exception as exc:
+            logger.warning("AI is_configured упал: %s", exc)
+            ai_configured = False
+            ai_status_error = True
+        try:
+            ai_pending = int(SignalVerdictService.pending_count(account))
+        except Exception as exc:
+            logger.warning("AI pending_count упал: %s", exc)
+            ai_pending = 0
+        try:
+            # Модульный импорт: локальный `import` сделал бы имя локальным на
+            # всю функцию и сломал бы более раннее обращение к настройкам.
+            ai_pass_disabled = bool(
+                ai_configured and not SystemGlobalSettings.get_settings().ai_verdict_enabled
+            )
+        except Exception as exc:
+            logger.warning("AI флаг прохода не прочитан: %s", exc)
+            ai_pass_disabled = False
     plan_rows = []
     for link in (
         SignalPlanLink.objects.filter(pair__exchange=account)
@@ -2458,7 +2500,11 @@ def signals_desk_view(request):
         decision = ResearchGate.evaluate_result(result, global_settings) if result else None
         metrics = (result.metrics or {}) if result else {}
         pf = metrics.get('profit_factor')
-        live = live_counts.get((link.pair.symbol, link.strategy, link.timeframe)) or {}
+        link_key = (link.pair.symbol, link.strategy, link.timeframe)
+        live = live_counts.get(link_key) or {}
+        # Связки может не быть в per_link вовсе — это ноль отклонённых, а не
+        # отсутствие данных: ноль здесь факт, а не прочерк.
+        ai_link = ai_shadow['per_link'].get(link_key) or {}
         live_trades = int(live.get('count') or 0)
         plan_rows.append({
             'symbol': link.pair.symbol,
@@ -2478,6 +2524,9 @@ def signals_desk_view(request):
             'live_losses': int(live.get('losses') or 0),
             'live_profit_factor': _live_profit_factor(live),
             'live_pnl_usd': round(float(live.get('total_pnl') or 0), 2),
+            'ai_rejected': int(ai_link.get('rejected') or 0),
+            'ai_rejected_total': int(ai_link.get('rejected_total') or 0),
+            'ai_rejected_pf': ai_link.get('pf'),
             'progress_30_pct': min(100, round(live_trades / 30 * 100)),
             'progress_100_pct': min(100, round(live_trades / 100 * 100)),
         })
@@ -2519,6 +2568,11 @@ def signals_desk_view(request):
         'radar_strategy': radar_strategy,
         'plan_rows': plan_rows,
         'plan_other_account': plan_other_account,
+        'ai_shadow': ai_shadow,
+        'ai_configured': ai_configured,
+        'ai_status_error': ai_status_error,
+        'ai_pending': ai_pending,
+        'ai_pass_disabled': ai_pass_disabled,
         'process_stale': process_stale,
         'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,
@@ -2662,4 +2716,3 @@ def api_signals_live_view(request):
             'snapshots_stale': snapshots_stale,
         },
     })
-

@@ -381,6 +381,11 @@ class LabJobManager:
             )
 
         updated_count = run_market_data_scheduler()
+        # До чтения heartbeat: длительность теневого прохода не должна попадать
+        # в счётчики цикла. Проход защищён изнутри и вызывающий код не роняет.
+        from apps.market_data.management.commands.run_scheduler import run_verdicts
+
+        run_verdicts()
         heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
         details = heartbeat.details if heartbeat and isinstance(heartbeat.details, dict) else {}
 

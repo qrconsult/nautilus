@@ -10,7 +10,7 @@ from __future__ import annotations
 import bisect
 import logging
 import statistics
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.db.models import Count
 
@@ -92,6 +92,7 @@ class HistoricalStatsService:
         oi_change_24h_pct: float | None = None,
         timeframe: str = '1h',
         horizon_hours: int = 24,
+        now: datetime | None = None,
     ) -> dict:
         side_str = str(action or '').upper()
         if side_str not in ('LONG', 'SHORT'):
@@ -105,7 +106,7 @@ class HistoricalStatsService:
             Candle.objects.filter(
                 pair=pair,
                 timeframe=timeframe,
-                timestamp__lte=closed_candle_cutoff(timeframe),
+                timestamp__lte=closed_candle_cutoff(timeframe, now=now),
             ).order_by('timestamp').values_list('timestamp', 'open', 'high', 'low', 'close')
         )
         tf_h = TIMEFRAME_HOURS.get(timeframe, 1.0)

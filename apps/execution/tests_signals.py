@@ -1,3 +1,4 @@
+import re
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
 from apps.core.models import SystemHeartbeat
+from apps.decision.models import SignalVerdict
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import Position, TradeProposal
 from apps.execution.services import ExecutionEngine
@@ -16,7 +18,7 @@ from apps.execution.streaming import RealtimeMonitor
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.market_data.tasks import run_market_data_scheduler
 from apps.risk.models import RiskSettings
-from apps.strategies.models import RadarSnapshot
+from apps.strategies.models import RadarSnapshot, SignalPlanLink
 from apps.strategies.services import (
     MeanReversionStrategy,
     TrendBreakoutStrategy,
@@ -2424,3 +2426,453 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(prop.outcome_status, "SL_HIT")
 
 
+class PlanShadowStatsTests(TestCase):
+    """Теневые счётчики ИИ в блоке рабочего набора."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="plan_shadow", password="secret")
+        UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Plan Shadow",
+            exchange_id="bybit",
+            balance_usdt=Decimal("3000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.pair,
+            strategy="triple_supertrend",
+            timeframe="1d",
+            is_enabled=True,
+        )
+        self.client.force_login(self.user)
+
+    def _seed_rejected_card(self):
+        """Карточка с REJECT и завершённым исходом по первой связке плана."""
+        proposal = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            status="EXPIRED",
+            side="LONG",
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=110,
+            size_usd=1000,
+            expires_at=timezone.now(),
+            outcome_is_final=True,
+            outcome_status="SL_HIT",
+            outcome_pnl_usd=-10,
+            outcome_r=-1.0,
+            signal={"strategy": "triple_supertrend", "timeframe": "1d"},
+        )
+        SignalVerdict.objects.create(
+            proposal=proposal,
+            account=self.account,
+            decision="REJECT",
+            pair_symbol=self.pair.symbol,
+            strategy="triple_supertrend",
+            timeframe="1d",
+        )
+        return proposal
+
+    def _shadow_badge_tag(self, html):
+        """Открывающий тег бейджа теневого прогона: класс проверяется по нему.
+
+        `ds-badge-short` и другие классы встречаются в разных блоках страницы,
+        поэтому assertContains по всей странице прошёл бы при любом тоне.
+        """
+        marker = html.find('title="Теневой прогон')
+        self.assertGreaterEqual(marker, 0, "бейдж теневого прогона не найден")
+        tag_start = html.rfind("<span", 0, marker)
+        return html[tag_start:html.find(">", marker) + 1]
+
+    def _ai_column_cell(self, html):
+        """Ячейка колонки «ИИ отклонил» в первой строке рабочего набора.
+
+        Проверять по всей странице нельзя: « · PF » печатается и в колонке
+        живых сделок, и совпадение нашлось бы в чужой ячейке.
+
+        Индекс берётся из шапки по названию, а не литералом: вставка колонки
+        иначе перенаправила бы проверку в соседнюю ячейку, и тест остался бы
+        зелёным, читая не то поле.
+        """
+        box = html.find('id="workingSetBox"')
+        self.assertGreaterEqual(box, 0, "блок рабочего набора не найден")
+        table = html.find('<table class="ds-table">', box)
+        self.assertGreaterEqual(table, 0, "таблица рабочего набора не найдена")
+        thead = html[table:html.find("</thead>", table)]
+        headers = [
+            h.strip() for h in re.findall(r"<th\b[^>]*>(.*?)</th>", thead, re.S)
+        ]
+        self.assertIn("ИИ отклонил", headers, "колонка ИИ не найдена в шапке")
+        body = html.find("<tbody>", table)
+        row = html[body:html.find("</tr>", body)]
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+        self.assertEqual(
+            len(cells), len(headers),
+            "число ячеек в строке не совпало с числом колонок",
+        )
+        return re.sub(r"\s+", " ", cells[headers.index("ИИ отклонил")]).strip()
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_plan_block_shows_shadow_counters(self, _configured):
+        self._seed_rejected_card()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "Тень: 1 из 30")
+        # Ячейка колонки «ИИ отклонил»: и объём фильтра, и вес доказательства.
+        self.assertContains(response, "завершено 1")
+        row = response.context["plan_rows"][0]
+        self.assertEqual(row["ai_rejected"], 1)
+        self.assertEqual(row["ai_rejected_total"], 1)
+        # rejected_finished=1 < 30 — тон базовый. Без этой проверки замена
+        # всей цепочки на безусловный класс прошла бы незамеченной.
+        self.assertIn("ds-badge-muted", self._shadow_badge_tag(response.content.decode()))
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_plan_block_says_ai_not_configured(self, _configured):
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ИИ не настроен")
+        self.assertFalse(response.context["ai_configured"])
+        # Отсутствие ключа — не поломка. Если флаг ошибки взвестись, бейдж
+        # сменился бы на «ИИ не отвечает», и оператор пошёл бы в лог за
+        # несуществующей аварией. Проверяется явно, а не через текст.
+        self.assertFalse(response.context["ai_status_error"])
+
+    def test_plan_table_header_matches_body_columns(self):
+        # Пропажа одного <th> сдвигает все заголовки влево относительно их
+        # колонок, и таблица продолжает рендериться. Поэтому число и порядок
+        # колонок проверяются явно, а не на глаз.
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        html = response.content.decode()
+        box = html.find('id="workingSetBox"')
+        self.assertGreaterEqual(box, 0, "блок рабочего набора не найден")
+        start = html.find('<table class="ds-table">', box)
+        self.assertGreaterEqual(start, 0, "таблица рабочего набора не найдена")
+        table = html[start:]
+        thead = table[:table.find("</thead>")]
+        headers = [
+            h.strip() for h in re.findall(r"<th\b[^>]*>(.*?)</th>", thead, re.S)
+        ]
+        self.assertEqual(headers, [
+            "Пара", "Стратегия", "ТФ", "Сделок", "PF", "Просадка",
+            "Живых сделок", "ИИ отклонил", "Гейт",
+        ])
+        row_html = table[table.find("</thead>"):table.find("</tbody>")]
+        first_row = row_html[:row_html.find("</tr>")]
+        self.assertEqual(len(re.findall(r"<td", first_row)), len(headers))
+
+    @patch("apps.execution.views._plan_shadow_summary")
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_plan_block_marks_bad_verdict_red(self, _configured, summary):
+        # `bad` — худший случай: фильтр отбрасывает прибыль. Если цепочка
+        # условий в шаблоне провалится в `else`, оператор увидит его серым,
+        # как «данных пока нет». Проверяется класс, а не текст.
+        summary.return_value = {
+            "per_link": {},
+            "total": {
+                "rejected_finished": 40, "approved_finished": 5,
+                "rejected_pf": 1.8, "approved_pf": 1.1, "ready": True,
+                "verdict_text": "Фильтр отклоняет прибыльные сделки",
+                "verdict_tone": "bad",
+                "reject_share": 0.7, "alarm": False,
+            },
+        }
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        html = response.content.decode()
+        # `ds-badge-short` есть и в других блоках страницы (макро-режим, стоп-лоссы),
+        # поэтому проверяется именно бейдж теневого прогона: берётся его
+        # открывающий тег по title, а не вся страница.
+        self.assertIn("ds-badge-short", self._shadow_badge_tag(html))
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_shadow_cell_shows_zero_profit_factor(self, _configured):
+        # Одна отклонённая карточка, убыток 10: gross_win=0, gross_loss=10,
+        # profit_factor=0.0. Это лучший исход для фильтра, и прятать его
+        # за проверкой на истинность нельзя — ноль в шаблоне ложен.
+        self._seed_rejected_card()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        # LANGUAGE_CODE='ru-ru' — Django локализует дробную часть в запятую.
+        cell = self._ai_column_cell(response.content.decode())
+        self.assertIn("PF 0,0", cell)
+        self.assertEqual(response.context["plan_rows"][0]["ai_rejected_pf"], 0.0)
+
+    @patch(
+        "apps.decision.verdicts.SignalVerdictService.is_configured",
+        side_effect=RuntimeError("sdk сломан"),
+    )
+    def test_ai_crash_is_not_reported_as_missing_key(self, _configured):
+        # Сломанный провайдер и отсутствие ключа — разные диагнозы. Если
+        # показать «нет ключа», оператор пойдёт искать ключ, которого не
+        # потерял, вместо того чтобы идти в лог.
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ошибка конфигурации")
+        self.assertNotContains(response, "нет ключа провайдера")
+        self.assertTrue(response.context["ai_status_error"])
+
+    @patch(
+        "apps.execution.views._plan_shadow_summary",
+        side_effect=RuntimeError("сводка сломана"),
+    )
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_shadow_summary_crash_keeps_page_alive(self, _configured, _summary):
+        # Падение сводки не должно ронять /signals/ в 500: это страница, по
+        # которой оператор смотрит карточки. Заглушка — пустое состояние.
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Тень: 0 из 30")
+        self.assertEqual(response.context["ai_shadow"]["total"]["verdict_tone"], "muted")
+        self.assertFalse(response.context["ai_shadow"]["total"]["alarm"])
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=True)
+    def test_badge_says_pass_disabled_when_key_present_but_flag_off(self, _configured):
+        # Ключ добавили, флаг забыли: без бейджа «Без вердикта ИИ: N» растёт
+        # вечно и читается как поломка.
+        settings_row = SystemGlobalSettings.get_settings()
+        settings_row.ai_verdict_enabled = False
+        settings_row.save()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ИИ настроен, но проход выключен")
+        self.assertNotContains(response, "ИИ не настроен")
+        self.assertTrue(response.context["ai_pass_disabled"])
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=True)
+    def test_no_pass_badge_when_pass_is_enabled(self, _configured):
+        settings_row = SystemGlobalSettings.get_settings()
+        settings_row.ai_verdict_enabled = True
+        settings_row.save()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertNotContains(response, "ИИ настроен, но проход выключен")
+        self.assertNotContains(response, "ИИ не настроен")
+        self.assertFalse(response.context["ai_pass_disabled"])
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_no_pass_badge_without_key(self, _configured):
+        # Два бейджа одновременно не появляются: без ключа диагноз один.
+        settings_row = SystemGlobalSettings.get_settings()
+        settings_row.ai_verdict_enabled = False
+        settings_row.save()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ИИ не настроен")
+        self.assertNotContains(response, "проход выключен")
+        self.assertFalse(response.context["ai_pass_disabled"])
+
+
+class RadarVerdictColumnTests(TestCase):
+    """Колонка вердикта ИИ в строке радара."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="radar_verdict", password="secret")
+        UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Radar Verdict",
+            exchange_id="bybit",
+            balance_usdt=Decimal("3000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        SignalPlanLink.objects.create(
+            pair=self.pair,
+            strategy="triple_supertrend",
+            timeframe="1d",
+            is_enabled=True,
+        )
+        # Радар набора читает связки из снапшота, а не считает стратегии:
+        # сетевых вызовов и пересчёта в тесте не будет.
+        RadarSnapshot.objects.create(
+            account=self.account,
+            pair=self.pair,
+            strategy_mode="WATCHLIST",
+            action="LONG",
+            timeframe="1d",
+            computed_at=timezone.now(),
+            scan_payload={
+                "action": "LONG",
+                "timeframe": "1d",
+                "links": [
+                    {
+                        "action": "LONG",
+                        "strategy": "triple_supertrend",
+                        "timeframe": "1d",
+                        "strategy_label": "Triple SuperTrend (1d)",
+                        "reason": "разворот",
+                        "signal_at": (timezone.now() - timedelta(hours=1)).isoformat(),
+                    },
+                ],
+            },
+        )
+        self.client.force_login(self.user)
+
+    def _make_card(self):
+        proposal = TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            status="PENDING",
+            side="LONG",
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=110,
+            size_usd=1000,
+            expires_at=timezone.now() + timedelta(hours=4),
+            signal={"strategy": "triple_supertrend", "timeframe": "1d"},
+        )
+        SignalVerdict.objects.create(
+            proposal=proposal,
+            account=self.account,
+            decision="REJECT",
+            confidence=0.756,
+            reasoning="Вход против режима",
+            pair_symbol=self.pair.symbol,
+            strategy="triple_supertrend",
+            timeframe="1d",
+        )
+        return proposal
+
+    def _get_radar(self):
+        return self.client.get("/signals/", {
+            "account_id": self.account.id,
+            "radar_strategy": "WATCHLIST",
+            "radar_tf": "ALL",
+        })
+
+    def _radar_table(self, html):
+        """Таблица радара, найденная по уникальному заголовку колонки.
+
+        Брать «первую ds-table на странице» нельзя: таблиц с этим классом
+        в шаблоне шесть, и первая — рабочий набор. Заголовок «Сигнал, время
+        и оценка» встречается только в радаре, поэтому граница поиска
+        строится от него назад к открывающему тегу таблицы.
+        """
+        marker = html.find("Сигнал, время и оценка")
+        self.assertGreaterEqual(marker, 0, "таблица радара не найдена")
+        start = html.rfind('<table class="ds-table">', 0, marker)
+        self.assertGreaterEqual(start, 0, "открывающий тег таблицы радара не найден")
+        return html[start:html.find("</table>", marker)]
+
+    def test_radar_row_shows_verdict_only_with_current_card(self):
+        self._make_card()
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        ai_rows = [r for r in response.context["live_scans"] if r["ai"]]
+        self.assertTrue(ai_rows, "в радаре нет строки с вердиктом ИИ")
+        row = ai_rows[0]
+        self.assertEqual(row["ai"]["label"], "не входи")
+        self.assertEqual(row["ai"]["state"], "reject")
+        self.assertContains(response, "не входи")
+
+    def test_radar_row_without_card_has_no_verdict(self):
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(all(r["ai"] is None for r in response.context["live_scans"]))
+        self.assertContains(response, "нет карточки")
+
+    def test_card_without_verdict_is_not_reported_as_missing_card(self):
+        # Карточка есть, вердикта ещё нет: проход ИИ идёт после торгового
+        # цикла. Колонка не имеет права говорить «нет карточки» в строке,
+        # где первая колонка показывает «Заявка #N» — это противоречие
+        # в одном предложении.
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            status="PENDING",
+            side="LONG",
+            entry_price=100,
+            stop_loss_price=95,
+            take_profit_price=110,
+            size_usd=1000,
+            expires_at=timezone.now() + timedelta(hours=4),
+            signal={"strategy": "triple_supertrend", "timeframe": "1d"},
+        )
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        row = next(r for r in response.context["live_scans"] if r["pair"].id == self.pair.id)
+        self.assertIsNone(row["ai"])
+        self.assertTrue(row["has_card"])
+        self.assertNotContains(response, "нет карточки")
+        self.assertContains(response, "нет вердикта")
+
+    def test_verdict_title_keeps_order_and_rounds_confidence(self):
+        # Подсказка собирается из непустых частей: причина, затем уверенность
+        # целым процентом. Порядок и округление проверяются явно, иначе
+        # 0.756 могло бы остаться «75,6%» или уехать в конец строки.
+        self._make_card()
+        response = self._get_radar()
+        self.assertContains(
+            response,
+            'title="Вход против режима · Уверенность: 76%"',
+        )
+
+    def test_verdict_title_shows_zero_confidence(self):
+        # 0.0 — валидное значение: провайдер возвращает его, когда уверенность
+        # не распознана. Проверка на истинность вместо `is not None` молча
+        # выкинула бы «Уверенность: 0%», и ни один тест не упал бы.
+        proposal = self._make_card()
+        SignalVerdict.objects.filter(proposal=proposal).update(confidence=0.0)
+        response = self._get_radar()
+        self.assertContains(response, "Уверенность: 0%")
+
+    def test_unknown_decision_does_not_render_empty_badge(self):
+        # Пустой код дал бы цветную пилюлю без текста: оператор увидел бы
+        # значок и не смог бы прочитать вердикт. Лучше честное «неизвестно».
+        proposal = self._make_card()
+        SignalVerdict.objects.filter(proposal=proposal).update(decision="")
+        response = self._get_radar()
+        self.assertContains(response, "неизвестно")
+
+    def test_unavailable_verdict_title_is_error_without_leading_separator(self):
+        # Пустая причина не должна оставлять разделитель в начале подсказки:
+        # « · провайдер не ответил» читается как обрыв строки.
+        proposal = self._make_card()
+        SignalVerdict.objects.filter(proposal=proposal).update(
+            decision="UNAVAILABLE",
+            reasoning="",
+            confidence=None,
+            error="провайдер не ответил",
+        )
+        response = self._get_radar()
+        self.assertContains(response, "нет ответа")
+        self.assertContains(response, 'title="провайдер не ответил"')
+        self.assertNotContains(response, 'title=" · ')
+
+    def test_radar_table_header_matches_body_columns(self):
+        # Пропажа одного <th> не роняет страницу: подписи съезжают на ячейку,
+        # и «Сигнал, время и оценка» встаёт над колонкой ИИ. Поэтому число и
+        # порядок колонок проверяются явно.
+        self._make_card()
+        response = self._get_radar()
+        self.assertEqual(response.status_code, 200)
+        table = self._radar_table(response.content.decode())
+        thead = table[:table.find("</thead>")]
+        headers = [
+            re.sub(r"\s+", " ", h).strip()
+            for h in re.findall(r"<th\b[^>]*>(.*?)</th>", thead, re.S)
+        ]
+        self.assertEqual(headers, [
+            "Пара / Статус заявки",
+            "Цена / Funding",
+            "Сигнал, время и оценка 1h → 24h",
+            "ИИ",
+        ])
+        row_html = table[table.find("</thead>"):table.find("</tbody>")]
+        first_row = row_html[:row_html.find("</tr>")]
+        self.assertEqual(len(re.findall(r"<td\b", first_row)), len(headers))

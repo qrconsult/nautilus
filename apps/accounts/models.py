@@ -176,6 +176,22 @@ class SystemGlobalSettings(models.Model):
         default=False,
         help_text="Разделять новые заметки базы знаний по пользователям; старые остаются общими.",
     )
+    ai_verdict_enabled = models.BooleanField(
+        default=False,
+        help_text="Оценивать карточки сигналов теневым вердиктом ИИ",
+    )
+    ai_verdict_batch_size = models.PositiveSmallIntegerField(
+        default=10,
+        help_text="Сколько карточек оценивать за один проход",
+    )
+    ai_verdict_timeout_sec = models.PositiveSmallIntegerField(
+        default=20,
+        help_text="Таймаут одного вызова провайдера, секунды",
+    )
+    ai_verdict_budget_sec = models.PositiveSmallIntegerField(
+        default=60,
+        help_text="Бюджет прохода по настенным часам, секунды",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

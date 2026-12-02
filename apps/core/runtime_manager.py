@@ -77,6 +77,11 @@ class RuntimeServiceManager:
         from apps.market_data.tasks import run_market_data_scheduler
 
         run_market_data_scheduler()
+        # Тот же защищённый проход, что и во внешнем воркере: иначе в режиме
+        # in-app карточки создаются, а вердиктов нет и тень молча не наполняется.
+        from apps.market_data.management.commands.run_scheduler import run_verdicts
+
+        run_verdicts()
         return "Цикл сигналов и трейлинга выполнен"
 
     @classmethod

@@ -337,6 +337,28 @@
         </div>
         {% if plan_rows %}
         <div class="ds-card-body p-0">
+            <div class="px-3 py-2 border-bottom border-secondary d-flex flex-wrap align-items-center gap-2">
+                {# Сводка теневого прогона показывается всегда, независимо от ключа: #}
+                {# это состояние данных, а не конфигурации — иначе на счёте без ключа #}
+                {# оператор не увидит, сколько отклонённых сделок уже накопилось. #}
+                <span class="ds-badge {% if ai_shadow.total.verdict_tone == 'good' %}ds-badge-long{% elif ai_shadow.total.verdict_tone == 'warn' %}ds-badge-warn{% elif ai_shadow.total.verdict_tone == 'bad' %}ds-badge-short{% else %}ds-badge-muted{% endif %}"
+                      title="Теневой прогон: что было бы, если слушать только вердикт ИИ. Торговлю вердикт не блокирует.">
+                    {{ ai_shadow.total.verdict_text }}
+                </span>
+                {% if ai_status_error %}
+                    <span class="ds-badge ds-badge-warn" title="Служба вердиктов не отвечает: сломана конфигурация или импорт. Подробности в логе сервера. Ключ провайдера тут ни при чём.">ИИ не отвечает: ошибка конфигурации</span>
+                {% elif not ai_configured %}
+                    <span class="ds-badge ds-badge-muted" title="Новые карточки не получают вердикта: в настройках нет ключа провайдера или выбранный провайдер не поддерживается.">ИИ не настроен: нет ключа провайдера</span>
+                {% elif ai_pass_disabled %}
+                    <span class="ds-badge ds-badge-warn" title="Ключ провайдера есть, но теневой проход выключен настройкой ai_verdict_enabled. Карточки копятся без вердикта, пока флаг не включён.">ИИ настроен, но проход выключен</span>
+                {% endif %}
+                {% if ai_configured and ai_pending %}
+                    <span class="ds-badge ds-badge-info" title="Карточки, созданные после последнего прохода теневого вердикта.">Без вердикта ИИ: {{ ai_pending }}</span>
+                {% endif %}
+                {% if ai_shadow.total.alarm %}
+                    <span class="ds-badge ds-badge-warn" title="Доля отказов среди решённых вердиктов выше половины: фильтр режет слишком много сигналов.">ИИ отклоняет больше половины сигналов: {{ ai_shadow.total.reject_share|floatformat:2 }}</span>
+                {% endif %}
+            </div>
             <div class="table-responsive">
                 <table class="ds-table">
                     <thead>
@@ -348,6 +370,7 @@
                             <th>PF</th>
                             <th>Просадка</th>
                             <th>Живых сделок</th>
+                            <th>ИИ отклонил</th>
                             <th>Гейт</th>
                         </tr>
                     </thead>
@@ -381,6 +404,13 @@
                                         </div>
                                     {% else %}
                                         <div class="plan-live-detail">Пока ни одной</div>
+                                    {% endif %}
+                                </td>
+                                <td class="mono">
+                                    {% if row.ai_rejected_total %}
+                                        {{ row.ai_rejected_total }}{% if row.ai_rejected %}<span class="muted"> · завершено {{ row.ai_rejected }}</span>{% endif %}{% if row.ai_rejected_pf is not None %} · PF {{ row.ai_rejected_pf }}{% endif %}
+                                    {% else %}
+                                        <span class="muted">нет</span>
                                     {% endif %}
                                 </td>
                                 <td>
@@ -1058,6 +1088,7 @@
                                 <th>Пара / Статус заявки</th>
                                 <th>Цена / Funding</th>
                                 <th>Сигнал, время и оценка 1h → 24h</th>
+                                <th>ИИ</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -1151,9 +1182,18 @@
                                         </details>
                                         {% endif %}
                                     </td>
+                                    <td style="vertical-align:top;">
+                                        {% if row.ai %}
+                                            <span class="ds-badge {% if row.ai.state == 'approve' %}ds-badge-long{% elif row.ai.state == 'reject' %}ds-badge-short{% else %}ds-badge-warn{% endif %}"{% if row.ai.title %} title="{{ row.ai.title }}"{% endif %}>{{ row.ai.label }}</span>
+                                        {% elif row.has_card %}
+                                            <span class="muted" style="font-size:0.78rem;" title="Карточка создана, вердикт ещё не проставлен: проход ИИ идёт после торгового цикла.">нет вердикта</span>
+                                        {% else %}
+                                            <span class="muted" style="font-size:0.78rem;">нет карточки</span>
+                                        {% endif %}
+                                    </td>
                                 </tr>
                             {% empty %}
-                                <tr><td colspan="3" class="text-center muted py-3">Нет активных пар</td></tr>
+                                <tr><td colspan="4" class="text-center muted py-3">Нет активных пар</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
