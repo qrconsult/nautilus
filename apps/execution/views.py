@@ -33,6 +33,7 @@ from apps.execution.models import Position, Order, TradeProposal
 from apps.execution.outcome_evaluator import FINAL_OUTCOME_STATUSES, SignalOutcomeEvaluator
 from apps.execution.verdict_stats import (
     count_outcomes as _plan_live_counts,
+    empty_shadow_summary as _empty_shadow_summary,
     profit_factor as _live_profit_factor,
     shadow_summary as _plan_shadow_summary,
 )
@@ -2438,7 +2439,13 @@ def signals_desk_view(request):
     live_counts = _plan_live_counts(account)
     # Теневая сводка считается один раз на страницу: в строках связок — только
     # выборка по ключу. Отдельный запрос по отклонённым не нужен.
-    ai_shadow = _plan_shadow_summary(account)
+    # Падение сводки не должно ронять /signals/ в 500: это страница, по которой
+    # оператор смотрит карточки. Пустая сводка — честный ноль, а не прочерк.
+    try:
+        ai_shadow = _plan_shadow_summary(account)
+    except Exception as exc:
+        logger.warning("Теневая сводка ИИ не посчиталась: %s", exc)
+        ai_shadow = _empty_shadow_summary()
     # Состояние ИИ — свойство счёта, а не связки: ключ и очередь одни на всех.
     # Конфигурация бывает битой (провайдер без ключа, кривые настройки), и
     # страница обязана отрисоваться всё равно: отсюда try/except и False/0.
@@ -2448,6 +2455,9 @@ def signals_desk_view(request):
     # или упал is_configured. Оператор читает экран, а не лог, и бейдж не
     # должен приписывать поломку кода отсутствию ключа.
     ai_status_error = False
+    # Ключ есть, а проход выключен флагом: карточки копятся без вердикта, и
+    # без бейджа «Без вердикта ИИ: N» растёт вечно и читается как поломка.
+    ai_pass_disabled = False
     try:
         from apps.decision.verdicts import SignalVerdictService
     except Exception as exc:
@@ -2466,6 +2476,15 @@ def signals_desk_view(request):
         except Exception as exc:
             logger.warning("AI pending_count упал: %s", exc)
             ai_pending = 0
+        try:
+            # Модульный импорт: локальный `import` сделал бы имя локальным на
+            # всю функцию и сломал бы более раннее обращение к настройкам.
+            ai_pass_disabled = bool(
+                ai_configured and not SystemGlobalSettings.get_settings().ai_verdict_enabled
+            )
+        except Exception as exc:
+            logger.warning("AI флаг прохода не прочитан: %s", exc)
+            ai_pass_disabled = False
     plan_rows = []
     for link in (
         SignalPlanLink.objects.filter(pair__exchange=account)
@@ -2553,6 +2572,7 @@ def signals_desk_view(request):
         'ai_configured': ai_configured,
         'ai_status_error': ai_status_error,
         'ai_pending': ai_pending,
+        'ai_pass_disabled': ai_pass_disabled,
         'process_stale': process_stale,
         'side_filter': side_filter_state,
         'influencer_ctx': influencer_ctx,
@@ -2696,4 +2716,3 @@ def api_signals_live_view(request):
             'snapshots_stale': snapshots_stale,
         },
     })
-

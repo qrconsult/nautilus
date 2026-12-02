@@ -2619,6 +2619,53 @@ class PlanShadowStatsTests(TestCase):
         self.assertNotContains(response, "нет ключа провайдера")
         self.assertTrue(response.context["ai_status_error"])
 
+    @patch(
+        "apps.execution.views._plan_shadow_summary",
+        side_effect=RuntimeError("сводка сломана"),
+    )
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_shadow_summary_crash_keeps_page_alive(self, _configured, _summary):
+        # Падение сводки не должно ронять /signals/ в 500: это страница, по
+        # которой оператор смотрит карточки. Заглушка — пустое состояние.
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Тень: 0 из 30")
+        self.assertEqual(response.context["ai_shadow"]["total"]["verdict_tone"], "muted")
+        self.assertFalse(response.context["ai_shadow"]["total"]["alarm"])
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=True)
+    def test_badge_says_pass_disabled_when_key_present_but_flag_off(self, _configured):
+        # Ключ добавили, флаг забыли: без бейджа «Без вердикта ИИ: N» растёт
+        # вечно и читается как поломка.
+        settings_row = SystemGlobalSettings.get_settings()
+        settings_row.ai_verdict_enabled = False
+        settings_row.save()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ИИ настроен, но проход выключен")
+        self.assertNotContains(response, "ИИ не настроен")
+        self.assertTrue(response.context["ai_pass_disabled"])
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=True)
+    def test_no_pass_badge_when_pass_is_enabled(self, _configured):
+        settings_row = SystemGlobalSettings.get_settings()
+        settings_row.ai_verdict_enabled = True
+        settings_row.save()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertNotContains(response, "ИИ настроен, но проход выключен")
+        self.assertNotContains(response, "ИИ не настроен")
+        self.assertFalse(response.context["ai_pass_disabled"])
+
+    @patch("apps.decision.verdicts.SignalVerdictService.is_configured", return_value=False)
+    def test_no_pass_badge_without_key(self, _configured):
+        # Два бейджа одновременно не появляются: без ключа диагноз один.
+        settings_row = SystemGlobalSettings.get_settings()
+        settings_row.ai_verdict_enabled = False
+        settings_row.save()
+        response = self.client.get("/signals/", {"account_id": self.account.id})
+        self.assertContains(response, "ИИ не настроен")
+        self.assertNotContains(response, "проход выключен")
+        self.assertFalse(response.context["ai_pass_disabled"])
+
 
 class RadarVerdictColumnTests(TestCase):
     """Колонка вердикта ИИ в строке радара."""

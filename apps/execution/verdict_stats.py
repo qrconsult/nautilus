@@ -244,3 +244,29 @@ def shadow_summary(account) -> dict:
         'alarm': alarm,
     }
     return {'per_link': per_link, 'total': total}
+
+
+def empty_shadow_summary() -> dict:
+    """Пустая сводка: ровно та форма, что shadow_summary даёт на пустом наборе.
+
+    Нужна, когда расчёт падает: шаблон читает ключи `total` без проверок, и
+    страница /signals/ обязана отрисоваться, а не отдать 500. Совпадение формы
+    с пустым расчётом закреплено тестом — расхождение не пройдёт молча.
+    """
+    return {
+        'per_link': {},
+        'total': {
+            'rejected_finished': 0,
+            'approved_finished': 0,
+            'rejected_pf': None,
+            'approved_pf': None,
+            'ready': False,
+            'verdict_text': (
+                f"Тень: 0 из {SHADOW_MIN_TRADES} отклонённых сделок завершено. "
+                f"Данных для вывода о фильтре пока нет."
+            ),
+            'verdict_tone': 'muted',
+            'reject_share': 0.0,
+            'alarm': False,
+        },
+    }

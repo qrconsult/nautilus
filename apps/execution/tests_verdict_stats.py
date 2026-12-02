@@ -7,7 +7,11 @@ from django.utils import timezone
 from apps.decision.models import SignalVerdict
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import TradeProposal
-from apps.execution.verdict_stats import count_outcomes, shadow_summary
+from apps.execution.verdict_stats import (
+    count_outcomes,
+    empty_shadow_summary,
+    shadow_summary,
+)
 
 
 class VerdictStatsTests(TestCase):
@@ -239,3 +243,32 @@ class VerdictStatsTests(TestCase):
         self._finalized(r=0.0, pnl=0, decision="REJECT", final=False)
         summary = shadow_summary(self.account)
         self.assertEqual(summary["per_link"][self.key]["rejected_total"], 1)
+
+
+class EmptyShadowSummaryTests(TestCase):
+    """Заглушка на случай падения сводки: форма обязана совпадать с пустой.
+
+    Иначе шаблон, завязанный на ключи `total`, отрисует прочерки или упадёт
+    второй раз — уже на рендере, и страница /signals/ отдаст 500.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="empty_shadow_tester", password="secret")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user,
+            name="Bybit Empty Shadow",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000.00"),
+            is_testnet=False,
+            is_active=True,
+        )
+
+    def test_empty_summary_matches_shadow_summary_without_data(self):
+        self.assertEqual(empty_shadow_summary(), shadow_summary(self.account))
+
+    def test_empty_summary_is_not_shared_between_calls(self):
+        first = empty_shadow_summary()
+        first["total"]["alarm"] = True
+        first["per_link"]["x"] = {}
+        self.assertFalse(empty_shadow_summary()["total"]["alarm"])
+        self.assertEqual(empty_shadow_summary()["per_link"], {})
