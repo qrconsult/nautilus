@@ -12,6 +12,7 @@ from django.test import TestCase
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.advisor import NautilusAdvisorService, _MODELS_CACHE
 from apps.decision.models import AdvisorCredential, LLMProviderProfile
+from apps.decision.provider_probe import probe_full, probe_quick
 
 
 class LLMProviderProfileModelTests(TestCase):
@@ -270,3 +271,105 @@ class ListModelsDraftTests(TestCase):
         self.assertIn('401', result['detail'])
         self.assertNotIn('draft-secret', result['detail'])
         self.assertNotIn('saved-secret', result['detail'])
+
+
+class ProviderProbeTests(TestCase):
+    @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_reports_models_and_elapsed(self, mock_get):
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {'data': [{'id': 'm1'}, {'id': 'm2'}]}
+
+        result = probe_quick({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'timeout_sec': 5,
+        })
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['models'], ['m1', 'm2'])
+        self.assertIn('2', result['detail'])
+
+    @patch('apps.decision.provider_probe.requests.get')
+    def test_quick_reports_http_error_text(self, mock_get):
+        mock_get.return_value.status_code = 401
+        mock_get.return_value.text = '{"error":"invalid key"}'
+
+        result = probe_quick({'kind': 'openai_compat', 'base_url': 'https://x.example/v1', 'api_key': 'bad'})
+        self.assertFalse(result['ok'])
+        self.assertIn('401', result['detail'])
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_reports_answer_and_elapsed(self, mock_post):
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {
+            'choices': [{'message': {'content': 'ok'}}],
+        }
+
+        result = probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'default_model': 'm1', 'max_tokens': 4000, 'timeout_sec': 5,
+        })
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['answer'], 'ok')
+        self.assertGreaterEqual(result['elapsed_sec'], 0)
+        self.assertFalse(result['reasoning_only'])
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_flags_reasoning_only_empty_content(self, mock_post):
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {
+            'choices': [{'message': {'content': '', 'reasoning_content': 'думал долго'}}],
+        }
+
+        result = probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'default_model': 'm1', 'max_tokens': 32, 'timeout_sec': 5,
+        })
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['reasoning_only'])
+        self.assertIn('рассужд', result['detail'])
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_reports_timeout(self, mock_post):
+        import requests as real_requests
+
+        mock_post.side_effect = real_requests.Timeout('read timed out')
+
+        result = probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'default_model': 'm1', 'timeout_sec': 5,
+        })
+        self.assertFalse(result['ok'])
+        self.assertIn('таймаут', result['detail'].lower())
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_never_leaks_api_key_into_detail(self, mock_post):
+        """Провайдер вернул ключ в теле ошибки — в интерфейс он попасть не должен."""
+        mock_post.return_value.status_code = 401
+        mock_post.return_value.text = '{"error":"invalid api key nvapi-secret"}'
+
+        result = probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'nvapi-secret', 'default_model': 'm1', 'timeout_sec': 5,
+        })
+        self.assertFalse(result['ok'])
+        self.assertIn('401', result['detail'])
+        self.assertNotIn('nvapi-secret', result['detail'])
+        for value in result.values():
+            self.assertNotIn('nvapi-secret', str(value))
+
+    @patch('apps.decision.provider_probe.requests.post')
+    def test_full_sends_minimum_max_tokens(self, mock_post):
+        """Маленький лимит из профиля не должен давать ложный вердикт."""
+        mock_post.return_value.status_code = 200
+        mock_post.return_value.json.return_value = {
+            'choices': [{'message': {'content': 'ok'}}],
+        }
+
+        probe_full({
+            'kind': 'openai_compat', 'base_url': 'https://x.example/v1',
+            'api_key': 'k', 'default_model': 'm1', 'max_tokens': 32, 'timeout_sec': 5,
+        })
+
+        body = mock_post.call_args[1]['json']
+        self.assertEqual(body['max_tokens'], 200)
+        self.assertEqual(body['model'], 'm1')
+        self.assertEqual(body['messages'], [{'role': 'user', 'content': 'Ответь ровно: ok'}])
