@@ -1494,11 +1494,17 @@ def api_advisor_config(request):
     if str(data.get('action') or '').strip().lower() == 'test':
         result = NautilusAdvisorService.check_connection(str(data.get('backend') or ''))
         return JsonResponse({'ok': result['ok'], 'check': result})
-    if SystemGlobalSettings.get_settings().active_llm_profile_id:
+    page_profile_id = data.pop('active_profile_id', None)
+    if SystemGlobalSettings.get_settings().active_llm_profile_id or page_profile_id:
         # Пока профиль активен, он и есть источник истины. Если записать его
         # backend/model/base_url в файл, эти значения переживут отключение
         # профиля, и советник продолжит ходить на чужой адрес уже без профиля.
         # Поведение (промпт, усилие, контекст) в файле живёт всегда.
+        #
+        # Вторая половина условия — заявка самой страницы: профиль могли
+        # отключить в другой вкладке, а старая страница всё ещё держит его
+        # значения в скрытых легаси-полях. Берём безопасное надмножество:
+        # режем и тогда, когда профиль активен по мнению страницы.
         for provider_key in ('backend', 'model', 'base_url'):
             data.pop(provider_key, None)
         if not str(data.get('api_key') or '').strip():
@@ -1701,9 +1707,19 @@ def api_advisor_profiles(request):
     if profile is None:
         return _error("Профиль не найден.", 404)
 
-    if action in ('delete', 'deactivate'):
-        # Удаление здесь мягкое: строка остаётся, профиль выходит из работы.
-        # Отключение не проверяет ключ и адрес — уйти из работы можно всегда.
+    if action == 'delete':
+        # Удаление жёсткое: строка исчезает вместе с ключом. Иначе через
+        # интерфейс нельзя стереть сохранённый секрет, а «удалённый» профиль
+        # возвращался бы после перезагрузки страницы. Единственная ссылка на
+        # профиль — `active_llm_profile` с `on_delete=SET_NULL`, поэтому
+        # сначала снимаем её, затем удаляем строку.
+        _clear_active_llm_profile(profile)
+        profile.delete()
+        return JsonResponse({'ok': True})
+
+    if action == 'deactivate':
+        # Отключение мягкое и не проверяет ключ с адресом: уйти из работы
+        # можно всегда, профиль остаётся в реестре.
         profile.is_active = False
         profile.save()
         _clear_active_llm_profile(profile)
@@ -1711,9 +1727,11 @@ def api_advisor_profiles(request):
 
     if not profile.has_key:
         return _error("Нельзя активировать профиль без API-ключа.", 400)
-    if not str(profile.base_url or '').strip():
+    if profile.kind == 'openai_compat' and not str(profile.base_url or '').strip():
         # С ключом и пустым адресом советник отправил бы этот ключ на публичный
         # адрес OpenAI — тот же случай, который `probe` отказывается проверять.
+        # Gemini и Anthropic адрес не используют, поэтому для них проверки нет:
+        # иначе такой профиль нельзя было бы активировать вовсе (поле скрыто).
         return _error("Укажите адрес API (base_url) перед активацией.", 400)
     if profile.kind not in _LLM_ACTIVATABLE_KINDS:
         return _error("Этот тип провайдера нельзя сделать активным.", 400)
@@ -1726,27 +1744,25 @@ def api_advisor_profiles(request):
     return JsonResponse({'ok': True, 'profile': _llm_profile_payload(profile)})
 
 
-@login_required
-@require_GET
-def api_advisor_profiles_models(request):
-    """Список моделей провайдера для сохранённого профиля или черновика.
+def _profiles_models_response(data: dict) -> JsonResponse:
+    """Разобрать запрос списка моделей и ответить провайдеру.
 
-    Не-админу недоступен: список может дотянуться до системного ключа.
+    `data` — обычный словарь с ключами `kind`, `profile_id`, `base_url`,
+    `api_key`, `refresh`. Отсутствие `base_url` (`None`) значит «работай по
+    сохранённому адресу», пустая строка — «адреса нет»: это разные вещи.
     """
-    if not request.user.is_staff:
-        return _error("Список моделей доступен только администратору (staff).", 403)
     profile = None
-    profile_id = safe_int(request.GET.get('profile_id'))
+    profile_id = safe_int(data.get('profile_id'))
     if profile_id is not None:
         profile = LLMProviderProfile.objects.filter(pk=profile_id).first()
         if profile is None:
             return _error("Профиль не найден.", 404)
-    kind = str(request.GET.get('kind') or '').strip()
-    draft_base_url = request.GET.get('base_url')
+    kind = str(data.get('kind') or '').strip()
+    draft_base_url = data.get('base_url')
     if draft_base_url is not None:
         # Черновой адрес: ключ только из черновика, сохранённый не подставляем.
         base_url = str(draft_base_url).strip()
-        api_key = str(request.GET.get('api_key') or '').strip() or None
+        api_key = str(data.get('api_key') or '').strip() or None
         if profile is not None and not kind:
             kind = profile.kind
     elif profile is not None:
@@ -1755,12 +1771,42 @@ def api_advisor_profiles_models(request):
         kind = kind or profile.kind
     else:
         base_url = None
-        api_key = str(request.GET.get('api_key') or '').strip() or None
-    wants_refresh = str(request.GET.get('refresh') or '').strip() in ('1', 'true', 'yes')
+        api_key = str(data.get('api_key') or '').strip() or None
+    wants_refresh = str(data.get('refresh') or '').strip() in ('1', 'true', 'yes')
     result = NautilusAdvisorService.list_models(
         kind, refresh=wants_refresh, base_url=base_url, api_key=api_key,
     )
     return JsonResponse(result)
+
+
+@login_required
+def api_advisor_profiles_models(request):
+    """Список моделей провайдера для сохранённого профиля или черновика.
+
+    Не-админу недоступен: список может дотянуться до системного ключа.
+    GET оставлен для совместимости, но черновой ключ из строки запроса не
+    читается: строка запроса попадает в журналы доступа сервера (dev-сервер,
+    gunicorn, nginx пишут её целиком). Секрет принимается только телом POST.
+    """
+    if not request.user.is_staff:
+        return _error("Список моделей доступен только администратору (staff).", 403)
+    if request.method == 'GET':
+        return _profiles_models_response({
+            'kind': request.GET.get('kind'),
+            'profile_id': request.GET.get('profile_id'),
+            'base_url': request.GET.get('base_url'),
+            # Ключ из query не берём никогда: он уже в журнале, а подставлять
+            # его в запрос к провайдеру незачем.
+            'api_key': '',
+            'refresh': request.GET.get('refresh'),
+        })
+    if request.method != 'POST':
+        return _error("Метод не поддерживается.", 405)
+    try:
+        data = _parse_json_body(request)
+    except (ValueError, RuntimeError) as exc:
+        return _error(exc, 400)
+    return _profiles_models_response(data)
 
 
 @login_required

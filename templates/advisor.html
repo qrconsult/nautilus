@@ -1594,6 +1594,7 @@
             setProfileStatus('Выберите сохранённый профиль, чтобы отключить его.');
             return;
         }
+        setBtnBusy('cfgProfileDeactivate', true, 'Отключаю…', 'Отключить профиль');
         setProfileStatus('Отключаю профиль…');
         window.NautilusHTTP.fetchJson('/api/advisor/profiles/', {
             method: 'POST',
@@ -1609,6 +1610,8 @@
             });
         }).catch(function (err) {
             setProfileStatus('Не удалось отключить профиль: ' + err.message);
+        }).then(function () {
+            setBtnBusy('cfgProfileDeactivate', false, 'Отключаю…', 'Отключить профиль');
         });
     }
 
@@ -1619,6 +1622,13 @@
             return;
         }
         var saved = findProfile(form.profile_id);
+        var name = (saved && saved.name) || form.name || 'без названия';
+        if (!window.confirm('Удалить профиль «' + name + '»? Действие необратимо: сохранённый ключ будет стёрт.')) {
+            return;
+        }
+        // Удаление жёсткое, поэтому двойной клик — реальный риск: второй
+        // запрос получил бы 404 и затёр бы сообщение об успехе.
+        setBtnBusy('cfgProfileDelete', true, 'Удаляю…', 'Удалить');
         setProfileStatus('Удаляю профиль…');
         window.NautilusHTTP.fetchJson('/api/advisor/profiles/', {
             method: 'POST',
@@ -1627,12 +1637,26 @@
             return refreshAdvisorConfig().then(function () {
                 return loadProfiles('');
             }).then(function () {
-                setProfileStatus('Профиль «' + ((saved && saved.name) || '') + '» удалён.');
+                setProfileStatus('Профиль «' + name + '» удалён вместе с сохранённым ключом.');
             });
         }).catch(function (err) {
             setProfileStatus('Не удалось удалить профиль: ' + err.message);
+        }).then(function () {
+            setBtnBusy('cfgProfileDelete', false, 'Удаляю…', 'Удалить');
         });
     }
+
+    function savedKindChanged(form) {
+        // Сохранённый профиль, у которого в форме сменили тип, но ключ не
+        // ввели заново: сервер взял бы сохранённый ключ и адрес под новый
+        // протокол, то есть отправил бы секрет одного вендора на хост другого.
+        var saved = findProfile(form.profile_id);
+        if (!saved) return false;
+        return (form.kind || 'openai_compat') !== (saved.kind || 'openai_compat') && !form.api_key;
+    }
+
+    var PROFILE_KIND_CHANGED_MSG = 'Тип провайдера изменён, но профиль не сохранён. '
+        + 'Сохраните профиль или введите ключ для нового типа.';
 
     function renderModelOptions(models) {
         var list = document.getElementById('cfgProfileModelOptions');
@@ -1650,20 +1674,24 @@
         var hint = document.getElementById('cfgProfileModelHint');
         if (!list) return;
         var form = readProfileForm();
-        var params = [];
+        if (savedKindChanged(form)) {
+            if (hint) hint.textContent = PROFILE_KIND_CHANGED_MSG;
+            return;
+        }
         var draft = profileDraftFields(form);
         if (!draft.profile_id && draft.kind === 'openai_compat' && !draft.base_url) {
             if (hint) hint.textContent = 'Укажите адрес API, чтобы запросить список моделей у провайдера.';
             return;
         }
-        params.push('kind=' + encodeURIComponent(draft.kind));
-        if (draft.profile_id) params.push('profile_id=' + encodeURIComponent(String(draft.profile_id)));
-        if (draft.base_url !== undefined) params.push('base_url=' + encodeURIComponent(draft.base_url));
-        if (draft.api_key) params.push('api_key=' + encodeURIComponent(draft.api_key));
-        params.push('refresh=1');
+        draft.refresh = 1;
         setBtnBusy('cfgProfileModels', true, 'Загружаю…', 'Загрузить модели');
         if (hint) hint.textContent = 'Запрашиваю список моделей у провайдера…';
-        window.NautilusHTTP.fetchJson('/api/advisor/profiles/models/?' + params.join('&')).then(function (d) {
+        // POST, а не GET: черновой ключ в строке запроса попал бы в журналы
+        // доступа сервера.
+        window.NautilusHTTP.fetchJson('/api/advisor/profiles/models/', {
+            method: 'POST',
+            body: draft
+        }).then(function (d) {
             var models = d.models || [];
             renderModelOptions(models);
             var note = (d.detail || '') || ('Найдено моделей: ' + models.length + '.');
@@ -1688,6 +1716,10 @@
 
     function runProfileTest(mode) {
         var form = readProfileForm();
+        if (savedKindChanged(form)) {
+            setProfileStatus(PROFILE_KIND_CHANGED_MSG);
+            return;
+        }
         if (!form.profile_id && (form.kind || 'openai_compat') === 'openai_compat'
                 && !(form.base_url || '').trim()) {
             // Без адреса и без сохранённого профиля тестировать нечего: запрос
@@ -2532,9 +2564,14 @@
         var st = document.getElementById('cfgStatus');
         var nextEffort = document.getElementById('cfgEffort') ? document.getElementById('cfgEffort').value : currentEffort;
         var nextShow = document.getElementById('cfgShowReasoning') ? document.getElementById('cfgShowReasoning').checked : showReasoning;
+        // Страница заявляет, что считает профиль активным. Если профиль
+        // отключили в другой вкладке, скрытые легаси-поля всё ещё держат его
+        // адрес и модель, и сервер вырежет их по этой заявке.
+        var claimedProfileId = (cfg && cfg.profile_id) ? cfg.profile_id : null;
         window.NautilusHTTP.fetchJson('/api/advisor/config/', {
             method: 'POST',
             body: {
+                active_profile_id: claimedProfileId,
                 backend: document.getElementById('cfgBackend').value,
                 model: document.getElementById('cfgModel').value,
                 base_url: document.getElementById('cfgBaseUrl').value,
@@ -2555,7 +2592,11 @@
                 localStorage.setItem('nautilus_adv_show_reasoning', showReasoning ? '1' : '0');
             } catch (e) {}
             syncReasoningControls();
-            st.textContent = 'Настройки провайдера сохранены.';
+            // Провайдерские поля сервер вырезал, пока действует профиль:
+            // обещать «настройки провайдера сохранены» здесь нельзя.
+            st.textContent = (d.config && d.config.profile_id)
+                ? 'Поведение сохранено. Провайдер берётся из профиля.'
+                : 'Настройки провайдера сохранены.';
         }).catch(function (err) { st.textContent = err.message; });
     });
 

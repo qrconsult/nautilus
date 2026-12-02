@@ -90,21 +90,61 @@ class AdvisorProfilesApiTests(TestCase):
         self.assertEqual(profile.api_key, 'stored-key-value')
         self.assertTrue(resp.json()['profile']['has_api_key'])
 
-    def test_delete_deactivates_and_clears_active_profile(self):
-        profile = LLMProviderProfile.objects.create(name='P', kind='openai_compat')
+    def test_delete_removes_profile_and_clears_active(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://provider.example/v1',
+        )
+        profile_pk = profile.pk
         settings_obj = SystemGlobalSettings.get_settings()
         settings_obj.active_llm_profile = profile
         settings_obj.save()
 
         resp = self.client.post(
             '/api/advisor/profiles/',
-            data=json.dumps({'action': 'delete', 'profile_id': profile.pk}),
+            data=json.dumps({'action': 'delete', 'profile_id': profile_pk}),
             content_type='application/json',
         )
         self.assertEqual(resp.status_code, 200)
-        profile.refresh_from_db()
-        self.assertFalse(profile.is_active)
+        self.assertTrue(resp.json()['ok'])
+        # Удаление жёсткое: строка исчезает вместе с ключом, иначе через
+        # интерфейс нельзя стереть сохранённый секрет.
+        self.assertFalse(LLMProviderProfile.objects.filter(pk=profile_pk).exists())
         self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+    def test_delete_unknown_profile_returns_404(self):
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'delete', 'profile_id': 999999}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 404)
+
+    def test_delete_inactive_profile_leaves_active_profile_untouched(self):
+        active = LLMProviderProfile.objects.create(
+            name='A', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://a.example/v1', default_model='a-model',
+        )
+        inactive = LLMProviderProfile.objects.create(
+            name='B', kind='openai_compat', is_active=False,
+        )
+        inactive_pk = inactive.pk
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = active
+        settings_obj.save()
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'delete', 'profile_id': inactive_pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(LLMProviderProfile.objects.filter(pk=inactive_pk).exists())
+        active.refresh_from_db()
+        self.assertTrue(active.is_active)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, active.pk,
+        )
 
     def test_list_profiles_never_returns_key(self):
         LLMProviderProfile.objects.create(
@@ -158,6 +198,67 @@ class AdvisorProfilesApiTests(TestCase):
             patched.call_args.kwargs['base_url'], 'https://attacker.example/v1',
         )
         self.assertIsNone(patched.call_args.kwargs['api_key'])
+
+    def test_models_post_accepts_draft_key_from_body(self):
+        # Черновой ключ принимается только телом: строка запроса попадает
+        # в журналы доступа сервера.
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'openai_compat', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/models/',
+                data=json.dumps({
+                    'kind': 'openai_compat',
+                    'base_url': 'https://draft.example/v1',
+                    'api_key': 'draft-key-value',
+                    'refresh': 1,
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            patched.call_args.kwargs['base_url'], 'https://draft.example/v1',
+        )
+        self.assertEqual(patched.call_args.kwargs['api_key'], 'draft-key-value')
+        self.assertTrue(patched.call_args.kwargs['refresh'])
+        self.assertNotIn('draft-key-value', resp.content.decode('utf-8'))
+
+    def test_models_get_ignores_api_key_from_query_string(self):
+        # Регрессионный пин: GET не читает ключ из строки запроса вовсе,
+        # даже если он там оказался.
+        with mock.patch(
+            'apps.execution.mvp_views.NautilusAdvisorService.list_models',
+            return_value={'ok': True, 'backend': 'openai_compat', 'models': [], 'detail': ''},
+        ) as patched:
+            resp = self.client.get(
+                '/api/advisor/profiles/models/',
+                {
+                    'kind': 'openai_compat',
+                    'base_url': 'https://draft.example/v1',
+                    'api_key': 'query-key-value',
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(patched.call_args.kwargs['api_key'])
+        self.assertNotIn('query-key-value', resp.content.decode('utf-8'))
+
+    def test_models_post_requires_staff(self):
+        self.client.force_login(User.objects.create_user('plain5', password='pass'))
+        resp = self.client.post(
+            '/api/advisor/profiles/models/',
+            data=json.dumps({'kind': 'openai_compat', 'base_url': 'https://x.example/v1'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+
+    def test_models_put_is_rejected(self):
+        resp = self.client.put(
+            '/api/advisor/profiles/models/',
+            data=json.dumps({'kind': 'openai_compat'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 405)
 
     def test_test_endpoint_requires_staff(self):
         self.client.force_login(User.objects.create_user('plain3', password='pass'))
@@ -322,7 +423,42 @@ class AdvisorProfilesApiTests(TestCase):
             SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
         )
 
-    def test_activate_restores_soft_deleted_profile(self):
+    def test_activate_google_profile_without_base_url(self):
+        # У Gemini и Anthropic адрес не используется: резолвер и тест
+        # провайдера его игнорируют. Требовать его значило бы сделать такие
+        # профили неактивируемыми — поле скрыто в форме.
+        profile = LLMProviderProfile.objects.create(
+            name='Gemini', kind='google', api_key='stored-key-value',
+        )
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
+        )
+        profile.refresh_from_db()
+        self.assertTrue(profile.is_active)
+
+    def test_activate_anthropic_profile_without_base_url(self):
+        profile = LLMProviderProfile.objects.create(
+            name='Claude', kind='anthropic', api_key='stored-key-value',
+        )
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
+        )
+
+    def test_activate_restores_deactivated_profile(self):
+        # Мягкое отключение осталось за `deactivate`: активация возвращает
+        # такой профиль в работу, а `delete` теперь стирает строку.
         profile = LLMProviderProfile.objects.create(
             name='P', kind='openai_compat', api_key='stored-key-value',
             base_url='https://provider.example/v1',
@@ -332,12 +468,12 @@ class AdvisorProfilesApiTests(TestCase):
             data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
             content_type='application/json',
         )
-        deleted = self.client.post(
+        deactivated = self.client.post(
             '/api/advisor/profiles/',
-            data=json.dumps({'action': 'delete', 'profile_id': profile.pk}),
+            data=json.dumps({'action': 'deactivate', 'profile_id': profile.pk}),
             content_type='application/json',
         )
-        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deactivated.status_code, 200)
         profile.refresh_from_db()
         self.assertFalse(profile.is_active)
 
@@ -500,13 +636,48 @@ class AdvisorProfilesApiTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(AdvisorCredential.get_key(), 'legacy-key-value')
 
-    def test_config_post_without_active_profile_writes_provider_fields(self):
-        # Контроль к предыдущему тесту: без профиля файл по-прежнему
-        # принимает настройки локального движка.
+    def test_config_post_from_page_with_stale_profile_strips_provider_fields(self):
+        # Профиль отключили в другой вкладке, а старая страница всё ещё
+        # показывает его значения в скрытых легаси-полях. Страница сообщает,
+        # что считает профиль активным, — и сервер вырезает провайдерские
+        # поля, иначе чужой адрес и модель остались бы в файле навсегда.
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'advisor_config.json'
             with mock.patch('apps.decision.advisor._config_path', return_value=path):
                 resp = self._post_config({
+                    'active_profile_id': 42,
+                    'backend': 'openai_compat',
+                    'model': 'stale-model',
+                    'base_url': 'http://stale.example/v1',
+                    'system_prompt': 'z',
+                })
+                self.assertEqual(resp.status_code, 200)
+                stored = json.loads(path.read_text(encoding='utf-8'))
+
+        self.assertNotIn('model', stored)
+        self.assertNotIn('base_url', stored)
+        self.assertNotEqual(stored.get('backend'), 'openai_compat')
+        self.assertEqual(stored.get('system_prompt'), 'z')
+
+    def test_config_post_never_writes_active_profile_id_to_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'advisor_config.json'
+            with mock.patch('apps.decision.advisor._config_path', return_value=path):
+                resp = self._post_config({'active_profile_id': 7, 'system_prompt': 'w'})
+                self.assertEqual(resp.status_code, 200)
+                stored = json.loads(path.read_text(encoding='utf-8'))
+
+        self.assertNotIn('active_profile_id', stored)
+
+    def test_config_post_without_active_profile_writes_provider_fields(self):
+        # Контроль к предыдущим тестам: без профиля и без заявки страницы
+        # файл по-прежнему принимает настройки локального движка.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'advisor_config.json'
+            with mock.patch('apps.decision.advisor._config_path', return_value=path):
+                resp = self._post_config({
+                    'active_profile_id': None,
                     'backend': 'openai_compat',
                     'model': 'local-model',
                     'base_url': 'http://local.example/v1',
