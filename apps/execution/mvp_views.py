@@ -1494,6 +1494,20 @@ def api_advisor_config(request):
     if str(data.get('action') or '').strip().lower() == 'test':
         result = NautilusAdvisorService.check_connection(str(data.get('backend') or ''))
         return JsonResponse({'ok': result['ok'], 'check': result})
+    if SystemGlobalSettings.get_settings().active_llm_profile_id:
+        # Пока профиль активен, он и есть источник истины. Если записать его
+        # backend/model/base_url в файл, эти значения переживут отключение
+        # профиля, и советник продолжит ходить на чужой адрес уже без профиля.
+        # Поведение (промпт, усилие, контекст) в файле живёт всегда.
+        for provider_key in ('backend', 'model', 'base_url'):
+            data.pop(provider_key, None)
+        if not str(data.get('api_key') or '').strip():
+            # Пустое поле ключа в скрытой легаси-форме значит «не менять».
+            # Без этого `save_config` взял бы ключ активного профиля из
+            # `get_config` и переписал его в AdvisorCredential: после отключения
+            # профиля этот ключ ушёл бы на адрес по умолчанию, то есть на чужой
+            # хост. Явно заданный ключ и `clear_api_key` не трогаем.
+            data.pop('api_key', None)
     saved = NautilusAdvisorService.save_config(data)
     return JsonResponse({'ok': True, 'config': saved})
 
@@ -1575,13 +1589,11 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
         if new_key:
             profile.api_key = new_key
     profile.save()
-    if profile.pk is not None and not profile.api_key:
-        # Активный профиль без ключа перестаёт быть системным: `get_config`
-        # тогда откатывается к AdvisorCredential/переменной окружения и
-        # отправляет чужой ключ на адрес этого профиля. Стереть ключ при этом
-        # разрешено — профиль просто выходит из работы.
-        _clear_active_llm_profile(profile)
-    if not profile.is_active:
+    if not profile.api_key or not profile.is_active:
+        # Активный профиль без ключа или с признаком «отключён» перестаёт быть
+        # системным: `get_config` тогда откатывается к AdvisorCredential или
+        # переменной окружения и отправляет чужой ключ на адрес этого профиля.
+        # Стереть ключ при этом разрешено — профиль просто выходит из работы.
         _clear_active_llm_profile(profile)
     return profile, None
 
@@ -1680,7 +1692,7 @@ def api_advisor_profiles(request):
             return failure
         return JsonResponse({'ok': True, 'profile': _llm_profile_payload(profile)})
 
-    if action not in ('delete', 'activate'):
+    if action not in ('delete', 'activate', 'deactivate'):
         return _error(f"Неизвестное действие: {action or 'пустое'}", 400)
 
     profile = LLMProviderProfile.objects.filter(
@@ -1689,7 +1701,9 @@ def api_advisor_profiles(request):
     if profile is None:
         return _error("Профиль не найден.", 404)
 
-    if action == 'delete':
+    if action in ('delete', 'deactivate'):
+        # Удаление здесь мягкое: строка остаётся, профиль выходит из работы.
+        # Отключение не проверяет ключ и адрес — уйти из работы можно всегда.
         profile.is_active = False
         profile.save()
         _clear_active_llm_profile(profile)

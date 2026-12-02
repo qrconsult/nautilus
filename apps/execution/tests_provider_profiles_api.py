@@ -1,4 +1,6 @@
 import json
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 from django.contrib.auth.models import User
@@ -6,7 +8,7 @@ from django.test import TestCase
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.advisor import NautilusAdvisorService
-from apps.decision.models import LLMProviderProfile
+from apps.decision.models import AdvisorCredential, LLMProviderProfile
 from apps.execution.mvp_views import _llm_probe_spec
 
 
@@ -368,3 +370,227 @@ class AdvisorProfilesApiTests(TestCase):
         # Без чернового адреса заголовки профиля остаются в силе.
         saved = _llm_probe_spec({}, profile)
         self.assertEqual(saved['extra_headers'], {'x-api-key': 'header-secret-value'})
+
+    # --- deactivate -------------------------------------------------------
+
+    def test_deactivate_clears_active_profile(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://provider.example/v1',
+        )
+        self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'activate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, profile.pk,
+        )
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'deactivate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()['ok'])
+        self.assertFalse(resp.json()['profile']['is_active'])
+        profile.refresh_from_db()
+        self.assertFalse(profile.is_active)
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+        self.assertIsNone(
+            NautilusAdvisorService.get_config(mask_secret=False)['profile_id'],
+        )
+
+    def test_deactivate_unknown_profile_returns_404(self):
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'deactivate', 'profile_id': 999999}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 404)
+
+    def test_deactivate_works_without_key_or_base_url(self):
+        # Отключение не должно требовать ключа: профиль мог остаться
+        # системным после того, как ключ стёрли другим путём.
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', is_active=True,
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'deactivate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+    def test_deactivate_requires_staff(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://provider.example/v1',
+        )
+        self.client.force_login(User.objects.create_user('plain4', password='pass'))
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({'action': 'deactivate', 'profile_id': profile.pk}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 403)
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+    # --- M1: профиль не должен протекать в JSON-файл ----------------------
+
+    def _post_config(self, payload):
+        return self.client.post(
+            '/api/advisor/config/',
+            data=json.dumps(payload),
+            content_type='application/json',
+        )
+
+    def test_config_post_with_active_profile_does_not_write_provider_fields(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://provider.example/v1', default_model='profile-model',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'advisor_config.json'
+            with mock.patch('apps.decision.advisor._config_path', return_value=path):
+                resp = self._post_config({
+                    'backend': 'openai_compat',
+                    'model': 'leak-model',
+                    'base_url': 'http://leak.example/v1',
+                    'system_prompt': 'x',
+                })
+                self.assertEqual(resp.status_code, 200)
+                stored = json.loads(path.read_text(encoding='utf-8'))
+
+        # Значения активного профиля не запекаются в файл: после отключения
+        # профиля советник не должен продолжить работать на них.
+        self.assertNotIn('model', stored)
+        self.assertNotIn('base_url', stored)
+        self.assertNotEqual(stored.get('backend'), 'openai_compat')
+        self.assertEqual(stored.get('system_prompt'), 'x')
+
+    def test_config_post_with_active_profile_does_not_copy_profile_key(self):
+        # Пустое поле ключа в скрытой легаси-форме не должно переписывать
+        # AdvisorCredential ключом активного профиля: после отключения профиля
+        # этот ключ ушёл бы на адрес по умолчанию, то есть на чужой хост.
+        AdvisorCredential.set_key('legacy-key-value')
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='profile-secret-value',
+            base_url='https://provider.example/v1',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'advisor_config.json'
+            with mock.patch('apps.decision.advisor._config_path', return_value=path):
+                resp = self._post_config({'api_key': '', 'system_prompt': 'y'})
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(AdvisorCredential.get_key(), 'legacy-key-value')
+
+    def test_config_post_without_active_profile_writes_provider_fields(self):
+        # Контроль к предыдущему тесту: без профиля файл по-прежнему
+        # принимает настройки локального движка.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'advisor_config.json'
+            with mock.patch('apps.decision.advisor._config_path', return_value=path):
+                resp = self._post_config({
+                    'backend': 'openai_compat',
+                    'model': 'local-model',
+                    'base_url': 'http://local.example/v1',
+                })
+                self.assertEqual(resp.status_code, 200)
+                stored = json.loads(path.read_text(encoding='utf-8'))
+
+        self.assertEqual(stored.get('backend'), 'openai_compat')
+        self.assertEqual(stored.get('model'), 'local-model')
+        self.assertEqual(stored.get('base_url'), 'http://local.example/v1')
+
+    # --- Пропущенные случаи Task 5 ---------------------------------------
+
+    def test_create_with_key_and_no_base_url_is_allowed(self):
+        # Без адреса профиль создать можно: запрет стоит только на активации.
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'create', 'name': 'NVIDIA', 'kind': 'openai_compat',
+                'api_key': 'stored-key-value',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()['profile']['has_api_key'])
+        self.assertEqual(resp.json()['profile']['base_url'], '')
+
+    def test_test_endpoint_ignores_stored_headers_for_draft_address(self):
+        profile = LLMProviderProfile.objects.create(
+            name='P', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://saved.example/v1',
+            extra_headers={'x-api-key': 'header-secret-value'},
+        )
+        probe_result = {
+            'ok': False, 'mode': 'quick', 'elapsed_sec': 0.0, 'models': [], 'detail': 'нет',
+        }
+        with mock.patch(
+            'apps.execution.mvp_views.probe_quick', return_value=probe_result,
+        ) as patched:
+            resp = self.client.post(
+                '/api/advisor/profiles/test/',
+                data=json.dumps({
+                    'mode': 'quick', 'profile_id': profile.pk,
+                    'base_url': 'https://attacker.example/v1',
+                    'extra_headers': {'x-api-key': 'draft-header-value'},
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        spec = patched.call_args.args[0]
+        self.assertEqual(spec['base_url'], 'https://attacker.example/v1')
+        # Сохранённые заголовки не уходят на чужой хост.
+        self.assertNotIn('header-secret-value', json.dumps(spec))
+        self.assertNotIn('header-secret-value', resp.content.decode('utf-8'))
+
+    def test_updating_inactive_profile_leaves_active_profile_untouched(self):
+        active = LLMProviderProfile.objects.create(
+            name='A', kind='openai_compat', api_key='stored-key-value',
+            base_url='https://a.example/v1', default_model='a-model',
+        )
+        inactive = LLMProviderProfile.objects.create(
+            name='B', kind='openai_compat', is_active=False,
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = active
+        settings_obj.save()
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update', 'profile_id': inactive.pk,
+                'name': 'B2', 'kind': 'openai_compat',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        inactive.refresh_from_db()
+        active.refresh_from_db()
+        self.assertEqual(inactive.name, 'B2')
+        self.assertFalse(inactive.is_active)
+        self.assertTrue(active.is_active)
+        self.assertEqual(
+            SystemGlobalSettings.get_settings().active_llm_profile_id, active.pk,
+        )
+        cfg = NautilusAdvisorService.get_config(mask_secret=False)
+        self.assertEqual(cfg['profile_id'], active.pk)
+        self.assertEqual(cfg['base_url'], 'https://a.example/v1')
