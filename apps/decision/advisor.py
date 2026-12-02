@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
 from django.conf import settings
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
@@ -614,7 +615,7 @@ def _describe_provider_error(exc: Exception) -> str:
 
 # Список моделей у CLI-провайдеров запрашивается через дочерний процесс, поэтому
 # кэшируем результат, чтобы открытие настроек не запускало CLI каждый раз.
-_MODELS_CACHE: dict[str, tuple[float, dict]] = {}
+_MODELS_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 _MODELS_CACHE_TTL_SEC = 300
 _MODELS_CMD_TIMEOUT_SEC = 25
 
@@ -766,12 +767,23 @@ class NautilusAdvisorService:
         return {'ok': True, 'detail': 'Проверка не требует ключа.'}
 
     @classmethod
-    def list_models(cls, backend: str = '', refresh: bool = False) -> dict:
+    def list_models(
+        cls,
+        backend: str = '',
+        refresh: bool = False,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict:
         """Вернуть список моделей, доступных у выбранного провайдера.
 
         Источник — сам провайдер: `opencode models` для CLI, `/models` для
         OpenAI-совместимых API, SDK-листинг для Gemini/Anthropic. Результат
         кэшируется на 5 минут, чтобы открытие настроек не дёргало CLI каждый раз.
+
+        `base_url` и `api_key` — черновик из формы: пока профиль не сохранён,
+        список моделей нужен для ещё не записанного адреса и ключа. Они важнее
+        сохранённой конфигурации; `None` — брать значения из конфигурации.
         """
         backend = (backend or '').strip() or str(cls.get_config().get('backend') or '')
         if backend not in ALLOWED_BACKENDS:
@@ -782,11 +794,14 @@ class NautilusAdvisorService:
                 'detail': f'Неизвестный бэкенд: {backend}',
             }
         now = time.monotonic()
-        cached = _MODELS_CACHE.get(backend)
+        # Кэш ключуется адресом: у двух OpenAI-совместимых провайдеров разный
+        # набор моделей, и общий ключ по backend отдавал список первого из них.
+        cache_key = (backend, (base_url or '').rstrip('/'))
+        cached = _MODELS_CACHE.get(cache_key)
         if cached and not refresh and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
             return {**cached[1], 'cached': True}
         try:
-            models, detail = cls._fetch_models(backend)
+            models, detail = cls._fetch_models(backend, base_url=base_url, api_key=api_key)
         except Exception as exc:  # noqa: BLE001 - показываем причину в интерфейсе
             logger.warning("Advisor model list failed for %s: %s", backend, exc)
             return {
@@ -796,11 +811,17 @@ class NautilusAdvisorService:
                 'detail': _describe_provider_error(exc),
             }
         result = {'ok': True, 'backend': backend, 'models': models, 'detail': detail}
-        _MODELS_CACHE[backend] = (now, result)
+        _MODELS_CACHE[cache_key] = (now, result)
         return {**result, 'cached': False}
 
     @classmethod
-    def _fetch_models(cls, backend: str) -> tuple[list[str], str]:
+    def _fetch_models(
+        cls,
+        backend: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> tuple[list[str], str]:
         if backend == 'quant_local':
             return [], 'Локальному разбору внешняя модель не нужна.'
         if backend == 'opencode_cli':
@@ -815,11 +836,9 @@ class NautilusAdvisorService:
                 raise RuntimeError('CLI hermes не найден в PATH.')
             return [], 'Hermes CLI не умеет перечислять модели — укажите имя вручную.'
         if backend == 'openai_compat':
-            import requests
-
             cfg = cls.get_config(mask_secret=False)
-            base = (cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
-            key = cfg.get('api_key') or ''
+            base = (base_url or cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
+            key = api_key or cfg.get('api_key') or ''
             headers = {'Authorization': f'Bearer {key}'} if key else {}
             resp = requests.get(f'{base}/models', headers=headers, timeout=15)
             resp.raise_for_status()

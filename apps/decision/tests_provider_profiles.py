@@ -156,3 +156,41 @@ class AdvisorConfigFromProfileTests(TestCase):
         self.assertEqual(cfg['base_url'], 'https://file.example/v1')
         self.assertIsNone(cfg.get('profile_id'))
         self.assertIsNone(cfg.get('profile_name'))
+
+
+class ListModelsDraftTests(TestCase):
+    @patch('apps.decision.advisor.requests.get')
+    def test_draft_base_url_and_key_are_used(self, mock_get):
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {
+            'data': [{'id': 'minimaxai/minimax-m3.1-flash'}, {'id': 'z-ai/glm-5.3-flash'}],
+        }
+
+        result = NautilusAdvisorService.list_models(
+            'openai_compat', refresh=True,
+            base_url='https://integrate.api.nvidia.com/v1',
+            api_key='nvapi-secret',
+        )
+
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['models'], ['minimaxai/minimax-m3.1-flash', 'z-ai/glm-5.3-flash'])
+        called_url = mock_get.call_args[0][0]
+        self.assertEqual(called_url, 'https://integrate.api.nvidia.com/v1/models')
+        self.assertEqual(
+            mock_get.call_args[1]['headers']['Authorization'], 'Bearer nvapi-secret',
+        )
+
+    @patch('apps.decision.advisor.requests.get')
+    def test_cache_is_keyed_by_base_url(self, mock_get):
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = {'data': [{'id': 'model-a'}]}
+        NautilusAdvisorService.list_models(
+            'openai_compat', refresh=True, base_url='https://a.example/v1', api_key='k1',
+        )
+        # Второй вызов без refresh: при кэше по одному backend он вернул бы
+        # список первого адреса и не сходил бы на второй.
+        NautilusAdvisorService.list_models(
+            'openai_compat', refresh=False, base_url='https://b.example/v1', api_key='k2',
+        )
+        urls = [c[0][0] for c in mock_get.call_args_list]
+        self.assertEqual(urls, ['https://a.example/v1/models', 'https://b.example/v1/models'])
