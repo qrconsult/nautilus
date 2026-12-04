@@ -138,7 +138,7 @@ git commit -m "refactor(strategies): вынести DSR и доходности 
 - Consumes: `_curve_returns`, `_deflated_sharpe` из Task 1.
 - Produces:
   - `run_walk_forward(..., persist: bool = True) -> BacktestResult | dict`
-  - при `persist=False` словарь с ключами: `pair_symbol`, `strategy`, `timeframe`, `folds`, `curve`, `trades`, `metrics`, `status`, `failure_reason`, `train_days`, `test_days`, `step_days`.
+  - при `persist=False` словарь с ключами: `pair_symbol`, `strategy`, `timeframe`, `folds`, `combined_curve`, `combined_trades`, `metrics`, `status`, `failure_reason`, `train_days`, `test_days`, `step_days`. У `INSUFFICIENT` оба списка пустые.
   - в словаре сделки появляются `risk_usd` и `stop_pct`.
 
 - [ ] **Step 1: Написать падающий тест**
@@ -153,37 +153,47 @@ from apps.strategies.tests import ResearchTestBase
 
 ```python
 class PersistModeTests(ResearchTestBase):
+    # Синтетика ResearchTestBase создаёт только часовые свечи, а trend_breakout
+    # на ней не открывает ни одной сделки. Поэтому берём funding_squeeze с
+    # явной сеткой из одного набора: так сделки гарантированы.
+    GRID = [{
+        'high_threshold': 0.0003, 'low_threshold': -1.0,
+        'sl_pct': 0.01, 'tp_pct': 0.02, 'max_hold_bars': 1,
+    }]
+
+    def setUp(self):
+        super().setUp()
+        self.seed_history(bars=420)
+
+    def _run(self, **kwargs):
+        defaults = dict(
+            strategy='funding_squeeze', train_days=7, test_days=2,
+            step_days=2, min_train_bars=50, min_test_bars=10,
+            persist=False, store_curves=True, grid=self.GRID,
+        )
+        defaults.update(kwargs)
+        return BacktestEngine.run_walk_forward(self.pair, **defaults)
+
     def test_persist_false_creates_no_row_and_returns_dict(self):
         before = BacktestResult.objects.count()
-        payload = BacktestEngine.run_walk_forward(
-            self.pair, strategy='trend_breakout', timeframe='1d',
-            train_days=60, test_days=30, step_days=30,
-            persist=False, store_curves=True,
-        )
+        payload = self._run()
         self.assertIsInstance(payload, dict)
         self.assertEqual(BacktestResult.objects.count(), before)
-        self.assertIn('curve', payload)
-        self.assertIn('trades', payload)
+        self.assertIn('combined_curve', payload)
+        self.assertIn('combined_trades', payload)
 
     def test_trades_carry_risk_usd_and_stop_pct(self):
-        payload = BacktestEngine.run_walk_forward(
-            self.pair, strategy='trend_breakout', timeframe='1d',
-            train_days=60, test_days=30, step_days=30,
-            persist=False, store_curves=True,
-        )
-        self.assertTrue(payload['trades'], 'прогон должен дать хотя бы одну сделку')
-        for trade in payload['trades']:
+        payload = self._run()
+        self.assertTrue(payload['combined_trades'], 'прогон должен дать хотя бы одну сделку')
+        for trade in payload['combined_trades']:
             self.assertGreater(trade['risk_usd'], 0.0)
             self.assertGreater(trade['stop_pct'], 0.0)
 
     def test_insufficient_data_returns_dict_without_row(self):
         before = BacktestResult.objects.count()
-        payload = BacktestEngine.run_walk_forward(
-            self.pair, strategy='trend_breakout', timeframe='1d',
-            train_days=3650, test_days=30, step_days=30, persist=False,
-        )
+        payload = self._run(train_days=3650, test_days=30, step_days=30)
         self.assertEqual(payload['status'], 'INSUFFICIENT')
-        self.assertEqual(payload['trades'], [])
+        self.assertEqual(payload['combined_trades'], [])
         self.assertEqual(BacktestResult.objects.count(), before)
 ```
 
@@ -193,7 +203,14 @@ Expected: FAIL — `TypeError: run_walk_forward() got an unexpected keyword argu
 
 - [ ] **Step 3: Добавить поля в `simulate`**
 
-Рядом с `risk_usd = max(0.0, cash) * risk_pct / 100.0` сохранить это значение в позицию (`'risk_usd': risk_usd`, `'stop_pct': stop_pct`), а в оба места создания словаря сделки — при обычном выходе и при закрытии в конце данных — добавить:
+`risk_usd` в сделке — фактический риск позиции после ограничений плеча и размера, а не намеренный 1 % от капитала: `notional` может быть урезан, и тогда намеренный риск завысил бы R-мультипликатор. Поэтому в словарь позиции (там, где уже лежат `notional`, `entry_fee`, `risk_dist`) добавить:
+
+```python
+'risk_usd': notional * stop_pct,
+'stop_pct': stop_pct,
+```
+
+а в оба места создания словаря сделки — при обычном выходе и при закрытии в конце данных — добавить:
 
 ```python
 'risk_usd': position['risk_usd'],
@@ -212,9 +229,9 @@ def _insufficient(cls, pair, strategy, timeframe, reason, persist,
         return BacktestResult.objects.create(...)   # как сейчас
     return {
         'pair_symbol': pair.symbol, 'strategy': strategy, 'timeframe': timeframe,
-        'folds': [], 'curve': [], 'trades': [], 'metrics': {},
+        'folds': [], 'combined_curve': [], 'combined_trades': [], 'metrics': {},
         'status': 'INSUFFICIENT', 'failure_reason': reason,
-        'train_days': None, 'test_days': None, 'step_days': None,
+        'train_days': train_days, 'test_days': test_days, 'step_days': step_days,
     }
 ```
 
@@ -274,7 +291,9 @@ class BootstrapTests(SimpleTestCase):
         self.assertEqual(out['prob_pf_below_1'], 0.0)
 
     def test_all_losses_gives_zero_factor_and_ruin(self):
-        out = bootstrap_trades([self._trade(-1.0)] * 30, iterations=200, seed=7)
+        # R=-3 при риске 1 % за 30 сделок даёт капитал 0,97^30 = 0,40,
+        # то есть порог разорения 0,5 действительно пробит.
+        out = bootstrap_trades([self._trade(-3.0)] * 30, iterations=200, seed=7)
         self.assertEqual(out['pf_p50'], 0.0)
         self.assertEqual(out['prob_ruin_50'], 1.0)
 
@@ -402,9 +421,17 @@ import tempfile
 from django.core.management import call_command
 
 from apps.strategies.math_audit import build_report
+from apps.strategies.models import SignalPlanLink
 
 
 class AuditCommandTests(ResearchTestBase):
+    def setUp(self):
+        super().setUp()
+        self.seed_history(bars=420)
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='funding_squeeze', timeframe='1h',
+            priority=0,
+        )
     def test_report_contains_header_and_all_rows(self):
         rows = [{
             'symbol': 'BTC/USDT:USDT', 'strategy': 'trend_breakout', 'timeframe': '1d',
@@ -444,9 +471,11 @@ Markdown-отчёт: заголовок с датой и параметрами,
 1. Взять включённые `SignalPlanLink`, упорядоченные по `priority, id`; `--limit` ограничивает число.
 2. Для каждой связки найти последний `BacktestResult` по `(pair, strategy, timeframe)` и вывести `train_days`, `test_days`, `step_days` из первых двух фолдов. Если результата нет — 90/30/30 и пометка в `note`.
 3. Вызвать `run_walk_forward(..., persist=False, store_curves=True)`.
-4. Посчитать DSR при трёх значениях испытаний: `len(grid)`-эквивалент 16, `--trials-campaign` (776), `--trials-combos` (12416).
-5. Бутстрэп и тест серий по `payload['trades']`, победы — `pnl > 0` в хронологическом порядке.
+4. Посчитать DSR при трёх значениях испытаний: `n_grid = payload['metrics'].get('trials', 1)` (это `len(grid)` прогона), `--trials-campaign` (776), `--trials-combos` (12416). `dsr_grid` берётся из `payload['metrics']['deflated_sharpe']`, два других — через `_deflated_sharpe(_curve_returns(payload['combined_curve']), N)`.
+5. Бутстрэп и тест серий по `payload['combined_trades']`, победы — `pnl > 0` в хронологическом порядке.
 6. Напечатать таблицу и записать отчёт в `--out` (по умолчанию `docs/MATH_AUDIT_<YYYY-MM-DD>.md`).
+
+`--account-id` у команды нет: набор задаётся связками, и свечи читаются по той строке пары, на которую указывает связка.
 
 - [ ] **Step 5: Запустить тесты**
 
@@ -475,7 +504,7 @@ git commit -m "feat(strategies): команда audit_math с отчётом в 
 
 - [ ] **Step 1: Прогнать команду на 12 связках**
 
-Run: `manage.py audit_math --account-id 20`
+Run: `manage.py audit_math`
 Expected: таблица по 12 строкам, файл `docs/MATH_AUDIT_<дата>.md`, ни одной новой строки в `BacktestResult`.
 
 - [ ] **Step 2: Проверить, что база не изменилась**
