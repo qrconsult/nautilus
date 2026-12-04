@@ -364,36 +364,28 @@ def _max_drawdown_pct(curve: list[tuple[object, float]]) -> float:
     return max_dd
 
 
-def _metrics(curve: list[tuple[object, float]], trades: list[dict],
-             initial_equity: float, timeframe: str, trials: int = 1) -> dict:
-    if not curve:
-        return {}
-    values = [v for _, v in curve]
-    final = values[-1]
-    net_return = (final / initial_equity - 1.0) * 100.0 if initial_equity > 0 else 0.0
-    returns = []
-    for i in range(1, len(values)):
-        prev = values[i - 1]
-        if prev > 0:
-            returns.append(values[i] / prev - 1.0)
+def _curve_returns(curve: list[tuple[object, float]]) -> list[float]:
+    """Периодические доходности по кривой капитала.
 
-    periods_per_year = 365.0 * 24.0 * 60.0 / TIMEFRAME_MINUTES.get(timeframe, 60)
+    Шаги, где предыдущее значение не положительно, пропускаются:
+    относительное изменение от нуля или минуса смысла не имеет.
+    """
+    returns = []
+    for i in range(1, len(curve)):
+        prev = curve[i - 1][1]
+        if prev > 0:
+            returns.append(curve[i][1] / prev - 1.0)
+    return returns
+
+
+def _deflated_sharpe(returns: list[float], trials: int) -> float:
+    """Deflated Sharpe Ratio по Bailey и López de Prado.
+
+    Формула ровно та же, что применяет исследовательский гейт,
+    поэтому аудит и гейт обязаны считать одно и то же число.
+    """
     mean_r = statistics.fmean(returns) if returns else 0.0
     std_r = statistics.pstdev(returns) if len(returns) > 1 else 0.0
-    sharpe = (mean_r / std_r * math.sqrt(periods_per_year)) if std_r > 0 else 0.0
-
-    downside = [r for r in returns if r < 0]
-    down_std = statistics.pstdev(downside) if len(downside) > 1 else 0.0
-    sortino = (mean_r / down_std * math.sqrt(periods_per_year)) if down_std > 0 else 0.0
-
-    trade_returns = [t['return_pct'] for t in trades]
-    wins = [r for r in trade_returns if r > 0]
-    losses = [r for r in trade_returns if r < 0]
-    gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
-    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
-    win_rate = (len(wins) / len(trade_returns) * 100.0) if trade_returns else 0.0
-    expectancy = statistics.fmean(trade_returns) if trade_returns else 0.0
 
     deflated = 0.0
     if len(returns) >= 20 and std_r > 0:
@@ -414,6 +406,37 @@ def _metrics(curve: list[tuple[object, float]], trades: list[dict],
             deflated = _norm_cdf((sr - sr0) * math.sqrt(max(1, n - 1)) / math.sqrt(denom))
     elif len(returns) >= 20 and std_r == 0:
         deflated = 1.0 if mean_r > 0 else 0.0
+    return deflated
+
+
+def _metrics(curve: list[tuple[object, float]], trades: list[dict],
+             initial_equity: float, timeframe: str, trials: int = 1) -> dict:
+    if not curve:
+        return {}
+    values = [v for _, v in curve]
+    final = values[-1]
+    net_return = (final / initial_equity - 1.0) * 100.0 if initial_equity > 0 else 0.0
+    returns = _curve_returns(curve)
+
+    periods_per_year = 365.0 * 24.0 * 60.0 / TIMEFRAME_MINUTES.get(timeframe, 60)
+    mean_r = statistics.fmean(returns) if returns else 0.0
+    std_r = statistics.pstdev(returns) if len(returns) > 1 else 0.0
+    sharpe = (mean_r / std_r * math.sqrt(periods_per_year)) if std_r > 0 else 0.0
+
+    downside = [r for r in returns if r < 0]
+    down_std = statistics.pstdev(downside) if len(downside) > 1 else 0.0
+    sortino = (mean_r / down_std * math.sqrt(periods_per_year)) if down_std > 0 else 0.0
+
+    trade_returns = [t['return_pct'] for t in trades]
+    wins = [r for r in trade_returns if r > 0]
+    losses = [r for r in trade_returns if r < 0]
+    gross_win = sum(wins)
+    gross_loss = abs(sum(losses))
+    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    win_rate = (len(wins) / len(trade_returns) * 100.0) if trade_returns else 0.0
+    expectancy = statistics.fmean(trade_returns) if trade_returns else 0.0
+
+    deflated = _deflated_sharpe(returns, trials)
 
     return {
         'initial_equity': round(initial_equity, 2),
