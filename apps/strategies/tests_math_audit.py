@@ -1,14 +1,18 @@
 """Тесты аудита математики: DSR, бутстрэп по сделкам, проверка серий."""
 
+import os
+import tempfile
+
+from django.core.management import call_command
 from django.test import SimpleTestCase
 
 from apps.strategies.backtest import (
     BacktestEngine, _curve_returns, _deflated_sharpe, _metrics,
 )
 from apps.strategies.math_audit import (
-    RESULT_KEYS, _percentile, bootstrap_trades, runs_test,
+    RESULT_KEYS, _percentile, bootstrap_trades, build_report, runs_test,
 )
-from apps.strategies.models import BacktestResult
+from apps.strategies.models import BacktestResult, SignalPlanLink
 from apps.strategies.tests import ResearchTestBase
 
 
@@ -227,3 +231,42 @@ class RunsTestTests(SimpleTestCase):
         self.assertEqual(out['expected'], 0.0)
         self.assertEqual(out['z'], 0.0)
         self.assertEqual(out['p_value'], 0.0)
+
+
+class AuditCommandTests(ResearchTestBase):
+    def setUp(self):
+        super().setUp()
+        self.seed_history(bars=420)
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy='funding_squeeze', timeframe='1h',
+            priority=0,
+        )
+
+    def test_report_contains_header_and_all_rows(self):
+        rows = [{
+            'symbol': 'BTC/USDT:USDT', 'strategy': 'trend_breakout', 'timeframe': '1d',
+            'trades': 199, 'status': 'PASSED',
+            'dsr_grid': 0.9993, 'dsr_campaign': 0.95, 'dsr_combos': 0.9,
+            'pf_p5': 1.1, 'pf_p50': 1.33, 'pf_p95': 1.6, 'dd_p95': 22.0,
+            'prob_pf_below_1': 0.01, 'prob_dd_above_20': 0.08, 'prob_ruin_50': 0.0,
+            'runs_verdict': 'normal', 'note': '',
+        }]
+        text = build_report(rows, {'trials_campaign': 776, 'iterations': 1000})
+        self.assertIn('BTC/USDT:USDT', text)
+        self.assertIn('776', text)
+        self.assertIn('нижняя граница', text)
+
+    def test_report_survives_empty_rows(self):
+        self.assertIn('Нет данных', build_report([], {'trials_campaign': 776}))
+
+    def test_command_runs_with_limit_without_writing_results(self):
+        before = BacktestResult.objects.count()
+        out_path = os.path.join(tempfile.gettempdir(), 'audit_test.md')
+        call_command('audit_math', '--limit', '1', '--iterations', '50',
+                     '--out', out_path)
+        # Аудит не должен оставлять строку в базе: иначе он сам сдвинет гейт.
+        self.assertEqual(BacktestResult.objects.count(), before)
+        # И должен действительно записать отчёт, а не просто не упасть.
+        with open(out_path, encoding='utf-8') as fh:
+            written = fh.read()
+        self.assertIn('BTC/USDT:USDT', written)
