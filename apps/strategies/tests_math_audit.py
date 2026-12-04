@@ -314,19 +314,20 @@ class AuditCommandTests(ResearchTestBase):
         self.assertIn('pnl / risk_usd', text)
         self.assertIn('return_pct', text)
         # Допущение о риске стоит в заголовке и в оговорках.
-        self.assertIn('Риск на сделку в симуляции: 1 %', text)
+        self.assertIn('Риск на сделку в прогоне и симуляции: 1 %', text)
         self.assertIn('при риске 1 % на сделку', text)
         # Разорение определено по итоговому капиталу, а не по касанию уровня.
         self.assertIn('ИТОГОВЫЙ капитал', text)
 
-    def test_report_risk_pct_flows_from_option(self):
+    def test_report_header_shows_risk_pct_option(self):
         out_path = os.path.join(tempfile.mkdtemp(), 'audit_risk.md')
         call_command('audit_math', '--limit', '1', '--iterations', '20',
                      '--risk-pct', '2.5', '--out', out_path)
         with open(out_path, encoding='utf-8') as fh:
             written = fh.read()
-        # Число в отчёте должно быть тем, по которому реально считали.
-        self.assertIn('Риск на сделку в симуляции: 2.5 %', written)
+        # Заголовок обязан показывать именно то число, что пришло из опции:
+        # иначе отчёт описывал бы прогон не тем допущением.
+        self.assertIn('Риск на сделку в прогоне и симуляции: 2.5 %', written)
 
     def test_report_orders_dsr_columns_by_trial_count(self):
         # Проводка числа испытаний. На синтетике из seed_history кривая
@@ -349,9 +350,10 @@ class AuditCommandTests(ResearchTestBase):
             call_command('audit_math', '--limit', '1', '--iterations', '20',
                          '--trials-campaign', '7', '--trials-combos', '5000',
                          '--out', out_path)
-        # Кампанийное и комбинационное число испытаний дошли до расчёта.
-        self.assertIn(7, seen)
-        self.assertIn(5000, seen)
+        # Кампанийное и комбинационное число испытаний дошли до расчёта
+        # именно в этом порядке: перестановка аргументов на месте вызова
+        # дала бы [5000, 7] и провалила бы сравнение.
+        self.assertEqual(seen[-2:], [7, 5000])
         # Бутстрэп посчитался по сделкам, а не вернул пустой результат.
         with open(out_path, encoding='utf-8') as fh:
             written = fh.read()
