@@ -17,8 +17,8 @@ from apps.strategies.backtest import (
     BacktestEngine, _curve_returns, _deflated_sharpe,
 )
 from apps.strategies.math_audit import (
-    DEFAULT_ITERATIONS, DEFAULT_TRIALS_CAMPAIGN, DEFAULT_TRIALS_COMBOS,
-    bootstrap_trades, build_report, runs_test,
+    DEFAULT_ITERATIONS, DEFAULT_RISK_PCT, DEFAULT_TRIALS_CAMPAIGN,
+    DEFAULT_TRIALS_COMBOS, bootstrap_trades, build_report, runs_test,
 )
 from apps.strategies.models import BacktestResult, SignalPlanLink
 
@@ -129,6 +129,10 @@ class Command(BaseCommand):
             help=f'Испытаний по всем комбинациям для DSR (default: {DEFAULT_TRIALS_COMBOS})',
         )
         parser.add_argument(
+            '--risk-pct', type=float, default=DEFAULT_RISK_PCT,
+            help=f'Риск на сделку для симуляции капитала (default: {DEFAULT_RISK_PCT:g})',
+        )
+        parser.add_argument(
             '--out', default=None,
             help='Путь отчёта; по умолчанию docs/MATH_AUDIT_<дата>.md в BASE_DIR',
         )
@@ -142,7 +146,8 @@ class Command(BaseCommand):
             out_path = os.path.join(str(settings.BASE_DIR), out_path)
         return out_path
 
-    def _audit_link(self, link, iterations, trials_campaign, trials_combos):
+    def _audit_link(self, link, iterations, trials_campaign, trials_combos,
+                    risk_pct=DEFAULT_RISK_PCT):
         """Строка отчёта по одной связке: прогон в памяти и все метрики."""
         stored = BacktestResult.objects.filter(
             pair=link.pair, strategy=link.strategy, timeframe=link.timeframe,
@@ -160,6 +165,9 @@ class Command(BaseCommand):
             persist=False,
             # Без кривых DSR считать не из чего: combined_curve останется пустой.
             store_curves=True,
+            # Риск передаётся явно: от него линейно зависят просадка и разорение,
+            # и в отчёте должно стоять то же число, по которому считали.
+            risk_pct=risk_pct,
         )
 
         metrics = payload.get('metrics') or {}
@@ -173,7 +181,7 @@ class Command(BaseCommand):
             n_grid = max(1, int(metrics.get('trials', 1) or 1))
             dsr_grid = _deflated_sharpe(returns, n_grid)
 
-        boot = bootstrap_trades(trades, iterations=iterations)
+        boot = bootstrap_trades(trades, risk_pct=risk_pct, iterations=iterations)
         wins = [(trade.get('pnl') or 0.0) > 0 for trade in trades]
         runs = runs_test(wins)
 
@@ -220,6 +228,7 @@ class Command(BaseCommand):
         iterations = options.get('iterations', DEFAULT_ITERATIONS)
         trials_campaign = options.get('trials_campaign', DEFAULT_TRIALS_CAMPAIGN)
         trials_combos = options.get('trials_combos', DEFAULT_TRIALS_COMBOS)
+        risk_pct = options.get('risk_pct', DEFAULT_RISK_PCT)
         # Нулевые и отрицательные значения молча дают вырожденные метрики:
         # при iterations=0 бутстрэп возвращает пустой результат и строка
         # отчёта выглядит как настоящее измерение.
@@ -229,10 +238,14 @@ class Command(BaseCommand):
             raise CommandError('--trials-campaign должен быть положительным.')
         if trials_combos <= 0:
             raise CommandError('--trials-combos должен быть положительным.')
+        if risk_pct <= 0:
+            raise CommandError('--risk-pct должен быть положительным.')
         report_date = datetime.now().date().isoformat()
 
         rows = [
-            self._audit_link(link, iterations, trials_campaign, trials_combos)
+            self._audit_link(
+                link, iterations, trials_campaign, trials_combos, risk_pct,
+            )
             for link in links
         ]
 
@@ -241,6 +254,7 @@ class Command(BaseCommand):
             'iterations': iterations,
             'trials_campaign': trials_campaign,
             'trials_combos': trials_combos,
+            'risk_pct': risk_pct,
         })
 
         out_path = self._resolve_out(options.get('out'), report_date)

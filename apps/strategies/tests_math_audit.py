@@ -297,3 +297,62 @@ class AuditCommandTests(ResearchTestBase):
                      '--out', out_path)
         self.assertTrue(os.path.exists(out_path))
         self.assertGreater(os.path.getsize(out_path), 0)
+
+    def test_report_states_pf_unit_and_risk_assumption(self):
+        # Без этих двух фраз отчёт читается как прямое продолжение таблицы
+        # кампании, хотя PF там в R, а просадка посчитана при риске 1 %.
+        rows = [{
+            'symbol': 'BTC/USDT:USDT', 'strategy': 'trend_breakout', 'timeframe': '1d',
+            'trades': 199, 'status': 'PASSED',
+            'dsr_grid': 0.9993, 'dsr_campaign': 0.9682, 'dsr_combos': 0.8761,
+            'pf_p5': 1.66, 'pf_p50': 2.17, 'pf_p95': 2.79, 'dd_p95': 15.82,
+            'prob_pf_below_1': 0.0, 'prob_dd_above_20': 0.005, 'prob_ruin_50': 0.0,
+            'runs_verdict': 'normal', 'note': '',
+        }]
+        text = build_report(rows, {'trials_campaign': 776, 'risk_pct': 1.0})
+        # Единица профит-фактора названа явно и отличается от return_pct.
+        self.assertIn('pnl / risk_usd', text)
+        self.assertIn('return_pct', text)
+        # Допущение о риске стоит в заголовке и в оговорках.
+        self.assertIn('Риск на сделку в симуляции: 1 %', text)
+        self.assertIn('при риске 1 % на сделку', text)
+        # Разорение определено по итоговому капиталу, а не по касанию уровня.
+        self.assertIn('ИТОГОВЫЙ капитал', text)
+
+    def test_report_risk_pct_flows_from_option(self):
+        out_path = os.path.join(tempfile.mkdtemp(), 'audit_risk.md')
+        call_command('audit_math', '--limit', '1', '--iterations', '20',
+                     '--risk-pct', '2.5', '--out', out_path)
+        with open(out_path, encoding='utf-8') as fh:
+            written = fh.read()
+        # Число в отчёте должно быть тем, по которому реально считали.
+        self.assertIn('Риск на сделку в симуляции: 2.5 %', written)
+
+    def test_report_orders_dsr_columns_by_trial_count(self):
+        # Проводка числа испытаний. На синтетике из seed_history кривая
+        # короткая и DSR равен нулю при любом N, поэтому порядок колонок
+        # ничего не докажет. Вместо этого запоминаем, с какими N функция
+        # действительно вызывалась: перепутанные аргументы дали бы другие числа.
+        from unittest import mock
+
+        from apps.strategies.management.commands import audit_math as module
+        from apps.strategies.backtest import _deflated_sharpe as real
+
+        seen = []
+
+        def spy(returns, trials):
+            seen.append(trials)
+            return real(returns, trials)
+
+        out_path = os.path.join(tempfile.mkdtemp(), 'audit_order.md')
+        with mock.patch.object(module, '_deflated_sharpe', side_effect=spy):
+            call_command('audit_math', '--limit', '1', '--iterations', '20',
+                         '--trials-campaign', '7', '--trials-combos', '5000',
+                         '--out', out_path)
+        # Кампанийное и комбинационное число испытаний дошли до расчёта.
+        self.assertIn(7, seen)
+        self.assertIn(5000, seen)
+        # Бутстрэп посчитался по сделкам, а не вернул пустой результат.
+        with open(out_path, encoding='utf-8') as fh:
+            written = fh.read()
+        self.assertIn('Пересборок бутстрэпа: 20', written)
