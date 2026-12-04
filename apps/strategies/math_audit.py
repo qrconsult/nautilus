@@ -113,6 +113,7 @@ def bootstrap_trades(trades, risk_pct=DEFAULT_RISK_PCT,
     multiples = _r_multiples(trades)
     sample = len(multiples)
     if sample < MIN_TRADES:
+        # sample: 0 здесь означает «пригодных сделок меньше двух», а не сбой прогона.
         return _empty_result(0)
     if iterations <= 0:
         return _empty_result(sample)

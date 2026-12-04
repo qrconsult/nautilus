@@ -5,7 +5,7 @@ from django.test import SimpleTestCase
 from apps.strategies.backtest import (
     BacktestEngine, _curve_returns, _deflated_sharpe, _metrics,
 )
-from apps.strategies.math_audit import bootstrap_trades
+from apps.strategies.math_audit import RESULT_KEYS, _percentile, bootstrap_trades
 from apps.strategies.models import BacktestResult
 from apps.strategies.tests import ResearchTestBase
 
@@ -117,8 +117,22 @@ class BootstrapTests(SimpleTestCase):
         out = bootstrap_trades(trades, iterations=2000, seed=7)
         # PF = 120 / 40 = 3.0
         self.assertAlmostEqual(out['pf_p50'], 3.0, delta=0.35)
+        # Нижний процентиль закрепляет уровень границы интервала: при подмене
+        # процентиля минимумом или медианой значение уедет за пределы допуска.
+        self.assertAlmostEqual(out['pf_p5'], 2.1667, delta=0.4)
         self.assertLess(out['pf_p5'], out['pf_p50'])
         self.assertLess(out['pf_p50'], out['pf_p95'])
+
+    def test_percentile_interpolates_over_n_minus_1(self):
+        # Индекс позиции — q * (n - 1), а не q * n. На четырёх значениях
+        # это даёт 1,5 / 15,0 / 28,5 против 2,0 / 20,0 / 30,0 у q * n.
+        values = [0.0, 10.0, 20.0, 30.0]
+        self.assertAlmostEqual(_percentile(values, 0.05), 1.5, places=6)
+        self.assertAlmostEqual(_percentile(values, 0.50), 15.0, places=6)
+        self.assertAlmostEqual(_percentile(values, 0.95), 28.5, places=6)
+        # Края и вырожденные случаи не должны падать.
+        self.assertEqual(_percentile([], 0.5), 0.0)
+        self.assertEqual(_percentile([7.0], 0.95), 7.0)
 
     def test_all_wins_caps_profit_factor(self):
         out = bootstrap_trades([self._trade(1.0)] * 30, iterations=200, seed=7)
@@ -131,12 +145,42 @@ class BootstrapTests(SimpleTestCase):
         out = bootstrap_trades([self._trade(-3.0)] * 30, iterations=200, seed=7)
         self.assertEqual(out['pf_p50'], 0.0)
         self.assertEqual(out['prob_ruin_50'], 1.0)
+        # Просадка считается от пика 1.0 до 0,401: 59,90 % от пика.
+        # Это закрепляет базу просадки и её единицу измерения — проценты от пика.
+        self.assertAlmostEqual(out['dd_p95'], 59.90, delta=0.01)
+        self.assertEqual(out['prob_dd_above_20'], 1.0)
+
+    def test_ruin_threshold_sits_at_half_equity(self):
+        # 0,98^34 = 0,5031 > 0,5 — разорения нет; 0,98^35 = 0,4931 <= 0,5 — есть.
+        # Одинаковые сделки делают прогон детерминированным, поэтому пара
+        # зажимает порог в узкий коридор (0,4931; 0,5031].
+        above = bootstrap_trades([self._trade(-2.0)] * 34, iterations=50, seed=7)
+        below = bootstrap_trades([self._trade(-2.0)] * 35, iterations=50, seed=7)
+        self.assertEqual(above['prob_ruin_50'], 0.0)
+        self.assertEqual(below['prob_ruin_50'], 1.0)
 
     def test_empty_and_single_trade_are_safe(self):
-        self.assertEqual(bootstrap_trades([])['iterations'], 0)
-        self.assertEqual(bootstrap_trades([self._trade(1.0)])['iterations'], 0)
+        empty = bootstrap_trades([])
+        single = bootstrap_trades([self._trade(1.0)])
+        self.assertEqual(empty['iterations'], 0)
+        self.assertEqual(single['iterations'], 0)
+        # Вызывающий не должен ловить KeyError на малой выборке.
+        self.assertEqual(set(empty), set(RESULT_KEYS))
+        self.assertEqual(set(single), set(RESULT_KEYS))
+
+    def test_zero_risk_trade_is_ignored(self):
+        trades = [self._trade(2.0)] * 20 + [self._trade(-1.0)] * 20
+        trades.append({'pnl': 500.0, 'risk_usd': 0.0, 'return_pct': 5.0})
+        out = bootstrap_trades(trades, iterations=200, seed=7)
+        # Сделка без риска не делит на ноль и не попадает в выборку.
+        self.assertEqual(out['sample'], 40)
+        self.assertEqual(out['iterations'], 200)
+        self.assertGreater(out['pf_p50'], 1.0)
 
     def test_losing_system_shows_high_ruin_probability(self):
         trades = [self._trade(1.0)] * 40 + [self._trade(-2.5)] * 60
         out = bootstrap_trades(trades, iterations=1000, seed=7)
         self.assertGreater(out['prob_pf_below_1'], 0.5)
+        # На убыточной выборке разоряется почти каждая итерация; порог 0,5
+        # отдельно закреплён тестом test_ruin_threshold_sits_at_half_equity.
+        self.assertGreater(out['prob_ruin_50'], 0.9)
