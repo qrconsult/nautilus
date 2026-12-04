@@ -2,7 +2,11 @@
 
 from django.test import SimpleTestCase
 
-from apps.strategies.backtest import _curve_returns, _deflated_sharpe, _metrics
+from apps.strategies.backtest import (
+    BacktestEngine, _curve_returns, _deflated_sharpe, _metrics,
+)
+from apps.strategies.models import BacktestResult
+from apps.strategies.tests import ResearchTestBase
 
 
 class DeflatedSharpeTests(SimpleTestCase):
@@ -56,3 +60,48 @@ class DeflatedSharpeTests(SimpleTestCase):
             _deflated_sharpe(returns, 1),
             _deflated_sharpe(returns, 776),
         )
+
+
+class PersistModeTests(ResearchTestBase):
+    # Синтетика ResearchTestBase создаёт только часовые свечи, а trend_breakout
+    # на ней не открывает ни одной сделки. Поэтому берём funding_squeeze с
+    # явной сеткой из одного набора: так сделки гарантированы.
+    GRID = [{
+        'high_threshold': 0.0003, 'low_threshold': -1.0,
+        'sl_pct': 0.01, 'tp_pct': 0.02, 'max_hold_bars': 1,
+    }]
+
+    def setUp(self):
+        super().setUp()
+        self.seed_history(bars=420)
+
+    def _run(self, **kwargs):
+        defaults = dict(
+            strategy='funding_squeeze', train_days=7, test_days=2,
+            step_days=2, min_train_bars=50, min_test_bars=10,
+            persist=False, store_curves=True, grid=self.GRID,
+        )
+        defaults.update(kwargs)
+        return BacktestEngine.run_walk_forward(self.pair, **defaults)
+
+    def test_persist_false_creates_no_row_and_returns_dict(self):
+        before = BacktestResult.objects.count()
+        payload = self._run()
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(BacktestResult.objects.count(), before)
+        self.assertIn('combined_curve', payload)
+        self.assertIn('combined_trades', payload)
+
+    def test_trades_carry_risk_usd_and_stop_pct(self):
+        payload = self._run()
+        self.assertTrue(payload['combined_trades'], 'прогон должен дать хотя бы одну сделку')
+        for trade in payload['combined_trades']:
+            self.assertGreater(trade['risk_usd'], 0.0)
+            self.assertGreater(trade['stop_pct'], 0.0)
+
+    def test_insufficient_data_returns_dict_without_row(self):
+        before = BacktestResult.objects.count()
+        payload = self._run(train_days=3650, test_days=30, step_days=30)
+        self.assertEqual(payload['status'], 'INSUFFICIENT')
+        self.assertEqual(payload['combined_trades'], [])
+        self.assertEqual(BacktestResult.objects.count(), before)
