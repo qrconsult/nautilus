@@ -7,6 +7,7 @@ DSR при трёх числах испытаний, бутстрэпит сде
 """
 
 import os
+import sys
 from datetime import datetime
 
 from django.conf import settings
@@ -198,6 +199,12 @@ class Command(BaseCommand):
         }
 
     def handle(self, *args, **options):
+        # Отчёт содержит «≤», «—» и кириллицу. На консоли Windows с cp1251/cp866
+        # перенаправленный stdout падает с UnicodeEncodeError уже после записи
+        # файла, поэтому непечатаемые символы заменяются, а не роняют команду.
+        if hasattr(sys.stdout, 'reconfigure'):
+            sys.stdout.reconfigure(errors='replace')
+
         links = (
             SignalPlanLink.objects
             .filter(is_enabled=True)
@@ -213,6 +220,15 @@ class Command(BaseCommand):
         iterations = options.get('iterations', DEFAULT_ITERATIONS)
         trials_campaign = options.get('trials_campaign', DEFAULT_TRIALS_CAMPAIGN)
         trials_combos = options.get('trials_combos', DEFAULT_TRIALS_COMBOS)
+        # Нулевые и отрицательные значения молча дают вырожденные метрики:
+        # при iterations=0 бутстрэп возвращает пустой результат и строка
+        # отчёта выглядит как настоящее измерение.
+        if iterations <= 0:
+            raise CommandError('--iterations должен быть положительным.')
+        if trials_campaign <= 0:
+            raise CommandError('--trials-campaign должен быть положительным.')
+        if trials_combos <= 0:
+            raise CommandError('--trials-combos должен быть положительным.')
         report_date = datetime.now().date().isoformat()
 
         rows = [

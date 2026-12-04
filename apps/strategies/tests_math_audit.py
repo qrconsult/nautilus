@@ -4,6 +4,7 @@ import os
 import tempfile
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import SimpleTestCase
 
 from apps.strategies.backtest import (
@@ -270,3 +271,29 @@ class AuditCommandTests(ResearchTestBase):
         with open(out_path, encoding='utf-8') as fh:
             written = fh.read()
         self.assertIn('BTC/USDT:USDT', written)
+
+    def test_non_positive_numeric_options_are_rejected(self):
+        # --out в отдельном каталоге: сработавшая защита не должна оставить
+        # файл в docs/ даже если прогон успел начаться.
+        out_path = os.path.join(tempfile.mkdtemp(), 'audit_guard.md')
+        cases = (
+            ('--iterations', '0'),
+            ('--trials-campaign', '0'),
+            ('--trials-combos', '-1'),
+        )
+        for option, value in cases:
+            with self.subTest(option=option):
+                with self.assertRaises(CommandError):
+                    call_command('audit_math', '--limit', '1', option, value,
+                                 '--out', out_path)
+        # Проверка стоит до прогона, поэтому отчёта нет вовсе.
+        self.assertFalse(os.path.exists(out_path))
+
+    def test_stdout_reconfigure_does_not_break_the_run(self):
+        # В раннере sys.stdout может не иметь reconfigure: команда обязана
+        # отработать и в этом случае, а не упасть на проверке возможностей.
+        out_path = os.path.join(tempfile.mkdtemp(), 'audit_reconfigure.md')
+        call_command('audit_math', '--limit', '1', '--iterations', '50',
+                     '--out', out_path)
+        self.assertTrue(os.path.exists(out_path))
+        self.assertGreater(os.path.getsize(out_path), 0)
