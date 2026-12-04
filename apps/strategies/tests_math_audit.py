@@ -5,7 +5,9 @@ from django.test import SimpleTestCase
 from apps.strategies.backtest import (
     BacktestEngine, _curve_returns, _deflated_sharpe, _metrics,
 )
-from apps.strategies.math_audit import RESULT_KEYS, _percentile, bootstrap_trades
+from apps.strategies.math_audit import (
+    RESULT_KEYS, _percentile, bootstrap_trades, runs_test,
+)
 from apps.strategies.models import BacktestResult
 from apps.strategies.tests import ResearchTestBase
 
@@ -184,3 +186,44 @@ class BootstrapTests(SimpleTestCase):
         # На убыточной выборке разоряется почти каждая итерация; порог 0,5
         # отдельно закреплён тестом test_ruin_threshold_sits_at_half_equity.
         self.assertGreater(out['prob_ruin_50'], 0.9)
+
+
+class RunsTestTests(SimpleTestCase):
+    def test_alternating_series_has_too_many_runs(self):
+        wins = [i % 2 == 0 for i in range(100)]
+        out = runs_test(wins)
+        self.assertEqual(out['verdict'], 'too_many')
+        # 100 серий из 100 наблюдений, ожидание 51, z около +9,85.
+        self.assertEqual(out['runs'], 100)
+        self.assertAlmostEqual(out['expected'], 51.0, places=6)
+        self.assertAlmostEqual(out['z'], 9.8499, delta=0.001)
+        self.assertLess(out['p_value'], 1e-20)
+
+    def test_clustered_series_has_too_few_runs(self):
+        wins = [True] * 50 + [False] * 50
+        out = runs_test(wins)
+        self.assertEqual(out['verdict'], 'too_few')
+        # Две серии, ожидание 51, z около -9,85.
+        self.assertEqual(out['runs'], 2)
+        self.assertAlmostEqual(out['expected'], 51.0, places=6)
+        self.assertAlmostEqual(out['z'], -9.8499, delta=0.001)
+
+    def test_random_looking_series_is_normal(self):
+        import random
+        rng = random.Random(11)
+        wins = [rng.random() < 0.5 for _ in range(400)]
+        out = runs_test(wins)
+        self.assertEqual(out['verdict'], 'normal')
+        # Зерно фиксировано: 212 серий, ожидание 200,92, z около 1,11.
+        self.assertEqual(out['runs'], 212)
+        self.assertAlmostEqual(out['expected'], 200.92, delta=0.01)
+        self.assertAlmostEqual(out['z'], 1.1098, delta=0.001)
+        self.assertGreater(out['p_value'], 0.05)
+
+    def test_short_series_is_insufficient(self):
+        out = runs_test([True, False, True])
+        self.assertEqual(out['verdict'], 'insufficient')
+        self.assertEqual(out['runs'], 0)
+        self.assertEqual(out['expected'], 0.0)
+        self.assertEqual(out['z'], 0.0)
+        self.assertEqual(out['p_value'], 0.0)
