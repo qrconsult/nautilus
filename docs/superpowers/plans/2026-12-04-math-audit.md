@@ -473,9 +473,15 @@ class AuditCommandTests(ResearchTestBase):
 
     def test_command_runs_with_limit_without_writing_results(self):
         before = BacktestResult.objects.count()
+        out_path = os.path.join(tempfile.gettempdir(), 'audit_test.md')
         call_command('audit_math', '--limit', '1', '--iterations', '50',
-                     '--out', os.path.join(tempfile.gettempdir(), 'audit_test.md'))
+                     '--out', out_path)
+        # Аудит не должен оставлять строку в базе: иначе он сам сдвинет гейт.
         self.assertEqual(BacktestResult.objects.count(), before)
+        # И должен действительно записать отчёт, а не просто не упасть.
+        with open(out_path, encoding='utf-8') as fh:
+            written = fh.read()
+        self.assertIn('BTC/USDT:USDT', written)
 ```
 
 - [ ] **Step 2: Запустить и убедиться, что падает**
@@ -491,11 +497,17 @@ Markdown-отчёт: заголовок с датой и параметрами,
 Порядок работы:
 
 1. Взять включённые `SignalPlanLink`, упорядоченные по `priority, id`; `--limit` ограничивает число.
-2. Для каждой связки найти последний `BacktestResult` по `(pair, strategy, timeframe)` и вывести `train_days`, `test_days`, `step_days` из первых двух фолдов. Если результата нет — 90/30/30 и пометка в `note`.
-3. Вызвать `run_walk_forward(..., persist=False, store_curves=True)`.
+2. Для каждой связки найти последний `BacktestResult` по `(pair, strategy, timeframe)`. Окна фолдов в модели не хранятся как поля, поэтому вычислить их из дат `fold_results`: `train_days = (train_end - train_start).days`, `test_days = (test_end - test_start).days`, а `step_days` — разница `train_start` двух соседних фолдов (движок сдвигает окно ровно на `step_days`). Если фолдов меньше двух, `step_days = test_days`. Если результата нет или `fold_results` пуст — 90/30/30 и пометка в `note`.
+3. Вызвать `run_walk_forward(..., persist=False, store_curves=True)`. Флаг `store_curves=True` обязателен: без него `combined_curve` окажется пустой и DSR считать будет не из чего.
 4. Посчитать DSR при трёх значениях испытаний: `n_grid = payload['metrics'].get('trials', 1)` (это `len(grid)` прогона), `--trials-campaign` (776), `--trials-combos` (12416). `dsr_grid` берётся из `payload['metrics']['deflated_sharpe']`, два других — через `_deflated_sharpe(_curve_returns(payload['combined_curve']), N)`.
-5. Бутстрэп и тест серий по `payload['combined_trades']`, победы — `pnl > 0` в хронологическом порядке.
-6. Напечатать таблицу и записать отчёт в `--out` (по умолчанию `docs/MATH_AUDIT_<YYYY-MM-DD>.md`).
+5. Бутстрэп и тест серий по `payload['combined_trades']`, победы — `pnl > 0` в хронологическом порядке. Число пересборок бутстрэпа берётся из `--iterations` (по умолчанию 1000).
+6. Напечатать таблицу и записать отчёт в `--out` (по умолчанию `docs/MATH_AUDIT_<YYYY-MM-DD>.md` относительно `BASE_DIR`).
+
+`note` собирается из `status` и `metrics`, а НЕ из `failure_reason`: в режиме `persist=False` поле `failure_reason` всегда пустое (см. возврат `run_walk_forward`), и опора на него дала бы пустые пометки у всех проблемных строк. Правило:
+- `PASSED` → пустая строка;
+- `FAILED` → «OOS net ≤ 0» и фактические `net_return_pct` и `trades` из `metrics`;
+- `INSUFFICIENT` → «сделок меньше порога» и `metrics['trades']`;
+- результата не было → к причине дописывается «окна 90/30/30 по умолчанию».
 
 `--account-id` у команды нет: набор задаётся связками, и свечи читаются по той строке пары, на которую указывает связка.
 
