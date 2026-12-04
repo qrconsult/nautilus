@@ -5,6 +5,7 @@ from django.test import SimpleTestCase
 from apps.strategies.backtest import (
     BacktestEngine, _curve_returns, _deflated_sharpe, _metrics,
 )
+from apps.strategies.math_audit import bootstrap_trades
 from apps.strategies.models import BacktestResult
 from apps.strategies.tests import ResearchTestBase
 
@@ -105,3 +106,37 @@ class PersistModeTests(ResearchTestBase):
         self.assertEqual(payload['status'], 'INSUFFICIENT')
         self.assertEqual(payload['combined_trades'], [])
         self.assertEqual(BacktestResult.objects.count(), before)
+
+
+class BootstrapTests(SimpleTestCase):
+    def _trade(self, r):
+        return {'pnl': r * 100.0, 'risk_usd': 100.0, 'return_pct': r * 100.0}
+
+    def test_known_profit_factor_centred_on_itself(self):
+        trades = [self._trade(2.0)] * 60 + [self._trade(-1.0)] * 40
+        out = bootstrap_trades(trades, iterations=2000, seed=7)
+        # PF = 120 / 40 = 3.0
+        self.assertAlmostEqual(out['pf_p50'], 3.0, delta=0.35)
+        self.assertLess(out['pf_p5'], out['pf_p50'])
+        self.assertLess(out['pf_p50'], out['pf_p95'])
+
+    def test_all_wins_caps_profit_factor(self):
+        out = bootstrap_trades([self._trade(1.0)] * 30, iterations=200, seed=7)
+        self.assertEqual(out['pf_p50'], 99.0)
+        self.assertEqual(out['prob_pf_below_1'], 0.0)
+
+    def test_all_losses_gives_zero_factor_and_ruin(self):
+        # R=-3 при риске 1 % за 30 сделок даёт капитал 0,97^30 = 0,40,
+        # то есть порог разорения 0,5 действительно пробит.
+        out = bootstrap_trades([self._trade(-3.0)] * 30, iterations=200, seed=7)
+        self.assertEqual(out['pf_p50'], 0.0)
+        self.assertEqual(out['prob_ruin_50'], 1.0)
+
+    def test_empty_and_single_trade_are_safe(self):
+        self.assertEqual(bootstrap_trades([])['iterations'], 0)
+        self.assertEqual(bootstrap_trades([self._trade(1.0)])['iterations'], 0)
+
+    def test_losing_system_shows_high_ruin_probability(self):
+        trades = [self._trade(1.0)] * 40 + [self._trade(-2.5)] * 60
+        out = bootstrap_trades(trades, iterations=1000, seed=7)
+        self.assertGreater(out['prob_pf_below_1'], 0.5)
