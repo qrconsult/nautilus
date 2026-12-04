@@ -364,36 +364,28 @@ def _max_drawdown_pct(curve: list[tuple[object, float]]) -> float:
     return max_dd
 
 
-def _metrics(curve: list[tuple[object, float]], trades: list[dict],
-             initial_equity: float, timeframe: str, trials: int = 1) -> dict:
-    if not curve:
-        return {}
-    values = [v for _, v in curve]
-    final = values[-1]
-    net_return = (final / initial_equity - 1.0) * 100.0 if initial_equity > 0 else 0.0
-    returns = []
-    for i in range(1, len(values)):
-        prev = values[i - 1]
-        if prev > 0:
-            returns.append(values[i] / prev - 1.0)
+def _curve_returns(curve: list[tuple[object, float]]) -> list[float]:
+    """Периодические доходности по кривой капитала.
 
-    periods_per_year = 365.0 * 24.0 * 60.0 / TIMEFRAME_MINUTES.get(timeframe, 60)
+    Шаги, где предыдущее значение не положительно, пропускаются:
+    относительное изменение от нуля или минуса смысла не имеет.
+    """
+    returns = []
+    for i in range(1, len(curve)):
+        prev = curve[i - 1][1]
+        if prev > 0:
+            returns.append(curve[i][1] / prev - 1.0)
+    return returns
+
+
+def _deflated_sharpe(returns: list[float], trials: int) -> float:
+    """Deflated Sharpe Ratio по Bailey и López de Prado.
+
+    Формула ровно та же, что применяет исследовательский гейт,
+    поэтому аудит и гейт обязаны считать одно и то же число.
+    """
     mean_r = statistics.fmean(returns) if returns else 0.0
     std_r = statistics.pstdev(returns) if len(returns) > 1 else 0.0
-    sharpe = (mean_r / std_r * math.sqrt(periods_per_year)) if std_r > 0 else 0.0
-
-    downside = [r for r in returns if r < 0]
-    down_std = statistics.pstdev(downside) if len(downside) > 1 else 0.0
-    sortino = (mean_r / down_std * math.sqrt(periods_per_year)) if down_std > 0 else 0.0
-
-    trade_returns = [t['return_pct'] for t in trades]
-    wins = [r for r in trade_returns if r > 0]
-    losses = [r for r in trade_returns if r < 0]
-    gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
-    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
-    win_rate = (len(wins) / len(trade_returns) * 100.0) if trade_returns else 0.0
-    expectancy = statistics.fmean(trade_returns) if trade_returns else 0.0
 
     deflated = 0.0
     if len(returns) >= 20 and std_r > 0:
@@ -414,6 +406,37 @@ def _metrics(curve: list[tuple[object, float]], trades: list[dict],
             deflated = _norm_cdf((sr - sr0) * math.sqrt(max(1, n - 1)) / math.sqrt(denom))
     elif len(returns) >= 20 and std_r == 0:
         deflated = 1.0 if mean_r > 0 else 0.0
+    return deflated
+
+
+def _metrics(curve: list[tuple[object, float]], trades: list[dict],
+             initial_equity: float, timeframe: str, trials: int = 1) -> dict:
+    if not curve:
+        return {}
+    values = [v for _, v in curve]
+    final = values[-1]
+    net_return = (final / initial_equity - 1.0) * 100.0 if initial_equity > 0 else 0.0
+    returns = _curve_returns(curve)
+
+    periods_per_year = 365.0 * 24.0 * 60.0 / TIMEFRAME_MINUTES.get(timeframe, 60)
+    mean_r = statistics.fmean(returns) if returns else 0.0
+    std_r = statistics.pstdev(returns) if len(returns) > 1 else 0.0
+    sharpe = (mean_r / std_r * math.sqrt(periods_per_year)) if std_r > 0 else 0.0
+
+    downside = [r for r in returns if r < 0]
+    down_std = statistics.pstdev(downside) if len(downside) > 1 else 0.0
+    sortino = (mean_r / down_std * math.sqrt(periods_per_year)) if down_std > 0 else 0.0
+
+    trade_returns = [t['return_pct'] for t in trades]
+    wins = [r for r in trade_returns if r > 0]
+    losses = [r for r in trade_returns if r < 0]
+    gross_win = sum(wins)
+    gross_loss = abs(sum(losses))
+    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    win_rate = (len(wins) / len(trade_returns) * 100.0) if trade_returns else 0.0
+    expectancy = statistics.fmean(trade_returns) if trade_returns else 0.0
+
+    deflated = _deflated_sharpe(returns, trials)
 
     return {
         'initial_equity': round(initial_equity, 2),
@@ -1093,6 +1116,11 @@ class BacktestEngine:
                             'stop': entry * (1 - stop_pct) if signal['side'] == 1 else entry * (1 + stop_pct),
                             'tp': (entry * (1 + tp_pct) if signal['side'] == 1 else entry * (1 - tp_pct)) if tp_pct else None,
                             'risk_dist': entry * stop_pct,
+                            # Фактический риск позиции: notional мог быть урезан
+                            # плечом или лимитом доли капитала, и намеренный
+                            # риск (cash * risk_pct / 100) завысил бы R-мультипликатор.
+                            'risk_usd': notional * stop_pct,
+                            'stop_pct': stop_pct,
                             'step_r': signal.get('step_r'),
                             'entry_index': i, 'entry_time': bar.ts,
                             'funding': 0.0, 'last_funding_ts': bar.ts,
@@ -1157,6 +1185,8 @@ class BacktestEngine:
                         'funding': position['funding'],
                         'hold_bars': i - position['entry_index'],
                         'reason': reason,
+                        'risk_usd': position['risk_usd'],
+                        'stop_pct': position['stop_pct'],
                     })
                     position = None
                     cooldown_until = i + cls.COOLDOWN_BARS
@@ -1211,6 +1241,8 @@ class BacktestEngine:
                 'return_pct': (pnl / position['notional'] * 100.0) if position['notional'] else 0.0,
                 'fees': position['entry_fee'] + exit_fee, 'funding': position['funding'],
                 'hold_bars': len(bars) - 1 - position['entry_index'], 'reason': 'end',
+                'risk_usd': position['risk_usd'],
+                'stop_pct': position['stop_pct'],
             })
             if curve:
                 curve[-1] = (curve[-1][0], cash)
@@ -1503,6 +1535,26 @@ class BacktestEngine:
         return best, evaluated
 
     @classmethod
+    def _insufficient(
+        cls, pair, strategy, timeframe, reason, persist,
+        train_days, test_days, step_days, data_start=None, data_end=None,
+    ):
+        """Ранний выход walk-forward: строка в базе либо словарь для аудита."""
+        if persist:
+            return BacktestResult.objects.create(
+                pair=pair, strategy=strategy, timeframe=timeframe,
+                status='INSUFFICIENT', failure_reason=reason,
+                is_oos_positive=False, approved_for_live=False,
+                data_start=data_start, data_end=data_end,
+            )
+        return {
+            'pair_symbol': pair.symbol, 'strategy': strategy, 'timeframe': timeframe,
+            'folds': [], 'combined_curve': [], 'combined_trades': [], 'metrics': {},
+            'status': 'INSUFFICIENT', 'failure_reason': reason,
+            'train_days': train_days, 'test_days': test_days, 'step_days': step_days,
+        }
+
+    @classmethod
     def run_walk_forward(
         cls,
         pair,
@@ -1519,38 +1571,35 @@ class BacktestEngine:
         min_train_bars: int | None = None,
         min_test_bars: int = 10,
         store_curves: bool = True,
-    ) -> BacktestResult:
+        persist: bool = True,
+    ) -> BacktestResult | dict:
         bars, funding = cls.load_data(pair, timeframe)
         oi = cls.load_oi(pair)
         if strategy == 'studio_rules' and not grid:
             grid = cls._default_grid(strategy, has_oi=bool(oi))
             if not grid:
-                return BacktestResult.objects.create(
-                    pair=pair, strategy=strategy, timeframe=timeframe,
-                    status='INSUFFICIENT',
-                    failure_reason='Нет активной конфигурации Strategy Studio для walk-forward.',
-                    is_oos_positive=False, approved_for_live=False,
+                return cls._insufficient(
+                    pair, strategy, timeframe,
+                    'Нет активной конфигурации Strategy Studio для walk-forward.',
+                    persist, train_days, test_days, step_days,
                 )
         min_train_bars = min_train_bars or cls._warmup_bars(
             strategy, grid[0] if grid else None,
         )
         min_bars = min_train_bars + min_test_bars
         if len(bars) < min_bars:
-            return BacktestResult.objects.create(
-                pair=pair, strategy=strategy, timeframe=timeframe,
-                status='INSUFFICIENT', failure_reason=(
-                    f"Недостаточно свечей: {len(bars)} < {min_bars}. "
-                    f"Запустите sync_history."
-                ),
-                is_oos_positive=False, approved_for_live=False,
+            return cls._insufficient(
+                pair, strategy, timeframe,
+                f"Недостаточно свечей: {len(bars)} < {min_bars}. "
+                f"Запустите sync_history.",
+                persist, train_days, test_days, step_days,
             )
         # У спота нет фандинга по определению: пустая история не должна
         # блокировать walk-forward. У деривативов требование остаётся.
         if not funding and ':' in str(pair.symbol or ''):
-            return BacktestResult.objects.create(
-                pair=pair, strategy=strategy, timeframe=timeframe,
-                status='INSUFFICIENT', failure_reason='Нет истории funding.',
-                is_oos_positive=False, approved_for_live=False,
+            return cls._insufficient(
+                pair, strategy, timeframe, 'Нет истории funding.',
+                persist, train_days, test_days, step_days,
             )
 
         grid = grid or cls._default_grid(strategy, has_oi=bool(oi))
@@ -1618,14 +1667,11 @@ class BacktestEngine:
             cursor = cursor + timedelta(days=step_days)
 
         if not folds:
-            return BacktestResult.objects.create(
-                pair=pair, strategy=strategy, timeframe=timeframe,
-                status='INSUFFICIENT',
-                failure_reason=(
-                    f"Не удалось построить ни одного walk-forward фолда "
-                    f"(данных {len(bars)} свечей, train {train_days} дн., test {test_days} дн.)."
-                ),
-                is_oos_positive=False, approved_for_live=False,
+            return cls._insufficient(
+                pair, strategy, timeframe,
+                f"Не удалось построить ни одного walk-forward фолда "
+                f"(данных {len(bars)} свечей, train {train_days} дн., test {test_days} дн.).",
+                persist, train_days, test_days, step_days,
                 data_start=data_start, data_end=data_end,
             )
 
@@ -1654,6 +1700,22 @@ class BacktestEngine:
         oos_net = metrics.get('net_return_pct', 0)
         oos_trades = metrics.get('trades', 0)
         status = 'PASSED' if oos_net > 0 and oos_trades > 0 else 'FAILED'
+
+        if not persist:
+            # Прогон ради аудита: строка не создаётся и ResearchGate не
+            # вызывается, поэтому набор стратегий, допущенных к LIVE,
+            # не меняется от самого факта запуска отчёта.
+            return {
+                'pair_symbol': pair.symbol, 'strategy': strategy, 'timeframe': timeframe,
+                'folds': folds,
+                'combined_curve': combined_curve,
+                'combined_trades': combined_trades,
+                'metrics': metrics,
+                'status': status,
+                'failure_reason': '',
+                'train_days': train_days, 'test_days': test_days, 'step_days': step_days,
+            }
+
         fingerprint = hashlib.sha256(
             f"{len(bars)}:{data_start.isoformat()}:{data_end.isoformat()}:{len(funding)}:{strategy}:{timeframe}".encode()
         ).hexdigest()[:32]
