@@ -53,10 +53,13 @@ def _bars_needed(timeframe: str, test_days: int) -> int:
 
 
 def _summary_row(pair, strategy: str, timeframe: str, res) -> dict:
+    from apps.strategies.dsr import effective_dsr
+
     folds = res.fold_results or []
     gross_win = sum(float(f.get('oos_gross_win_pct') or 0.0) for f in folds)
     gross_loss = sum(float(f.get('oos_gross_loss_pct') or 0.0) for f in folds)
     metrics = res.metrics or {}
+    dsr = effective_dsr(res)
     return {
         'pair_id': pair.id,
         'symbol': pair.symbol,
@@ -71,7 +74,7 @@ def _summary_row(pair, strategy: str, timeframe: str, res) -> dict:
         'oos_net_return_pct': float(res.oos_net_return_pct),
         'oos_max_drawdown_pct': float(res.oos_max_drawdown_pct),
         'oos_sharpe': float(res.oos_sharpe),
-        'deflated_sharpe': float(res.deflated_sharpe),
+        'deflated_sharpe': float(dsr) if dsr is not None else 0.0,
         'gross_win_pct': round(gross_win, 4),
         'gross_loss_pct': round(gross_loss, 4),
         'backtest_id': res.id,

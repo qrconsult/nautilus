@@ -71,6 +71,12 @@ class BacktestResult(models.Model):
     oos_sharpe = models.DecimalField(max_digits=12, decimal_places=4, default=0)
     oos_trades = models.PositiveIntegerField(default=0)
     deflated_sharpe = models.DecimalField(max_digits=12, decimal_places=4, default=0)
+    deflated_sharpe_multiplicity = models.DecimalField(
+        max_digits=12, decimal_places=4, null=True, blank=True, default=None,
+    )
+    deflated_sharpe_trials = models.PositiveIntegerField(
+        null=True, blank=True, default=None,
+    )
     is_oos_positive = models.BooleanField(default=False)
     approved_for_live = models.BooleanField(default=False)
 

@@ -143,7 +143,7 @@
                             <div class="ds-kpi"><div class="ds-kpi-label">OOS net</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.oos_net_return_pct|default:"—" }}%</div></div>
                             <div class="ds-kpi"><div class="ds-kpi-label">Max DD</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.oos_max_drawdown_pct|default:"—" }}%</div></div>
                             <div class="ds-kpi"><div class="ds-kpi-label">Сделок</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.oos_trades|default:"—" }}</div></div>
-                            <div class="ds-kpi"><div class="ds-kpi-label">DSR</div><div class="ds-kpi-value" style="font-size:17px;">{{ gate.deflated_sharpe|default:"—" }}</div></div>
+                            <div class="ds-kpi"><div class="ds-kpi-label">DSR</div><div class="ds-kpi-value" style="font-size:17px;">{% if gate.deflated_sharpe is not None %}{{ gate.deflated_sharpe|floatformat:4 }}{% else %}—{% endif %}</div></div>
                         </div>
                     {% else %}
                         <div class="text-muted-ds">Нет активной пары.</div>
@@ -281,7 +281,7 @@
                         <td class="text-end">{{ r.oos_trades }}</td>
                         <td class="text-end {% if r.oos_net_return_pct > 0 %}text-long{% else %}text-short{% endif %}">{{ r.oos_net_return_pct|floatformat:2 }}%</td>
                         <td class="text-end">{{ r.oos_max_drawdown_pct|floatformat:2 }}%</td>
-                        <td class="text-end">{{ r.deflated_sharpe|floatformat:2 }}</td>
+                        <td class="text-end">{% if r.deflated_sharpe is not None %}{{ r.deflated_sharpe|floatformat:4 }}{% else %}—{% endif %}</td>
                         <td>
                             {% if r.approved_for_live %}{% if r.age_days is not None and r.age_days > 1 %}<span class="ds-badge ds-badge-warn" title="Одобрение LIVE от {{ r.age_days|floatformat:1 }} суток назад">LIVE · устарело</span>{% else %}<span class="ds-badge ds-badge-long">LIVE</span>{% endif %}{% else %}<span class="ds-badge ds-badge-short">—</span>{% endif %}
                         </td>
@@ -374,7 +374,7 @@
             detail = 'Результат #' + job.result.backtest_result_id +
                 ' · ' + (job.result.status || '') +
                 ' · OOS ' + (job.result.oos_net_return_pct || 0) + '%' +
-                ' · DSR ' + (job.result.deflated_sharpe || 0) +
+                ' · DSR ' + (job.result.deflated_sharpe != null ? Number(job.result.deflated_sharpe).toFixed(4) : '—') +
                 (job.result.failure_reason ? ' · ' + job.result.failure_reason : '');
         }
         if (detailEl) detailEl.textContent = detail ? ' — ' + detail : '';

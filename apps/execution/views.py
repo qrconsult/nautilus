@@ -48,6 +48,7 @@ from apps.strategies.services import (
     VolatilitySqueezeStrategy,
     build_trailing_ladder,
 )
+from apps.strategies.dsr import effective_dsr
 from apps.strategies.gate import ResearchGate
 from apps.strategies.orchestrator import Orchestrator
 # Keep CarryAnalyzer importable from views: cross-page QA tests patch its scan
@@ -892,6 +893,7 @@ def research_view(request):
     by_strategy = outcome_summary.get('by_strategy', {})
 
     now = timezone.now()
+    global_settings = SystemGlobalSettings.get_settings()
     results = []
     for br in results_qs:
         params = br.params if isinstance(br.params, dict) else {}
@@ -907,6 +909,8 @@ def research_view(request):
             )
         else:
             real_outcome = by_strategy.get(br.strategy)
+        dsr = effective_dsr(br)
+        decision = ResearchGate.evaluate_result(br, global_settings, now=now)
         results.append({
             'created_at': br.created_at,
             'pair': br.pair,
@@ -915,12 +919,12 @@ def research_view(request):
             'oos_trades': br.oos_trades,
             'oos_net_return_pct': br.oos_net_return_pct,
             'oos_max_drawdown_pct': br.oos_max_drawdown_pct,
-            'deflated_sharpe': br.deflated_sharpe,
+            'deflated_sharpe': dsr,
             'status': br.status,
             'engine_version': br.engine_version,
             'data_end': data_end,
             'age_days': age_days,
-            'approved_for_live': br.approved_for_live,
+            'approved_for_live': bool(decision.allowed),
             'real_outcome': real_outcome,
         })
 
@@ -962,12 +966,10 @@ def research_view(request):
         'filter_symbol': filter_symbol,
         'filter_timeframe': filter_timeframe,
         'all_timeframes': ('1h', '4h', '12h', '1d'),
-        'settings': SystemGlobalSettings.get_settings(),
+        'settings': global_settings,
         'gate': ResearchGate.status_for_pair(
             pair,
-            strategy=ResearchGate.strategy_for_mode(
-                SystemGlobalSettings.get_settings().strategy_mode,
-            ),
+            strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
         ) if pair else None,
     }
     return render(request, 'research.html', context)

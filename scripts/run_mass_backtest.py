@@ -34,6 +34,7 @@ def _run_pair_worker(task: tuple[int, list[str], str, int, int, int]) -> tuple[s
     from django.db import close_old_connections
     from apps.exchanges.models import TradingPair
     from apps.strategies.backtest import BacktestEngine
+    from apps.strategies.dsr import effective_dsr
 
     close_old_connections()
     pair = TradingPair.objects.select_related('exchange').get(id=pair_id)
@@ -50,6 +51,7 @@ def _run_pair_worker(task: tuple[int, list[str], str, int, int, int]) -> tuple[s
                 test_days=test_days,
                 step_days=step_days,
             )
+            dsr = effective_dsr(res)
             row = {
                 'symbol': pair.symbol,
                 'exchange': pair.exchange.name,
@@ -59,7 +61,7 @@ def _run_pair_worker(task: tuple[int, list[str], str, int, int, int]) -> tuple[s
                 'oos_net_return_pct': float(res.oos_net_return_pct),
                 'oos_max_drawdown_pct': float(res.oos_max_drawdown_pct),
                 'oos_sharpe': float(res.oos_sharpe),
-                'deflated_sharpe': float(res.deflated_sharpe),
+                'deflated_sharpe': float(dsr) if dsr is not None else 0.0,
                 'oos_trades': int(res.oos_trades),
                 'folds': int(res.folds),
                 'profit_factor': float((res.metrics or {}).get('profit_factor', 0)),

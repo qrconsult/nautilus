@@ -12,13 +12,15 @@ import math
 import random
 from datetime import date
 
+from apps.strategies.dsr import TRIALS_MULTIPLICITY
+
 DEFAULT_RISK_PCT = 1.0
 DEFAULT_ITERATIONS = 1000
 DEFAULT_SEED = 20261204
 
 # Число испытаний для DSR, если отчёт собран без явных значений:
 # 776 — весь перебор одной кампании, 12416 — все перебранные комбинации.
-DEFAULT_TRIALS_CAMPAIGN = 776
+DEFAULT_TRIALS_CAMPAIGN = TRIALS_MULTIPLICITY
 DEFAULT_TRIALS_COMBOS = 12416
 
 # Меньше двух сделок — выборка не описывает распределение.

@@ -4,6 +4,7 @@ from datetime import timedelta
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
+from apps.strategies.dsr import TRIALS_MULTIPLICITY, effective_dsr, quantize_dsr
 from apps.strategies.models import BacktestResult
 
 
@@ -157,10 +158,19 @@ class ResearchGate:
                 f"OOS-просадка {result.oos_max_drawdown_pct}% > {settings.max_oos_drawdown_pct}%.",
                 result,
             )
-        if result.deflated_sharpe < settings.min_deflated_sharpe:
+        dsr = effective_dsr(result)
+        if dsr is None:
             return GateDecision(
                 False,
-                f"Deflated Sharpe {result.deflated_sharpe} < {settings.min_deflated_sharpe}.",
+                f"DSR с поправкой на множественность (N={TRIALS_MULTIPLICITY}) "
+                f"не посчитан: требуется пересчёт бэктеста.",
+                result,
+            )
+        min_dsr = quantize_dsr(settings.min_deflated_sharpe)
+        if min_dsr is not None and dsr < min_dsr:
+            return GateDecision(
+                False,
+                f"Deflated Sharpe {dsr:.4f} < {min_dsr:.4f} (N={TRIALS_MULTIPLICITY}).",
                 result,
             )
         if result.data_end is None:
@@ -184,13 +194,14 @@ class ResearchGate:
         decision = cls.evaluate(pair, strategy=strategy)
         result = decision.result
         settings = SystemGlobalSettings.get_settings()
+        dsr = effective_dsr(result)
+        min_dsr = quantize_dsr(settings.min_deflated_sharpe)
         blocked = None
         if not decision.allowed:
             blocked = decision.reason
-            if result and result.deflated_sharpe < settings.min_deflated_sharpe:
+            if result and dsr is not None and min_dsr is not None and dsr < min_dsr:
                 blocked = (
-                    f"DSR {float(result.deflated_sharpe):.4f} < "
-                    f"{float(settings.min_deflated_sharpe):.4f}: {decision.reason}"
+                    f"DSR {dsr:.4f} < {min_dsr:.4f}: {decision.reason}"
                 )
         return {
             "allowed": decision.allowed,
@@ -199,6 +210,6 @@ class ResearchGate:
             "oos_net_return_pct": float(result.oos_net_return_pct) if result else None,
             "oos_max_drawdown_pct": float(result.oos_max_drawdown_pct) if result else None,
             "oos_trades": result.oos_trades if result else None,
-            "deflated_sharpe": float(result.deflated_sharpe) if result else None,
+            "deflated_sharpe": float(dsr) if dsr is not None else None,
             "live_blocked_reason": blocked,
         }

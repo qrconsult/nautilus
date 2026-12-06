@@ -12,6 +12,7 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
 from apps.strategies.backtest import BacktestEngine, Bar, FundingPoint
 from apps.strategies.carry import CarryAnalyzer
+from apps.strategies.dsr import TRIALS_MULTIPLICITY
 from apps.strategies.gate import GateDecision, ResearchGate
 from apps.strategies.models import (
     BacktestResult, OrchestratorDecision, PathConfig, StrategyParams,
@@ -37,6 +38,8 @@ class ResearchGateStatusTests(TestCase):
             pair=self.pair, strategy='moderate_trend', engine_version=ResearchGate.ENGINE_VERSION,
             status='PASSED', is_oos_positive=True, oos_trades=50,
             oos_max_drawdown_pct=Decimal('5'), deflated_sharpe=Decimal('0.02'),
+            deflated_sharpe_multiplicity=Decimal('0.02'),
+            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
             oos_net_return_pct=Decimal('3'), data_end=timezone.now(),
         )
         result = ResearchGate.status_for_pair(self.pair, strategy='moderate_trend')
@@ -284,7 +287,10 @@ class ResearchGateTests(ResearchTestBase):
             pair=self.pair, strategy='funding_squeeze', engine_version='wf-v1',
             status='PASSED', data_end=self.now, oos_net_return_pct=Decimal('5'),
             oos_max_drawdown_pct=Decimal('5'), oos_trades=10,
-            deflated_sharpe=Decimal('0.9'), is_oos_positive=True,
+            deflated_sharpe=Decimal('0.9'),
+            deflated_sharpe_multiplicity=Decimal('0.9'),
+            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
+            is_oos_positive=True,
         )
         defaults.update(kwargs)
         return BacktestResult.objects.create(**defaults)

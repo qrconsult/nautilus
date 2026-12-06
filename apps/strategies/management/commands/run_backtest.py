@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.strategies.backtest import BacktestEngine
+from apps.strategies.dsr import effective_dsr
 
 
 class Command(BaseCommand):
@@ -63,11 +64,13 @@ class Command(BaseCommand):
             min_train_bars=options['min_train_bars'],
             min_test_bars=options['min_test_bars'],
         )
+        dsr = effective_dsr(result)
+        dsr_text = f"{dsr:.4f}" if dsr is not None else "—"
         style = self.style.SUCCESS if result.status == 'PASSED' else self.style.WARNING
         self.stdout.write(style(
             f"Статус: {result.status} | OOS net={result.oos_net_return_pct}% | "
             f"DD={result.oos_max_drawdown_pct}% | Sharpe={result.oos_sharpe} | "
-            f"trades={result.oos_trades} | DSR={result.deflated_sharpe} | "
+            f"trades={result.oos_trades} | DSR={dsr_text} | "
             f"LIVE gate={'PASS' if result.approved_for_live else 'BLOCK'}"
         ))
         if result.failure_reason:

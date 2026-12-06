@@ -14,7 +14,10 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from apps.strategies.backtest import (
-    BacktestEngine, _curve_returns, _deflated_sharpe,
+    BacktestEngine, _curve_returns,
+)
+from apps.strategies.dsr import (
+    TRIALS_MULTIPLICITY, _deflated_sharpe, effective_dsr, quantize_dsr,
 )
 from apps.strategies.math_audit import (
     DEFAULT_ITERATIONS, DEFAULT_RISK_PCT, DEFAULT_TRIALS_CAMPAIGN,
@@ -80,7 +83,7 @@ def fold_windows(fold_results):
     return train_days, test_days, step_days, True
 
 
-def build_note(status, metrics, windows_from_result):
+def build_note(status, metrics, windows_from_result, extra_notes=None):
     """Пометка строки из статуса и метрик, а не из failure_reason.
 
     В режиме persist=False поле failure_reason всегда пустое (кроме ранних
@@ -88,21 +91,25 @@ def build_note(status, metrics, windows_from_result):
     у всех проблемных строк.
     """
     metrics = metrics or {}
+    parts = []
     if status == 'PASSED':
-        note = ''
+        pass
     elif status == 'FAILED':
         net = float(metrics.get('net_return_pct', 0) or 0)
         trades = int(metrics.get('trades', 0) or 0)
-        note = f"OOS net ≤ 0: {net:.2f} %, сделок {trades}"
+        parts.append(f"OOS net ≤ 0: {net:.2f} %, сделок {trades}")
     elif status == 'INSUFFICIENT':
         trades = int(metrics.get('trades', 0) or 0)
-        note = f"недостаточно данных, сделок {trades}"
+        parts.append(f"недостаточно данных, сделок {trades}")
     else:
-        note = str(status)
+        parts.append(str(status))
 
     if not windows_from_result:
-        note = f"{note}; окна 90/30/30 по умолчанию" if note else 'окна 90/30/30 по умолчанию'
-    return note
+        parts.append('окна 90/30/30 по умолчанию')
+    for extra in extra_notes or ():
+        if extra:
+            parts.append(extra)
+    return '; '.join(parts)
 
 
 class Command(BaseCommand):
@@ -181,6 +188,28 @@ class Command(BaseCommand):
             n_grid = max(1, int(metrics.get('trials', 1) or 1))
             dsr_grid = _deflated_sharpe(returns, n_grid)
 
+        dsr_campaign_raw = _deflated_sharpe(returns, trials_campaign)
+        dsr_campaign_q = quantize_dsr(dsr_campaign_raw)
+        dsr_combos_q = quantize_dsr(_deflated_sharpe(returns, trials_combos))
+        stored_dsr = effective_dsr(stored)
+
+        extra_notes = []
+        if stored is not None and stored_dsr is None:
+            extra_notes.append(f"в БД нет DSR(N={TRIALS_MULTIPLICITY}), требуется пересчёт")
+        elif (
+            stored is not None
+            and stored_dsr is not None
+            and trials_campaign == TRIALS_MULTIPLICITY
+            and risk_pct == DEFAULT_RISK_PCT
+            and stored.data_fingerprint
+            and stored.data_fingerprint == payload.get('data_fingerprint')
+            and dsr_campaign_q is not None
+            and dsr_campaign_q != stored_dsr
+        ):
+            extra_notes.append(
+                f"расхождение DSR с БД: БД={stored_dsr:.4f} vs расчёт={dsr_campaign_q:.4f}"
+            )
+
         boot = bootstrap_trades(trades, risk_pct=risk_pct, iterations=iterations)
         wins = [(trade.get('pnl') or 0.0) > 0 for trade in trades]
         runs = runs_test(wins)
@@ -193,8 +222,9 @@ class Command(BaseCommand):
             'trades': int(metrics.get('trades', len(trades)) or 0),
             'status': status,
             'dsr_grid': dsr_grid,
-            'dsr_campaign': _deflated_sharpe(returns, trials_campaign),
-            'dsr_combos': _deflated_sharpe(returns, trials_combos),
+            'dsr_campaign': float(dsr_campaign_q) if dsr_campaign_q is not None else dsr_campaign_raw,
+            'dsr_combos': float(dsr_combos_q) if dsr_combos_q is not None else 0.0,
+            'stored_dsr_multiplicity': float(stored_dsr) if stored_dsr is not None else None,
             'pf_p5': boot['pf_p5'],
             'pf_p50': boot['pf_p50'],
             'pf_p95': boot['pf_p95'],
@@ -203,7 +233,7 @@ class Command(BaseCommand):
             'prob_dd_above_20': boot['prob_dd_above_20'],
             'prob_ruin_50': boot['prob_ruin_50'],
             'runs_verdict': runs['verdict'],
-            'note': build_note(status, metrics, from_result),
+            'note': build_note(status, metrics, from_result, extra_notes=extra_notes),
         }
 
     def handle(self, *args, **options):

@@ -263,12 +263,15 @@ class LabJobManager:
             kwargs['grid'] = grid
 
         result = BacktestEngine.run_walk_forward(pair, **kwargs)
+        from apps.strategies.dsr import effective_dsr
+
+        dsr = effective_dsr(result)
         summary = {
             'ok': True,
             'backtest_result_id': result.id,
             'status': result.status,
             'oos_net_return_pct': float(result.oos_net_return_pct or 0),
-            'deflated_sharpe': float(result.deflated_sharpe or 0),
+            'deflated_sharpe': float(dsr) if dsr is not None else None,
             'oos_trades': int(result.oos_trades or 0),
             'approved_for_live': bool(result.approved_for_live),
             'strategy': strategy,

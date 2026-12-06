@@ -1,9 +1,12 @@
 """Автоматический отбор лучших пар по результатам walk-forward."""
 
+from decimal import Decimal
+
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import TradingPair
+from apps.strategies.dsr import effective_dsr, quantize_dsr
 from apps.strategies.models import BacktestResult, PairRanking
 
 FRESH_HOURS = 7 * 24
@@ -17,7 +20,11 @@ class PairRotationService:
         now = now or timezone.now()
         settings = SystemGlobalSettings.get_settings()
         top_n = max(1, int(settings.research_top_pairs or 5))
-        min_dsr = float(settings.min_deflated_sharpe or 0.9)
+        min_dsr = (
+            quantize_dsr(settings.min_deflated_sharpe)
+            if settings.min_deflated_sharpe is not None
+            else Decimal('0.9000')
+        )
         max_dd = float(settings.max_oos_drawdown_pct or 20.0)
 
         candidates = []
@@ -35,8 +42,8 @@ class PairRotationService:
                 continue
             oos = float(result.oos_net_return_pct or 0)
             dd = abs(float(result.oos_max_drawdown_pct or 0))
-            dsr = float(result.deflated_sharpe or 0)
-            if oos <= 0 or dsr < min_dsr or dd > max_dd:
+            dsr = effective_dsr(result)
+            if dsr is None or oos <= 0 or dsr < min_dsr or dd > max_dd:
                 continue
             candidates.append({
                 'pair': pair,
@@ -44,7 +51,7 @@ class PairRotationService:
                 'score': oos / max(dd, 1.0),
                 'oos': oos,
                 'dd': dd,
-                'dsr': dsr,
+                'dsr': float(dsr),
             })
 
         candidates.sort(key=lambda row: row['score'], reverse=True)

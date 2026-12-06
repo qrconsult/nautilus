@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.strategies.dsr import TRIALS_MULTIPLICITY
 from apps.strategies.models import BacktestResult
 
 
@@ -34,7 +35,10 @@ class PairRotationTests(TestCase):
             pair=pair, strategy='studio_rules', timeframe='4h',
             status=status, oos_net_return_pct=Decimal(str(oos)),
             oos_max_drawdown_pct=Decimal(str(dd)),
-            deflated_sharpe=Decimal(str(dsr)), engine_version='wf-v1',
+            deflated_sharpe=Decimal(str(dsr)),
+            deflated_sharpe_multiplicity=Decimal(str(dsr)),
+            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
+            engine_version='wf-v1',
         )
         BacktestResult.objects.filter(id=row.id).update(
             created_at=timezone.now() - timedelta(hours=ago_hours),

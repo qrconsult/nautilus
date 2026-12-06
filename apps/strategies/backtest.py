@@ -13,6 +13,15 @@ from django.utils import timezone
 from apps.accounts.models import SystemGlobalSettings
 from apps.market_data.models import Candle, DerivativesMetric, FundingHistory, OpenInterestHistory
 from apps.market_data.quality import closed_candle_cutoff
+from apps.strategies.dsr import (
+    TRIALS_MULTIPLICITY,
+    _deflated_sharpe,
+    _norm_cdf,
+    _norm_cdf_inv,
+    deflated_sharpe_multiplicity,
+    effective_dsr,
+    quantize_dsr,
+)
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import BacktestResult
 
@@ -51,10 +60,6 @@ def _trade_json(trade: dict) -> dict:
         if hasattr(out.get(key), 'isoformat'):
             out[key] = out[key].isoformat()
     return out
-
-
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
 def _ema(values: list[float], period: int) -> list[float | None]:
@@ -378,37 +383,6 @@ def _curve_returns(curve: list[tuple[object, float]]) -> list[float]:
     return returns
 
 
-def _deflated_sharpe(returns: list[float], trials: int) -> float:
-    """Deflated Sharpe Ratio по Bailey и López de Prado.
-
-    Формула ровно та же, что применяет исследовательский гейт,
-    поэтому аудит и гейт обязаны считать одно и то же число.
-    """
-    mean_r = statistics.fmean(returns) if returns else 0.0
-    std_r = statistics.pstdev(returns) if len(returns) > 1 else 0.0
-
-    deflated = 0.0
-    if len(returns) >= 20 and std_r > 0:
-        skew = statistics.fmean([((r - mean_r) / std_r) ** 3 for r in returns])
-        kurt = statistics.fmean([((r - mean_r) / std_r) ** 4 for r in returns])
-        sr = mean_r / std_r
-        denom = 1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr * sr
-        if denom > 0:
-            n = len(returns)
-            if trials > 1:
-                gamma = 0.5772156649
-                sr0 = math.sqrt(1.0 / max(1, n - 1)) * (
-                    (1.0 - gamma) * _norm_cdf_inv(1.0 - 1.0 / trials)
-                    + gamma * _norm_cdf_inv(1.0 - 1.0 / (trials * math.e))
-                )
-            else:
-                sr0 = 0.0
-            deflated = _norm_cdf((sr - sr0) * math.sqrt(max(1, n - 1)) / math.sqrt(denom))
-    elif len(returns) >= 20 and std_r == 0:
-        deflated = 1.0 if mean_r > 0 else 0.0
-    return deflated
-
-
 def _metrics(curve: list[tuple[object, float]], trades: list[dict],
              initial_equity: float, timeframe: str, trials: int = 1) -> dict:
     if not curve:
@@ -437,6 +411,7 @@ def _metrics(curve: list[tuple[object, float]], trades: list[dict],
     expectancy = statistics.fmean(trade_returns) if trade_returns else 0.0
 
     deflated = _deflated_sharpe(returns, trials)
+    deflated_mult = deflated_sharpe_multiplicity(returns)
 
     return {
         'initial_equity': round(initial_equity, 2),
@@ -457,7 +432,9 @@ def _metrics(curve: list[tuple[object, float]], trades: list[dict],
             2,
         ),
         'avg_hold_bars': round(statistics.fmean([t['hold_bars'] for t in trades]), 2) if trades else 0,
-        'deflated_sharpe': round(deflated, 4),
+        'deflated_sharpe': float(quantize_dsr(deflated)),
+        'deflated_sharpe_multiplicity': float(quantize_dsr(deflated_mult)),
+        'deflated_sharpe_trials': TRIALS_MULTIPLICITY,
         'trials': trials,
     }
 
@@ -486,35 +463,6 @@ def _compact_folds(folds: list[dict]) -> list[dict]:
         'oos_gross_win_pct', 'oos_gross_loss_pct',
     )
     return [{k: fold[k] for k in keep if k in fold} for fold in folds]
-
-
-def _norm_cdf_inv(p: float) -> float:
-    """Approximation of the normal inverse CDF (Acklam), enough for DSR."""
-    if p <= 0:
-        return -8.0
-    if p >= 1:
-        return 8.0
-    a = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
-         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00]
-    b = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
-         6.680131188771972e+01, -1.328068155288572e+01]
-    c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
-         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00]
-    d = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
-         3.754408661907416e+00]
-    plow = 0.02425
-    if p < plow:
-        q = math.sqrt(-2.0 * math.log(p))
-        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
-               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    if p > 1.0 - plow:
-        q = math.sqrt(-2.0 * math.log(1.0 - p))
-        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
-                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
-    q = p - 0.5
-    r = q * q
-    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / \
-           (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
 
 
 class BacktestEngine:
@@ -1700,6 +1648,9 @@ class BacktestEngine:
         oos_net = metrics.get('net_return_pct', 0)
         oos_trades = metrics.get('trades', 0)
         status = 'PASSED' if oos_net > 0 and oos_trades > 0 else 'FAILED'
+        fingerprint = hashlib.sha256(
+            f"{len(bars)}:{data_start.isoformat()}:{data_end.isoformat()}:{len(funding)}:{strategy}:{timeframe}".encode()
+        ).hexdigest()[:32]
 
         if not persist:
             # Прогон ради аудита: строка не создаётся и ResearchGate не
@@ -1711,14 +1662,11 @@ class BacktestEngine:
                 'combined_curve': combined_curve,
                 'combined_trades': combined_trades,
                 'metrics': metrics,
+                'data_fingerprint': fingerprint,
                 'status': status,
                 'failure_reason': '',
                 'train_days': train_days, 'test_days': test_days, 'step_days': step_days,
             }
-
-        fingerprint = hashlib.sha256(
-            f"{len(bars)}:{data_start.isoformat()}:{data_end.isoformat()}:{len(funding)}:{strategy}:{timeframe}".encode()
-        ).hexdigest()[:32]
 
         result = BacktestResult.objects.create(
             pair=pair, strategy=strategy, engine_version=cls.ENGINE_VERSION,
@@ -1731,7 +1679,13 @@ class BacktestEngine:
             oos_max_drawdown_pct=metrics.get('max_drawdown_pct', 0),
             oos_sharpe=metrics.get('sharpe', 0),
             oos_trades=oos_trades,
-            deflated_sharpe=metrics.get('deflated_sharpe', 0),
+            deflated_sharpe=quantize_dsr(metrics.get('deflated_sharpe', 0)),
+            deflated_sharpe_multiplicity=quantize_dsr(
+                metrics.get('deflated_sharpe_multiplicity', 0)
+            ),
+            deflated_sharpe_trials=metrics.get(
+                'deflated_sharpe_trials', TRIALS_MULTIPLICITY,
+            ),
             is_oos_positive=oos_net > 0,
         )
         settings = SystemGlobalSettings.get_settings()

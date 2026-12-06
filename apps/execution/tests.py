@@ -24,6 +24,7 @@ from apps.execution.streaming import (
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.risk.models import RiskSettings
 from apps.risk.services import RiskManager
+from apps.strategies.dsr import TRIALS_MULTIPLICITY
 from apps.strategies.lab_jobs import LabJobManager
 from apps.strategies.models import BacktestResult, LabJob
 from apps.strategies.studio import config_hash as studio_config_hash
@@ -1069,7 +1070,10 @@ class ResearchJobTests(ExecutionTestCase):
         )
         fake_result = MagicMock(
             id=77, status='PASSED', oos_net_return_pct=2.5, oos_trades=12,
-            deflated_sharpe=0.8, approved_for_live=True,
+            deflated_sharpe=0.8,
+            deflated_sharpe_multiplicity=0.8,
+            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
+            approved_for_live=True,
         )
         with patch(
             'apps.strategies.backtest.BacktestEngine.run_walk_forward',
@@ -1131,7 +1135,10 @@ class ResearchJobTests(ExecutionTestCase):
         )
         fake_result = MagicMock(
             id=88, status='PASSED', oos_net_return_pct=3.0, oos_trades=7,
-            deflated_sharpe=0.9, approved_for_live=True,
+            deflated_sharpe=0.9,
+            deflated_sharpe_multiplicity=0.9,
+            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
+            approved_for_live=True,
         )
         with patch(
             'apps.strategies.studio.StrategyStudioService.list_strategies',
@@ -1161,6 +1168,8 @@ class ResearchJobTests(ExecutionTestCase):
             oos_max_drawdown_pct=Decimal('3.0'),
             oos_trades=5,
             deflated_sharpe=Decimal('0.4'),
+            deflated_sharpe_multiplicity=Decimal('0.4'),
+            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
         )
         defaults.update(overrides)
         return BacktestResult.objects.create(**defaults)
@@ -1232,13 +1241,25 @@ class ResearchJobTests(ExecutionTestCase):
         self.assertContains(resp, 'Кросс-секционный рейтинг старше 1 суток')
 
     def test_research_history_downgrades_stale_live_badge(self):
-        self._backtest_result(data_end=timezone.now() - timedelta(days=3))
+        self._backtest_result(
+            data_end=timezone.now() - timedelta(days=3),
+            is_oos_positive=True,
+            oos_trades=40,
+            deflated_sharpe=Decimal('0.96'),
+            deflated_sharpe_multiplicity=Decimal('0.96'),
+        )
         resp = self.client.get(f'/research/?account_id={self.account.id}')
         self.assertContains(resp, 'LIVE · устарело')
         self.assertNotContains(resp, '<span class="ds-badge ds-badge-long">LIVE</span>')
 
     def test_research_history_keeps_fresh_live_badge(self):
-        self._backtest_result(data_end=timezone.now() - timedelta(hours=2))
+        self._backtest_result(
+            data_end=timezone.now() - timedelta(hours=2),
+            is_oos_positive=True,
+            oos_trades=40,
+            deflated_sharpe=Decimal('0.96'),
+            deflated_sharpe_multiplicity=Decimal('0.96'),
+        )
         resp = self.client.get(f'/research/?account_id={self.account.id}')
         self.assertContains(resp, '<span class="ds-badge ds-badge-long">LIVE</span>')
         self.assertNotContains(resp, 'LIVE · устарело')
