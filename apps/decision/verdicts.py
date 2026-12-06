@@ -312,23 +312,35 @@ def _call_provider(
                 )
             from openai import OpenAI
 
+            from apps.decision.llm_client import fallback_models
+
             client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
             # None в теле запроса — это "max_tokens": null, а SDK такой ключ не
             # выбрасывает: часть шлюзов отвергает запрос с null. Поэтому либо
             # число, либо параметра нет вовсе.
             limits = {'max_tokens': max_tokens} if max_tokens else {}
-            completion = client.chat.completions.create(
-                # Модель берётся как есть: умолчание подставляет резолвер,
-                # иначе запись вердикта разошлась бы с настоящим вызовом.
-                model=model_name,
-                messages=[
-                    {'role': 'system', 'content': system_prompt},
-                    {'role': 'user', 'content': user_content},
-                ],
-                temperature=0.2,
-                **limits,
-            )
-            return completion.choices[0].message.content or ''
+            messages = [
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_content},
+            ]
+            # Каталог облачных моделей мигает: перебираем основную модель
+            # профиля и запасные из окружения, пока кто-то не ответит.
+            errors = []
+            for model_try in fallback_models(model_name):
+                try:
+                    completion = client.chat.completions.create(
+                        model=model_try,
+                        messages=messages,
+                        temperature=0.2,
+                        **limits,
+                    )
+                    content = completion.choices[0].message.content or ''
+                    if content.strip():
+                        return content
+                    errors.append(f'{model_try}: пустой ответ')
+                except Exception as exc:
+                    errors.append(f'{model_try}: {exc}')
+            raise VerdictProviderError('; '.join(errors[:3]))
 
         if provider == 'anthropic':
             from anthropic import Anthropic

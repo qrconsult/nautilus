@@ -700,27 +700,23 @@ class LLMExtractorClient:
 
     @classmethod
     def _call_openai_compat(cls, cfg: dict, user_prompt: str) -> str:
+        from apps.decision.llm_client import chat_completions_with_fallback, fallback_models
+
         base_url = (cfg.get('base_url') or 'https://api.openai.com/v1').rstrip('/')
-        url = base_url if base_url.endswith('/chat/completions') else f"{base_url}/chat/completions"
-        payload = json.dumps({
-            'model': cfg['model'],
-            'temperature': 0.1,
-            'response_format': {'type': 'json_object'},
-            'messages': [
+        # Фолбэк по моделям: каталог облачных моделей мигает, «рассуждающие»
+        # модели отдают пустой контент при малом лимите — перебираем цепочку.
+        return chat_completions_with_fallback(
+            base_url,
+            cfg.get('api_key') or '',
+            fallback_models(cfg.get('model') or ''),
+            [
                 {'role': 'system', 'content': cls._SYSTEM_PROMPT},
                 {'role': 'user', 'content': user_prompt},
             ],
-        }).encode('utf-8')
-        headers = {'Content-Type': 'application/json'}
-        if cfg.get('api_key'):
-            headers['Authorization'] = f"Bearer {cfg['api_key']}"
-        req = urllib.request.Request(url, data=payload, headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-        choices = data.get('choices') or []
-        if not choices:
-            raise RuntimeError('Empty choices from openai_compat')
-        return str((choices[0].get('message') or {}).get('content') or '').strip()
+            temperature=0.1,
+            response_format={'type': 'json_object'},
+            timeout_sec=45,
+        )
 
     @classmethod
     def _call_google(cls, cfg: dict, user_prompt: str) -> str:

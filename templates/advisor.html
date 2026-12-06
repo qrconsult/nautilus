@@ -668,6 +668,7 @@
                         <div class="adv-usage">
                             <span>провайдер: {{ item.usage.provider|default_if_none:'—' }}</span>
                             {% if item.usage.requested_provider and item.usage.requested_provider != item.usage.provider %}<span>запрошен: {{ item.usage.requested_provider }}</span>{% endif %}
+                            {% if item.usage.model and item.usage.model != item.usage.requested_model %}<span>модель: {{ item.usage.model }} (запрошена {{ item.usage.requested_model }})</span>{% endif %}
                             <span>токены: {{ item.usage.tokens_in|default_if_none:'—' }} / {{ item.usage.tokens_out|default_if_none:'—' }}</span>
                             {% if item.usage.latency_sec is not None %}<span>ожидание: {{ item.usage.latency_sec }} с</span>{% endif %}
                             <span>стоимость: {{ item.usage.cost_usd|default_if_none:'—' }}</span>
@@ -1883,6 +1884,8 @@
             '<span>провайдер: ' + dash(usage.provider) + '</span>' +
             (usage.requested_provider && usage.requested_provider !== usage.provider
                 ? '<span>запрошен: ' + dash(usage.requested_provider) + '</span>' : '') +
+            (usage.model && usage.model !== usage.requested_model
+                ? '<span>модель: ' + esc(usage.model) + ' (запрошена ' + dash(usage.requested_model) + ')</span>' : '') +
             '<span>токены: ' + dash(usage.tokens_in) + ' / ' + dash(usage.tokens_out) + '</span>' +
             (usage.latency_sec === null || usage.latency_sec === undefined
                 ? '' : '<span>ожидание: ' + esc(usage.latency_sec) + ' с</span>') +

@@ -102,7 +102,7 @@ else:
             'ENGINE': 'django.db.backends.sqlite3',
             'NAME': BASE_DIR / os.getenv('DATABASE_PATH', 'db.sqlite3'),
             'OPTIONS': {
-                'timeout': 30,  # 30 seconds wait on locks
+                'timeout': 120,  # 120 seconds wait on locks (несколько писателей: воркер, веб, индексация RAG)
             },
         }
     }

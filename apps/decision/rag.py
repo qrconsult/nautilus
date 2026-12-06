@@ -573,7 +573,7 @@ class KnowledgeRAGService:
         provider_model = getattr(provider, 'model_name', 'none') or 'none'
         if not isinstance(provider, NoopEmbeddingProvider) and provider_model != 'none':
             try:
-                query_vecs = provider.embed([q])
+                query_vecs = provider.embed([q], input_type='query')
             except Exception:
                 query_vecs = None
             if query_vecs and len(query_vecs) > 0 and query_vecs[0]:

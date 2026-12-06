@@ -16,6 +16,7 @@ from apps.decision.vector_store import (
     EmbeddingProvider,
     GoogleEmbeddingProvider,
     NoopEmbeddingProvider,
+    OpenAICompatEmbeddingProvider,
     SQLiteVectorStore,
     chunk_text,
     cosine_similarity,
@@ -42,9 +43,11 @@ class DeterministicMockEmbeddingProvider(EmbeddingProvider):
 
     def __init__(self):
         self.calls: list[list[str]] = []
+        self.input_types: list[str | None] = []
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(self, texts: list[str], input_type: str | None = None) -> list[list[float]] | None:
         self.calls.append(list(texts))
+        self.input_types.append(input_type)
         vectors: list[list[float]] = []
         for text in texts:
             lower = (text or '').lower()
@@ -64,7 +67,7 @@ class FailingEmbeddingProvider(EmbeddingProvider):
 
     model_name = 'mock-failing-v1'
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(self, texts: list[str], input_type: str | None = None) -> list[list[float]] | None:
         raise RuntimeError('Simulated embedding API timeout')
 
 
@@ -73,7 +76,7 @@ class NoneReturningEmbeddingProvider(EmbeddingProvider):
 
     model_name = 'mock-semantic-v1'
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(self, texts: list[str], input_type: str | None = None) -> list[list[float]] | None:
         return None
 
 
@@ -82,7 +85,7 @@ class WrongLengthEmbeddingProvider(EmbeddingProvider):
 
     model_name = 'mock-semantic-v1'
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(self, texts: list[str], input_type: str | None = None) -> list[list[float]] | None:
         return [[1.0, 0.0, 0.0, 0.0]] * (len(texts) + 1)
 
 
@@ -696,6 +699,67 @@ class HybridVectorRAGTests(TestCase):
         ):
             prov_explicit = get_embedding_provider()
             self.assertEqual(prov_explicit.api_key, 'sk-compat-explicit')
+
+    def test_openai_compat_sends_input_type_for_asymmetric_models(self):
+        """NVIDIA NIM требует input_type: провайдер передаёт его в тело запроса."""
+        captured_bodies: list[dict] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({'data': [{'index': 0, 'embedding': [0.1, 0.2]}]}).encode('utf-8')
+
+        def _fake_urlopen(req, timeout=20.0):
+            captured_bodies.append(json.loads(req.data.decode('utf-8')))
+            return _FakeResp()
+
+        prov = OpenAICompatEmbeddingProvider(
+            base_url='https://integrate.api.nvidia.com/v1',
+            model_name='nvidia/nemotron-3.5-embed-8b',
+            api_key='nvapi-test',
+        )
+        with patch('apps.decision.vector_store.urllib.request.urlopen', side_effect=_fake_urlopen):
+            prov.embed(['текст документа'], input_type='passage')
+            prov.embed(['текст запроса'], input_type='query')
+            prov.embed(['без роли'])
+
+        self.assertEqual(len(captured_bodies), 3)
+        self.assertEqual(captured_bodies[0].get('input_type'), 'passage')
+        self.assertEqual(captured_bodies[1].get('input_type'), 'query')
+        self.assertNotIn('input_type', captured_bodies[2])
+        for body in captured_bodies:
+            self.assertEqual(body['model'], 'nvidia/nemotron-3.5-embed-8b')
+
+    def test_rag_and_indexer_pass_retrieval_roles(self):
+        """Запрос индексируется как 'query', документы — как 'passage'."""
+        with patch.dict('os.environ', {}, clear=True):
+            pass
+        provider = DeterministicMockEmbeddingProvider()
+        docs = [{
+            'id': 'doc:role-check',
+            'source': 'test',
+            'category': 'news',
+            'title': 'Заголовок',
+            'text': 'Текст про ставку ФРС и инфляцию.',
+            'url': '',
+            'published_at': None,
+            'date': None,
+            'user_id': None,
+        }]
+        with patch(
+            'apps.decision.rag.KnowledgeRAGService.list_documents',
+            return_value=docs,
+        ):
+            index_rag_documents(user=None, provider=provider, store=self.store)
+            KnowledgeRAGService.search(
+                'ставка фрс', limit=3, user=None, embedding_provider=provider, vector_store=self.store,
+            )
+        self.assertEqual(provider.input_types, ['passage', 'query'])
 
     def test_google_embedding_provider_batches_100_items_per_request(self):
         batch_sizes: list[int] = []

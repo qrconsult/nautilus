@@ -7,15 +7,44 @@ import json
 import logging
 import math
 import os
+import time
 import urllib.request
 from array import array
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+from django.db import OperationalError
 from django.db.models import Q
 
 logger = logging.getLogger(__name__)
+
+
+def _is_lock_error(exc: Exception) -> bool:
+    """True для блокировок SQLite ('database is locked' / 'table is locked')."""
+    text = str(exc).lower()
+    return 'database is locked' in text or 'database table is locked' in text
+
+
+def _retry_on_lock(fn, *, attempts: int = 5, delay_sec: float = 10.0):
+    """Повтор операции БД при блокировке SQLite.
+
+    При нескольких писателях (воркер, веб, индексация RAG) транзакция может
+    получить мгновенный 'database is locked': SQLite не ждёт в сценарии
+    «чтение переходит в запись, пока другой писатель ждёт своей очереди».
+    Все обёрнутые операции идемпотентны — безопасно повторить с паузой.
+    """
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except OperationalError as exc:
+            if not _is_lock_error(exc) or attempt == attempts - 1:
+                raise
+            logger.warning(
+                "SQLite locked (попытка %d/%d), повтор через %.0f с: %s",
+                attempt + 1, attempts, delay_sec, exc,
+            )
+            time.sleep(delay_sec)
 
 
 def pack_embedding(vec: list[float]) -> bytes:
@@ -129,7 +158,17 @@ class EmbeddingProvider:
 
     model_name: str = 'none'
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(
+        self,
+        texts: list[str],
+        input_type: str | None = None,
+    ) -> list[list[float]] | None:
+        """Векторы для текстов.
+
+        `input_type` — подсказка роли в поиске ('query' для запроса,
+        'passage' для индексируемых документов). Асимметричные модели
+        (например, NVIDIA NIM) требуют его, симметричные — игнорируют.
+        """
         raise NotImplementedError
 
 
@@ -138,7 +177,11 @@ class NoopEmbeddingProvider(EmbeddingProvider):
 
     model_name: str = 'none'
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(
+        self,
+        texts: list[str],
+        input_type: str | None = None,
+    ) -> list[list[float]] | None:
         return None
 
 
@@ -157,7 +200,11 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         self.base_url = (base_url or '').strip() or None
         self.timeout = timeout
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(
+        self,
+        texts: list[str],
+        input_type: str | None = None,
+    ) -> list[list[float]] | None:
         if not texts:
             return []
         if not self.api_key:
@@ -183,7 +230,11 @@ class GoogleEmbeddingProvider(EmbeddingProvider):
         self.api_key = (api_key or '').strip()
         self.model_name = model_name or 'text-embedding-004'
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(
+        self,
+        texts: list[str],
+        input_type: str | None = None,
+    ) -> list[list[float]] | None:
         if not texts:
             return []
         if not self.api_key:
@@ -219,22 +270,30 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
         base_url: str = 'http://localhost:11434/v1',
         model_name: str = 'nomic-embed-text',
         api_key: str = '',
-        timeout: float = 20.0,
+        timeout: float = 60.0,
     ):
         self.base_url = (base_url or 'http://localhost:11434/v1').rstrip('/')
         self.model_name = model_name or 'nomic-embed-text'
         self.api_key = (api_key or '').strip()
         self.timeout = timeout
 
-    def embed(self, texts: list[str]) -> list[list[float]] | None:
+    def embed(
+        self,
+        texts: list[str],
+        input_type: str | None = None,
+    ) -> list[list[float]] | None:
         if not texts:
             return []
         endpoint = self.base_url if self.base_url.endswith('/embeddings') else f"{self.base_url}/embeddings"
-        payload = json.dumps({'model': self.model_name, 'input': texts}).encode('utf-8')
+        payload = {'model': self.model_name, 'input': texts}
+        if input_type:
+            # Асимметричные модели (NVIDIA NIM) требуют input_type ('query' | 'passage').
+            payload['input_type'] = input_type
+        body = json.dumps(payload).encode('utf-8')
         headers = {'Content-Type': 'application/json'}
         if self.api_key:
             headers['Authorization'] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(endpoint, data=payload, headers=headers, method='POST')
+        req = urllib.request.Request(endpoint, data=body, headers=headers, method='POST')
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
@@ -300,10 +359,16 @@ def get_embedding_provider() -> EmbeddingProvider:
 
     if backend == 'openai_compat':
         api_key = _resolve_embedding_api_key('openai_compat')
+        raw_timeout = (os.environ.get('NAUTILUS_EMBEDDING_TIMEOUT_SEC') or '').strip()
+        try:
+            timeout = float(raw_timeout) if raw_timeout else 60.0
+        except ValueError:
+            timeout = 60.0
         return OpenAICompatEmbeddingProvider(
             base_url=base_url or 'http://localhost:11434/v1',
             model_name=model or 'nomic-embed-text',
             api_key=api_key,
+            timeout=timeout,
         )
 
     return NoopEmbeddingProvider()
@@ -354,7 +419,7 @@ class SQLiteVectorStore(VectorStoreBackend):
                 blob = None
                 dim = 0
 
-            KnowledgeChunk.objects.update_or_create(
+            _retry_on_lock(lambda: KnowledgeChunk.objects.update_or_create(
                 doc_id=doc_id,
                 chunk_index=chunk_index,
                 defaults={
@@ -370,13 +435,19 @@ class SQLiteVectorStore(VectorStoreBackend):
                     'embedding_dim': dim,
                     'embedding_blob': blob,
                 },
-            )
+            ))
             upserted += 1
 
         if kept_indices:
-            KnowledgeChunk.objects.filter(doc_id=doc_id).exclude(chunk_index__in=kept_indices).delete()
+            _retry_on_lock(
+                lambda: KnowledgeChunk.objects.filter(doc_id=doc_id)
+                .exclude(chunk_index__in=kept_indices)
+                .delete()
+            )
         else:
-            KnowledgeChunk.objects.filter(doc_id=doc_id).delete()
+            _retry_on_lock(
+                lambda: KnowledgeChunk.objects.filter(doc_id=doc_id).delete()
+            )
         return upserted
 
     def delete_by_doc(self, doc_id: str) -> int:
@@ -543,13 +614,17 @@ def index_rag_documents(
         if not to_embed_indices:
             # Remove any stale trailing chunks if the document shrank
             if len(existing_map) > len(pieces):
-                KnowledgeChunk.objects.filter(doc_id=doc_id, chunk_index__gte=len(pieces)).delete()
+                _retry_on_lock(
+                    lambda: KnowledgeChunk.objects
+                    .filter(doc_id=doc_id, chunk_index__gte=len(pieces))
+                    .delete()
+                )
             continue
 
         embed_failed = False
         if can_embed and to_embed_texts:
             try:
-                vectors = resolved_provider.embed(to_embed_texts)
+                vectors = resolved_provider.embed(to_embed_texts, input_type='passage')
                 if vectors is None:
                     embed_failed = True
                     error = error or 'Embedding provider returned None'

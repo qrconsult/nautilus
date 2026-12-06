@@ -268,50 +268,25 @@ def _fmt_price(val: float | None) -> str:
 def _call_openai_compat(
     base_url: str, api_key: str, model: str, messages: list[dict],
     usage_out: dict | None = None, *, max_tokens=None, timeout_sec=180,
+    used_model_out: dict | None = None, reasoning_out: dict | None = None,
 ) -> str:
-    url = base_url.rstrip('/') + '/chat/completions'
-    payload_data = {
-        'model': model or 'gpt-4o-mini',
-        'messages': messages,
-        'temperature': 0.3,
-    }
-    # max_tokens уходит только положительным целым: None, 0 и строки часть
-    # OpenAI-совместимых шлюзов отвергает вместе со всем запросом.
-    try:
-        max_tokens_int = 0 if isinstance(max_tokens, bool) else int(max_tokens)
-    except (TypeError, ValueError, OverflowError):
-        max_tokens_int = 0
-    if max_tokens_int > 0:
-        payload_data['max_tokens'] = max_tokens_int
-    payload = json.dumps(payload_data).encode('utf-8')
-    # timeout=0 у urlopen означал бы неблокирующий вызов, поэтому только > 0.
-    # bool и нечисловые значения тоже отбрасываются: float(True) — это 1 с.
-    if isinstance(timeout_sec, bool):
-        timeout_value = 0.0
-    else:
-        try:
-            timeout_value = float(timeout_sec)
-        except (TypeError, ValueError, OverflowError):
-            timeout_value = 0.0
-    if not 0 < timeout_value < float('inf'):
-        timeout_value = 180.0
-    headers = {'Content-Type': 'application/json'}
-    if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
-    req = urllib.request.Request(url, data=payload, headers=headers, method='POST')
-    with urllib.request.urlopen(req, timeout=timeout_value) as resp:
-        data = json.loads(resp.read().decode('utf-8'))
-    if usage_out is not None and isinstance(data.get('usage'), dict):
-        u = data['usage']
-        usage_out['tokens_in'] = u.get('prompt_tokens')
-        usage_out['tokens_out'] = u.get('completion_tokens')
-    choices = data.get('choices') or []
-    if not choices:
-        raise RuntimeError("Провайдер вернул пустой ответ.")
-    msg_obj = choices[0].get('message') or {}
-    content = str(msg_obj.get('content') or '').strip()
-    reasoning_raw = str(msg_obj.get('reasoning_content') or msg_obj.get('reasoning') or '').strip()
-    if reasoning_raw and '<think>' not in content:
+    """Вызов OpenAI-совместимого провайдера с перебором запасных моделей.
+
+    Каталог облачных моделей мигает (404/503), а «рассуждающие» модели при
+    малом лимите токенов возвращают пустой контент — поэтому основной вызов
+    защищён цепочкой: модель профиля, затем запасные из окружения. Ответившая
+    модель попадает в used_model_out, рассуждения — в reasoning_out.
+    """
+    from apps.decision.llm_client import chat_completions_with_fallback, fallback_models
+
+    content = chat_completions_with_fallback(
+        base_url, api_key, fallback_models(model), messages,
+        max_tokens=max_tokens, timeout_sec=timeout_sec,
+        usage_out=usage_out, used_model_out=used_model_out,
+        reasoning_out=reasoning_out,
+    )
+    reasoning_raw = str((reasoning_out or {}).get('reasoning') or '').strip()
+    if reasoning_raw and '<think' not in content.lower():
         return f"<think>\n{reasoning_raw}\n</think>\n{content}".strip()
     return content
 
@@ -1878,6 +1853,8 @@ class NautilusAdvisorService:
 
         set_advisor_stage(request_id, 'provider')
         _raise_if_advisor_cancelled(request_id)
+        used_model_info: dict = {}
+        reasoning_info: dict = {}
         provider_started = time.monotonic()
         try:
             if backend == 'hermes_cli':
@@ -1902,6 +1879,8 @@ class NautilusAdvisorService:
                     usage_out=provider_usage,
                     max_tokens=cfg.get('max_tokens'),
                     timeout_sec=cfg.get('timeout_sec') or 180,
+                    used_model_out=used_model_info,
+                    reasoning_out=reasoning_info,
                 )
             elif backend == 'google':
                 from google import genai
@@ -2089,6 +2068,10 @@ class NautilusAdvisorService:
                 # иначе карточка «провайдер: opencode_cli» противоречила бы режиму ответа.
                 'provider': used_mode,
                 'requested_provider': backend,
+                # Какая модель фактически ответила: при фолбэке это не та,
+                # что в профиле, — пользователь должен это видеть.
+                'model': (used_model_info or {}).get('model') or '',
+                'requested_model': str(cfg.get('model') or ''),
                 'tokens_in': provider_usage['tokens_in'],
                 'tokens_out': provider_usage['tokens_out'],
                 'cost_usd': None,
