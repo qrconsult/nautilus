@@ -236,20 +236,99 @@ def _active_llm_profile():
     return global_settings.active_llm_profile
 
 
+_PAIR_DETECT_STOPWORDS = frozenset({
+    'A', 'I', 'ON', 'IN', 'OR', 'AI', 'NO', 'SO', 'TO', 'DO', 'AT', 'BY',
+    'UP', 'US', 'IT', 'IS', 'AS', 'GO', 'ME', 'MY', 'WE', 'HE', 'IF', 'OF',
+    'OK', 'ALL', 'THE', 'AND', 'FOR', 'NOT', 'ONE', 'NEW', 'PRO', 'TOP', 'NOW',
+    'HOW', 'WHY', 'CAN', 'ARE', 'HAS', 'WAS', 'ITS', 'MAY', 'BIG', 'LOW', 'RUN',
+    'SET', 'BUY', 'GET', 'USE', 'OUT', 'DAY', 'WAY', 'ANY', 'SEE',
+})
+
+
+def _pair_base_key(pair: TradingPair) -> str:
+    return (pair.base_asset or pair.symbol.split('/')[0]).upper()
+
+
+def _prefer_perp_pair(candidates: list[TradingPair], preferred: TradingPair | None = None) -> TradingPair | None:
+    if not candidates:
+        return None
+    if preferred is not None and preferred in candidates:
+        return preferred
+    for p in candidates:
+        if ':USDT' in p.symbol:
+            return p
+    return candidates[0]
+
+
+def _mentioned_pairs_ordered(question: str, pairs, preferred: TradingPair | None = None) -> list[TradingPair]:
+    q_up = str(question or '').upper()
+    by_base: dict[str, list[TradingPair]] = {}
+    first_pos: dict[str, int] = {}
+    for p in pairs:
+        base = _pair_base_key(p)
+        if not base:
+            continue
+        if p.symbol.upper() in q_up:
+            pos = q_up.find(p.symbol.upper())
+        else:
+            if len(base) < 2 or base in _PAIR_DETECT_STOPWORDS:
+                continue
+            m = re.search(rf'\b{re.escape(base)}\b', q_up)
+            if not m:
+                continue
+            pos = m.start()
+        by_base.setdefault(base, []).append(p)
+        if base not in first_pos or pos < first_pos[base]:
+            first_pos[base] = pos
+
+    ordered_bases = sorted(by_base.keys(), key=lambda b: first_pos[b])
+    pref_base = _pair_base_key(preferred) if preferred is not None else ''
+    result: list[TradingPair] = []
+    for base in ordered_bases:
+        picked = _prefer_perp_pair(
+            by_base[base],
+            preferred if (preferred is not None and base == pref_base) else None,
+        )
+        if picked is not None:
+            result.append(picked)
+    return result
+
+
 def _detect_pair_from_question(
     question: str,
     pairs,
     fallback_pair: TradingPair | None,
     allow_first_fallback: bool = True,
 ) -> TradingPair | None:
-    q_up = str(question or '').upper()
-    for p in pairs:
-        base = (p.base_asset or p.symbol.split('/')[0]).upper()
-        if base and re.search(rf'\b{re.escape(base)}\b', q_up):
-            return p
+    mentioned = _mentioned_pairs_ordered(question, pairs, preferred=fallback_pair)
+    if mentioned:
+        if fallback_pair is not None and fallback_pair in mentioned:
+            # Если выбранная в селекторе пара явно упомянута в вопросе — берём её основной.
+            return fallback_pair
+        return mentioned[0]
     if fallback_pair is not None:
         return fallback_pair
-    return pairs.first() if allow_first_fallback else None
+    if not allow_first_fallback:
+        return None
+    pair_list = list(pairs[:50])
+    return _prefer_perp_pair(pair_list)
+
+
+def _detect_extra_mentioned_pairs(
+    question: str,
+    pairs,
+    primary_pair: TradingPair | None,
+    max_extra: int = 4,
+) -> list[TradingPair]:
+    primary_base = _pair_base_key(primary_pair) if primary_pair is not None else ''
+    extras: list[TradingPair] = []
+    for p in _mentioned_pairs_ordered(question, pairs):
+        if _pair_base_key(p) == primary_base:
+            continue
+        extras.append(p)
+        if len(extras) >= max_extra:
+            break
+    return extras
 
 
 def _fmt_price(val: float | None) -> str:
@@ -1554,6 +1633,46 @@ class NautilusAdvisorService:
                     tech_lines.append(sc_cone['summary_line'])
             except Exception as exc:
                 logger.debug("Advisor macro analogs unavailable for %s: %s", pair.symbol, exc)
+
+            extra_pairs = _detect_extra_mentioned_pairs(q, pairs, pair, max_extra=4)
+            if extra_pairs:
+                extra_lines: list[str] = []
+                for ex_pair in extra_pairs:
+                    ex_payload = compute_chart_payload(
+                        ex_pair,
+                        timeframe=tf,
+                        indicator_keys=('ema200', 'triple_supertrend', 'rsi14'),
+                        limit=220,
+                        fetch_if_missing=False,
+                    )
+                    ex_candles = ex_payload.get('candles') or []
+                    if not ex_candles:
+                        extra_lines.append(f"  - {ex_pair.symbol} ({tf}): нет закрытых свечей в локальной БД")
+                        continue
+                    ex_last = ex_candles[-1]['close']
+                    ex_ov = ex_payload.get('overlays') or {}
+                    ex_sub = ex_payload.get('subpanes') or {}
+                    ex_ema200 = ex_ov.get('ema200', [])[-1]['value'] if ex_ov.get('ema200') else None
+                    ex_rsi = ex_sub.get('rsi14', [])[-1]['value'] if ex_sub.get('rsi14') else None
+                    ex_stb = sum(1 for k in ('st_1', 'st_2', 'st_3') if ex_ov.get(k) and ex_ov[k][-1].get('color') == '#26a69a')
+                    ex_str = sum(1 for k in ('st_1', 'st_2', 'st_3') if ex_ov.get(k) and ex_ov[k][-1].get('color') == '#ef5350')
+                    ex_sig = evaluate_active_strategy(ex_pair, account, global_settings=gs, timeframe=tf)
+                    ex_parts = [f"{ex_pair.symbol} last={_fmt_price(ex_last)} (свечей: {len(ex_candles)})"]
+                    if ex_ema200 and ex_last:
+                        dist = ((ex_last - ex_ema200) / ex_ema200) * 100.0
+                        ex_parts.append(f"{'>' if dist >= 0 else '<'}EMA200 {dist:+.1f}% ({_fmt_price(ex_ema200)})")
+                    if ex_stb or ex_str:
+                        ex_parts.append(f"ST {ex_stb}↑/{ex_str}↓")
+                    if ex_rsi is not None:
+                        ex_parts.append(f"RSI {ex_rsi:.1f}")
+                    ex_parts.append(
+                        f"{ex_sig.get('strategy_label') or gs.strategy_mode}: "
+                        f"{str(ex_sig.get('action') or 'HOLD').upper()}"
+                    )
+                    extra_lines.append("  - " + " | ".join(ex_parts))
+                if extra_lines:
+                    tech_lines.append(f"Дополнительные упомянутые в вопросе инструменты ({tf}):")
+                    tech_lines.extend(extra_lines)
         elif explicit_all and pairs.exists():
             from apps.market_data.bootstrap_pool import LIQUID_PRIORITY_SYMBOLS
             from apps.strategies.resolver import evaluate_active_strategy

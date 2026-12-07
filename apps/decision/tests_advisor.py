@@ -1103,3 +1103,70 @@ class AdvisorLegacyKeyPortabilityTests(TestCase):
         NautilusAdvisorService.save_config({'backend': 'google', 'api_key': ''})
 
         self.assertEqual(self.credential.get_key(), '')
+
+
+class AdvisorMultiTickerAndCancelTests(TestCase):
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        from apps.exchanges.models import ExchangeAccount, TradingPair
+        from apps.market_data.models import Candle
+
+        self.user = User.objects.create_user(username='adv_multi_u', password='pw')
+        self.account = ExchangeAccount.objects.create(user=self.user, name='Bybit', exchange_id='bybit')
+        self.btc = TradingPair.objects.create(
+            exchange=self.account, symbol='BTC/USDT:USDT', base_asset='BTC', quote_asset='USDT', is_active=True,
+        )
+        self.xrp_spot = TradingPair.objects.create(
+            exchange=self.account, symbol='XRP/USDT', base_asset='XRP', quote_asset='USDT', is_active=True,
+        )
+        self.xrp_perp = TradingPair.objects.create(
+            exchange=self.account, symbol='XRP/USDT:USDT', base_asset='XRP', quote_asset='USDT', is_active=True,
+        )
+        base_dt = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+        rows = []
+        for idx in range(40):
+            ts = base_dt + timedelta(days=idx)
+            rows.append(Candle(
+                pair=self.btc, timeframe='1d', timestamp=ts,
+                open=50000 + idx * 100, high=50100 + idx * 100, low=49900 + idx * 100, close=50050 + idx * 100, volume=100,
+            ))
+            rows.append(Candle(
+                pair=self.xrp_perp, timeframe='1d', timestamp=ts,
+                open=0.80 + idx * 0.002, high=0.82 + idx * 0.002, low=0.79 + idx * 0.002, close=0.81 + idx * 0.002, volume=1000,
+            ))
+        Candle.objects.bulk_create(rows)
+
+    def test_detect_pair_prefers_usdt_perp_over_spot(self):
+        from apps.decision.advisor import _detect_pair_from_question
+        from apps.exchanges.models import TradingPair
+
+        pairs = TradingPair.objects.filter(exchange=self.account, is_active=True).order_by('symbol')
+        picked = _detect_pair_from_question('Что по XRP сейчас?', pairs, self.btc)
+        self.assertEqual(picked, self.xrp_perp)
+
+    def test_build_market_context_includes_extra_mentioned_pair_technicals(self):
+        with patch('apps.decision.rag._memory_root', return_value=Path(tempfile.gettempdir()) / 'nonexistent_kn_dir'):
+            ctx = NautilusAdvisorService._build_market_context(
+                'Брат, оцени btc и xrp', self.account, 'BTC/USDT:USDT', '1d',
+            )
+        self.assertEqual(ctx['pair_symbol'], 'BTC/USDT:USDT')
+        joined = '\n'.join(ctx['tech_lines'])
+        self.assertIn('Дополнительные упомянутые в вопросе инструменты (1d):', joined)
+        self.assertIn('XRP/USDT:USDT last=', joined)
+        self.assertIn('свечей: 40', joined)
+
+    def test_ask_endpoint_returns_200_when_cancelled_by_user(self):
+        from apps.decision.advisor import AdvisorCancelledError
+
+        client = Client()
+        client.force_login(self.user)
+        with patch('apps.decision.advisor.NautilusAdvisorService.ask', side_effect=AdvisorCancelledError('Запрос отменён пользователем.')):
+            resp = client.post(
+                '/api/advisor/ask/',
+                data=json.dumps({'action': 'ask', 'account_id': self.account.id, 'question': 'BTC'}),
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertFalse(payload['ok'])
+        self.assertTrue(payload['cancelled'])

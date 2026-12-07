@@ -19,6 +19,7 @@ from apps.accounts.services import safe_int
 from apps.core.models import SystemHeartbeat
 from apps.core.runtime_manager import RuntimeServiceManager
 from apps.decision.advisor import (
+    AdvisorCancelledError,
     NautilusAdvisorService,
     cancel_advisor_request,
     get_advisor_queue_size,
@@ -2054,6 +2055,8 @@ def api_advisor_ask(request):
             model_override=str(data.get('model') or '').strip() or None,
             attach_context=attach_context,
         )
+    except AdvisorCancelledError as exc:
+        return JsonResponse({'ok': False, 'cancelled': True, 'error': str(exc)}, status=200)
     except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
     chats = NautilusAdvisorService.list_chats(user=request.user)

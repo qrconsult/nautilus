@@ -294,8 +294,16 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
         if self.api_key:
             headers['Authorization'] = f"Bearer {self.api_key}"
         req = urllib.request.Request(endpoint, data=body, headers=headers, method='POST')
+        req_timeout = self.timeout
+        if input_type == 'query':
+            raw_q_timeout = (os.environ.get('NAUTILUS_EMBEDDING_QUERY_TIMEOUT_SEC') or '').strip()
+            try:
+                q_timeout = float(raw_q_timeout) if raw_q_timeout else 8.0
+            except ValueError:
+                q_timeout = 8.0
+            req_timeout = min(self.timeout, max(1.0, q_timeout))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
             items = data.get('data') or []
             items = sorted(items, key=lambda item: item.get('index', 0))

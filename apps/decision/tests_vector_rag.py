@@ -785,3 +785,34 @@ class HybridVectorRAGTests(TestCase):
         self.assertEqual(len(vectors), 250)
         self.assertEqual(vectors[0], [float(len('chunk-0')), 1.0])
         self.assertEqual(vectors[-1], [float(len('chunk-249')), 1.0])
+
+    def test_openai_compat_caps_interactive_query_timeout_but_keeps_passage_timeout(self):
+        seen_timeouts: list[float] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({'data': [{'index': 0, 'embedding': [0.1, 0.2]}]}).encode('utf-8')
+
+        def _fake_urlopen(req, timeout=20.0):
+            seen_timeouts.append(timeout)
+            return _FakeResp()
+
+        prov = OpenAICompatEmbeddingProvider(
+            base_url='https://integrate.api.nvidia.com/v1',
+            model_name='nvidia/nemotron-3.5-embed-8b',
+            api_key='nvapi-test',
+            timeout=60.0,
+        )
+        with patch('apps.decision.vector_store.urllib.request.urlopen', side_effect=_fake_urlopen):
+            prov.embed(['запрос'], input_type='query')
+            prov.embed(['документ'], input_type='passage')
+
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertLessEqual(seen_timeouts[0], 8.0)
+        self.assertEqual(seen_timeouts[1], 60.0)
