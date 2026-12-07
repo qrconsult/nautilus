@@ -1091,3 +1091,23 @@ class AdvisorProfilesApiTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+    def test_advisor_page_renders_structured_provider_ui_and_model_pickers(self):
+        resp = self.client.get('/advisor/')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        for marker in (
+            'id="advActiveProviderCard"',
+            'id="cfgProfileModelSelect"',
+            'id="advChatModelSelect"',
+            'id="cfgProfileSaveAndActivate"',
+            'id="cfgBehaviorAccordion"',
+            'id="cfgLegacyAccordion"',
+        ):
+            self.assertIn(marker, html)
+
+        self.client.force_login(User.objects.create_user('plain_ui', password='pass'))
+        non_staff = self.client.get('/advisor/').content.decode('utf-8')
+        self.assertNotIn('id="advActiveProviderCard"', non_staff)
+        self.assertNotIn('id="cfgProfileModelSelect"', non_staff)
+        self.assertIn('id="advChatModelSelect"', non_staff)
