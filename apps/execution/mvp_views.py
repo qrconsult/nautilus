@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 
@@ -26,7 +27,11 @@ from apps.decision.advisor import (
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.models import LLMProviderProfile
 from apps.decision.provider_probe import probe_full, probe_quick
-from apps.decision.provider_registry import clear_active_profile
+from apps.decision.provider_registry import (
+    CLI_PROVIDER_BINARIES,
+    CLI_PROVIDER_KINDS,
+    clear_active_profile,
+)
 from apps.decision.rag import KnowledgeRAGService
 from apps.decision.sources import KnowledgeSourcesService
 from apps.execution.terminal_api import (
@@ -308,7 +313,12 @@ _MATCH_HUMAN = {
 
 
 _KNOWLEDGE_ANALOG_CACHE: dict[tuple, tuple[float, dict]] = {}
-_KNOWLEDGE_ANALOG_TTL_SEC = 120.0
+_KNOWLEDGE_ANALOG_TTL_SEC = 600.0
+
+
+def clear_knowledge_analog_cache() -> None:
+    """Сбросить кэш макро-аналогов после синхронизации фундаментальных данных."""
+    _KNOWLEDGE_ANALOG_CACHE.clear()
 
 
 def _cached_knowledge_analogs(symbol: str) -> dict:
@@ -561,29 +571,36 @@ def api_knowledge_fundamentals(request):
     if action != 'sync':
         return _error(f"Неизвестное действие: {action}", 400)
 
-    from apps.decision.vector_store import index_rag_documents
-    from apps.market_data.fundamentals_ingestion import FundamentalIngestionService
+    from apps.decision.pipeline import KnowledgeJobManager
 
-    sync_res = FundamentalIngestionService.sync_all(backfill_days=30, include_daily=True)
-    rag_res = index_rag_documents()
-    try:
-        from apps.decision.clustering import NarrativeClusteringService
-        from apps.decision.event_extractor import EventExtractionService
-        from apps.decision.event_impact import EventImpactService
+    run_async = bool(data.get('background')) or (data.get('sync') is False)
+    job, reused = KnowledgeJobManager.enqueue_or_reuse(
+        kind='fundamentals',
+        user_id=request.user.id,
+        sync=not run_async,
+    )
+    job_data = KnowledgeJobManager.serialize_job(job)
+    if run_async:
+        return JsonResponse({
+            'ok': True,
+            'reused': reused,
+            'job_id': str(job.id),
+            'job': job_data,
+        }, status=200 if reused else 202)
 
-        EventExtractionService.extract_pending(source_kinds=('geo', 'macro'), use_llm=False)
-        NarrativeClusteringService.cluster_recent()
-        EventImpactService.backfill_pending(limit=60)
-    except Exception:
-        pass
+    if job.status == 'FAILED':
+        return _error(job.error_text or "Ошибка обновления фундаментальных данных.", 500)
+
+    summary = job_data.get('summary') or {}
+    sync_payload = summary.get('sync') or {'total_count': 0, 'errors': {}}
+    rag_res = summary.get('rag_index') or {}
     symbol = str(data.get('symbol') or 'BTC/USDT:USDT').strip()
     ctx = _build_knowledge_fundamental_context(symbol=symbol)
     return JsonResponse({
         'ok': True,
-        'sync': {
-            'total_count': sync_res.get('total_count', 0),
-            'errors': sync_res.get('errors') or {},
-        },
+        'job_id': str(job.id),
+        'job': job_data,
+        'sync': sync_payload,
         'rag_index': rag_res,
         **ctx,
     })
@@ -712,7 +729,7 @@ def api_knowledge_sources(request):
             if not cfg.get('enabled'):
                 return _error(
                     "LLM-провайдер не настроен. В настройках Советника выберите "
-                    "OpenAI-compat / Gemini / Anthropic / OpenCode CLI / Hermes CLI.",
+                    "OpenAI-compat / Gemini / Anthropic / OpenCode CLI / Hermes CLI / Antigravity CLI (agy).",
                     400,
                 )
 
@@ -1521,9 +1538,8 @@ def api_advisor_config(request):
     return JsonResponse({'ok': True, 'config': saved})
 
 
-# Профили, которые можно сделать активными: остальные виды провайдера
-# советник обслуживать не умеет.
-_LLM_ACTIVATABLE_KINDS = ('openai_compat', 'google', 'anthropic')
+# Профили, которые можно сделать активными: OpenAI-compat, Gemini, Anthropic и CLI-провайдеры.
+_LLM_ACTIVATABLE_KINDS = ('openai_compat', 'google', 'anthropic', *CLI_PROVIDER_KINDS)
 _LLM_PROFILE_KINDS = tuple(kind for kind, _label in LLMProviderProfile.KIND_CHOICES)
 
 
@@ -1542,6 +1558,8 @@ def _llm_profile_payload(profile: LLMProviderProfile) -> dict:
     Ключ наружу не отдаётся ни в каком виде — только признак `has_api_key`:
     секрет не должен попасть ни в JSON, ни в шаблон, ни в лог.
     """
+    is_cli = profile.kind in CLI_PROVIDER_KINDS
+    cli_installed = bool(shutil.which(CLI_PROVIDER_BINARIES[profile.kind])) if is_cli else None
     return {
         'id': profile.pk,
         'name': profile.name,
@@ -1552,6 +1570,8 @@ def _llm_profile_payload(profile: LLMProviderProfile) -> dict:
         'timeout_sec': profile.timeout_sec,
         'is_active': profile.is_active,
         'has_api_key': profile.has_key,
+        'is_cli': is_cli,
+        'cli_installed': cli_installed,
     }
 
 
@@ -1589,7 +1609,12 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
         profile.is_active = data['is_active']
     if isinstance(data.get('extra_headers'), dict):
         profile.extra_headers = data['extra_headers']
-    if data.get('clear_api_key'):
+    if kind in CLI_PROVIDER_KINDS:
+        # Локальные CLI-провайдеры работают через установленный бинарник и не
+        # используют API-ключи или внешний base_url.
+        profile.api_key = ''
+        profile.base_url = ''
+    elif data.get('clear_api_key'):
         profile.api_key = ''
     else:
         new_key = str(data.get('api_key') or '').strip()
@@ -1602,11 +1627,11 @@ def _llm_profile_from_request(data: dict, profile: LLMProviderProfile | None = N
             # сохранённый — ниже профиль без ключа выйдет из работы.
             profile.api_key = ''
     profile.save()
-    if not profile.api_key or not profile.is_active:
-        # Активный профиль без ключа или с признаком «отключён» перестаёт быть
-        # системным: `get_config` тогда откатывается к AdvisorCredential или
-        # переменной окружения и отправляет чужой ключ на адрес этого профиля.
-        # Стереть ключ при этом разрешено — профиль просто выходит из работы.
+    requires_key = profile.kind not in CLI_PROVIDER_KINDS
+    kind_changed = previous_kind is not None and previous_kind != kind
+    if (requires_key and not profile.api_key) or not profile.is_active or kind_changed:
+        # Активный профиль без обязательного ключа, с признаком «отключён»
+        # или после смены типа перестаёт быть системным.
         _clear_active_llm_profile(profile)
     return profile, None
 
@@ -1761,14 +1786,19 @@ def api_advisor_profiles(request):
         _clear_active_llm_profile(profile)
         return JsonResponse({'ok': True, 'profile': _llm_profile_payload(profile)})
 
-    if not profile.has_key:
-        return _error("Нельзя активировать профиль без API-ключа.", 400)
-    if profile.kind == 'openai_compat' and not str(profile.base_url or '').strip():
-        # С ключом и пустым адресом советник отправил бы этот ключ на публичный
-        # адрес OpenAI — тот же случай, который `probe` отказывается проверять.
-        # Gemini и Anthropic адрес не используют, поэтому для них проверки нет:
-        # иначе такой профиль нельзя было бы активировать вовсе (поле скрыто).
-        return _error("Укажите адрес API (base_url) перед активацией.", 400)
+    if profile.kind in CLI_PROVIDER_KINDS:
+        binary = CLI_PROVIDER_BINARIES[profile.kind]
+        if not shutil.which(binary):
+            return _error(f"CLI '{binary}' не найден в PATH.", 400)
+    else:
+        if not profile.has_key:
+            return _error("Нельзя активировать профиль без API-ключа.", 400)
+        if profile.kind == 'openai_compat' and not str(profile.base_url or '').strip():
+            # С ключом и пустым адресом советник отправил бы этот ключ на публичный
+            # адрес OpenAI — тот же случай, который `probe` отказывается проверять.
+            # Gemini и Anthropic адрес не используют, поэтому для них проверки нет:
+            # иначе такой профиль нельзя было бы активировать вовсе (поле скрыто).
+            return _error("Укажите адрес API (base_url) перед активацией.", 400)
     if profile.kind not in _LLM_ACTIVATABLE_KINDS:
         return _error("Этот тип провайдера нельзя сделать активным.", 400)
     # Активация возвращает профиль в работу, даже если он был отключён.

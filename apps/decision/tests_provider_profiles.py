@@ -5,7 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 from cryptography.fernet import InvalidToken
@@ -1080,3 +1080,83 @@ class LLMProviderProfileAdminTests(TestCase):
 
         self.assertTrue(clear_active_profile(active))
         self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)
+
+
+class CliProfileSupportTests(TestCase):
+    """CLI-провайдеры (OpenCode, Hermes, Antigravity agy) в реестре профилей."""
+
+    def test_parse_model_lines_extracts_tab_separated_agy_models(self):
+        from apps.decision.advisor import _parse_model_lines
+
+        raw = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
+        )
+        self.assertEqual(
+            _parse_model_lines(raw),
+            ['gemini-4-neon-high', 'claude-sonnet-5-5-medium'],
+        )
+
+    def test_call_agy_cli_attaches_print_flag_with_equals_and_strips_ansi(self):
+        from apps.decision.advisor import _call_agy_cli
+
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = 0
+        fake_proc.returncode = 0
+        fake_proc.communicate.return_value = ('\x1b[32mOK\x1b[0m\n', '')
+        with patch('apps.decision.advisor.shutil.which', return_value='C:/bin/agy.exe'), \
+             patch('apps.decision.advisor.subprocess.Popen', return_value=fake_proc) as mock_popen:
+            answer = _call_agy_cli('Привет', model='gemini-4-neon-high', timeout_sec=30)
+
+        self.assertEqual(answer, 'OK')
+        cmd = mock_popen.call_args.args[0]
+        self.assertEqual(
+            cmd[:5],
+            ['C:/bin/agy.exe', '--output-format', 'text', '--disable-slash-commands', '--model'],
+        )
+        self.assertEqual(cmd[5], 'gemini-4-neon-high')
+        self.assertEqual(cmd[6], '--print=Привет')
+
+    def test_probe_quick_and_full_for_cli_kinds(self):
+        with patch('apps.decision.provider_probe.shutil.which', return_value='C:/bin/agy.exe'), \
+             patch(
+                 'apps.decision.advisor.NautilusAdvisorService.list_models',
+                 return_value={'ok': True, 'backend': 'agy_cli', 'models': ['m1'], 'detail': 'ok'},
+             ):
+            q_res = probe_quick({'kind': 'agy_cli'})
+        self.assertTrue(q_res['ok'])
+        self.assertEqual(q_res['models'], ['m1'])
+
+        with patch('apps.decision.provider_probe.shutil.which', return_value=None):
+            missing_q = probe_quick({'kind': 'opencode_cli'})
+            missing_f = probe_full({'kind': 'hermes_cli'})
+        self.assertFalse(missing_q['ok'])
+        self.assertIn('не найден', missing_q['detail'])
+        self.assertFalse(missing_f['ok'])
+        self.assertIn('не найден', missing_f['detail'])
+
+        with patch('apps.decision.provider_probe.shutil.which', return_value='C:/bin/agy.exe'), \
+             patch('apps.decision.advisor._call_agy_cli', return_value='ok'):
+            f_res = probe_full({'kind': 'agy_cli', 'default_model': 'gemini-4-neon-high'})
+        self.assertTrue(f_res['ok'])
+        self.assertEqual(f_res['answer'], 'ok')
+        self.assertFalse(f_res['reasoning_only'])
+
+    def test_cli_profile_does_not_configure_verdicts_and_does_not_burn_attempts(self):
+        from apps.decision.verdicts import SignalVerdictService, VerdictConfigError, _call_provider
+
+        profile = LLMProviderProfile.objects.create(
+            name='AGY', kind='agy_cli', default_model='gemini-4-neon-high',
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        self.assertFalse(SignalVerdictService.is_configured())
+        cfg = NautilusAdvisorService.get_config(mask_secret=False)
+        self.assertEqual(cfg['backend'], 'agy_cli')
+        self.assertEqual(cfg['api_key'], '')
+
+        with self.assertRaises(VerdictConfigError):
+            _call_provider('agy_cli', 'gemini-4-neon-high', '', 'sys', 'user', 10)

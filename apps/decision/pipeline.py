@@ -329,6 +329,39 @@ class KnowledgeJobManager:
                     raise RuntimeError(
                         'LLM-переразбор не выполнен: ' + _humanize_llm_error(first_err)
                     )
+            elif job.kind == 'fundamentals':
+                from apps.decision.clustering import NarrativeClusteringService
+                from apps.decision.event_extractor import EventExtractionService
+                from apps.decision.event_impact import EventImpactService
+                from apps.decision.vector_store import index_rag_documents
+                from apps.market_data.fundamentals_ingestion import FundamentalIngestionService
+
+                _update('fetching_fundamentals', 15, 0, 4)
+                raw_sync = FundamentalIngestionService.sync_all(backfill_days=30, include_daily=True)
+                _update('indexing_rag', 55, 1, 4)
+                rag_res = index_rag_documents()
+                try:
+                    _update('extracting_events', 75, 2, 4)
+                    EventExtractionService.extract_pending(source_kinds=('geo', 'macro'), use_llm=False)
+                    _update('clustering', 85, 3, 4)
+                    NarrativeClusteringService.cluster_recent()
+                    _update('scoring_impacts', 92, 4, 4)
+                    EventImpactService.backfill_pending(limit=60)
+                except Exception:
+                    pass
+                try:
+                    from apps.execution.mvp_views import clear_knowledge_analog_cache
+
+                    clear_knowledge_analog_cache()
+                except Exception:
+                    pass
+                total_cnt = int((raw_sync or {}).get('total_count', 0) or 0)
+                errs_dict = (raw_sync or {}).get('errors') or {}
+                pipe_res = {
+                    'sync': {'total_count': total_cnt, 'errors': errs_dict},
+                    'rag_index': rag_res,
+                }
+                sync_res = {'synced': [], 'errors': list(errs_dict.values())}
             else:
                 if job.source_id:
                     is_yt = job.kind in ('youtube', 'youtube_backfill') or job.source_id.startswith('yt_')
@@ -416,12 +449,15 @@ class KnowledgeJobManager:
                 'errors': sync_res.get('errors') or [],
                 **pipe_res,
             }
+            done_count = len(summary['synced'])
+            if job.kind == 'fundamentals':
+                done_count = int(((summary.get('sync') or {}).get('total_count')) or 0)
             KnowledgeSyncJob.objects.filter(id=job_id).update(
                 status='DONE',
                 stage='done',
                 progress_pct=100,
-                processed_items=len(summary['synced']),
-                total_items=len(summary['synced']),
+                processed_items=done_count,
+                total_items=done_count,
                 summary_json=summary,
                 error_text='',
                 finished_at=timezone.now(),

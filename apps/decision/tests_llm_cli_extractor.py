@@ -85,7 +85,8 @@ class CliBackendConfigTests(SimpleTestCase):
     def test_cli_backends_are_supported(self):
         self.assertIn('opencode_cli', LLM_BACKENDS)
         self.assertIn('hermes_cli', LLM_BACKENDS)
-        self.assertEqual(set(CLI_LLM_BACKENDS), {'opencode_cli', 'hermes_cli'})
+        self.assertIn('agy_cli', LLM_BACKENDS)
+        self.assertEqual(set(CLI_LLM_BACKENDS), {'opencode_cli', 'hermes_cli', 'agy_cli'})
 
     def test_opencode_cli_config_is_enabled_without_api_key(self):
         advisor_cfg = {
@@ -148,6 +149,16 @@ class CliCallRoutingTests(SimpleTestCase):
             out = LLMExtractorClient._call_cli(cfg, 'текст')
         self.assertEqual(out, '{"ok": true}')
         self.assertEqual(fake.call_args.kwargs['model'], 'hermes/x')
+
+    def test_agy_route_uses_agy_cli(self):
+        cfg = {'backend': 'agy_cli', 'model': 'gemini-4-neon-high', 'cli': True}
+        with patch('apps.decision.advisor._call_agy_cli', return_value='{"ok": true}') as fake:
+            out = LLMExtractorClient._call_cli(cfg, 'текст события')
+        self.assertEqual(out, '{"ok": true}')
+        args, kwargs = fake.call_args
+        self.assertIn('текст события', args[0])
+        self.assertIn('JSON', args[0])
+        self.assertEqual(kwargs['model'], 'gemini-4-neon-high')
 
 
 class JsonPayloadParsingTests(SimpleTestCase):

@@ -794,6 +794,9 @@
                         <option value="openai_compat">OpenAI-совместимый</option>
                         <option value="google">Google Gemini</option>
                         <option value="anthropic">Anthropic</option>
+                        <option value="opencode_cli">OpenCode CLI (локальный)</option>
+                        <option value="hermes_cli">Hermes CLI (локальный)</option>
+                        <option value="agy_cli">Antigravity CLI (agy)</option>
                     </select>
                 </div>
                 <div id="cfgProfileBaseUrlRow">
@@ -801,7 +804,7 @@
                     <input type="text" id="cfgProfileBaseUrl" class="ds-input" placeholder="https://integrate.api.nvidia.com/v1">
                 </div>
                 <div id="cfgProfileBaseUrlHint" class="small text-muted-ds"></div>
-                <div>
+                <div id="cfgProfileKeyRow">
                     <label class="small text-muted-ds mb-1 d-block" for="cfgProfileKey">API-ключ <span id="cfgProfileKeyState" class="text-muted-ds"></span></label>
                     <input type="password" id="cfgProfileKey" class="ds-input" autocomplete="new-password" placeholder="Оставьте пустым, чтобы не менять">
                     <label class="d-flex align-items-center gap-2 small mt-1">
@@ -884,6 +887,7 @@
                             <option value="quant_local">Quant Local (без ключей)</option>
                             <option value="hermes_cli">Hermes Agent (локальный CLI){% if advisor_config.hermes_installed %} ✓{% endif %}</option>
                             <option value="opencode_cli">OpenCode (локальный CLI / Free){% if advisor_config.opencode_installed %} ✓{% endif %}</option>
+                            <option value="agy_cli">Antigravity CLI (agy){% if advisor_config.agy_installed %} ✓{% endif %}</option>
                             <option value="openai_compat">OpenAI-совм. / Ollama / OpenRouter / DeepSeek</option>
                             <option value="google">Google Gemini API</option>
                             <option value="anthropic">Anthropic Claude API</option>
@@ -1351,10 +1355,27 @@
         return String(Math.round(num * 10) / 10);
     }
 
+    function isCliKind(kind) {
+        return kind === 'opencode_cli' || kind === 'hermes_cli' || kind === 'agy_cli';
+    }
+
     function profileKindLabel(kind) {
         if (kind === 'google') return 'Google Gemini';
         if (kind === 'anthropic') return 'Anthropic';
+        if (kind === 'opencode_cli') return 'OpenCode CLI';
+        if (kind === 'hermes_cli') return 'Hermes CLI';
+        if (kind === 'agy_cli') return 'Antigravity CLI (agy)';
         return 'OpenAI-совместимый';
+    }
+
+    function profileStateLabel(profile) {
+        if (activeProfileId !== null && String(profile.id) === String(activeProfileId)) {
+            return 'системный';
+        }
+        if (isCliKind(profile.kind)) {
+            return profile.cli_installed ? 'CLI установлен' : 'CLI не найден';
+        }
+        return profile.has_api_key ? 'ключ сохранён' : 'без ключа';
     }
 
     function findProfile(id) {
@@ -1376,29 +1397,39 @@
         // «Системный» — только признак активного профиля из настроек.
         // is_active сам по себе ничего не значит: профиль без ключа остаётся
         // включённым, но системным не является.
-        var state = (activeProfileId !== null && String(profile.id) === String(activeProfileId))
-            ? 'системный'
-            : (profile.has_api_key ? 'ключ сохранён' : 'без ключа');
+        var state = profileStateLabel(profile);
         if (stateEl) {
             stateEl.textContent = 'Профиль: ' + profile.name + ' — ' + profileKindLabel(profile.kind)
                 + '. Состояние: ' + state + '.';
         }
-        if (keyEl) keyEl.textContent = profile.has_api_key ? '(ключ сохранён)' : '(ключ не задан)';
+        if (keyEl) {
+            keyEl.textContent = isCliKind(profile.kind)
+                ? '(ключ не требуется)'
+                : (profile.has_api_key ? '(ключ сохранён)' : '(ключ не задан)');
+        }
     }
 
     function syncProfileKindUi() {
         var kindEl = document.getElementById('cfgProfileKind');
         var row = document.getElementById('cfgProfileBaseUrlRow');
+        var keyRow = document.getElementById('cfgProfileKeyRow');
         var hint = document.getElementById('cfgProfileBaseUrlHint');
         if (!kindEl || !row) return;
-        var isCompat = kindEl.value === 'openai_compat';
-        // Адрес прячем, но не стираем: при возврате к OpenAI-совместимому
-        // типу сохранённое значение должно остаться на месте.
+        var kind = kindEl.value;
+        var isCompat = kind === 'openai_compat';
+        var isCli = isCliKind(kind);
+        // Адрес и ключ прячем, но не стираем в DOM: при возврате к OpenAI-совместимому
+        // типу введённые значения должны остаться на месте.
         row.style.display = isCompat ? '' : 'none';
+        if (keyRow) keyRow.style.display = isCli ? 'none' : '';
         if (hint) {
-            hint.textContent = isCompat
-                ? 'Адрес нужен для Ollama, OpenRouter, NVIDIA NIM и других OpenAI-совместимых сервисов.'
-                : 'Для этого типа провайдера адрес API не используется: важны только ключ и модель.';
+            if (isCli) {
+                hint.textContent = 'Локальный CLI-провайдер: API-ключ и адрес не требуются — используется установленный CLI.';
+            } else if (isCompat) {
+                hint.textContent = 'Адрес нужен для Ollama, OpenRouter, NVIDIA NIM и других OpenAI-совместимых сервисов.';
+            } else {
+                hint.textContent = 'Для этого типа провайдера адрес API не используется: важны только ключ и модель.';
+            }
         }
     }
 
@@ -1525,9 +1556,7 @@
             profilesList.forEach(function (p) {
                 var opt = document.createElement('option');
                 opt.value = String(p.id);
-                var state = (activeProfileId !== null && String(p.id) === String(activeProfileId))
-                    ? 'системный'
-                    : (p.has_api_key ? 'ключ сохранён' : 'без ключа');
+                var state = profileStateLabel(p);
                 opt.textContent = p.name + ' — ' + profileKindLabel(p.kind) + ' · ' + state;
                 sel.appendChild(opt);
             });
@@ -1551,7 +1580,9 @@
         // вендора нельзя перенести на хост другого. Об этом надо сказать,
         // иначе пропажа ключа выглядит как сбой.
         var kindChangedNoKey = !!(previous
+            && previous.has_api_key
             && (previous.kind || '') !== (form.kind || '')
+            && !isCliKind(form.kind)
             && !form.api_key);
         form.action = form.profile_id ? 'update' : 'create';
         setBtnBusy('cfgProfileSave', true, 'Сохраняю…', 'Сохранить профиль');

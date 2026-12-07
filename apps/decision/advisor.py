@@ -22,6 +22,7 @@ from django.conf import settings
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
 from apps.decision.arbiter import SignalArbiter
 from apps.decision.influencer_context import InfluencerContextService
+from apps.decision.provider_registry import CLI_PROVIDER_BINARIES, CLI_PROVIDER_KINDS
 from apps.decision.rag import KnowledgeRAGService
 from apps.execution.models import Position, TradeProposal
 from apps.exchanges.models import TradingPair
@@ -34,6 +35,7 @@ ALLOWED_BACKENDS = (
     'quant_local',
     'hermes_cli',
     'opencode_cli',
+    'agy_cli',
     'openai_compat',
     'google',
     'anthropic',
@@ -592,6 +594,91 @@ def _call_opencode_cli(
     raise ProviderTransientError('Провайдер не ответил: бюджет времени на попытки исчерпан.')
 
 
+_AGY_CLI_DEFAULT_TIMEOUT_SEC = 90
+_AGY_CLI_MAX_PROMPT_CHARS = 24000
+
+
+def _call_agy_cli(
+    prompt: str,
+    model: str = '',
+    request_id: str | None = None,
+    timeout_sec: float = _AGY_CLI_DEFAULT_TIMEOUT_SEC,
+) -> str:
+    """Однократный неинтерактивный вызов Antigravity CLI (`agy --print=...`)."""
+    agy_bin = shutil.which('agy')
+    if not agy_bin:
+        raise ProviderFatalError("CLI 'agy' не найден в PATH.")
+
+    clean_prompt = str(prompt or '').strip()
+    if len(clean_prompt) > _AGY_CLI_MAX_PROMPT_CHARS:
+        suffix = '\n\n[Контекст сокращён под лимит командной строки]'
+        clean_prompt = clean_prompt[: _AGY_CLI_MAX_PROMPT_CHARS - len(suffix)] + suffix
+
+    cmd = [agy_bin, '--output-format', 'text', '--disable-slash-commands']
+    clean_model = str(model or '').strip()
+    if clean_model:
+        cmd.extend(['--model', clean_model])
+    # Важно: `--print` у agy поглощает следующий токен, поэтому передаём через `=`.
+    cmd.append(f'--print={clean_prompt}')
+
+    proc = None
+    killed = False
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(settings.BASE_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        captured: dict[str, str] = {}
+
+        def _drain() -> None:
+            try:
+                out, err = proc.communicate()
+                captured['stdout'] = out or ''
+                captured['stderr'] = err or ''
+            except Exception as exc:  # noqa: BLE001
+                captured['error'] = str(exc)
+
+        reader = threading.Thread(target=_drain, name='advisor-agy-drain', daemon=True)
+        reader.start()
+        deadline = time.monotonic() + max(5.0, float(timeout_sec or _AGY_CLI_DEFAULT_TIMEOUT_SEC))
+        while reader.is_alive():
+            if _is_advisor_cancelled(request_id):
+                killed = True
+                _kill_process_tree(proc)
+                reader.join(5)
+                raise AdvisorCancelledError("Запрос отменён пользователем.")
+            if time.monotonic() >= deadline:
+                killed = True
+                _kill_process_tree(proc)
+                reader.join(5)
+                raise subprocess.TimeoutExpired(cmd[:3], timeout_sec)
+            reader.join(0.2)
+        if captured.get('error'):
+            raise ProviderFatalError(f"Antigravity CLI: {captured['error'][:280]}")
+        out = _strip_ansi(captured.get('stdout') or '')
+        if proc.returncode != 0 or not out:
+            err = _strip_ansi(captured.get('stderr') or '') or out
+            if not err:
+                raise ProviderEmptyAnswerError(
+                    f'Antigravity CLI вернул пустой ответ (код {proc.returncode}; проверьте имя модели)'
+                )
+            message = f"Antigravity CLI: {err[:280]}"
+            if _is_fatal_provider_message(err):
+                raise ProviderFatalError(message)
+            raise ProviderTransientError(message)
+        return out
+    finally:
+        if proc is not None and not killed and proc.poll() is None:
+            _kill_process_tree(proc)
+
+
 def _describe_provider_error(exc: Exception) -> str:
     """Короткое человеческое объяснение сбоя провайдера.
 
@@ -629,7 +716,8 @@ def _parse_model_lines(text: str) -> list[str]:
     seen: set[str] = set()
     models: list[str] = []
     for raw in (text or '').splitlines():
-        name = raw.strip()
+        # `agy models` отдаёт «model_id\tDisplay Name»; берём первую колонку.
+        name = raw.split('\t', 1)[0].strip()
         if not name or ' ' in name or name.startswith(('#', '-', '>')):
             continue
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/@+-]*', name):
@@ -683,19 +771,24 @@ class NautilusAdvisorService:
                 cfg['api_key'] = profile.api_key
         if cfg['backend'] not in ALLOWED_BACKENDS:
             cfg['backend'] = 'quant_local'
-        if not cfg.get('api_key'):
-            from apps.decision.models import AdvisorCredential
+        is_cli_profile = profile is not None and profile.kind in CLI_PROVIDER_KINDS
+        if is_cli_profile:
+            cfg['api_key'] = ''
+        else:
+            if not cfg.get('api_key'):
+                from apps.decision.models import AdvisorCredential
 
-            cfg['api_key'] = AdvisorCredential.get_key()
-        env_key = os.getenv('NAUTILUS_ADVISOR_API_KEY', '')
-        if env_key:
-            cfg['api_key'] = env_key
+                cfg['api_key'] = AdvisorCredential.get_key()
+            env_key = os.getenv('NAUTILUS_ADVISOR_API_KEY', '')
+            if env_key:
+                cfg['api_key'] = env_key
         if mask_secret:
             out = dict(cfg)
             out['has_api_key'] = bool(cfg.get('api_key'))
             out['api_key'] = ''
             out['hermes_installed'] = bool(shutil.which('hermes'))
             out['opencode_installed'] = bool(shutil.which('opencode'))
+            out['agy_installed'] = bool(shutil.which('agy'))
             return out
         return cfg
 
@@ -764,8 +857,8 @@ class NautilusAdvisorService:
             return {'ok': False, 'detail': f'Неизвестный бэкенд: {backend}'}
         if backend == 'quant_local':
             return {'ok': True, 'detail': 'Локальный разбор доступен без ключей.'}
-        if backend in ('hermes_cli', 'opencode_cli'):
-            binary = 'hermes' if backend == 'hermes_cli' else 'opencode'
+        if backend in CLI_PROVIDER_KINDS:
+            binary = CLI_PROVIDER_BINARIES[backend]
             if not shutil.which(binary):
                 return {'ok': False, 'detail': f'CLI {binary} не найден в PATH.'}
             return {'ok': True, 'detail': f'CLI {binary} найден.'}
@@ -857,6 +950,12 @@ class NautilusAdvisorService:
             binary = shutil.which('opencode')
             if not binary:
                 raise RuntimeError('CLI opencode не найден в PATH.')
+            models = _run_cli_models([binary, 'models'])
+            return models, f'Найдено моделей: {len(models)}.'
+        if backend == 'agy_cli':
+            binary = shutil.which('agy')
+            if not binary:
+                raise RuntimeError('CLI agy не найден в PATH.')
             models = _run_cli_models([binary, 'models'])
             return models, f'Найдено моделей: {len(models)}.'
         if backend == 'hermes_cli':
@@ -1868,6 +1967,13 @@ class NautilusAdvisorService:
                     f"{sys_prompt}\n\n{user_msg}",
                     model=cfg.get('model', ''),
                     request_id=request_id,
+                )
+            elif backend == 'agy_cli':
+                answer = _call_agy_cli(
+                    f"{sys_prompt}\n\n{user_msg}",
+                    model=cfg.get('model', ''),
+                    request_id=request_id,
+                    timeout_sec=cfg.get('timeout_sec') or _AGY_CLI_DEFAULT_TIMEOUT_SEC,
                 )
             elif backend == 'openai_compat':
                 key = cfg.get('api_key') or os.getenv('OPENAI_API_KEY') or ''

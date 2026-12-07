@@ -4,6 +4,24 @@
 # которые передаёт вызывающая сторона (миграция — исторические).
 from apps.decision.models import LLMProviderProfile
 
+CLI_PROVIDER_BINARIES: dict[str, str] = {
+    'opencode_cli': 'opencode',
+    'hermes_cli': 'hermes',
+    'agy_cli': 'agy',
+}
+CLI_PROVIDER_KINDS: tuple[str, ...] = tuple(CLI_PROVIDER_BINARIES.keys())
+
+
+def is_cli_provider_kind(kind: str) -> bool:
+    """True, если тип провайдера использует локальный CLI без API-ключа."""
+    return str(kind or '').strip() in CLI_PROVIDER_BINARIES
+
+
+def cli_binary_for_kind(kind: str) -> str:
+    """Имя исполняемого файла CLI для типа провайдера (или пустая строка)."""
+    return CLI_PROVIDER_BINARIES.get(str(kind or '').strip(), '')
+
+
 _PROVIDER_KINDS = {
     'openai': 'openai_compat',
     'google': 'google',

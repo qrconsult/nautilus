@@ -892,3 +892,50 @@ class SchedulerWorkerControlTests(TestCase):
         alive.assert_not_called()
         popen.assert_called_once()
         self.assertEqual(result['status'], 'starting')
+
+
+class KnowledgeFundamentalsAsyncJobTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+
+        self.staff = User.objects.create_user(username='fund_staff', password='pw', is_staff=True)
+        self.client.force_login(self.staff)
+
+    def test_fundamentals_sync_background_enqueues_and_reuses_job(self):
+        from apps.decision.models import KnowledgeSyncJob
+
+        started = []
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), kwargs=None, **_kw):
+                self._target = target
+                self._args = args
+                self._kwargs = kwargs or {}
+
+            def start(self):
+                started.append(self._args[0])
+
+        with patch('apps.decision.pipeline.threading.Thread', side_effect=FakeThread):
+            first = self.client.post(
+                '/api/knowledge/fundamentals/',
+                data=json.dumps({'action': 'sync', 'symbol': 'BTC/USDT:USDT', 'background': True}),
+                content_type='application/json',
+            )
+            self.assertEqual(first.status_code, 202)
+            p1 = first.json()
+            self.assertTrue(p1['ok'])
+            self.assertFalse(p1['reused'])
+            self.assertEqual(len(started), 1)
+            job = KnowledgeSyncJob.objects.get(id=p1['job_id'])
+            self.assertEqual(job.kind, 'fundamentals')
+
+            second = self.client.post(
+                '/api/knowledge/fundamentals/',
+                data=json.dumps({'action': 'sync', 'symbol': 'BTC/USDT:USDT', 'background': True}),
+                content_type='application/json',
+            )
+            self.assertEqual(second.status_code, 200)
+            p2 = second.json()
+            self.assertTrue(p2['reused'])
+            self.assertEqual(p2['job_id'], p1['job_id'])
+            self.assertEqual(len(started), 1)

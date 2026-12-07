@@ -1011,3 +1011,83 @@ class AdvisorProfilesApiTests(TestCase):
         cfg = NautilusAdvisorService.get_config(mask_secret=False)
         self.assertEqual(cfg['profile_id'], active.pk)
         self.assertEqual(cfg['base_url'], 'https://a.example/v1')
+
+    def test_cli_profile_create_activate_and_update_without_key_or_url(self):
+        with mock.patch('apps.execution.mvp_views.shutil.which', return_value='C:/bin/agy.exe'):
+            created = self.client.post(
+                '/api/advisor/profiles/',
+                data=json.dumps({
+                    'action': 'create',
+                    'name': 'Antigravity CLI',
+                    'kind': 'agy_cli',
+                    'default_model': 'gemini-4-neon-high',
+                    'base_url': 'https://ignored.example/v1',
+                    'api_key': 'ignored-secret',
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(created.status_code, 200)
+            prof_payload = created.json()['profile']
+            self.assertTrue(prof_payload['is_cli'])
+            self.assertTrue(prof_payload['cli_installed'])
+            self.assertFalse(prof_payload['has_api_key'])
+            self.assertEqual(prof_payload['base_url'], '')
+            self.assertNotIn('ignored-secret', created.content.decode('utf-8'))
+
+            activated = self.client.post(
+                '/api/advisor/profiles/',
+                data=json.dumps({'action': 'activate', 'profile_id': prof_payload['id']}),
+                content_type='application/json',
+            )
+            self.assertEqual(activated.status_code, 200)
+            self.assertEqual(
+                SystemGlobalSettings.get_settings().active_llm_profile_id,
+                prof_payload['id'],
+            )
+
+            updated = self.client.post(
+                '/api/advisor/profiles/',
+                data=json.dumps({
+                    'action': 'update',
+                    'profile_id': prof_payload['id'],
+                    'name': 'Antigravity CLI Updated',
+                    'kind': 'agy_cli',
+                    'default_model': 'gemini-4-neon-low',
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(updated.status_code, 200)
+            self.assertEqual(
+                SystemGlobalSettings.get_settings().active_llm_profile_id,
+                prof_payload['id'],
+            )
+
+        with mock.patch('apps.execution.mvp_views.shutil.which', return_value=None):
+            missing = self.client.post(
+                '/api/advisor/profiles/',
+                data=json.dumps({'action': 'activate', 'profile_id': prof_payload['id']}),
+                content_type='application/json',
+            )
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn('не найден', missing.json()['error'])
+
+    def test_changing_kind_of_active_cli_profile_clears_active(self):
+        profile = LLMProviderProfile.objects.create(
+            name='OpenCode CLI', kind='opencode_cli', is_active=True,
+        )
+        settings_obj = SystemGlobalSettings.get_settings()
+        settings_obj.active_llm_profile = profile
+        settings_obj.save()
+
+        resp = self.client.post(
+            '/api/advisor/profiles/',
+            data=json.dumps({
+                'action': 'update',
+                'profile_id': profile.pk,
+                'name': 'OpenCode -> AGY',
+                'kind': 'agy_cli',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(SystemGlobalSettings.get_settings().active_llm_profile_id)

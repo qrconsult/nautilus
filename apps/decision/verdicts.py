@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from apps.accounts.models import SystemGlobalSettings
 from apps.decision.historical_stats import HistoricalStatsService
 from apps.decision.models import AdvisorCredential, SignalVerdict
+from apps.decision.provider_registry import CLI_PROVIDER_KINDS
 from apps.execution.models import TradeProposal
 from apps.market_data.indicators import indicator_snapshot
 
@@ -262,6 +263,10 @@ def _call_provider(
 
     if provider == 'local':
         raise VerdictConfigError('Провайдер local не поддерживается теневым проходом')
+    if provider in CLI_PROVIDER_KINDS:
+        raise VerdictConfigError(
+            f'CLI-провайдер {provider} не поддерживается фоновым теневым проходом вердиктов'
+        )
     if not api_key:
         raise VerdictConfigError('Ключ провайдера не задан')
 

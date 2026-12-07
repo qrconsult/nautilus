@@ -34,9 +34,12 @@
 """
 
 import logging
+import shutil
 import time
 
 import requests
+
+from apps.decision.provider_registry import CLI_PROVIDER_BINARIES, CLI_PROVIDER_KINDS
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +174,93 @@ def _elapsed(started: float) -> float:
     return round(time.monotonic() - started, 3)
 
 
+def _probe_cli_quick(kind: str) -> dict:
+    binary = CLI_PROVIDER_BINARIES[kind]
+    if not shutil.which(binary):
+        return {
+            'ok': False,
+            'mode': 'quick',
+            'elapsed_sec': 0.0,
+            'models': [],
+            'detail': f"CLI '{binary}' не найден в PATH.",
+        }
+    started = time.monotonic()
+    from apps.decision.advisor import NautilusAdvisorService
+
+    res = NautilusAdvisorService.list_models(kind, refresh=True)
+    elapsed = _elapsed(started)
+    if not res.get('ok'):
+        return {
+            'ok': False,
+            'mode': 'quick',
+            'elapsed_sec': elapsed,
+            'models': [],
+            'detail': str(res.get('detail') or f"CLI '{binary}' не ответил."),
+        }
+    models = list(res.get('models') or [])
+    return {
+        'ok': True,
+        'mode': 'quick',
+        'elapsed_sec': elapsed,
+        'models': models,
+        'detail': str(res.get('detail') or f'CLI {binary} доступен. Найдено моделей: {len(models)}.'),
+    }
+
+
+def _probe_cli_full(kind: str, spec: dict) -> dict:
+    binary = CLI_PROVIDER_BINARIES[kind]
+    if not shutil.which(binary):
+        return {
+            'ok': False,
+            'mode': 'full',
+            'elapsed_sec': 0.0,
+            'answer': '',
+            'detail': f"CLI '{binary}' не найден в PATH.",
+            'reasoning_only': False,
+        }
+    started = time.monotonic()
+    model = str((spec or {}).get('default_model') or '').strip()
+    timeout = _timeout_sec(spec, 90.0)
+    from apps.decision import advisor
+
+    try:
+        if kind == 'opencode_cli':
+            answer = advisor._call_opencode_cli(_PROBE_PROMPT, model=model)
+        elif kind == 'agy_cli':
+            answer = advisor._call_agy_cli(_PROBE_PROMPT, model=model, timeout_sec=timeout)
+        else:
+            answer = advisor._call_hermes_cli(_PROBE_PROMPT, model=model)
+    except Exception as exc:  # noqa: BLE001 - показываем причину в интерфейсе
+        elapsed = _elapsed(started)
+        return {
+            'ok': False,
+            'mode': 'full',
+            'elapsed_sec': elapsed,
+            'answer': '',
+            'detail': advisor._describe_provider_error(exc),
+            'reasoning_only': False,
+        }
+    elapsed = _elapsed(started)
+    clean_answer = str(answer or '').strip()
+    if not clean_answer:
+        return {
+            'ok': False,
+            'mode': 'full',
+            'elapsed_sec': elapsed,
+            'answer': '',
+            'detail': f'CLI {binary} вернул пустой ответ.',
+            'reasoning_only': False,
+        }
+    return {
+        'ok': True,
+        'mode': 'full',
+        'elapsed_sec': elapsed,
+        'answer': clean_answer,
+        'detail': f'CLI {binary} ответил за {_format_seconds(elapsed)} с.',
+        'reasoning_only': False,
+    }
+
+
 def probe_quick(spec: dict) -> dict:
     """Проверить подключение по списку моделей провайдера.
 
@@ -178,6 +268,9 @@ def probe_quick(spec: dict) -> dict:
     идентификаторы) и `detail` — предложение по-русски.
     """
     spec = spec or {}
+    kind = _kind(spec)
+    if kind in CLI_PROVIDER_KINDS:
+        return _probe_cli_quick(kind)
     problem = _preflight_problem(spec)
     if problem:
         return {
@@ -270,6 +363,9 @@ def probe_full(spec: dict) -> dict:
     результат — лимит токенов мал, а не провайдер сломан.
     """
     spec = spec or {}
+    kind = _kind(spec)
+    if kind in CLI_PROVIDER_KINDS:
+        return _probe_cli_full(kind, spec)
     problem = _preflight_problem(spec)
     if problem:
         return {

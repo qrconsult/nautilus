@@ -210,3 +210,29 @@ class KnowledgeRAGTests(SimpleTestCase):
             with patch('apps.decision.rag._memory_root', return_value=root):
                 inflected = KnowledgeRAGService.search('рынку сейчас', limit=3, as_of=ref)
             self.assertIn('CoinDesk', {r['source'] for r in inflected['results']})
+
+    def test_list_documents_reuses_file_cache_across_different_as_of_dates(self):
+        from datetime import date
+
+        KnowledgeRAGService.clear_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            news_dir = root / 'news'
+            news_dir.mkdir(parents=True)
+            (news_dir / 'rss_test.json').write_text(
+                '{"source_name":"Test","items":[{"title":"Alpha","summary":"Body","url":"","published":"2026-01-01","source":"Test"}]}',
+                encoding='utf-8',
+            )
+            with patch('apps.decision.rag._memory_root', return_value=root), \
+                 patch.object(
+                     KnowledgeRAGService,
+                     '_load_file_documents',
+                     wraps=KnowledgeRAGService._load_file_documents,
+                 ) as spy_load:
+                docs_a = KnowledgeRAGService.list_documents(as_of=date(2026, 2, 1))
+                docs_b = KnowledgeRAGService.list_documents(as_of=date(2026, 3, 1))
+                docs_c = KnowledgeRAGService.list_documents(as_of=date(2026, 4, 1))
+
+        self.assertEqual(spy_load.call_count, 1)
+        self.assertEqual(len(docs_a), len(docs_b))
+        self.assertEqual(len(docs_b), len(docs_c))

@@ -315,13 +315,20 @@ def _fetch_episode_rag_context(
     episode_date: date,
     as_of_utc: datetime,
 ) -> list[str]:
+    from apps.decision.vector_store import NoopEmbeddingProvider
+
     ep_dt = min(
         datetime(episode_date.year, episode_date.month, episode_date.day, 23, 59, 59, tzinfo=timezone.utc),
         as_of_utc,
     )
     query = f'{base_asset} macro oil geopolitics нефть макро'.strip()
     try:
-        res = KnowledgeRAGService.search(query, limit=1, as_of=ep_dt)
+        res = KnowledgeRAGService.search(
+            query,
+            limit=1,
+            as_of=ep_dt,
+            embedding_provider=NoopEmbeddingProvider(),
+        )
         hits = res.get('results') or []
         if not hits:
             return []

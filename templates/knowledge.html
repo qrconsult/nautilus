@@ -1248,25 +1248,29 @@
             var st = document.getElementById('fundSyncStatus');
             st.style.display = 'block';
             st.className = 'ds-alert ds-alert-info';
-            st.textContent = 'Обновление макро-данных, геополитики и базы знаний…';
+            st.textContent = 'Запуск фонового обновления макро-данных, геополитики и базы знаний…';
             syncFundBtn.disabled = true;
             window.NautilusHTTP.fetchJson('/api/knowledge/fundamentals/', {
                 method: 'POST',
-                body: { action: 'sync', symbol: document.getElementById('analogSymbolSelect').value }
+                body: {
+                    action: 'sync',
+                    symbol: document.getElementById('analogSymbolSelect').value,
+                    background: true
+                }
             })
             .then(function (d) {
-                renderFundamentalAll(d);
-                var errs = Object.keys((d.sync && d.sync.errors) || {}).length;
-                st.className = 'ds-alert ' + (errs ? 'ds-alert-warning' : 'ds-alert-success');
-                st.textContent = 'Данные обновлены (записей: ' + ((d.sync && d.sync.total_count) || 0) + ')' +
-                    (errs ? ' · Предупреждений: ' + errs : '');
-                runSearch();
+                if (d.reused) {
+                    st.textContent = 'Подключено к уже выполняющемуся обновлению…';
+                }
+                if (d.job) renderJobState(d.job);
+                if (d.job_id) pollJob(d.job_id);
+                else syncFundBtn.disabled = false;
             })
             .catch(function (err) {
                 st.className = 'ds-alert ds-alert-danger';
                 st.textContent = 'Ошибка обновления: ' + err.message;
-            })
-            .finally(function () { syncFundBtn.disabled = false; });
+                syncFundBtn.disabled = false;
+            });
         });
     }
 
@@ -1410,6 +1414,7 @@
     var STAGE_LABELS = {
         queued: 'В очереди…',
         starting: 'Запуск задачи…',
+        fetching_fundamentals: 'Загрузка макро-данных и геополитики…',
         fetching_rss: 'Загрузка RSS новостей…',
         fetching_youtube: 'Загрузка субтитров YouTube…',
         indexing_rag: 'Индексация в RAG…',
@@ -1443,20 +1448,49 @@
             eb.className = 'ds-badge ' + (job.extractor.mode === 'llm' ? 'ds-badge-long' : 'ds-badge-muted');
         }
         if (box) box.style.display = 'block';
-        if (stEl) stEl.textContent = STAGE_LABELS[job.stage] || job.stage || job.status;
+        var stageLabel = STAGE_LABELS[job.stage] || job.stage || job.status;
+        if (stEl) stEl.textContent = stageLabel;
         if (pctEl) pctEl.textContent = (job.progress_pct || 0) + '%';
         if (barEl) barEl.style.width = (job.progress_pct || 0) + '%';
+
+        var fundStatusEl = document.getElementById('fundSyncStatus');
+        var fundBtn = document.getElementById('syncFundBtn');
+        var isFundJob = job.kind === 'fundamentals';
+        if (isFundJob && fundBtn) {
+            fundBtn.disabled = (job.status === 'QUEUED' || job.status === 'RUNNING');
+        }
+        if (isFundJob && fundStatusEl && (job.status === 'QUEUED' || job.status === 'RUNNING')) {
+            fundStatusEl.style.display = 'block';
+            fundStatusEl.className = 'ds-alert ds-alert-info';
+            fundStatusEl.textContent = stageLabel + ' (' + (job.progress_pct || 0) + '%)';
+        }
 
         if (job.status === 'DONE') {
             if (activeJobTimer) { clearInterval(activeJobTimer); activeJobTimer = null; }
             setSourceSpinner(null);
             var sum = job.summary || {};
-            var ext = sum.extraction || {};
-            var okCnt = (sum.synced || []).length;
-            if (msgEl) {
-                msgEl.textContent = 'Готово: источников ' + okCnt + ' · событий ' + (ext.processed || 0) +
-                    (ext.llm_used ? ' (LLM: ' + ext.llm_used + ')' : '') +
-                    ((ext.errors || []).length ? ' · ошибок: ' + ext.errors.length : '');
+            if (isFundJob) {
+                var fSync = sum.sync || {};
+                var fErrs = Object.keys(fSync.errors || {}).length;
+                if (fundStatusEl) {
+                    fundStatusEl.style.display = 'block';
+                    fundStatusEl.className = 'ds-alert ' + (fErrs ? 'ds-alert-warning' : 'ds-alert-success');
+                    fundStatusEl.textContent = 'Данные обновлены (записей: ' + (fSync.total_count || 0) + ')' +
+                        (fErrs ? ' · Предупреждений: ' + fErrs : '');
+                }
+                if (msgEl) {
+                    msgEl.textContent = 'Макро и геополитика обновлены: записей ' + (fSync.total_count || 0) +
+                        (fErrs ? ' · предупреждений: ' + fErrs : '');
+                }
+                fetchFundamentals();
+            } else {
+                var ext = sum.extraction || {};
+                var okCnt = (sum.synced || []).length;
+                if (msgEl) {
+                    msgEl.textContent = 'Готово: источников ' + okCnt + ' · событий ' + (ext.processed || 0) +
+                        (ext.llm_used ? ' (LLM: ' + ext.llm_used + ')' : '') +
+                        ((ext.errors || []).length ? ' · ошибок: ' + ext.errors.length : '');
+                }
             }
             runSearch();
             if (tlState.loaded) loadTimeline();
@@ -1464,6 +1498,11 @@
         } else if (job.status === 'FAILED') {
             if (activeJobTimer) { clearInterval(activeJobTimer); activeJobTimer = null; }
             setSourceSpinner(null);
+            if (isFundJob && fundStatusEl) {
+                fundStatusEl.style.display = 'block';
+                fundStatusEl.className = 'ds-alert ds-alert-danger';
+                fundStatusEl.textContent = 'Ошибка обновления: ' + (job.error_text || 'неизвестная ошибка');
+            }
             if (msgEl) msgEl.textContent = 'Ошибка задачи: ' + (job.error_text || 'неизвестная ошибка');
         }
     }

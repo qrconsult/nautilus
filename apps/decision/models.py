@@ -36,6 +36,9 @@ class LLMProviderProfile(models.Model):
         ('openai_compat', 'OpenAI-совместимый'),
         ('google', 'Google Gemini'),
         ('anthropic', 'Anthropic'),
+        ('opencode_cli', 'OpenCode CLI'),
+        ('hermes_cli', 'Hermes CLI'),
+        ('agy_cli', 'Antigravity CLI (agy)'),
     ]
 
     name = models.CharField(max_length=64)
@@ -100,6 +103,7 @@ class KnowledgeSyncJob(models.Model):
         ('youtube', 'YouTube инкрементально'),
         ('youtube_backfill', 'YouTube глубокий архив'),
         ('extract_llm', 'LLM переразбор'),
+        ('fundamentals', 'Макро и геополитика'),
         ('all', 'Все источники'),
     ]
     STATUS_CHOICES = [

@@ -146,11 +146,13 @@ class KnowledgeRAGService:
     _DOCS_CACHE_TTL_SEC = 30.0
     _docs_cache_lock = threading.Lock()
     _docs_cache: dict[tuple, tuple[float, list[dict]]] = {}
+    _file_docs_cache: dict[tuple, tuple[float, list[dict]]] = {}
 
     @classmethod
     def clear_cache(cls) -> None:
         with cls._docs_cache_lock:
             cls._docs_cache.clear()
+            cls._file_docs_cache.clear()
 
     @classmethod
     def _docs_signature(cls, root: Path, isolate_uid: int | None, as_of) -> tuple:
@@ -247,24 +249,16 @@ class KnowledgeRAGService:
         return True
 
     @classmethod
-    def list_documents(cls, user=None, as_of: datetime | date | None = None) -> list[dict]:
-        isolate = False
-        if user is not None and getattr(user, 'id', None):
-            from apps.accounts.models import SystemGlobalSettings
-
-            isolate = SystemGlobalSettings.get_settings().rag_per_user
-        isolate_uid = user.id if isolate else None
-        root = _memory_root()
-        sig = cls._docs_signature(root, isolate_uid, as_of)
-        now_mono = time.monotonic()
-        with cls._docs_cache_lock:
-            hit = cls._docs_cache.get(sig)
-            if hit is not None and (now_mono - hit[0]) < cls._DOCS_CACHE_TTL_SEC:
-                return list(hit[1])
-
+    def _load_file_documents(
+        cls,
+        root: Path,
+        isolate: bool,
+        user_id: int | None,
+    ) -> list[dict]:
+        """Загружает файловый корпус (заметки, транскрипты, новости) без учёта as_of."""
         docs: list[dict] = []
         for note in cls._load_notes():
-            if isolate and note.get('user_id') not in (None, user.id):
+            if isolate and note.get('user_id') not in (None, user_id):
                 continue
             created_raw = note.get('created_at', '')
             docs.append({
@@ -374,6 +368,37 @@ class KnowledgeRAGService:
                         'text': f"{art.get('title', '')}. {art.get('summary', '')}",
                         'user_id': None,
                     })
+        return docs
+
+    @classmethod
+    def list_documents(cls, user=None, as_of: datetime | date | None = None) -> list[dict]:
+        isolate = False
+        if user is not None and getattr(user, 'id', None):
+            from apps.accounts.models import SystemGlobalSettings
+
+            isolate = SystemGlobalSettings.get_settings().rag_per_user
+        isolate_uid = user.id if isolate else None
+        root = _memory_root()
+        sig = cls._docs_signature(root, isolate_uid, as_of)
+        file_sig = (sig[0], sig[1], sig[2], sig[4])
+        now_mono = time.monotonic()
+        cached_files: list[dict] | None = None
+        with cls._docs_cache_lock:
+            hit = cls._docs_cache.get(sig)
+            if hit is not None and (now_mono - hit[0]) < cls._DOCS_CACHE_TTL_SEC:
+                return list(hit[1])
+            f_hit = cls._file_docs_cache.get(file_sig)
+            if f_hit is not None and (now_mono - f_hit[0]) < cls._DOCS_CACHE_TTL_SEC:
+                cached_files = list(f_hit[1])
+
+        if cached_files is None:
+            cached_files = cls._load_file_documents(root, isolate, isolate_uid)
+            with cls._docs_cache_lock:
+                if len(cls._file_docs_cache) > 16:
+                    cls._file_docs_cache.clear()
+                cls._file_docs_cache[file_sig] = (time.monotonic(), list(cached_files))
+
+        docs: list[dict] = list(cached_files)
 
         try:
             from apps.decision.vector_store import normalize_as_of

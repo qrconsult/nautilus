@@ -514,3 +514,14 @@ class MacroAnalogServiceTests(TestCase):
         all_contexts = [ctx for ep in res['episodes'] for ctx in ep['rag_context']]
         self.assertTrue(any('BTC Macro Oil Shock Brief Feb 2025' in ctx for ctx in all_contexts))
         self.assertFalse(any('FUTURE SECRET' in ctx for ctx in all_contexts))
+
+    def test_episode_rag_context_uses_noop_embeddings(self):
+        from apps.decision.macro_analogs import _fetch_episode_rag_context
+        from apps.decision.vector_store import NoopEmbeddingProvider
+
+        with patch('apps.decision.vector_store.get_embedding_provider') as mock_get_emb, \
+             patch('apps.decision.rag.KnowledgeRAGService.search', return_value={'results': []}) as mock_search:
+            _fetch_episode_rag_context('BTC', date(2025, 2, 2), datetime(2025, 8, 9, tzinfo=timezone.utc))
+
+        mock_get_emb.assert_not_called()
+        self.assertIsInstance(mock_search.call_args.kwargs['embedding_provider'], NoopEmbeddingProvider)

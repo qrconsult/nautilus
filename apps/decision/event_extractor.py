@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 DIRECT_LLM_BACKENDS = ('openai_compat', 'google', 'anthropic')
 # CLI-провайдеры советника: ключ не нужен, запрос идёт через локальный CLI.
-CLI_LLM_BACKENDS = ('opencode_cli', 'hermes_cli')
+CLI_LLM_BACKENDS = ('opencode_cli', 'hermes_cli', 'agy_cli')
 LLM_BACKENDS = DIRECT_LLM_BACKENDS + CLI_LLM_BACKENDS
 
 # Признаки того, что сломан сам провайдер, а не конкретное событие. При таких
@@ -769,6 +769,14 @@ class LLMExtractorClient:
                     'из него, без markdown, пояснений и рассуждений.'
                 ),
             )
+        if cfg['backend'] == 'agy_cli':
+            return advisor._call_agy_cli(
+                (
+                    f"{prompt}\n\nВерни ТОЛЬКО валидный JSON по схеме выше, "
+                    "без markdown, пояснений и рассуждений."
+                ),
+                model=model,
+            )
         return advisor._call_hermes_cli(prompt, model=model)
 
     @classmethod
@@ -799,6 +807,7 @@ class LLMExtractorClient:
             'anthropic': cls._call_anthropic,
             'opencode_cli': cls._call_cli,
             'hermes_cli': cls._call_cli,
+            'agy_cli': cls._call_cli,
         }[cfg['backend']]
 
         last_exc: Exception | None = None
