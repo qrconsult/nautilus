@@ -436,6 +436,7 @@ class CryptoCollector:
     # ---------- История для research / carry ----------
 
     TIMEFRAME_MS = {
+        '5m': 5 * 60 * 1000,
         '15m': 15 * 60 * 1000,
         '1h': 60 * 60 * 1000,
         '4h': 4 * 60 * 60 * 1000,
@@ -818,8 +819,11 @@ class CryptoCollector:
         candle_rows = self.fetch_ohlcv_range(symbol, timeframe, since=since, until=now)
         if candle_rows:
             candles = []
+            cutoff = now - timedelta(milliseconds=self.TIMEFRAME_MS[timeframe]) if timeframe in ('5m', '15m') else now
             for row in candle_rows:
                 ts = datetime.fromtimestamp(row[0] / 1000, tz=dt_timezone.utc)
+                if ts > cutoff:
+                    continue
                 candles.append(Candle(
                     pair=pair, timeframe=timeframe, timestamp=ts,
                     open=Decimal(str(row[1])), high=Decimal(str(row[2])),

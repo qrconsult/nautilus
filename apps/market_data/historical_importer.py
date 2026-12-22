@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 BINANCE_VISION_BASE = 'https://data.binance.vision/data/futures/um'
 
 TIMEFRAME_SECONDS = {
+    '5m': 5 * 60,
     '15m': 15 * 60,
     '1h': 60 * 60,
     '4h': 4 * 60 * 60,

@@ -17,7 +17,7 @@ class Command(BaseCommand):
         parser.add_argument('--exchange', default='bybit', help="CCXT exchange id (если нет account-id)")
         parser.add_argument('--symbol', action='append', dest='symbols',
                             help="Символ, можно повторять: --symbol BTC/USDT:USDT")
-        parser.add_argument('--timeframe', default='1h', choices=['15m', '1h', '4h', '1d'])
+        parser.add_argument('--timeframe', default='1h', choices=['5m', '15m', '1h', '4h', '1d'])
         parser.add_argument('--days', type=int, default=365)
         parser.add_argument('--skip-oi', action='store_true', help="Не запрашивать историю OI")
 

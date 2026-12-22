@@ -4,6 +4,7 @@ from apps.exchanges.models import TradingPair
 
 class Candle(models.Model):
     TIMEFRAME_CHOICES = [
+        ('5m', '5 минут'),
         ('15m', '15 минут'),
         ('1h', '1 час'),
         ('4h', '4 часа'),

@@ -37,7 +37,7 @@ class Command(BaseCommand):
             dest='symbols',
             help="Монета или пара (можно повторять): --symbol BTC --symbol XRP --symbol SOLANA",
         )
-        parser.add_argument('--timeframe', default='1h', choices=['15m', '1h', '4h', '1d'])
+        parser.add_argument('--timeframe', default='1h', choices=['5m', '15m', '1h', '4h', '1d'])
         parser.add_argument(
             '--start',
             default=None,

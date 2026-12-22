@@ -328,8 +328,8 @@ class RuntimeServiceManager:
     @classmethod
     def start_history_sync(cls, days: int = 365, timeframe: str = '4h',
                            symbols: list[str] | None = None) -> dict:
-        if timeframe not in ('15m', '1h', '4h', '12h', '1d'):
-            raise ValueError("Таймфрейм должен быть 15m, 1h, 4h, 12h или 1d.")
+        if timeframe not in ('5m', '15m', '1h', '4h', '12h', '1d'):
+            raise ValueError("Таймфрейм должен быть 5m, 15m, 1h, 4h, 12h или 1d.")
         safe_days = max(7, min(int(days or 365), 730))
 
         with cls._lock:

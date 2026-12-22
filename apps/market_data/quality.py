@@ -12,7 +12,7 @@ from apps.market_data.models import Candle, DerivativesMetric, FundingHistory
 
 logger = logging.getLogger(__name__)
 
-TIMEFRAME_MINUTES = {'15m': 15, '1h': 60, '4h': 240, '12h': 720, '1d': 1440}
+TIMEFRAME_MINUTES = {'5m': 5, '15m': 15, '1h': 60, '4h': 240, '12h': 720, '1d': 1440}
 _EVAL_LOCAL = threading.local()
 
 

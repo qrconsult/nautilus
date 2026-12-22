@@ -12,7 +12,7 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--account-id', type=int)
         parser.add_argument('--symbol', action='append', dest='symbols')
-        parser.add_argument('--timeframe', default='1h', choices=['15m', '1h', '4h', '1d'])
+        parser.add_argument('--timeframe', default='1h', choices=['5m', '15m', '1h', '4h', '1d'])
 
     def handle(self, *args, **options):
         qs = ExchangeAccount.objects.filter(is_active=True)

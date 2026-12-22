@@ -985,6 +985,14 @@ def run_market_data_scheduler():
             except Exception as snap_exc:
                 logger.warning("RadarSnapshot refresh failed for %s: %s", acc, snap_exc)
 
+        if execution_mode == 'SIGNALS' and acc.pk == 1:
+            from apps.market_data.study import collect_study
+
+            try:
+                collect_study(acc, all_pairs, global_settings, CryptoCollector)
+            except Exception as exc:
+                logger.warning('BTC/ETH study skipped: %s', exc)
+
     finished = timezone.now()
     SystemHeartbeat.objects.update_or_create(
         name='market_data_scheduler',
