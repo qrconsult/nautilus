@@ -122,6 +122,11 @@ class ResearchGate:
         if not settings.require_research_approval:
             return GateDecision(True, "Research gate отключён администратором.", result)
 
+        return cls.evaluate_evidence(result, settings, now)
+
+    @classmethod
+    def evaluate_evidence(cls, result: BacktestResult, settings: SystemGlobalSettings, now=None) -> GateDecision:
+        """Проверка статистики независимо от административного разрешения LIVE."""
         if result.engine_version != cls.ENGINE_VERSION:
             return GateDecision(
                 False,

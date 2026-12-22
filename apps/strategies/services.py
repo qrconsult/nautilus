@@ -47,6 +47,17 @@ class FundingOISqueezeStrategy:
         self.take_profit_pct = Decimal(str(take_profit_pct))
         self.min_oi_change_24h_pct = Decimal(str(min_oi_change_24h_pct))
 
+    timeframe = '1h'
+    STRATEGY_KEY = 'funding_squeeze'
+
+    @property
+    def params(self):
+        return {
+            'high_threshold': float(self.high_funding), 'low_threshold': float(self.low_funding),
+            'sl_pct': float(self.stop_loss_pct), 'tp_pct': float(self.take_profit_pct),
+            'min_oi_change_24h_pct': float(self.min_oi_change_24h_pct),
+        }
+
     @classmethod
     def from_db(cls, symbol: str, account=None):
         """
@@ -245,6 +256,8 @@ class ModerateTrendStrategy:
     Стратегия не обещает прибыль. Её задача — давать проверяемые,
     редкие сетапы, которые можно оценить walk-forward бэктестом.
     """
+    timeframe = '1h'
+    STRATEGY_KEY = 'moderate_trend'
     DEFAULT_EMA_FAST = 20
     DEFAULT_EMA_SLOW = 50
     DEFAULT_EMA_TREND = 200
@@ -256,6 +269,17 @@ class ModerateTrendStrategy:
     DEFAULT_MAX_ATR_PCT = 0.08
     DEFAULT_MAX_FUNDING_LONG = Decimal('0.0008')
     DEFAULT_MIN_FUNDING_SHORT = Decimal('-0.0008')
+
+    @property
+    def params(self):
+        return {
+            'ema_fast': self.DEFAULT_EMA_FAST, 'ema_slow': self.DEFAULT_EMA_SLOW,
+            'ema_trend': self.DEFAULT_EMA_TREND, 'rsi_buy_max': self.DEFAULT_RSI_BUY_MAX,
+            'rsi_sell_min': self.DEFAULT_RSI_SELL_MIN, 'atr_stop_mult': self.DEFAULT_ATR_STOP_MULT,
+            'atr_tp_mult': self.DEFAULT_ATR_TP_MULT, 'min_atr_pct': self.DEFAULT_MIN_ATR_PCT,
+            'max_atr_pct': self.DEFAULT_MAX_ATR_PCT, 'max_funding_long': float(self.DEFAULT_MAX_FUNDING_LONG),
+            'min_funding_short': float(self.DEFAULT_MIN_FUNDING_SHORT),
+        }
 
     @classmethod
     def from_db(cls, symbol: str, account=None):
@@ -457,6 +481,15 @@ class TripleSuperTrendStrategy:
         self.step_r = step_r
         self.timeframe = timeframe or self.TIMEFRAME
 
+    @property
+    def params(self):
+        return {
+            'ema_trend': self.DEFAULT_EMA_TREND, 'min_confirm': self.min_confirm,
+            'trend_filter': self.trend_filter, 'step_r': self.step_r,
+            'max_funding_long': float(self.DEFAULT_MAX_FUNDING_LONG),
+            'min_funding_short': float(self.DEFAULT_MIN_FUNDING_SHORT),
+        }
+
     @classmethod
     def from_db(cls, symbol: str, account=None):
         return cls()
@@ -547,7 +580,8 @@ class TripleSuperTrendStrategy:
                     return {
                         "pair": symbol,
                         "strategy": "triple_supertrend",
-                        "timeframe": self.TIMEFRAME,
+                        "timeframe": tf,
+                        "params": self.params,
                         "action": "LONG",
                         "confidence": 0.75,
                         "entry_price": price,
@@ -558,7 +592,7 @@ class TripleSuperTrendStrategy:
                         "step_r": self.step_r,
                         "trailing_ladder": ladder,
                         "reason": (
-                            f"Triple SuperTrend 4h LONG: {bull_now}/3 линий вверх (было {bull_prev}/3), "
+                            f"Triple SuperTrend {tf} LONG: {bull_now}/3 линий вверх (было {bull_prev}/3), "
                             f"цена > EMA200 ({ema_trend[i]:.2f}), funding={funding*100:.4f}%. "
                             f"Начальный стоп {stop_pct*100:.2f}%, ступенчатый трейлинг {self.step_r:g}R."
                         ),
@@ -576,7 +610,8 @@ class TripleSuperTrendStrategy:
                     return {
                         "pair": symbol,
                         "strategy": "triple_supertrend",
-                        "timeframe": self.TIMEFRAME,
+                        "timeframe": tf,
+                        "params": self.params,
                         "action": "SHORT",
                         "confidence": 0.75,
                         "entry_price": price,
@@ -587,7 +622,7 @@ class TripleSuperTrendStrategy:
                         "step_r": self.step_r,
                         "trailing_ladder": ladder,
                         "reason": (
-                            f"Triple SuperTrend 4h SHORT: {bear_now}/3 линий вниз (было {bear_prev}/3), "
+                            f"Triple SuperTrend {tf} SHORT: {bear_now}/3 линий вниз (было {bear_prev}/3), "
                             f"цена < EMA200 ({ema_trend[i]:.2f}), funding={funding*100:.4f}%. "
                             f"Начальный стоп {stop_pct*100:.2f}%, ступенчатый трейлинг {self.step_r:g}R."
                         ),
@@ -747,6 +782,7 @@ class _BacktestParityLiveStrategy:
             "strategy": self.STRATEGY_KEY,
             "strategy_label": self.LABEL,
             "timeframe": tf,
+            "params": dict(self.params),
             "action": action,
             "confidence": 0.78,
             "entry_price": price,

@@ -14,7 +14,7 @@ from apps.strategies.services import (
     TripleSuperTrendStrategy,
     VolatilitySqueezeStrategy,
 )
-from apps.strategies.studio import StrategyStudioService
+from apps.strategies.studio import StrategyStudioService, config_hash
 from apps.strategies.watchlist import PLAN_STRATEGY_LABELS, links_for_symbol, plan_timeframes
 
 
@@ -164,6 +164,10 @@ def _evaluate_studio_strategy(
         'strategy_label': active_studio.get('name') or 'Strategy Studio',
         'source': 'studio',
         'timeframe': eff_tf,
+        'params': {
+            'config_hash': config_hash(studio_cfg),
+            'max_hold_bars': studio_cfg.get('max_hold_bars'),
+        },
         'signal_at': res.get('signal_at') or _latest_closed_candle_iso(pair, eff_tf),
         'entry_price': entry_price,
         'entry_type': str(res.get('entry_type') or active_studio.get('entry_type') or 'MARKET').upper(),
@@ -300,7 +304,7 @@ def _evaluate_candidates(
             raw = strat.analyze(pair.symbol, account=account) or {}
             if strat_key is not None:
                 strat_cache[strat_key] = raw
-        resolved_tf = str(raw.get('timeframe') or explicit_tf or '4h')
+        resolved_tf = str(raw.get('timeframe') or getattr(strat, 'timeframe', None) or explicit_tf or '4h')
         entry_price = raw.get('entry_price')
         stop_loss = raw.get('stop_loss') or raw.get('stop_loss_price')
         take_profit = raw.get('take_profit') or raw.get('take_profit_price')
@@ -308,7 +312,8 @@ def _evaluate_candidates(
         entry = {
             'pair': raw.get('pair') or pair.symbol,
             'action': str(raw.get('action') or 'HOLD').upper(),
-            'strategy': str(raw.get('strategy') or mode or 'auto'),
+            'strategy': str(raw.get('strategy') or getattr(strat, 'STRATEGY_KEY', None) or mode or 'auto'),
+            'params': dict(raw.get('params', getattr(strat, 'params', {})) or {}),
             'strategy_label': label,
             'source': 'builtin',
             'timeframe': resolved_tf,
