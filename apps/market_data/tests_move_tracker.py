@@ -85,6 +85,25 @@ class MoveTrackerTests(TestCase):
         self.assertEqual({c.kwargs['id']: c.kwargs['minutes'] for c in scheduler.add_job.call_args_list},
                          {'market_moves': 1, 'btc_eth_study': 5})
 
+    def test_old_thread_cannot_stop_replacement(self):
+        from apps.core.runtime_manager import RuntimeServiceManager as manager
+        with patch.object(manager, 'external_scheduler_active', return_value=False), \
+                patch.object(manager, '_state', {'scheduler': {'interval_min': 5, 'running': False}}), \
+                patch.object(manager, '_stop_events', {}), patch.object(manager, '_threads', {}), \
+                patch.object(manager, '_manually_stopped', set()), \
+                patch.object(manager, '_observers', None, create=True), \
+                patch('apps.core.runtime_manager.threading.Thread') as thread, \
+                patch('apscheduler.schedulers.background.BackgroundScheduler') as scheduler:
+            manager.start_loop('scheduler')
+            old_loop = thread.call_args.kwargs['target']
+            manager.stop_loop('scheduler')
+            manager.start_loop('scheduler')
+            old_loop()
+            self.assertTrue(manager.status()['scheduler']['running'])
+            manager.start_loop('scheduler')
+            self.assertEqual(scheduler.call_count, 2)
+            manager.stop_loop('scheduler')
+
     def test_panel_owner_only_and_paired_result(self):
         from .move_tracker import panel
         self.tick(0, alert=True)

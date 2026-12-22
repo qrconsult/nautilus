@@ -295,6 +295,8 @@ class RuntimeServiceManager:
                 try:
                     msg = runner()
                     with cls._lock:
+                        if cls._stop_events.get(service) is not stop_event or stop_event.is_set():
+                            return
                         cls._state[service]['last_run'] = _now_iso()
                         cls._state[service]['last_status'] = msg
                         cls._state[service]['last_error'] = None
@@ -304,12 +306,16 @@ class RuntimeServiceManager:
                     safe_err = _sanitize_error_message(exc)
                     logger.warning("Background service %s error: %s", service, safe_err)
                     with cls._lock:
+                        if cls._stop_events.get(service) is not stop_event or stop_event.is_set():
+                            return
                         cls._state[service]['last_run'] = _now_iso()
                         cls._state[service]['last_error'] = safe_err[:220]
                         cls._state[service]['last_status'] = 'Ошибка цикла'
                 stop_event.wait(interval_sec)
 
             with cls._lock:
+                if cls._stop_events.get(service) is not stop_event:
+                    return
                 cls._state[service]['running'] = False
                 cls._state[service]['last_status'] = 'Остановлена'
 
