@@ -92,6 +92,34 @@ class BacktestResult(models.Model):
         return f"{self.pair.symbol} {self.strategy} [{self.status}] OOS {self.oos_net_return_pct}%"
 
 
+class SignalValidation(models.Model):
+    """Fixed manual plans only. LIVE queries must never see these runs."""
+
+    pair = models.ForeignKey(TradingPair, on_delete=models.CASCADE)
+    strategy = models.CharField(max_length=64)
+    timeframe = models.CharField(max_length=8)
+    engine_version = models.CharField(max_length=32)
+    created_at = models.DateTimeField(auto_now_add=True)
+    data_end = models.DateTimeField(null=True)
+    status = models.CharField(max_length=16)
+    failure_reason = models.TextField(blank=True)
+    params = models.JSONField(default=dict)
+    folds = models.PositiveIntegerField(default=0)
+    fold_results = models.JSONField(default=list)
+    oos_net_return_pct = models.FloatField(default=0)
+    oos_max_drawdown_pct = models.FloatField(default=0)
+    oos_trades = models.PositiveIntegerField(default=0)
+    deflated_sharpe_multiplicity = models.FloatField(null=True)
+    deflated_sharpe_trials = models.PositiveIntegerField(null=True)
+
+    @property
+    def is_oos_positive(self):
+        return self.oos_net_return_pct > 0 and self.oos_trades > 0
+
+    class Meta:
+        indexes = [models.Index(fields=['pair', 'strategy', 'timeframe', '-created_at'])]
+
+
 class CarryPosition(models.Model):
     """Delta-neutral spot + perpetual carry position.
 

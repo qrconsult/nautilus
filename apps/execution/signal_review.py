@@ -5,13 +5,15 @@ from math import isfinite
 
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.gate import GateDecision, ResearchGate
-from apps.strategies.models import BacktestResult
+from apps.strategies.models import SignalValidation
+from apps.execution.signal_validation import holding_bars
 
 
 @cache
 def _required_keys(strategy):
     # Use the grid only for the required keys, never to fill missing values.
-    return frozenset(BacktestEngine._default_grid(strategy, has_oi=True)[0])
+    keys = frozenset(BacktestEngine._default_grid(strategy, has_oi=True)[0])
+    return keys | {'step_r'} if strategy == 'trend_breakout' else keys
 
 
 def _configuration(strategy, params):
@@ -44,17 +46,19 @@ def classify_signal(pair, signal: dict, result, settings) -> GateDecision:
     if (not timeframe or strategy not in (*ResearchGate.ALL_STRATEGIES, 'studio_rules')
             or signal.get('pair') != pair.symbol or signal.get('action') not in ('LONG', 'SHORT')):
         return GateDecision(False, 'Не подтверждены пара, направление, стратегия или таймфрейм.')
-    if result is None or not result.pk or not pair.pk or settings is None:
+    if not isinstance(result, SignalValidation) or not result.pk or not pair.pk or settings is None:
         return GateDecision(False, 'Нет результата проверки или настроек исследования.')
 
-    latest = BacktestResult.objects.filter(
+    latest = SignalValidation.objects.filter(
         pair=pair, strategy=strategy, timeframe=timeframe,
     ).order_by('-created_at', '-pk').first()
     if latest is None or latest.pk != result.pk:
         return GateDecision(False, 'Нужен последний бэктест этой пары, стратегии и таймфрейма.')
 
     params = _configuration(strategy, signal.get('params'))
-    if params is None or params != _configuration(strategy, latest.params):
+    if (params is None or params != _configuration(strategy, latest.params)
+            or latest.params['max_hold_bars'] != holding_bars(timeframe)
+            or signal.get('entry_type', 'MARKET') != 'MARKET'):
         return GateDecision(False, 'Не подтверждены параметры входа, выхода или лимит удержания.', latest)
     step_key = 'trailing_step_r' if strategy == 'studio_rules' else 'step_r'
     if (signal.get('step_r') != latest.params.get(step_key) and 'step_r' in signal

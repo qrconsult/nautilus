@@ -649,6 +649,7 @@ class _BacktestParityLiveStrategy:
     STRATEGY_KEY = ''
     LABEL = ''
     USE_TRAILING_LADDER = True
+    DEFAULT_STEP_R = 1.0
     DEFAULT_PARAMS: dict = {}
 
     def __init__(self, timeframe: str = '4h', params: dict | None = None):
@@ -771,7 +772,7 @@ class _BacktestParityLiveStrategy:
         else:
             reason_txt = f"{self.LABEL} ({tf}): сигнал {action}, стоп {stop_pct*100:.2f}%, тейк {tp_pct*100:.2f}%."
 
-        step_r = float(sig.get('step_r') or 1.0) if self.USE_TRAILING_LADDER else None
+        step_r = float(sig.get('step_r') or self.DEFAULT_STEP_R) if self.USE_TRAILING_LADDER else None
         ladder = (
             build_trailing_ladder(action, float(price), float(stop_loss), step_r=step_r)
             if step_r is not None

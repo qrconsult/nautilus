@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.execution.signal_validation import manual_params
 from apps.market_data.models import Candle
 from apps.market_data.quality import _active_cache, closed_candle_cutoff, evaluation_cache
 from apps.strategies.services import (
@@ -164,10 +165,7 @@ def _evaluate_studio_strategy(
         'strategy_label': active_studio.get('name') or 'Strategy Studio',
         'source': 'studio',
         'timeframe': eff_tf,
-        'params': {
-            'config_hash': config_hash(studio_cfg),
-            'max_hold_bars': studio_cfg.get('max_hold_bars'),
-        },
+        'params': manual_params('studio_rules', eff_tf, {'config_hash': config_hash(studio_cfg)}),
         'signal_at': res.get('signal_at') or _latest_closed_candle_iso(pair, eff_tf),
         'entry_price': entry_price,
         'entry_type': str(res.get('entry_type') or active_studio.get('entry_type') or 'MARKET').upper(),
@@ -309,11 +307,13 @@ def _evaluate_candidates(
         stop_loss = raw.get('stop_loss') or raw.get('stop_loss_price')
         take_profit = raw.get('take_profit') or raw.get('take_profit_price')
         stop_pct, tp_pct, rr_ratio = _compute_risk_metrics(entry_price, stop_loss, take_profit)
+        strategy = str(raw.get('strategy') or getattr(strat, 'STRATEGY_KEY', None) or mode or 'auto')
         entry = {
             'pair': raw.get('pair') or pair.symbol,
             'action': str(raw.get('action') or 'HOLD').upper(),
-            'strategy': str(raw.get('strategy') or getattr(strat, 'STRATEGY_KEY', None) or mode or 'auto'),
-            'params': dict(raw.get('params', getattr(strat, 'params', {})) or {}),
+            'strategy': strategy,
+            'params': manual_params(strategy, resolved_tf, raw.get('params', getattr(strat, 'params', {})) or {},
+                                    raw.get('step_r')),
             'strategy_label': label,
             'source': 'builtin',
             'timeframe': resolved_tf,

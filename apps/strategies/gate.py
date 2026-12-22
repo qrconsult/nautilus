@@ -5,14 +5,14 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.strategies.dsr import TRIALS_MULTIPLICITY, effective_dsr, quantize_dsr
-from apps.strategies.models import BacktestResult
+from apps.strategies.models import BacktestResult, SignalValidation
 
 
 @dataclass(frozen=True)
 class GateDecision:
     allowed: bool
     reason: str
-    result: BacktestResult | None = None
+    result: BacktestResult | SignalValidation | None = None
 
 
 class ResearchGate:
@@ -125,7 +125,7 @@ class ResearchGate:
         return cls.evaluate_evidence(result, settings, now)
 
     @classmethod
-    def evaluate_evidence(cls, result: BacktestResult, settings: SystemGlobalSettings, now=None) -> GateDecision:
+    def evaluate_evidence(cls, result: BacktestResult | SignalValidation, settings: SystemGlobalSettings, now=None) -> GateDecision:
         """Проверка статистики независимо от административного разрешения LIVE."""
         if result.engine_version != cls.ENGINE_VERSION:
             return GateDecision(

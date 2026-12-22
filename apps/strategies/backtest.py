@@ -481,6 +481,8 @@ class BacktestEngine:
     SLIPPAGE = 0.0002
     MAX_HOLD_BARS = 48
     COOLDOWN_BARS = 1
+    # Manual research counts the entry bar and excludes truncated trades.
+    MANUAL_PLAN = False
 
     @classmethod
     def load_data(cls, pair, timeframe='1h', start=None, end=None):
@@ -989,7 +991,8 @@ class BacktestEngine:
             # Вход по сигналу предыдущей закрытой свечи — по open текущей.
             # trade_start_index > 0 означает: бары до него нужны только для
             # прогрева индикаторов, торговать на них нельзя (OOS-чистота).
-            if position is None and i > 0 and i >= cooldown_until and i >= max(1, trade_start_index):
+            full_window = not cls.MANUAL_PLAN or i + max_hold <= len(bars)
+            if full_window and position is None and i > 0 and i >= cooldown_until and i >= max(1, trade_start_index):
                 if strategy == 'moderate_trend':
                     signal = cls._signal_trend(
                         bars, funding, i - 1, params, indicators, timeframe=timeframe, funding_ts=funding_ts,
@@ -1069,7 +1072,7 @@ class BacktestEngine:
                             # риск (cash * risk_pct / 100) завысил бы R-мультипликатор.
                             'risk_usd': notional * stop_pct,
                             'stop_pct': stop_pct,
-                            'step_r': signal.get('step_r'),
+                            'step_r': params.get('step_r', signal.get('step_r')) if cls.MANUAL_PLAN else signal.get('step_r'),
                             'entry_index': i, 'entry_time': bar.ts,
                             'funding': 0.0, 'last_funding_ts': bar.ts,
                             'max_hold': max_hold,
@@ -1103,14 +1106,14 @@ class BacktestEngine:
                         reason = 'st_flip'
 
                 # Ранний выход при возврате цены к средней линии Bollinger (правило Mean Reversion).
-                if exit_price is None and strategy == 'mean_reversion':
+                if exit_price is None and strategy == 'mean_reversion' and not cls.MANUAL_PLAN:
                     bb_mid = indicators['bb_mid'][i]
                     if bb_mid is not None:
                         if (side == 1 and bar.close >= bb_mid) or (side == -1 and bar.close <= bb_mid):
                             exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
                             reason = 'mean_revert'
 
-                if exit_price is None and (i - position['entry_index']) >= position['max_hold']:
+                if exit_price is None and (i - position['entry_index'] + int(cls.MANUAL_PLAN)) >= position['max_hold']:
                     exit_price = bar.close * (1.0 - cls.SLIPPAGE * side)
                     reason = 'max_hold'
 
@@ -1521,6 +1524,8 @@ class BacktestEngine:
         store_curves: bool = True,
         persist: bool = True,
     ) -> BacktestResult | dict:
+        if cls.MANUAL_PLAN and persist:
+            raise ValueError('Ручная проверка не может записывать результаты LIVE.')
         bars, funding = cls.load_data(pair, timeframe)
         oi = cls.load_oi(pair)
         if strategy == 'studio_rules' and not grid:
