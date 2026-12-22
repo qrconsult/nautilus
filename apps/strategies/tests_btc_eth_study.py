@@ -8,9 +8,17 @@ from apps.strategies.backtest import Bar
 class StudyTests(SimpleTestCase):
     def test_summary_keeps_losses_and_empty_cells(self):
         from .btc_eth_study import stats
+        self.assertNotIn('passes_sample', stats([{'r': 1}] * 30))
         self.assertIsNone(stats([])['avg_r'])
         sample = stats([{'r': 2}, {'r': -1}, {'r': 0}])
         self.assertEqual((sample['n'], sample['wins'], sample['avg_r']), (3, 1, 1/3))
+
+    def test_cutoff_uses_all_closed_bars_including_partial_month(self):
+        from .btc_eth_study import history_bounds
+        start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        bars = [Bar(start + timedelta(hours=i), 1, 1, 1, 1, 1) for i in range(1000)]
+        self.assertEqual(history_bounds(bars, '1h'), (start, start + timedelta(hours=700),
+                                                     start + timedelta(hours=1000)))
 
     def test_cli_is_account_scoped(self):
         from django.core.management import get_commands, load_command_class
@@ -43,5 +51,6 @@ class StudyTests(SimpleTestCase):
         rows = [dict(entry_time=(start + timedelta(days=i)).isoformat(),
                      exit_time=(start + timedelta(days=i+1)).isoformat(), pnl=2, risk_usd=4,
                      side='LONG') for i in (1, 6, 7)]
-        test = split_trades(rows, start + timedelta(days=7))
+        test = split_trades(rows, start + timedelta(days=7), '1h')
         self.assertEqual([(r['period'], r['r']) for r in test], [('early', .5), ('last30', .5)])
+        self.assertEqual(split_trades(rows[1:2], start + timedelta(days=7, minutes=15), '1h'), [])
