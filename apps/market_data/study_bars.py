@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+from ccxt import ExchangeError
+
 from apps.market_data.models import Candle
 from apps.market_data.quality import timeframe_delta
 
@@ -26,10 +28,17 @@ def closed_end(tf, now):
 
 def _page(public, pair, tf, start, stop, step):
     count = (stop - start) // step
-    rows = public.exchange.fetch_ohlcv(
-        pair.symbol, timeframe=tf, since=int(start.timestamp()) * 1000, limit=count,
-        params={'category': 'linear', 'end': int(stop.timestamp()) * 1000 - 1},
-    )
+    try:
+        rows = public.exchange.fetch_ohlcv(
+            pair.symbol, timeframe=tf, since=int(start.timestamp()) * 1000, limit=count,
+            params={'category': 'linear', 'end': int(stop.timestamp()) * 1000 - 1},
+        )
+    except ExchangeError as exc:
+        # Bybit sometimes rejects a specific kline range but serves its halves.
+        if count <= 1 or '10016' not in str(exc) or 'Get kline failed' not in str(exc):
+            raise
+        mid = start + (count // 2) * step
+        return {**_page(public, pair, tf, start, mid, step), **_page(public, pair, tf, mid, stop, step)}
     verified = {}
     for stamp, *values in rows:
         ts = datetime.fromtimestamp(stamp / 1000, tz=timezone.utc)

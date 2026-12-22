@@ -60,6 +60,20 @@ class StudyTests(TestCase):
         metrics = DataQualityChecker.check_pair(self.pair, '5m', now=self.now)['metrics']
         self.assertEqual((metrics['bars'], metrics['age_minutes']), (1, 2))
 
+    def test_bybit_service_error_splits_window_without_changing_source(self):
+        from ccxt import ExchangeError
+        from .study_bars import reconcile
+        public = self.public_client()
+
+        def constrained(*args, **kwargs):
+            if kwargs['limit'] > 150:
+                raise ExchangeError('bybit {"retCode":10016,"retMsg":"svc error: Get kline failed"}')
+            return self.bars(*args, **kwargs)
+
+        public.exchange.fetch_ohlcv.side_effect = constrained
+        self.assertEqual(reconcile(public, self.pair, '5m', self.now), (300, 300, 0))
+        self.assertEqual(Candle.objects.count(), 0)
+
     @patch('django.utils.timezone.now', return_value=now)
     def test_sync_history_discards_forming_outcome_bars(self, clock):
         collector = CryptoCollector('bybit')
