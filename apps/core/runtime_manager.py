@@ -76,7 +76,7 @@ class RuntimeServiceManager:
     def _run_scheduler_once(cls) -> str:
         from apps.market_data.tasks import run_market_data_scheduler
 
-        run_market_data_scheduler()
+        run_market_data_scheduler(include_study=False)
         # Тот же защищённый проход, что и во внешнем воркере: иначе в режиме
         # in-app карточки создаются, а вердиктов нет и тень молча не наполняется.
         from apps.market_data.management.commands.run_scheduler import run_verdicts
@@ -270,6 +270,13 @@ class RuntimeServiceManager:
             interval_sec = cls._state[service]['interval_min'] * 60
             stop_event = threading.Event()
             cls._stop_events[service] = stop_event
+            if service == 'scheduler':
+                from apscheduler.schedulers.background import BackgroundScheduler
+                from apps.market_data.management.commands.run_scheduler import add_observers
+                observers = BackgroundScheduler()
+                add_observers(observers, immediate=False)
+                observers.start()
+                cls._observers = observers
             cls._state[service]['running'] = True
             cls._state[service]['last_status'] = 'Запущена (ожидание первого цикла)'
             cls._state[service]['last_error'] = None
@@ -321,6 +328,9 @@ class RuntimeServiceManager:
             ev = cls._stop_events.get(service)
             if ev is not None:
                 ev.set()
+            if service == 'scheduler' and getattr(cls, '_observers', None):
+                cls._observers.shutdown(wait=False)
+                cls._observers = None
             cls._state[service]['running'] = False
             cls._state[service]['last_status'] = 'Остановлена'
             return dict(cls._state[service])

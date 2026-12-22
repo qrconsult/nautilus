@@ -1,5 +1,6 @@
 """Public quote observations only. No broker, advisor or execution imports."""
 from datetime import timedelta
+from decimal import Decimal
 from math import log
 
 from django.db import transaction
@@ -56,7 +57,7 @@ def advance(state, quote, ts, start):
             state['thin_exit'] = True
         else:
             state['peak'] = max(state.get('peak', value), value)
-            if quote['bid'] >= state['entry'] * 1.05:
+            if Decimal(str(quote['bid'])) >= Decimal(str(state['entry'])) * Decimal('1.05'):
                 state.setdefault('hit_seconds', round(elapsed))
     if elapsed >= WINDOW:
         incomplete = (state.get('gap') or 'entry' not in state or

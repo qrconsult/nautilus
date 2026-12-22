@@ -71,6 +71,20 @@ class MoveTrackerTests(TestCase):
             self.assertEqual(jobs['market_data_collector']['minutes'], 5)
             self.assertTrue(all(j['max_instances'] == 1 for j in jobs.values()))
 
+    def test_fractional_exact_five_percent(self):
+        from .move_tracker import advance
+        state = {'entry': .1, 'last': self.t + 60}
+        advance(state, {'bid': .105, 'bid_usd': 110}, self.t + 120, self.t)
+        self.assertEqual(state.get('hit_seconds'), 120)
+
+    def test_in_app_schedule_has_the_same_two_independent_observers(self):
+        from apps.market_data.management.commands import run_scheduler as cmd
+        from unittest.mock import Mock
+        scheduler = Mock()
+        cmd.add_observers(scheduler)
+        self.assertEqual({c.kwargs['id']: c.kwargs['minutes'] for c in scheduler.add_job.call_args_list},
+                         {'market_moves': 1, 'btc_eth_study': 5})
+
     def test_panel_owner_only_and_paired_result(self):
         from .move_tracker import panel
         self.tick(0, alert=True)

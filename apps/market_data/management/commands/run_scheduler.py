@@ -164,6 +164,15 @@ def scheduled_job(job, **kwargs):
         close_old_connections()
 
 
+def add_observers(scheduler, *, immediate=True):
+    from apps.market_data.move_tracker import run_moves
+    options = {'next_run_time': timezone.now()} if immediate else {}
+    for name, job, minutes in [('market_moves', run_moves, 1), ('btc_eth_study', run_study, 5)]:
+        scheduler.add_job(scheduled_job, 'interval', args=[job], minutes=minutes, id=name,
+                          replace_existing=True, coalesce=True, max_instances=1,
+                          misfire_grace_time=30, **options)
+
+
 class Command(BaseCommand):
     help = "Запуск фонового планировщика сбора данных и детекции сигналов"
 
@@ -186,17 +195,11 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS("Однократный цикл завершён."))
             return
 
-        from apps.market_data.move_tracker import run_moves
         scheduler = BlockingScheduler()
-        first = timezone.now()
-        for name, job, minutes, kwargs in (
-            ('market_moves', run_moves, 1, {}),
-            ('btc_eth_study', run_study, 5, {}),
-            ('market_data_collector', run_full_cycle, 5, {'include_study': False}),
-        ):
-            scheduler.add_job(scheduled_job, 'interval', args=[job], kwargs=kwargs, minutes=minutes,
-                              id=name, replace_existing=True, next_run_time=first,
-                              coalesce=True, max_instances=1, misfire_grace_time=30)
+        add_observers(scheduler)
+        scheduler.add_job(scheduled_job, 'interval', args=[run_full_cycle], kwargs={'include_study': False},
+                          minutes=5, id='market_data_collector', replace_existing=True,
+                          next_run_time=timezone.now(), coalesce=True, max_instances=1, misfire_grace_time=30)
 
         try:
             self.stdout.write(self.style.SUCCESS("Планировщик активен. Опрос каждые 5 минут. Нажмите CTRL+C для остановки."))

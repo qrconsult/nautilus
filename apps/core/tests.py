@@ -106,7 +106,8 @@ class SchedulerVerdictHookTests(TestCase):
 
         order = []
 
-        def collect():
+        def collect(*, include_study):
+            self.assertFalse(include_study)
             order.append('data')
             return 0
 
