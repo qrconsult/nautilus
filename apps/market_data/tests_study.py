@@ -1,7 +1,11 @@
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from unittest.mock import Mock, patch
 
+from django.core.management import call_command, CommandError
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
@@ -26,6 +30,23 @@ class StudyTests(TestCase):
         self.settings.execution_mode = 'SIGNALS'
         self.settings.strategy_mode = 'WATCHLIST'
         self.settings.save()
+
+    def bars(self, symbol, timeframe, since, limit, params):
+        step = {'5m': 300, '15m': 900, '1h': 3600, '4h': 14400}[timeframe] * 1000
+        self.assertLessEqual(limit, 1000)
+        self.assertEqual(params['end'], since + step * limit - 1)
+        latest = int(self.now.timestamp() * 1000) // step * step - step
+        self.assertLessEqual(params['end'], latest + step - 1)
+        # Flat bearish bars, then a break through all three bands and the channel.
+        return [[stamp, 100, 108, 99, 107, 5] if (
+            stamp == latest and timeframe in ('1h', '4h') and symbol == self.pair.symbol
+        ) else [stamp, 100, 101, 99, 99.5, 5] for stamp in range(since, params['end'], step)]
+
+    def public_client(self):
+        public = Mock()
+        public.get_market.return_value = {'linear': True, 'swap': True, 'settle': 'USDT'}
+        public.exchange.fetch_ohlcv.side_effect = self.bars
+        return public
 
     def test_five_minute_history_and_closed_quality(self):
         self.assertIn('5m', dict(Candle.TIMEFRAME_CHOICES))
@@ -60,38 +81,30 @@ class StudyTests(TestCase):
         other = ExchangeAccount.objects.create(name='Other')
         TradingPair.objects.create(exchange=other, symbol=self.pair.symbol)
         regular = factory.return_value
-        regular.fetch_market_snapshot.return_value = {}
+        self.settings.max_pairs_by_liquidity = 1
+        self.settings.save()
+        regular.fetch_market_snapshot.return_value = {'BTC/USDT': {'turnover_24h': 1000}}
         regular.fetch_and_save_derivatives.return_value = None
         regular.fetch_ohlcv_rows.return_value = []
-        public = CryptoCollector('bybit')
+        public = self.public_client()
         factory.side_effect = lambda *args: public if args == ('bybit',) else regular
-        public._markets_cache = {p.symbol: {'linear': True, 'swap': True, 'settle': 'USDT'}
-                                 for p in (self.pair, eth)}
-
-        def bars(symbol, timeframe, **kwargs):
-            self.assertIn(symbol, (self.pair.symbol, eth.symbol))
-            minutes = {'5m': [0, 0, 5], '15m': [-15, 0]}[timeframe]
-            return [[int((self.now.replace(minute=0) + timedelta(minutes=m)).timestamp()*1000),
-                     100, 102, 98, 100, 5] for m in minutes]
-
-        public.exchange.fetch_ohlcv = Mock(side_effect=bars)
-        public.exchange.close = Mock()
-        for tf, hour in [('1h', 11), ('4h', 8)]:
-            # Flat bearish bars, then a break through all three bands and the channel.
-            last = self.now.replace(hour=hour, minute=0)
-            Candle.objects.bulk_create([
-                Candle(pair=self.pair, timeframe=tf, timestamp=last - timedelta(hours=i*(12-hour)),
-                       open=100, high=101 if i else 108, low=99, close=99.5 if i else 107, volume=5)
-                for i in range(260)
-            ])
-
         with patch('apps.strategies.snapshots.RadarSnapshotService.refresh_for_account'):
             run_market_data_scheduler()
+            self.assertEqual(Candle.objects.count(), 2400)
+            for tf in ('5m', '15m', '1h', '4h'):
+                series = Candle.objects.filter(pair=self.pair, timeframe=tf).order_by('-timestamp')
+                self.assertEqual(series.count(), 300)
+                series[25].delete()
+                if tf.endswith('h'):
+                    series.filter(pk=series[0].pk).update(close=100)
             run_market_data_scheduler()
-        self.assertCountEqual(Candle.objects.filter(timeframe__in=['5m', '15m']).values_list('pair_id', 'timeframe'),
-                              [(p.pk, tf) for p in (self.pair, eth) for tf in ('5m', '15m')])
+        self.assertEqual(Candle.objects.count(), 2400)
+        self.assertEqual(Candle.objects.filter(close=107, pair=self.pair).count(), 2)
+        self.assertEqual(Candle.objects.filter(pair=eth).count(), 1200)
+        self.assertFalse(any(call.args[0] == self.pair.symbol and call.args[1] == self.account
+                             for call in regular.fetch_and_save_derivatives.call_args_list))
         factory.assert_any_call('bybit')
-        self.assertEqual(public.exchange.fetch_ohlcv.call_count, 4)
+        self.assertEqual(public.exchange.fetch_ohlcv.call_count, 16)
         self.assertEqual(public.exchange.close.call_count, 2)
         self.assertCountEqual(SignalIdea.objects.values_list('strategy', 'timeframe'),
                               [(s, t) for s in ('trend_breakout', 'triple_supertrend') for t in ('1h', '4h')])
@@ -103,10 +116,61 @@ class StudyTests(TestCase):
             self.assertEqual(idea.expires_at, self.now.replace(minute=0, hour=13 if idea.timeframe == '1h' else 16))
         self.assertFalse(TradeProposal.objects.exists() or Order.objects.exists() or SignalReview.objects.exists())
         self.assertTrue(RadarSnapshot.objects.filter(account=self.account, pair=self.pair).exists())
-        clock.return_value = self.now + timedelta(hours=4)
+        with CaptureQueriesContext(connection) as queries:
+            collect_study(self.account, [self.pair], self.settings, factory)
+        self.assertFalse([q for q in queries if 'market_data_candle' in q['sql'] and
+                          q['sql'].startswith(('INSERT', 'UPDATE', 'DELETE'))])
+
+        def partial(symbol, timeframe, **kwargs):
+            rows = self.bars(symbol, timeframe, **kwargs)
+            return rows[:20] + rows[21:] if timeframe == '1h' else rows
+
+        public.exchange.fetch_ohlcv.side_effect = partial
+        SignalIdea.objects.all().delete()
+        collect_study(self.account, [self.pair], self.settings, factory)
+        self.assertCountEqual(SignalIdea.objects.values_list('timeframe', flat=True), ['4h', '4h'])
+        public.exchange.fetch_ohlcv.side_effect = lambda *a, **kw: self.bars(*a, **kw)[:-1]
         SignalIdea.objects.all().delete()
         collect_study(self.account, [self.pair], self.settings, factory)
         self.assertFalse(SignalIdea.objects.exists())
+        self.assertFalse(RadarSnapshot.objects.get(pair=self.pair).scan_payload.get('links'))
+        public.exchange.fetch_ohlcv.side_effect = OSError('offline')
+        SignalIdea.objects.all().delete()
+        collect_study(self.account, [self.pair], self.settings, factory)
+        self.assertFalse(SignalIdea.objects.exists())
+        self.assertFalse(RadarSnapshot.objects.get(pair=self.pair).scan_payload.get('links'))
+
+    @patch('django.utils.timezone.now', return_value=now)
+    @patch('apps.market_data.services.ccxt.bybit')
+    def test_repair_dry_run_and_apply_cover_90_days_and_older_gaps(self, bybit, clock):
+        eth = TradingPair.objects.create(exchange=self.account, symbol='ETH/USDT:USDT')
+        TradingPair.objects.create(exchange=self.account, symbol='SOL/USDT:USDT')
+        bybit.return_value.load_markets.return_value = {
+            p.symbol: {'linear': True, 'swap': True, 'settle': 'USDT'} for p in (self.pair, eth)}
+        bybit.return_value.fetch_ohlcv.side_effect = self.bars
+        for tf in ('1h', '4h'):
+            for days in (100, 98):
+                stamp = self.now.replace(minute=0) - timedelta(days=days)
+                Candle.objects.create(pair=self.pair, timeframe=tf, timestamp=stamp,
+                                      open=100, high=101, low=99, close=100, volume=5)
+        out = StringIO()
+        call_command('repair_btc_eth', stdout=out)
+        self.assertIn('DRY RUN', out.getvalue())
+        self.assertEqual(Candle.objects.count(), 4)
+        call_command('repair_btc_eth', '--apply', stdout=out)
+        for pair in (self.pair, eth):
+            for tf, expected in [('5m', 25920), ('15m', 8640)]:
+                self.assertEqual(Candle.objects.filter(pair=pair, timeframe=tf).count(), expected)
+        for tf, expected in [('1h', 2400), ('4h', 600)]:
+            self.assertEqual(Candle.objects.filter(pair=self.pair, timeframe=tf).count(), expected)
+        self.assertEqual(set(Candle.objects.values_list('pair_id', flat=True)), {self.pair.pk, eth.pk})
+        self.assertFalse(Candle.objects.filter(close=100).exists())
+        self.assertFalse(SignalIdea.objects.exists() or RadarSnapshot.objects.exists())
+        self.assertNotIn('apiKey', bybit.call_args.args[0])
+        bybit.return_value.fetch_ohlcv.side_effect = None
+        bybit.return_value.fetch_ohlcv.return_value = []
+        with self.assertRaises(CommandError):
+            call_command('repair_btc_eth', '--apply', stdout=out)
 
     def test_wrong_mode_or_venue_and_missing_linear_swap_fail_closed(self):
         factory = Mock()
