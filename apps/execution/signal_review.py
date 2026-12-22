@@ -208,6 +208,10 @@ def _current_candidates(account, proposals, radar_rows, now):
 def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
     """Merge pending cards and fresh RadarSnapshot rows before display filtering."""
     candidates = _current_candidates(account, proposals, radar_rows, now)
+    return _group_candidates(account, candidates, now, settings=settings)
+
+
+def _group_candidates(account, candidates, now, *, settings=None, saved=None):
     groups = {'passed': [], 'observed': []}
     if not candidates:
         return groups
@@ -240,7 +244,8 @@ def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
         idea.original_group = 'passed' if passed else 'observed'
         idea.reason = reason
 
-    saved = _snapshots(account, [idea for idea, _ in candidates.values()])
+    if saved is None:
+        saved = _snapshots(account, [idea for idea, _ in candidates.values()])
     for key, (idea, prop) in candidates.items():
         original = saved[key]
         if original.expires_at <= now:
@@ -280,6 +285,21 @@ def _daily_pifagor(rows, now):
     return result
 
 
+def _review_quote(pair, radar, now):
+    """Use the desk freshness window. A radar observation has no known tick time."""
+    cutoff = now - timedelta(minutes=RadarSnapshotService.STALE_AFTER_MINUTES)
+    metric = DerivativesMetric.objects.filter(
+        pair=pair, timestamp__lte=now, mark_price__gt=0,
+    ).order_by('-timestamp').first()
+    if metric and metric.timestamp > cutoff:
+        return metric.mark_price, metric.timestamp, None, 'metric', 'fresh'
+    for row in radar:
+        if cutoff < row.computed_at <= now and row.mark_price and row.mark_price > 0:
+            return row.mark_price, None, row.computed_at, 'radar', 'tick_time_unknown'
+    stale = metric or any(row.mark_price and row.mark_price > 0 and row.computed_at <= cutoff for row in radar)
+    return None, None, None, '', 'stale' if stale else 'missing'
+
+
 def review_snapshot(idea, now):
     """Match current desk identity without creating ideas or rerunning any strategy."""
     scope = dict(account_id=idea.account_id, pair_id=idea.pair_id)
@@ -292,24 +312,23 @@ def review_snapshot(idea, now):
         changed = bool(match and not _same_terms(idea.signal, match[0].signal))
     except (ValueError, TypeError, OverflowError):
         changed = True
-    metric = DerivativesMetric.objects.filter(pair=idea.pair, timestamp__lte=now, mark_price__gt=0).order_by('-timestamp').first()
-    price, price_at = (metric.mark_price, metric.timestamp) if metric else (None, None)
-    price_source = 'metric' if metric else ''
-    if not metric:
-        cutoff = now - timedelta(minutes=RadarSnapshotService.STALE_AFTER_MINUTES)
-        for row in radar:
-            if row.computed_at > cutoff and row.mark_price and row.mark_price > 0:
-                price, price_at, price_source = row.mark_price, row.computed_at, 'radar'
-                break
+    current_tab = None
+    if match and idea.expires_at > now:
+        current_tab = 'observed'
+        if not changed and match[1]:
+            groups = _group_candidates(idea.account, {idea.identity: match}, now, saved={idea.identity: idea})
+            if groups['passed']:
+                current_tab = 'passed'
+    price, price_at, radar_at, price_source, price_status = _review_quote(idea.pair, radar, now)
     entry = idea.signal.get('entry_price')
     try:
         change = (float(price) / float(entry) - 1) * 100
     except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         change = None
     return {
-        'available': bool(match and not changed and idea.expires_at > now), 'changed': changed,
+        'available': bool(current_tab and not changed), 'changed': changed, 'current_tab': current_tab,
         'expired': idea.expires_at <= now, 'price': price, 'price_at': price_at, 'change': change,
-        'price_source': price_source,
+        'price_source': price_source, 'price_status': price_status, 'radar_snapshot_at': radar_at,
         'facts': {
             'idea_id': idea.pk, 'pair': idea.pair.symbol, 'side': idea.side, 'strategy': idea.strategy,
             'timeframe': idea.timeframe, 'signal_at': idea.signal_at, 'expires_at': idea.expires_at,
@@ -317,6 +336,7 @@ def review_snapshot(idea, now):
             'original': {k: idea.signal.get(k) for k in ('entry_type', 'entry_price', 'stop_loss',
                          'take_profit', 'step_r', 'params', 'reason', 'source', 'radar_mode')},
             'requested_at': now, 'mark_price': price, 'price_at': price_at, 'price_source': price_source,
+            'price_status': price_status, 'radar_snapshot_at': radar_at.isoformat() if radar_at else None,
             'pifagor': _daily_pifagor(radar, now),
         },
     }

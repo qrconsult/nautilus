@@ -1441,17 +1441,20 @@ def _advisor_review(request):
     tab = 'observed' if request.GET.get('tab') == 'observed' else 'passed'
     now = timezone.now()
     snapshot = review_snapshot(idea, now)
+    tab = snapshot['current_tab'] or tab
+    anchor = f'idea-{idea.pk}' if snapshot['current_tab'] else 'signal-ideas'
     if request.method == 'POST' and request.POST.get('action') == 'review_signal' and snapshot['available']:
         profile = UserTradingProfile.objects.filter(user=request.user).first()
         result = NautilusAdvisorService.review_signal(account, snapshot['facts'], profile)
         SignalReview.objects.create(idea=idea, user=request.user, requested_at=now, answered_at=timezone.now(),
                                     price=snapshot['price'], price_at=snapshot['price_at'],
-                                    price_source=snapshot['price_source'], **result)
+                                    price_source=snapshot['price_source'], radar_snapshot_at=snapshot['radar_snapshot_at'],
+                                    **result)
         return redirect(f"{reverse('advisor')}?account_id={account.pk}&idea_id={idea.pk}&tab={tab}")
     return render(request, 'advisor.html', {
         'nav_active': 'advisor', 'account': account, 'idea': idea, 'snapshot': snapshot,
         'reviews': idea.reviews.filter(user=request.user).order_by('-answered_at', '-pk'),
-        'return_url': f"{reverse('signals_desk')}?account_id={account.pk}&tab={tab}#idea-{idea.pk}",
+        'return_url': f"{reverse('signals_desk')}?account_id={account.pk}&tab={tab}#{anchor}",
     })
 
 

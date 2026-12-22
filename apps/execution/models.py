@@ -190,6 +190,7 @@ class SignalReview(models.Model):
     answered_at = models.DateTimeField()
     price = models.DecimalField(max_digits=20, decimal_places=8, null=True)
     price_at = models.DateTimeField(null=True)
+    radar_snapshot_at = models.DateTimeField(null=True)
     price_source = models.CharField(max_length=8, blank=True)
     answer = models.TextField()
     verdict = models.CharField(max_length=8, choices=VERDICTS)

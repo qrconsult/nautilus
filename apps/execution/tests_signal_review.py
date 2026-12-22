@@ -284,6 +284,19 @@ class AdvisorTests(DeskFixture):
         self.assertContains(page, 'Стоп 95')
         self.provider.assert_not_called()
 
+    def test_return_tracks_current_desk_group_and_falls_back_to_list(self):
+        self.result()
+        for tab in ('passed', 'observed'):
+            page = self.client.get(self.review)
+            target = page.context['return_url']
+            self.assertEqual(target, f'/signals/?account_id={self.account.pk}&tab={tab}#idea-{self.idea.pk}')
+            self.assertContains(self.client.get(target), f'id="idea-{self.idea.pk}"')
+            self.review = self.review.replace('tab=observed', 'tab=passed')
+            self.result(status='FAILED')
+        self.prop.delete()
+        self.assertTrue(self.client.get(self.review).context['return_url'].endswith('#signal-ideas'))
+        self.provider.assert_not_called()
+
     def test_access(self):
         from django.contrib.auth import get_user_model
         other = get_user_model().objects.create_user('other')
@@ -302,7 +315,8 @@ class AdvisorTests(DeskFixture):
                                                    base_asset=f'ALT{i}', min_notional=5)
             self.card(strategy=f'unrelated_{i}', pair=self.pair.symbol)
         self.pair = pair
-        DerivativesMetric.objects.create(pair=self.pair, timestamp=self.now, mark_price=103,
+        quote_at = timezone.now()
+        DerivativesMetric.objects.create(pair=self.pair, timestamp=quote_at, mark_price=103,
                                          funding_rate=0, open_interest=1)
         self.assertEqual(self.send().status_code, 302)
         prompt = self.provider.call_args.args[0]
@@ -316,7 +330,7 @@ class AdvisorTests(DeskFixture):
         self.send()
         first, last = self.idea.reviews.order_by('requested_at')
         self.assertEqual(first.price, 103)
-        self.assertEqual(first.price_at, self.now)
+        self.assertEqual(first.price_at, quote_at)
         self.assertEqual(first.user, self.user)
         self.assertLessEqual(first.answered_at, last.requested_at)
         self.assertEqual(first.verdict, 'WAIT')
@@ -385,10 +399,39 @@ class AdvisorTests(DeskFixture):
         self.send()
         self.assertNotIn('OVERBOUGHT', self.provider.call_args.args[0])
         self.assertEqual(idea.reviews.get().price, 104)
-        self.assertEqual(idea.reviews.get().price_at, snap.computed_at)
+        self.assertIsNone(idea.reviews.get().price_at)
+        self.assertEqual(idea.reviews.get().radar_snapshot_at, snap.computed_at)
         snap.delete()
         self.send()
         self.provider.assert_called_once()
+
+    def test_stale_metric_and_future_prices_are_not_current_quotes(self):
+        from apps.market_data.models import DerivativesMetric
+        now = timezone.now()
+        for minutes, value in ((-60, 123), (60, 456)):
+            DerivativesMetric.objects.create(pair=self.pair, timestamp=now + timedelta(minutes=minutes),
+                                             mark_price=value, funding_rate=0, open_interest=1)
+        snap = self.radar()
+        snap.mark_price = 104
+        snap.save()
+        self.send()
+        review = self.idea.reviews.get()
+        self.assertEqual((review.price, review.price_source), (104, 'radar'))
+        prompt = self.provider.call_args.args[0]
+        self.assertIn('"price_at": null', prompt)
+        self.assertIn(f'"radar_snapshot_at": "{snap.computed_at.isoformat()}"', prompt)
+        for minutes in (-60, 60):
+            RadarSnapshot.objects.filter(pk=snap.pk).update(computed_at=now + timedelta(minutes=minutes))
+            self.assertContains(self.client.get(self.review), 'Котировка устарела')
+            self.send()
+            latest = self.idea.reviews.latest('pk')
+            self.assertIsNone(latest.price)
+            self.assertIsNone(latest.price_at)
+            self.assertIn('"price_status": "stale"', self.provider.call_args.args[0])
+        DerivativesMetric.objects.filter(timestamp__lt=now).delete()
+        self.send()
+        self.assertIsNone(self.idea.reviews.latest('pk').price)
+        self.assertIn('"price_status": "missing"', self.provider.call_args.args[0])
 
     def test_single_attempt_without_chat_context_or_model_discovery(self):
         from apps.decision.advisor import ProviderRetryableError
@@ -397,10 +440,11 @@ class AdvisorTests(DeskFixture):
             self.send()
             call.assert_called_once()
         self.config.return_value = {'backend': 'openai_compat', 'model': 'test'}
-        with patch('apps.decision.advisor._same_provider_fallback_models') as discovery, \
+        with patch('apps.decision.advisor.requests.get') as discovery, \
                 patch('apps.decision.llm_client.chat_completions_with_fallback', return_value='WAIT') as call:
             self.send()
             discovery.assert_not_called()
+            call.assert_called_once()
             self.assertEqual(call.call_args.args[2], ['test'])
             self.assertNotIn('RAG', call.call_args.args[3][0]['content'])
             self.assertEqual(len(call.call_args.args[3]), 2)
