@@ -1,11 +1,17 @@
 """Research evidence for the signals desk. Never grants trading permission."""
 
+from datetime import datetime, timedelta, timezone
 from functools import cache
 from math import isfinite
 
-from apps.strategies.backtest import BacktestEngine
+from django.db.models import OuterRef, Q, Subquery
+
+from apps.accounts.models import SystemGlobalSettings
+from apps.execution.models import SignalIdea
+from apps.strategies.backtest import BacktestEngine, TIMEFRAME_MINUTES
 from apps.strategies.gate import GateDecision, ResearchGate
-from apps.strategies.models import SignalValidation
+from apps.strategies.models import SignalPlanLink, SignalValidation
+from apps.strategies.snapshots import RadarSnapshotService
 from apps.execution.signal_validation import holding_bars
 
 
@@ -43,9 +49,6 @@ def classify_signal(pair, signal: dict, result, settings) -> GateDecision:
     """Confirm only a fixed configuration supported by the latest matching run."""
     strategy = 'studio_rules' if signal.get('source') == 'studio' else signal.get('strategy')
     timeframe = signal.get('timeframe')
-    if (not timeframe or strategy not in (*ResearchGate.ALL_STRATEGIES, 'studio_rules')
-            or signal.get('pair') != pair.symbol or signal.get('action') not in ('LONG', 'SHORT')):
-        return GateDecision(False, 'Не подтверждены пара, направление, стратегия или таймфрейм.')
     if not isinstance(result, SignalValidation) or not result.pk or not pair.pk or settings is None:
         return GateDecision(False, 'Нет результата проверки или настроек исследования.')
 
@@ -54,6 +57,19 @@ def classify_signal(pair, signal: dict, result, settings) -> GateDecision:
     ).order_by('-created_at', '-pk').first()
     if latest is None or latest.pk != result.pk:
         return GateDecision(False, 'Нужен последний бэктест этой пары, стратегии и таймфрейма.')
+    return _classify_latest(pair, signal, latest, settings)
+
+
+def _classify_latest(pair, signal, latest, settings, now=None, **gate_options):
+    strategy = 'studio_rules' if signal.get('source') == 'studio' else signal.get('strategy')
+    timeframe = signal.get('timeframe')
+    if (not timeframe or strategy not in (*ResearchGate.ALL_STRATEGIES, 'studio_rules')
+            or signal.get('pair') != pair.symbol or signal.get('action') not in ('LONG', 'SHORT')):
+        return GateDecision(False, 'Не подтверждены пара, направление, стратегия или таймфрейм.')
+    if not latest:
+        return GateDecision(False, 'Нет проверки этой пары, стратегии и таймфрейма.')
+    if latest.status != 'PASSED':
+        return GateDecision(False, latest.failure_reason or 'Последняя проверка вне выборки не пройдена.', latest)
 
     params = _configuration(strategy, signal.get('params'))
     if (params is None or params != _configuration(strategy, latest.params)
@@ -69,4 +85,162 @@ def classify_signal(pair, signal: dict, result, settings) -> GateDecision:
             or any(not isinstance(fold, dict) or _configuration(strategy, fold.get('params')) != params
                    for fold in folds)):
         return GateDecision(False, 'Нужна отдельная проверка фиксированных параметров на всех окнах.', latest)
-    return ResearchGate.evaluate_evidence(latest, settings)
+    return ResearchGate.evaluate_evidence(latest, settings, now, **gate_options)
+
+
+def latest_by_plan(model, pair_ids):
+    latest = model.objects.filter(
+        pair_id=OuterRef('pair_id'), strategy=OuterRef('strategy'), timeframe=OuterRef('timeframe'),
+    ).order_by('-created_at', '-pk').values('pk')[:1]
+    rows = model.objects.filter(pair_id__in=pair_ids, pk=Subquery(latest))
+    return {(r.pair_id, r.strategy, r.timeframe): r for r in rows}
+
+
+def _timestamp(value):
+    try:
+        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return stamp.astimezone(timezone.utc) if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _radar_signals(snap, now):
+    freshness = timedelta(minutes=RadarSnapshotService.STALE_AFTER_MINUTES)
+    if not now - freshness < snap.computed_at <= now:
+        return
+    payload = snap.scan_payload or {}
+    top = {k: v for k, v in payload.items() if k not in ('links', 'evals_by_tf', 'tf_matrix', 'pifagor')}
+    top.setdefault('action', snap.action)
+    top.setdefault('timeframe', snap.timeframe)
+    if snap.signal_at:
+        top.setdefault('signal_at', snap.signal_at.isoformat())
+    links = payload.get('links') or []
+    scans = links if links else [top, *(payload.get('evals_by_tf') or {}).values()]
+    for scan in scans:
+        if not isinstance(scan, dict) or scan.get('action') not in ('LONG', 'SHORT'):
+            continue
+        stamp = _timestamp(scan.get('signal_at'))
+        minutes = TIMEFRAME_MINUTES.get(scan.get('timeframe'))
+        # signal_at is the opening time of the last closed candle.
+        expiry = stamp + timedelta(minutes=2 * minutes) if stamp and minutes else snap.computed_at + freshness
+        if scan.get('expires_at'):
+            expiry = min(expiry, _timestamp(scan['expires_at']) or now)
+        if expiry > now:
+            yield dict(scan, radar_mode=snap.strategy_mode), expiry
+
+
+def _complete(idea, strategy, now):
+    sig = idea.signal
+    if (not idea.signal_at or idea.signal_at > now or not idea.strategy
+            or strategy not in (*ResearchGate.ALL_STRATEGIES, 'studio_rules')
+            or sig.get('pair') != idea.pair.symbol or sig.get('action') != idea.side
+            or not _configuration(strategy, sig.get('params'))
+            or sig['params']['max_hold_bars'] != holding_bars(idea.timeframe)):
+        return False
+    try:
+        entry, stop = float(sig['entry_price']), float(sig['stop_loss'])
+        target = float(sig['take_profit']) if sig.get('take_profit') is not None else None
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+    if target is None and strategy != 'studio_rules':
+        return False
+    if not all(isfinite(x) and x > 0 for x in (entry, stop, target) if x is not None):
+        return False
+    if idea.side == 'LONG':
+        return stop < entry and (target is None or entry < target)
+    return stop > entry and (target is None or entry > target)
+
+
+def _snapshots(account, ideas):
+    dates = {idea.signal_at for idea in ideas if idea.signal_at}
+    undated = {idea.source_id for idea in ideas if not idea.signal_at}
+    qs = SignalIdea.objects.filter(
+        Q(signal_at__in=dates) | Q(signal_at__isnull=True, source_id__in=undated), account=account,
+    ).select_related('pair')
+    saved = {idea.identity: idea for idea in qs}
+    missing = [idea for idea in ideas if idea.identity not in saved]
+    if missing:
+        SignalIdea.objects.bulk_create(missing, ignore_conflicts=True)
+        saved = {idea.identity: idea for idea in qs.all()}
+    return saved
+
+
+def _same_terms(original, current):
+    for field in ('entry_price', 'stop_loss', 'take_profit'):
+        left, right = original.get(field), current.get(field)
+        if left != right and (left is None or right is None or round(float(left), 8) != round(float(right), 8)):
+            return False
+    return (original.get('params') == current.get('params')
+            and original.get('entry_type', 'MARKET') == current.get('entry_type', 'MARKET')
+            and original.get('step_r') == current.get('step_r'))
+
+
+def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
+    """Merge pending cards and fresh RadarSnapshot rows before display filtering."""
+    candidates = {}
+    groups = {'passed': [], 'observed': []}
+
+    def add(source, obj, signal, expires):
+        if obj.account_id != account.pk or obj.pair.exchange_id != account.pk or expires <= now:
+            return
+        signal.setdefault('pair', obj.pair.symbol)
+        side = obj.side if source == 'proposal' else signal['action']
+        signal.setdefault('action', side)
+        idea = SignalIdea(account=account, pair=obj.pair, source=source, source_id=obj.pk,
+                          side=side, strategy=str(signal.get('strategy') or ''),
+                          timeframe=str(signal.get('timeframe') or ''), signal=signal,
+                          signal_at=_timestamp(signal.get('signal_at')), expires_at=expires)
+        candidates.setdefault(idea.identity, (idea, obj if source == 'proposal' else None))
+
+    for prop in proposals:
+        if prop.status != 'PENDING':
+            continue
+        meta = prop.signal if isinstance(prop.signal, dict) else {}
+        signal = dict(meta, entry_price=str(prop.entry_price), stop_loss=str(prop.stop_loss_price),
+                      take_profit=str(prop.take_profit_price) if prop.take_profit_price is not None else None,
+                      entry_type=prop.outcome_entry_type or meta.get('entry_type', 'MARKET'), reason=prop.reason)
+        add('proposal', prop, signal, prop.expires_at)
+    for snap in radar_rows:
+        for signal, expires in _radar_signals(snap, now):
+            add('radar', snap, signal, expires)
+    if not candidates:
+        return groups
+
+    settings = settings or SystemGlobalSettings.get_settings()
+    pair_ids = {key[0] for key in candidates}
+    results = latest_by_plan(SignalValidation, pair_ids)
+    links = set(SignalPlanLink.objects.filter(pair_id__in=pair_ids, is_enabled=True)
+                .values_list('pair_id', 'strategy', 'timeframe'))
+    gate_options = {}
+    for idea, prop in candidates.values():
+        strategy = 'studio_rules' if idea.signal.get('source') == 'studio' else idea.strategy
+        key = idea.pair_id, strategy, idea.timeframe
+        if strategy == 'studio_rules' and not gate_options:
+            from apps.strategies.studio import StrategyStudioService
+            gate_options['active_studio'] = StrategyStudioService.get_active_strategy() or {}
+        idea.comparable = _complete(idea, strategy, now)
+        decision = _classify_latest(idea.pair, idea.signal, results.get(key), settings, now, **gate_options)
+        reason = decision.reason
+        if not idea.signal_at:
+            reason = 'Нет времени исходного сигнала.'
+        elif not idea.comparable and decision.allowed:
+            reason = 'Не подтверждены исходные уровни или время сигнала.'
+        if not prop:
+            prefix = 'Вне рабочего набора.' if key not in links else 'Радар без карточки.'
+            reason = f'{prefix} {reason}'
+        passed = prop and prop.mode == 'MANUAL' and idea.comparable and decision.allowed
+        if prop and prop.mode != 'MANUAL':
+            reason = 'Заявка другого режима. В ручных сигналах доступно только наблюдение.'
+        idea.original_group = 'passed' if passed else 'observed'
+        idea.reason = reason
+
+    saved = _snapshots(account, [idea for idea, _ in candidates.values()])
+    for key, (idea, prop) in candidates.items():
+        original = saved[key]
+        if original.expires_at <= now:
+            continue
+        group, reason = idea.original_group, idea.reason
+        if group == 'passed' and (not original.comparable or not _same_terms(original.signal, idea.signal)):
+            group, reason = 'observed', 'Условия карточки отличаются от исходного снимка.'
+        groups[group].append({'idea': original, 'obj': prop, 'reason': reason})
+    return groups

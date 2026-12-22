@@ -254,7 +254,7 @@
     <!-- Exchange Profile Tabs -->
     <div class="d-flex flex-wrap gap-2 mb-3 align-items-center">
         {% for acc in accounts %}
-            <a href="?account_id={{ acc.id }}&radar_tf={{ radar_tf }}&radar_strategy={{ radar_strategy }}&side_filter={{ side_filter }}" class="exchange-tab {% if acc.id == account.id %}active{% endif %}">
+            <a href="?account_id={{ acc.id }}&radar_tf={{ radar_tf }}&radar_strategy={{ radar_strategy }}&side_filter={{ side_filter }}{% if tab == 'observed' %}&tab=observed{% endif %}" class="exchange-tab {% if acc.id == account.id %}active{% endif %}">
                 {{ acc.name }} ({{ acc.exchange_id|upper }}) — ${{ acc.balance_usdt }}
             </a>
         {% endfor %}
@@ -660,12 +660,18 @@
     </div>
 
     <!-- Active Signals (Pending Proposals) -->
-    <div class="ds-card mb-4">
+    <div class="ds-card mb-4" id="signal-ideas">
         <div class="ds-card-header flex-wrap gap-2">
             <div>
-                <span><i class="bi bi-lightning-charge-fill text-warning"></i> Активные сигналы для ручного входа ({{ pending_proposals|length }})</span>
+                <div class="d-flex gap-2 flex-wrap">
+                    <a class="ds-pill {% if tab == 'passed' %}active{% endif %}" {% if tab == 'passed' %}aria-current="page"{% endif %}
+                       href="{% querystring account_id=account.id tab='passed' %}#signal-ideas">Прошли проверку ({{ passed|length }})</a>
+                    <a class="ds-pill {% if tab == 'observed' %}active{% endif %}" {% if tab == 'observed' %}aria-current="page"{% endif %}
+                       href="{% querystring account_id=account.id tab='observed' %}#signal-ideas">Наблюдение ({{ observed|length }})</a>
+                </div>
                 <div class="small muted mt-1">
-                    Показаны оформленные карточки заявок (с расчётом лота и риск-фильтром). Живой радар внизу: входов {{ radar_counts.signals }} (в заявках {{ radar_counts.in_proposals }}, уже открыты позиции {{ radar_counts.open_positions }}, ещё не оформлено {{ radar_counts.radar_only }}).
+                    {% if tab == 'observed' %}Карточки без подтверждения и свежие идеи радара по всем режимам. Только для наблюдения.
+                    {% else %}Проверка на истории для этой пары, стратегии, таймфрейма и параметров.{% endif %}
                 </div>
             </div>
             <div class="d-flex align-items-center gap-2 flex-wrap">
@@ -674,26 +680,20 @@
                 </button>
                 <label class="d-inline-flex align-items-center gap-1 small muted m-0" style="cursor:pointer;">
                     <input type="checkbox" id="autoRotateToggle" checked>
-                    Авто (60с)
+                    Из кэша (60с)
                 </label>
                 <span id="liveRotateMsg" class="small muted"></span>
-                {% if radar_counts.radar_only %}
-                <form method="POST" class="m-0">
-                    {% csrf_token %}
-                    <input type="hidden" name="action" value="materialize_all_radar_signals">
-                    <input type="hidden" name="account_id" value="{{ account.id }}">
-                    <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
-                    <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
-                    <input type="hidden" name="side_filter" value="{{ side_filter }}">
-                    <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">
-                        <i class="bi bi-plus-lg"></i> Оформить входы радара ({{ radar_counts.radar_only }})
-                    </button>
-                </form>
-                {% endif %}
             </div>
         </div>
         <div class="ds-card-body">
-            {% if pending_proposals %}
+            {% if tab == 'passed' and not passed %}
+                <p class="muted mb-0">Нет подтверждённых карточек. {% if observed %}{{ observed.0.reason }}
+                    <a href="{% querystring account_id=account.id tab='observed' %}#signal-ideas">Перейти в наблюдение</a>
+                    {% else %}Сейчас нет актуальных сигналов.{% endif %}</p>
+            {% elif tab == 'observed' and not observed %}
+                <p class="muted mb-0">Сейчас нет актуальных идей для наблюдения.</p>
+            {% endif %}
+            {% if active_cards %}
                 <div id="activeSignalsToolbar" class="sig-filter-bar">
                     <input type="search" class="form-control form-control-sm" data-sig-filter="symbol" placeholder="Пара (BTC, ETH…)" aria-label="Фильтр по паре">
                     <select class="form-select form-select-sm" data-sig-filter="risk" aria-label="Фильтр по риску">
@@ -713,14 +713,15 @@
                         <option value="size_asc">Размер лота ↑</option>
                         <option value="stop_asc">Стоп % ↑</option>
                     </select>
-                    <span id="activeSignalsCountBadge" class="ds-badge ds-badge-info mono ms-auto">Показано {{ pending_proposals|length }} из {{ pending_proposals|length }}</span>
+                    <span id="activeSignalsCountBadge" class="ds-badge ds-badge-info mono ms-auto">Показано {{ active_cards|length }} из {{ active_cards|length }}</span>
                     <button type="button" id="activeSignalsResetBtn" class="ds-btn ds-btn-sm">Сбросить</button>
                 </div>
 
                 <div class="sig-acc-list" id="activeSignalsList">
-                    {% for item in pending_proposals %}
+                    {% for item in active_cards %}
                         {% with prop=item.obj %}
                         <div class="sig-acc-item {% if prop.side == 'LONG' %}sig-card-long{% else %}sig-card-short{% endif %}"
+                             id="idea-{{ item.idea.pk|unlocalize }}"
                              data-prop-id="{{ prop.id|unlocalize }}"
                              data-symbol="{{ item.display_symbol|upper }} {{ prop.pair.symbol|upper }}"
                              data-verdict="{{ item.arbiter_verdict|default:'' }}"
@@ -775,6 +776,7 @@
                                     <span class="sig-acc-chevron muted"><i class="bi bi-chevron-down"></i></span>
                                 </div>
                             </button>
+                            <div class="px-3 pb-2 small muted">{{ item.reason }}</div>
 
                             <div id="sigAccBody-{{ prop.id|unlocalize }}" class="sig-acc-body d-none">
                                 <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2 small muted mono">
@@ -819,14 +821,14 @@
                                     </div>
                                     <div class="col-6 col-md-3">
                                         <div class="sig-metric-pill h-100">
-                                            <div class="muted small">Ордер на бирже (ввести)</div>
+                                            <div class="muted small">Расчётное количество</div>
                                             <div class="fs-6 fw-bold text-info mono">{{ item.qty_fmt }} {{ item.base_asset }}</div>
                                             <div class="muted" style="font-size:11px;">Сумма: <strong class="text-white">{{ item.size_usd_fmt }}</strong>{% if item.leverage_hint %} · {{ item.leverage_hint }}{% endif %}</div>
                                         </div>
                                     </div>
                                 </div>
 
-                                <!-- Пошаговая инструкция для человека -->
+                                {% if tab == 'passed' %}
                                 <div class="sig-explain-box mb-3" style="border-left: 3px solid rgba(59, 130, 246, 0.55);">
                                     <div class="fw-semibold text-white"><i class="bi bi-list-check text-info"></i> Что сделать на бирже вручную:</div>
                                     <div>1. Откройте <strong>{{ item.display_symbol }}</strong>{% if item.is_futures %} (фьючерс){% endif %} и выберите направление <strong>{{ prop.side }}</strong> ({{ item.side_human }}).</div>
@@ -834,6 +836,7 @@
                                     <div>3. Выставьте <strong>Stop-Loss {{ item.stop_fmt }}</strong> (макс. убыток <strong class="bad">−{{ item.risk_usd_fmt }}</strong>){% if item.tp_fmt %} и <strong>Take-Profit {{ item.tp_fmt }}</strong> (прибыль <strong class="good">+{{ item.reward_usd_fmt }}</strong>){% else %}; прибыль фиксируем по лесенке переноса стопа{% endif %}.</div>
                                 </div>
 
+                                {% endif %}
                                 <!-- Объяснимость и прослеживаемость -->
                                 <div class="sig-explain-box mb-3">
                                     <div><strong>Логика стратегии:</strong> {{ item.strategy_hint }}</div>
@@ -845,6 +848,10 @@
                                     {% endif %}
                                     {% if item.analog_plain %}
                                         <div><strong>Как вела себя монета раньше:</strong> {{ item.analog_plain }}</div>
+                                    {% elif item.analog_requested %}
+                                        <div>Недостаточно данных для сравнения с похожими неделями.</div>
+                                    {% else %}
+                                        <a href="{% querystring analog=prop.pk %}#idea-{{ item.idea.pk|unlocalize }}">Сравнить с похожими неделями</a>
                                     {% endif %}
                                     {% if item.influencer_summary %}
                                         <div class="text-info"><strong>Фон новостей и обзоров:</strong> {{ item.influencer_summary }}</div>
@@ -868,6 +875,7 @@
                                     </div>
                                 {% endif %}
 
+                                {% if tab == 'passed' %}
                                 <form method="POST" class="row g-2 align-items-end">
                                     {% csrf_token %}
                                     <input type="hidden" name="account_id" value="{{ account.id }}">
@@ -898,6 +906,7 @@
                                 <div class="muted mt-2" style="font-size:11.5px;">
                                     Поля выше заполнять не обязательно — если вошли по другой цене, впишите её, иначе оставьте пустыми и нажмите «Я вошёл».
                                 </div>
+                                {% endif %}
                             </div>
                         </div>
                         {% endwith %}
@@ -907,10 +916,18 @@
                 <div id="activeFilterEmptyMsg" class="text-center py-3 muted small d-none">
                     Нет сигналов, подходящих под выбранные фильтры. Нажмите «Сбросить», чтобы показать все активные сигналы.
                 </div>
-            {% else %}
-                <div class="text-center py-3 muted">
-                    Активных сигналов сейчас нет. Выберите стратегию, ТФ и направление выше и нажмите <strong>«Просканировать рынок сейчас»</strong> или дождитесь закрытия следующей свечи.
-                </div>
+            {% endif %}
+            {% if tab == 'observed' %}
+                {% for item in observed_radar %}
+                    {% with idea=item.idea %}
+                    <article id="idea-{{ idea.pk|unlocalize }}" class="py-2 border-bottom border-secondary">
+                        <strong>{{ idea.pair.symbol }} · {{ idea.side }} · {{ idea.strategy }} · {{ idea.timeframe }}</strong>
+                        <span class="small muted">Радар {{ idea.signal.radar_mode }} · до {{ idea.expires_at|date:'d.m H:i T' }}</span>
+                        <div class="small">Вход {{ idea.signal.entry_price|default:'—' }} · Стоп {{ idea.signal.stop_loss|default:'—' }} · Цель {{ idea.signal.take_profit|default:'—' }}</div>
+                        <div class="small muted">{{ item.reason }}</div>
+                    </article>
+                    {% endwith %}
+                {% endfor %}
             {% endif %}
         </div>
     </div>
@@ -1059,24 +1076,11 @@
                             {% endif %}
                         {% endif %}
                     </div>
-                    {% if radar_counts.radar_only %}
-                    <form method="POST" class="m-0">
-                        {% csrf_token %}
-                        <input type="hidden" name="action" value="materialize_all_radar_signals">
-                        <input type="hidden" name="account_id" value="{{ account.id }}">
-                        <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
-                        <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
-                        <input type="hidden" name="side_filter" value="{{ side_filter }}">
-                        <button type="submit" class="ds-btn ds-btn-sm ds-btn-primary">
-                            Оформить все ({{ radar_counts.radar_only }})
-                        </button>
-                    </form>
-                    {% endif %}
                 </div>
                 <div class="px-3 py-2 border-bottom d-flex flex-wrap gap-1 align-items-center" style="border-color:var(--border) !important;background:var(--bg-canvas);">
                     <span class="small muted me-1">Таймфрейм фокуса:</span>
                     {% for tf_val, tf_label in radar_tf_options %}
-                        <a href="?account_id={{ account.id }}&radar_tf={{ tf_val }}&radar_strategy={{ radar_strategy }}&side_filter={{ side_filter }}"
+                        <a href="?account_id={{ account.id }}&radar_tf={{ tf_val }}&radar_strategy={{ radar_strategy }}&side_filter={{ side_filter }}{% if tab == 'observed' %}&tab=observed{% endif %}"
                            class="ds-pill {% if radar_tf == tf_val %}active{% endif %}"
                            style="padding:3px 9px;font-size:11.5px;">{{ tf_label }}</a>
                     {% endfor %}
@@ -1105,20 +1109,7 @@
                                             {% elif row.reconcile_status == 'open_position' %}
                                                 <span class="ds-badge ds-badge-info">Позиция открыта</span>
                                             {% elif row.reconcile_status == 'radar_only' %}
-                                                <form method="POST" class="d-inline">
-                                                    {% csrf_token %}
-                                                    <input type="hidden" name="action" value="materialize_radar_signal">
-                                                    <input type="hidden" name="account_id" value="{{ account.id }}">
-                                                    <input type="hidden" name="symbol" value="{{ row.pair.symbol }}">
-                                                    <input type="hidden" name="strategy" value="{{ row.scan.strategy }}">
-                                                    <input type="hidden" name="timeframe" value="{{ row.scan.timeframe }}">
-                                                    <input type="hidden" name="radar_tf" value="{{ radar_tf }}">
-                                                    <input type="hidden" name="radar_strategy" value="{{ radar_strategy }}">
-                                                    <input type="hidden" name="side_filter" value="{{ side_filter }}">
-                                                    <button type="submit" class="ds-btn ds-btn-sm" style="padding:2px 8px;font-size:11px;" title="Создать карточку заявки с расчётом лота">
-                                                        + В заявку
-                                                    </button>
-                                                </form>
+                                                <span class="small muted">Без заявки</span>
                                             {% endif %}
                                         </div>
                                     </td>
@@ -1520,8 +1511,8 @@
 <script>
 (function () {
     var accountId = {{ account.id|unlocalize }};
-    var currentIds = [{% for item in pending_proposals %}{{ item.obj.id|unlocalize }}{% if not forloop.last %},{% endif %}{% endfor %}];
-    var openStorageKey = 'nautilus.signals.acc.open.' + accountId;
+    var currentIds = [{% for id in pending_ids %}{{ id|unlocalize }}{% if not forloop.last %},{% endif %}{% endfor %}];
+    var openStorageKey = 'nautilus.signals.acc.open.' + accountId + '.{{ tab }}';
     var filterStorageKey = 'nautilus.signals.acc.filters.' + accountId;
 
     function readJsonStorage(key, fallback) {
@@ -1758,7 +1749,10 @@
 
     function applyLivePayload(data) {
         if (!data || !data.ok) return;
-        if (!sameIds(currentIds, data.pending_ids || [])) {
+        var expiry = Number('{{ review_expiry|date:"U" }}');
+        if (!sameIds(currentIds, data.pending_ids || []) ||
+            (data.review_version && data.review_version !== '{{ review_version|escapejs }}') ||
+            (expiry && data.server_time >= expiry)) {
             window.location.reload();
             return;
         }
@@ -1808,7 +1802,7 @@
 
     window.setInterval(function () {
         if (autoToggle && autoToggle.checked && !document.hidden) {
-            pollLive(true);
+            pollLive(false);
         }
     }, 60000);
 

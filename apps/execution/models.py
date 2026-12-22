@@ -146,6 +146,41 @@ class ReconciliationEvent(models.Model):
     def __str__(self):
         return f"[{self.severity}] {self.kind} {self.symbol}: {self.message[:80]}"
 
+class SignalIdea(models.Model):
+    """First sighting for manual review, independent of the proposal lifecycle."""
+    account = models.ForeignKey(ExchangeAccount, on_delete=models.CASCADE)
+    pair = models.ForeignKey(TradingPair, on_delete=models.CASCADE)
+    strategy = models.CharField(max_length=128, blank=True)
+    timeframe = models.CharField(max_length=8, blank=True)
+    side = models.CharField(max_length=8, choices=Position.SIDE_CHOICES)
+    signal_at = models.DateTimeField(null=True)
+    source = models.CharField(max_length=16)
+    source_id = models.PositiveBigIntegerField()
+    signal = models.JSONField()
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    original_group = models.CharField(max_length=16)
+    reason = models.TextField()
+    comparable = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['account', 'pair', 'strategy', 'timeframe', 'side', 'signal_at'],
+                name='unique_signal_idea',
+            ),
+            models.UniqueConstraint(
+                fields=['account', 'pair', 'strategy', 'timeframe', 'side', 'source', 'source_id'],
+                condition=Q(signal_at__isnull=True), name='unique_undated_signal_idea',
+            ),
+        ]
+
+    @property
+    def identity(self):
+        stamp = self.signal_at or (self.source, self.source_id)
+        return self.pair_id, self.strategy, self.timeframe, self.side, stamp
+
+
 class TradeProposal(models.Model):
     """Hybrid-mode trade proposal awaiting explicit user confirmation."""
     STATUS_CHOICES = [

@@ -10,7 +10,7 @@ from django.core.management import call_command
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Count, Max
 from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -57,21 +57,22 @@ from apps.strategies.carry import CarryAnalyzer  # noqa: F401
 from apps.strategies.carry_radar import CarryRadarService
 from apps.strategies.lab_jobs import LabJobManager
 from apps.strategies.models import (
-    BacktestResult, CarryPosition, LabJob, RadarSnapshot, SignalPlanLink,
+    BacktestResult, CarryPosition, LabJob, RadarSnapshot, SignalPlanLink, SignalValidation,
 )
 # Keep the engine importable from views: tests patch it to prove research is async.
 from apps.strategies.backtest import BacktestEngine
 from apps.strategies.resolver import (
     VALID_RADAR_TIMEFRAMES,
+    _evaluate_candidates,
     evaluate_active_strategy,
-    evaluate_active_strategy_multitf,
-    evaluate_plan_links,
+    evaluate_active_strategy_multitf,  # noqa: F401 - tests check for accidental scans on GET
 )
 from apps.strategies.snapshots import RadarSnapshotService
 from apps.strategies.studio import StrategyStudioService
 from apps.strategies.watchlist import PLAN_STRATEGY_LABELS
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
+from apps.execution.signal_review import build_signal_lists, latest_by_plan
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.services import LLMSanityChecker
 from apps.decision.telegram import TelegramNotifier
@@ -1532,6 +1533,19 @@ def _analog_plain_cached(pair) -> str:
     return text
 
 
+def _fresh_radar(account, now):
+    return RadarSnapshot.objects.filter(
+        account=account, pair__exchange=account, pair__is_active=True,
+        computed_at__gt=now - timedelta(minutes=RadarSnapshotService.STALE_AFTER_MINUTES),
+    )
+
+
+def _review_version(account, now):
+    radar = _fresh_radar(account, now).aggregate(last=Max('computed_at'), count=Count('pk'))
+    latest = SignalValidation.objects.filter(pair__exchange=account).aggregate(last=Max('pk'))
+    return f"{radar['last']}:{radar['count']}:{latest['last']}"
+
+
 @login_required
 def signals_desk_view(request):
     """
@@ -1587,12 +1601,13 @@ def signals_desk_view(request):
     )
     raw_side_filter = (request.POST.get('side_filter') or request.GET.get('side_filter') or 'BOTH').strip().upper()
     side_filter_state = raw_side_filter if raw_side_filter in ('BOTH', 'SHORT', 'LONG') else 'BOTH'
+    tab = 'observed' if request.GET.get('tab') == 'observed' else 'passed'
 
     def _signals_redirect(*, r_strat=None, r_tf=None, s_filter=None):
         rs = r_strat or radar_strategy
         rt = r_tf or radar_tf
         sf = s_filter or side_filter_state
-        return redirect(f"/signals/?account_id={account.id}&radar_tf={rt}&radar_strategy={rs}&side_filter={sf}")
+        return redirect(f"/signals/?account_id={account.id}&radar_tf={rt}&radar_strategy={rs}&side_filter={sf}&tab={tab}")
 
     if request.method == 'POST':
         action = request.POST.get('action', '').strip()
@@ -1745,65 +1760,7 @@ def signals_desk_view(request):
             return _signals_redirect()
 
         if action in ('materialize_radar_signal', 'materialize_all_radar_signals'):
-            target_symbol = request.POST.get('symbol', '').strip()
-            target_strategy = request.POST.get('strategy', '').strip()
-            target_timeframe = request.POST.get('timeframe', '').strip()
-            target_pairs = pairs.filter(symbol=target_symbol) if action == 'materialize_radar_signal' else pairs
-            allowed_sides = ('LONG', 'SHORT') if side_filter_state == 'BOTH' else (side_filter_state,)
-            bases = list(pairs.values_list('base_asset', flat=True))
-            influencer_ctx = InfluencerContextService.get_multi_source_context(
-                limit=80, watchlist_bases=bases or None, user=request.user,
-            )
-            created = 0
-            skipped = 0
-
-            def _signals_for_pair(p):
-                """Сигналы пары: в режиме набора — по одной записи на связку."""
-                if str(radar_strategy or '').upper() == 'WATCHLIST':
-                    return evaluate_plan_links(p, account, global_settings)
-                if radar_tf == 'ALL':
-                    return [evaluate_active_strategy_multitf(
-                        p, account, global_settings, strategy_mode=radar_strategy,
-                    )]
-                return [evaluate_active_strategy(
-                    p, account, global_settings, timeframe=radar_tf,
-                    strategy_mode=radar_strategy,
-                )]
-
-            for p in target_pairs:
-                for sig in _signals_for_pair(p):
-                    # Кнопка на строке связки должна оформлять именно её, а не
-                    # первую сработавшую связку пары.
-                    if target_strategy and str(sig.get('strategy') or '') != target_strategy:
-                        continue
-                    if target_timeframe and str(sig.get('timeframe') or '') != target_timeframe:
-                        continue
-                    if sig.get('action') not in allowed_sides:
-                        continue
-                    already_open = (
-                        Position.objects.filter(account=account, pair=p, status='OPEN').exists()
-                        or CarryPosition.objects.filter(account=account, pair=p, status='OPEN').exists()
-                    )
-                    if already_open:
-                        skipped += 1
-                        continue
-                    proposal, size_usd, qty = _create_manual_signal_proposal(
-                        account, p, sig, influencer_ctx=influencer_ctx,
-                    )
-                    if proposal is not None:
-                        created += 1
-                        TelegramNotifier.send_signal_alert(
-                            sig,
-                            size_usd=size_usd if size_usd > 0 else None,
-                            qty=qty if qty > 0 else None,
-                            influencer_ctx=influencer_ctx,
-                        )
-                    else:
-                        skipped += 1
-            if created:
-                messages.success(request, f"Оформлено новых заявок из радара: {created}" + (f" (пропущено уже открытых/дублей: {skipped})." if skipped else "."))
-            else:
-                messages.info(request, f"Новых заявок не создано (подходящих неоформленных входов: 0, пропущено дублей/открытых позиций: {skipped}).")
+            messages.info(request, 'Идеи радара доступны только для наблюдения.')
             return _signals_redirect()
 
         if action == 'scan_now':
@@ -1877,7 +1834,10 @@ def signals_desk_view(request):
                                     strats = [FundingOISqueezeStrategy.from_db(p.symbol, account)]
                                 else:
                                     strats = [TripleSuperTrendStrategy(timeframe=tf_item)]
-                                candidates_sigs = [strat.analyze(p.symbol, account=account) for strat in strats]
+                                candidates_sigs = _evaluate_candidates(
+                                    [(strat, getattr(strat, 'LABEL', '')) for strat in strats],
+                                    p, account, scan_strategy, tf_item, stop_at_actionable=False,
+                                )
 
                             for sig in candidates_sigs:
                                 if sig.get('action') in allowed_sides:
@@ -1940,7 +1900,7 @@ def signals_desk_view(request):
             with transaction.atomic():
                 proposal = (
                     TradeProposal.objects.select_for_update()
-                    .filter(id=proposal_id, account__user=request.user, status='PENDING')
+                    .filter(id=proposal_id, account=account, account__user=request.user, status='PENDING')
                     .select_related('account', 'pair')
                     .first()
                 )
@@ -1960,6 +1920,12 @@ def signals_desk_view(request):
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=['status', 'decided_at'])
                     messages.warning(request, "Срок действия сигнала истёк — дождитесь следующей 4h свечи.")
+                    return _signals_redirect()
+
+                if not build_signal_lists(
+                    account, [proposal], [], timezone.now(), settings=global_settings,
+                )['passed']:
+                    messages.warning(request, 'Карточка не прошла проверку. Доступно только наблюдение.')
                     return _signals_redirect()
 
                 try:
@@ -2125,7 +2091,10 @@ def signals_desk_view(request):
         describe_snapshot_human,
         explain_arbiter_impact,
     )
-    from apps.decision.macro_analogs import MacroAnalogService
+    review_version = _review_version(account, now)
+    fresh_radar = _fresh_radar(account, now).select_related('pair').order_by('-computed_at', '-pk')
+    groups = build_signal_lists(account, raw_proposals, fresh_radar, now, settings=global_settings)
+    cards = {row['obj'].pk: row for rows in groups.values() for row in rows if row['obj']}
 
     try:
         fund_snapshot = FundamentalRegimeService.get_snapshot()
@@ -2141,22 +2110,28 @@ def signals_desk_view(request):
     if missing_prop_pair_ids:
         latest_metrics_by_pair.update(fetch_latest_metrics_for_pairs(missing_prop_pair_ids))
 
-    analog_cache: dict[int, str] = {}
+    # Macro analogs need historical candles. Load only for one requested visible card.
+    analog_id = safe_int(request.GET.get('analog'))
+    active_cards = [row for row in groups[tab] if row['obj']]
+    visible_ids = {row['obj'].pk for row in active_cards}
     pending_proposals = []
     for prop in raw_proposals:
-        if prop.pair_id not in analog_cache:
-            analog_cache[prop.pair_id] = _analog_plain_cached(prop.pair)
+        if prop.pk not in cards:
+            continue
+        show_analog = prop.pk == analog_id and prop.pk in visible_ids
+        cards[prop.pk]['analog_requested'] = show_analog
         m = latest_metrics_by_pair.get(prop.pair_id)
-        pending_proposals.append(
+        cards[prop.pk].update(
             _annotate_proposal(
                 prop,
-                analog_plain=analog_cache[prop.pair_id],
+                analog_plain=_analog_plain_cached(prop.pair) if show_analog else '',
                 account=account,
                 risk_policy=risk_policy,
                 current_price=m.mark_price if m else None,
                 price_updated_at=m.timestamp if m else None,
             )
         )
+        pending_proposals.append(cards[prop.pk])
 
     archived_qs = (
         TradeProposal.objects.filter(
@@ -2488,17 +2463,15 @@ def signals_desk_view(request):
             logger.warning("AI флаг прохода не прочитан: %s", exc)
             ai_pass_disabled = False
     plan_rows = []
-    for link in (
+    plan_links = list(
         SignalPlanLink.objects.filter(pair__exchange=account)
         .select_related('pair')
         .order_by('priority', 'id')
-    ):
-        result = (
-            BacktestResult.objects
-            .filter(pair=link.pair, strategy=link.strategy, timeframe=link.timeframe)
-            .order_by('-created_at')
-            .first()
-        )
+    )
+    # Existing LIVE plan panel uses its own evidence, separate from manual ideas.
+    plan_results = latest_by_plan(BacktestResult, {link.pair_id for link in plan_links})
+    for link in plan_links:
+        result = plan_results.get((link.pair_id, link.strategy, link.timeframe))
         decision = ResearchGate.evaluate_result(result, global_settings) if result else None
         metrics = (result.metrics or {}) if result else {}
         pf = metrics.get('profit_factor')
@@ -2557,6 +2530,14 @@ def signals_desk_view(request):
         'global_settings': global_settings,
         'risk_policy': risk_policy,
         'pending_proposals': pending_proposals,
+        'pending_ids': [p.pk for p in raw_proposals],
+        'review_version': review_version,
+        'review_expiry': min((row['idea'].expires_at for rows in groups.values() for row in rows), default=None),
+        'tab': tab,
+        'passed': groups['passed'],
+        'observed': groups['observed'],
+        'active_cards': active_cards,
+        'observed_radar': [row for row in groups['observed'] if not row['obj']],
         'archived_proposals': archived_proposals,
         'archive_stats': archive_stats,
         'outcome_label_hint': _OUTCOME_LABEL_HINT,
@@ -2702,6 +2683,8 @@ def api_signals_live_view(request):
     return JsonResponse({
         'ok': True,
         'pending_ids': [p.id for p in pending],
+        'review_version': _review_version(account, now),
+        'server_time': now.timestamp(),
         'pending_count': len(pending),
         'archived_count': archived_count,
         'rotated': rotated,

@@ -125,7 +125,8 @@ class ResearchGate:
         return cls.evaluate_evidence(result, settings, now)
 
     @classmethod
-    def evaluate_evidence(cls, result: BacktestResult | SignalValidation, settings: SystemGlobalSettings, now=None) -> GateDecision:
+    def evaluate_evidence(cls, result: BacktestResult | SignalValidation, settings: SystemGlobalSettings,
+                          now=None, *, active_studio=None) -> GateDecision:
         """Проверка статистики независимо от административного разрешения LIVE."""
         if result.engine_version != cls.ENGINE_VERSION:
             return GateDecision(
@@ -138,7 +139,7 @@ class ResearchGate:
             # того же самого набора правил, который проходил walk-forward.
             from apps.strategies.studio import StrategyStudioService
 
-            active = StrategyStudioService.get_active_strategy()
+            active = active_studio if active_studio is not None else StrategyStudioService.get_active_strategy()
             active_hash = str((active or {}).get('config_hash') or '')
             result_hash = str((result.params or {}).get('config_hash') or '')
             if not active_hash or not result_hash or active_hash != result_hash:

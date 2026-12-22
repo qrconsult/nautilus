@@ -263,11 +263,20 @@ class CrossPageWiringQATests(TestCase):
                 self.assertEqual(SystemGlobalSettings.get_settings().strategy_mode, 'TRIPLE_SUPERTREND')
                 self.assertEqual(StrategyStudioService.get_active_strategy()['id'], 'preset_triple_st')
 
-    def test_signals_desk_radar_mtf_timestamp_and_materialize_proposals(self):
+    def test_signals_desk_cached_radar_mtf_timestamp_is_read_only(self):
+        from apps.strategies.snapshots import RadarSnapshotService
+
         self.client.force_login(self.admin)
         gs = SystemGlobalSettings.get_settings()
         gs.strategy_mode = 'TREND_BREAKOUT'
         gs.save(update_fields=['strategy_mode'])
+
+        snap, = RadarSnapshotService.refresh_for_account(
+            self.acc_admin, pairs=[self.pair], strategy_modes={'TREND_BREAKOUT'}, global_settings=gs,
+        )
+        snap.scan_payload.update(action='LONG', timeframe='4h', strategy='trend_breakout',
+                                 signal_at=(timezone.now() - timedelta(hours=4)).isoformat())
+        snap.save(update_fields=['scan_payload'])
 
         resp = self.client.get(f"/signals/?account_id={self.acc_admin.id}&radar_tf=ALL&radar_strategy=TREND_BREAKOUT")
         self.assertEqual(resp.status_code, 200)
@@ -276,23 +285,22 @@ class CrossPageWiringQATests(TestCase):
         self.assertIn('Сигнал, время и оценка 1h → 24h', html)
         self.assertIn('Подробно по ТФ (1h–24h)', html)
 
-        # If BTC breakout signal fired, test radar -> proposal materialization
+        # Radar ideas must stay read-only, including on a POST from an old page.
         live_scans = resp.context['live_scans']
         btc_row = next(r for r in live_scans if r['pair'].symbol == 'BTC/USDT:USDT')
         self.assertEqual(len(btc_row['tf_matrix']), 4)
         self.assertTrue(bool(btc_row['signal_at_display']))
 
-        if btc_row['scan']['action'] in ('LONG', 'SHORT'):
-            self.assertGreaterEqual(resp.context['radar_counts']['radar_only'], 1)
-            mat = self.client.post('/signals/', {
-                'action': 'materialize_all_radar_signals',
-                'account_id': self.acc_admin.id,
-                'radar_tf': 'ALL',
-                'radar_strategy': 'TREND_BREAKOUT',
-                'side_filter': 'BOTH',
-            })
-            self.assertEqual(mat.status_code, 302)
-            self.assertTrue(TradeProposal.objects.filter(account=self.acc_admin, pair=self.pair, status='PENDING').exists())
+        self.assertGreaterEqual(resp.context['radar_counts']['radar_only'], 1)
+        mat = self.client.post('/signals/', {
+            'action': 'materialize_all_radar_signals',
+            'account_id': self.acc_admin.id,
+            'radar_tf': 'ALL',
+            'radar_strategy': 'TREND_BREAKOUT',
+            'side_filter': 'BOTH',
+        })
+        self.assertEqual(mat.status_code, 302)
+        self.assertFalse(TradeProposal.objects.filter(account=self.acc_admin, pair=self.pair).exists())
 
         # enable_signals_mode preserves MODERATE_TREND & CARRY_ONLY
         for kept_mode in ('MODERATE_TREND', 'CARRY_ONLY'):

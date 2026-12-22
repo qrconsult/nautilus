@@ -257,6 +257,8 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
         reason=str(signal.get('reason', '')),
         signal={
             'strategy': new_strategy,
+            'source': signal.get('source', ''),
+            'params': signal.get('params') or {},
             'strategy_label': str(signal.get('strategy_label', '')),
             'timeframe': new_tf,
             'signal_at': new_sig_at,

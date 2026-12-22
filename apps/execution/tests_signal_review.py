@@ -2,8 +2,11 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.utils import timezone
 
-from apps.accounts.models import SystemGlobalSettings
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
+from apps.execution.models import TradeProposal, Position
+from apps.strategies.models import RadarSnapshot
 from apps.strategies.dsr import TRIALS_MULTIPLICITY
 from apps.strategies.gate import ResearchGate
 from apps.strategies.models import BacktestResult, SignalValidation
@@ -14,7 +17,7 @@ from apps.strategies.services import FundingOISqueezeStrategy, ModerateTrendStra
 from apps.strategies.tests import ResearchTestBase
 
 
-class EligibilityTests(ResearchTestBase):
+class SignalTestBase(ResearchTestBase):
     def setUp(self):
         super().setUp()
         self.settings = SystemGlobalSettings(
@@ -35,6 +38,8 @@ class EligibilityTests(ResearchTestBase):
                       params=params, folds=2, fold_results=[{'params': params}, {'params': params}])
         return SignalValidation.objects.create(**{**fields, **changes})
 
+
+class EligibilityTests(SignalTestBase):
     def classify(self, result):
         from apps.execution.signal_review import classify_signal
         return classify_signal(self.pair, self.signal, result, self.settings)
@@ -230,3 +235,182 @@ class EligibilityTests(ResearchTestBase):
             cfg['rules']['alts_vwma']['enabled'] = True
             with self.assertRaises(ValueError):
                 _fixed_plan(self.pair, 'studio_rules', '12h')
+
+
+class DeskTests(SignalTestBase):
+    def setUp(self):
+        super().setUp()
+        UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
+        self.client.force_login(self.user)
+        self.settings.strategy_mode = 'WATCHLIST'
+        self.settings.min_deflated_sharpe = 0.8
+        self.settings.save()
+        self.url = f'/signals/?account_id={self.account.pk}&radar_strategy=WATCHLIST&side_filter=LONG'
+        self.signal.update(signal_at=(self.now - timedelta(hours=12)).isoformat(),
+                           entry_price=100, stop_loss=95, take_profit=110, step_r=1, source='builtin')
+        self.hour4 = dict(self.signal, timeframe='4h', signal_at=(self.now - timedelta(hours=4)).isoformat(),
+                          params=dict(self.params, max_hold_bars=24))
+
+    def card(self, **changes):
+        return TradeProposal.objects.create(
+            account=self.account, pair=self.pair, mode='MANUAL', side='LONG', size_usd=100,
+            entry_price=100, stop_loss_price=95, take_profit_price=110, signal={**self.signal, **changes},
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+
+    def radar(self, **changes):
+        return RadarSnapshot.objects.create(account=self.account, pair=self.pair, strategy_mode='AUTO',
+                                            scan_payload={**self.signal, **changes}, action='LONG')
+
+    @patch('apps.strategies.snapshots.RadarSnapshotService.refresh_for_account', side_effect=AssertionError)
+    def test_empty_watchlist_reads_all_fresh_cached_timeframes_without_scan(self, refresh):
+        self.radar(evals_by_tf={'12h': self.signal, '4h': self.hour4})
+        main = self.client.get(self.url)
+        self.assertContains(main, 'Прошли проверку (0)')
+        self.assertContains(main, 'Наблюдение (2)')
+        self.assertContains(main, 'Нет подтверждённых карточек')
+        from apps.execution.models import SignalIdea
+        self.assertEqual(SignalIdea.objects.count(), 2)
+        page = self.client.get(self.url + '&tab=observed')
+        self.assertContains(page, 'Вне рабочего набора')
+        self.assertNotContains(page, 'value="take_signal"')
+        self.assertNotContains(page, 'value="materialize_')
+        self.assertEqual(TradeProposal.objects.count(), 0)
+        self.assertFalse(Position.objects.exists())
+
+    def test_card_wins_duplicate_and_first_snapshot_survives_reclassification(self):
+        self.result()
+        self.result(deflated_sharpe_multiplicity=0.12)
+        self.radar(entry_price=102, evals_by_tf={'4h': self.hour4})
+        prop = self.card()
+        page = self.client.get(self.url + '&tab=observed')
+        self.assertContains(page, 'Deflated Sharpe 0.1200 &lt; 0.8000')
+        self.assertNotContains(page, 'value="take_signal"')
+        observed = page.context['observed']
+        self.assertEqual(len(observed), 2)
+        idea = observed[0]['idea']
+        self.assertEqual(idea.source, 'proposal')
+        self.assertEqual(float(idea.signal['entry_price']), 100)
+        self.assertTrue(idea.comparable)
+        self.client.post(self.url, {'action': 'take_signal', 'proposal_id': prop.pk})
+        self.assertFalse(Position.objects.exists())
+        self.result()
+        page = self.client.get(self.url)
+        self.assertContains(page, 'value="take_signal"')
+        self.assertContains(page, 'Что сделать на бирже вручную:')
+        self.assertEqual(page.context['passed'][0]['idea'].pk, idea.pk)
+        idea.refresh_from_db()
+        self.assertEqual(idea.original_group, 'observed')
+        self.assertIn('0.1200', idea.reason)
+
+    def test_missing_timestamp_is_stable_and_expired_sources_are_excluded(self):
+        prop = self.card(signal_at=None)
+        snap = self.radar()
+        RadarSnapshot.objects.filter(pk=snap.pk).update(computed_at=timezone.now() - timedelta(hours=1))
+        for _ in range(2):
+            page = self.client.get(self.url + '&tab=observed')
+            self.assertContains(page, 'Наблюдение (1)')
+        from apps.execution.models import SignalIdea
+        idea = SignalIdea.objects.get()
+        self.assertIsNone(idea.signal_at)
+        self.assertFalse(idea.comparable)
+        self.client.post(self.url, {'action': 'take_signal', 'proposal_id': prop.pk, 'actual_entry_price': '100'})
+        self.assertFalse(Position.objects.exists())
+        TradeProposal.objects.filter(pk=prop.pk).update(expires_at=timezone.now())
+        self.assertContains(self.client.get(self.url), 'Наблюдение (0)')
+
+    def test_bulk_and_single_materialization_do_not_convert_observations(self):
+        self.radar()
+        with patch('apps.execution.views.evaluate_active_strategy_multitf', return_value=self.signal), \
+                patch('apps.execution.views.TelegramNotifier.send_signal_alert'):
+            for action in ('materialize_all_radar_signals', 'materialize_radar_signal'):
+                response = self.client.post(self.url + '&tab=observed', dict(
+                    action=action, radar_strategy='AUTO', symbol=self.pair.symbol))
+                self.assertEqual(TradeProposal.objects.count(), 0)
+                self.assertIn('tab=observed', response['Location'])
+
+    def test_manual_writer_retains_actual_plan(self):
+        from apps.market_data.tasks import _create_manual_signal_proposal
+        self.result()
+        prop, _, _ = _create_manual_signal_proposal(self.account, self.pair, self.signal)
+        self.assertEqual(prop.signal.get('params'), self.params)
+        self.assertEqual(prop.signal.get('source'), 'builtin')
+        self.assertContains(self.client.get(self.url), 'Прошли проверку (1)')
+
+    def test_unverified_card_cannot_be_taken_by_direct_post_before_first_get(self):
+        prop = self.card()
+        prop.signal = {'strategy': 'triple_supertrend', 'timeframe': '12h'}
+        prop.save(update_fields=['signal'])
+        self.client.post(self.url, {'action': 'take_signal', 'proposal_id': prop.pk, 'actual_entry_price': '100'})
+        self.assertFalse(Position.objects.exists())
+
+    def test_missing_target_is_not_a_complete_fixed_exit(self):
+        self.result()
+        prop = self.card()
+        TradeProposal.objects.filter(pk=prop.pk).update(take_profit_price=None)
+        page = self.client.get(self.url + '&tab=observed')
+        self.assertFalse(page.context['passed'])
+        self.assertFalse(page.context['observed'][0]['idea'].comparable)
+
+    def test_empty_tab_does_not_load_macro_analogs_per_card(self):
+        prop = self.card()
+        with patch('apps.execution.views._analog_plain_cached') as analog:
+            page = self.client.get(self.url)
+        self.assertEqual(page.context['active_cards'], [])
+        analog.assert_not_called()
+        with patch('apps.execution.views._analog_plain_cached', return_value='Похожие недели'):
+            self.assertContains(self.client.get(self.url + f'&tab=observed&analog={prop.pk}'), 'Похожие недели')
+
+    def test_live_poll_detects_cache_changes_without_exchange_refresh(self):
+        self.radar()
+        page = self.client.get(self.url + '&tab=observed')
+        self.assertContains(page, 'pollLive(false)')
+        endpoint = f'/api/signals/live/?account_id={self.account.pk}&refresh=0'
+        with patch('apps.execution.views.CryptoCollector', side_effect=AssertionError):
+            before = self.client.get(endpoint).json()['review_version']
+            self.assertEqual(before, page.context['review_version'])
+            self.result()
+            self.assertNotEqual(before, self.client.get(endpoint).json()['review_version'])
+
+    def test_watchlist_wrapper_is_not_an_extra_signal(self):
+        RadarSnapshot.objects.create(account=self.account, pair=self.pair, strategy_mode='WATCHLIST',
+                                     scan_payload={'action': 'LONG', 'timeframe': '12h', 'links': [self.signal]})
+        self.assertEqual(len(self.client.get(self.url).context['observed']), 1)
+
+    def test_changed_terms_do_not_pass_as_the_immutable_idea(self):
+        self.result()
+        prop = self.card()
+        self.assertEqual(len(self.client.get(self.url).context['passed']), 1)
+        TradeProposal.objects.filter(pk=prop.pk).update(entry_price=101)
+        page = self.client.get(self.url)
+        self.assertEqual(len(page.context['passed']), 0)
+        self.assertEqual(float(page.context['observed'][0]['idea'].signal['entry_price']), 100)
+
+    def test_batch_refresh_uses_constant_queries_and_excludes_expired_candles(self):
+        from apps.execution.signal_review import build_signal_lists
+        self.result()
+        snap = self.radar(evals_by_tf={'4h': self.hour4, '1h': dict(self.signal, timeframe='1h')})
+        now = timezone.now()
+        rows = build_signal_lists(self.account, [], [snap], now, settings=self.settings)
+        self.assertEqual(len(rows['observed']), 2)
+        snap.scan_payload['entry_price'] = 105
+        with self.assertNumQueries(3):
+            refreshed = build_signal_lists(self.account, [], [snap], now, settings=self.settings)
+        self.assertEqual(refreshed['observed'][0]['idea'].signal['entry_price'], 100)
+
+    def test_manual_scan_captures_closed_bar_and_effective_horizon(self):
+        from apps.strategies.services import TrendBreakoutStrategy
+        stamp = self.now - timedelta(hours=4)
+        Candle.objects.create(pair=self.pair, timeframe='4h', timestamp=stamp, open=100,
+                              high=101, low=99, close=100, volume=1)
+        raw = dict(action='LONG', strategy='trend_breakout', entry_price=100, stop_loss=95,
+                   step_r=1, timeframe='4h', params=TrendBreakoutStrategy(timeframe='4h').params)
+        with patch('apps.execution.views.CryptoCollector') as collector, \
+                patch('apps.execution.views.TelegramNotifier.send_signal_alert'), \
+                patch.object(TrendBreakoutStrategy, 'analyze', return_value=raw), \
+                patch('apps.strategies.snapshots.RadarSnapshotService.refresh_for_account'):
+            collector.return_value.fetch_and_save_derivatives.return_value = None
+            self.client.post(self.url, dict(action='scan_now', scan_strategy='TREND_BREAKOUT', scan_timeframe='4h'))
+        signal = TradeProposal.objects.get().signal
+        self.assertEqual(signal['signal_at'], stamp.isoformat())
+        self.assertEqual(signal['params']['max_hold_bars'], 24)
