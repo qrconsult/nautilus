@@ -12,8 +12,8 @@ from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import Order, SignalIdea, SignalReview, TradeProposal
 from apps.execution.signal_review import review_snapshot
 from apps.market_data.management.commands import check_data, sync_history
-from apps.market_data.models import Candle
-from apps.market_data.quality import DataQualityChecker
+from apps.market_data.models import Candle, DerivativesMetric
+from apps.market_data.quality import DataQualityChecker, fetch_latest_metric
 from apps.market_data.services import CryptoCollector
 from apps.market_data.study import collect_study
 from apps.market_data.tasks import run_market_data_scheduler
@@ -46,7 +46,64 @@ class StudyTests(TestCase):
         public = Mock()
         public.get_market.return_value = {'linear': True, 'swap': True, 'settle': 'USDT'}
         public.exchange.fetch_ohlcv.side_effect = self.bars
+        public.exchange.publicGetV5MarketTickers.side_effect = self.ticker
         return public
+
+    def ticker(self, params):
+        symbol = params['symbol']
+        self.assertEqual(params['category'], 'linear')
+        self.assertIn(symbol, ('BTCUSDT', 'ETHUSDT'))
+        row = {'symbol': symbol, 'markPrice': '107.25' if symbol == 'BTCUSDT' else '99.5',
+               'fundingRate': '-0.0001'}
+        return {'retCode': '0', 'time': str(int(self.now.timestamp() * 1000) - 500),
+                'result': {'category': 'linear', 'list': [row]}}
+
+    @patch('django.utils.timezone.now', return_value=now)
+    def test_study_uses_only_transient_bybit_ticker_for_quality_and_both_plans(self, clock):
+        public = self.public_client()
+        factory = Mock(return_value=public)
+        stored = DerivativesMetric.objects.create(pair=self.pair, timestamp=self.now,
+                                                  mark_price=500, funding_rate=0.05, open_interest=1)
+        for age in (0, 24):
+            stored.timestamp = self.now - timedelta(hours=age)
+            stored.save()
+            SignalIdea.objects.all().delete()
+            collect_study(self.account, [self.pair], self.settings, factory)
+            self.assertEqual(SignalIdea.objects.count(), 4)
+            for idea in SignalIdea.objects.all():
+                self.assertEqual(idea.signal['entry_price'], 107.25)
+                self.assertEqual(idea.signal['metrics']['funding_rate_pct'], -0.01)
+            self.assertEqual(fetch_latest_metric(self.pair).mark_price, 500)
+            self.assertEqual(DerivativesMetric.objects.count(), 1)
+
+        SignalIdea.objects.all().delete()
+        public.exchange.publicGetV5MarketTickers.side_effect = OSError('offline')
+        collect_study(self.account, [self.pair], self.settings, factory)
+        self.assertFalse(SignalIdea.objects.exists())
+        self.assertEqual(RadarSnapshot.objects.get(pair=self.pair).scan_payload['links'], [])
+
+    @patch('django.utils.timezone.now', return_value=now)
+    @patch('apps.market_data.study.reconcile')
+    @patch('apps.market_data.study._observe')
+    def test_invalid_bybit_ticker_blocks_observation(self, observe, reconcile, clock):
+        public = self.public_client()
+        ticker = public.exchange.publicGetV5MarketTickers
+        ticker.side_effect = None
+        for field, value in [('time', None), ('time', int(self.now.timestamp()*1000) + 1),
+                             ('time', int(self.now.timestamp()*1000) - 61000), ('retCode', '10016'),
+                             ('category', 'inverse'), ('symbol', 'ETHUSDT'), ('markPrice', '0'),
+                             ('markPrice', 'NaN'), ('fundingRate', 'Infinity'), ('fundingRate', None)]:
+            with self.subTest(field=field, value=value):
+                payload = self.ticker({'category': 'linear', 'symbol': 'BTCUSDT'})
+                result = payload['result']
+                target = payload if field in payload else result if field in result else result['list'][0]
+                if value is None:
+                    del target[field]
+                else:
+                    target[field] = value
+                ticker.return_value = payload
+                collect_study(self.account, [self.pair], self.settings, Mock(return_value=public))
+                observe.assert_not_called()
 
     def test_five_minute_history_and_closed_quality(self):
         self.assertIn('5m', dict(Candle.TIMEFRAME_CHOICES))
