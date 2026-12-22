@@ -1,4 +1,5 @@
 {% extends 'base_app.html' %}
+{% load l10n %}
 
 {% block title %}ИИ-Советник | Nautilus{% endblock %}
 
@@ -626,6 +627,39 @@
 {% endblock %}
 
 {% block content %}
+{% if idea %}
+<section class="container py-4" style="max-width: 800px; overflow-wrap: anywhere">
+    <a href="{{ return_url }}">К сигналу</a>
+    <h1 class="h4 mt-3">Advisor · {{ idea.pair.symbol }} · {{ idea.side }}</h1>
+    <p>{{ idea.strategy }} · {{ idea.timeframe }} · до {{ idea.expires_at|date:'d.m.Y H:i T' }}</p>
+    <div class="ds-card p-3 mb-3">
+        <strong>Исходные уровни</strong>
+        <p>Вход {{ idea.signal.entry_price|default:'—' }} · Стоп {{ idea.signal.stop_loss|default:'—' }} · Цель {{ idea.signal.take_profit|default:'—' }}</p>
+        {% if snapshot.price %}
+        <p>{% if snapshot.price_source == 'radar' %}Цена из снимка радара{% else %}Последняя цена{% endif %} {{ snapshot.price }} · {{ snapshot.price_at|date:'d.m.Y H:i:s T' }}
+            {% if snapshot.change != None %} · от входа {% if snapshot.change > 0 %}+{% endif %}{{ snapshot.change|floatformat:2 }}%{% endif %}</p>
+        {% else %}<p>Нет текущей котировки.</p>{% endif %}
+        {% if snapshot.available %}
+        <form method="post" onsubmit="this.querySelector('button').disabled=true">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="review_signal">
+            <button type="submit" class="btn btn-primary">{% if reviews %}Проверить повторно{% else %}Отправить на проверку{% endif %}</button>
+            <span class="small muted">Запрос к выбранному провайдеру может быть платным.</span>
+        </form>
+        {% elif snapshot.expired %}<strong>Срок истёк. Сохранён исходный снимок.</strong>
+        {% elif snapshot.changed %}<strong>Условия изменились. Сохранён исходный снимок.</strong>
+        {% else %}<strong>Идеи больше нет в списке. Сохранён исходный снимок.</strong>{% endif %}
+    </div>
+    {% for review in reviews %}
+    <article class="mb-4">
+        <h2 class="h6">{{ review.get_verdict_display }} · {{ review.answered_at|date:'d.m.Y H:i:s T' }}{% if review.answered_at >= idea.expires_at %} · после истечения срока{% endif %}</h2>
+        {% if review.price %}<div class="small muted">При запросе: {{ review.price }} · {% if review.price_source == 'radar' %}снимок радара{% else %}котировка{% endif %} {{ review.price_at|date:'d.m H:i:s T' }}</div>{% endif %}
+        {{ review.answer|linebreaks }}
+    </article>
+    {% endfor %}
+    <a href="{% url 'advisor' %}?account_id={{ account.id|unlocalize }}">Открыть обычный чат</a>
+</section>
+{% else %}
 <div class="adv-layout">
     <!-- ==================== CHAT THREADS SIDEBAR ==================== -->
     <aside class="adv-threads" id="advThreads">
@@ -1068,9 +1102,11 @@
         {% endif %}
     </aside>
 </div>
+{% endif %}
 {% endblock %}
 
 {% block extra_js %}
+{% if not idea %}
 <script>
 (function () {
     var accountId = '{{ account.id|default:"" }}';
@@ -3164,4 +3200,5 @@
     scrollBottom();
 })();
 </script>
+{% endif %}
 {% endblock %}

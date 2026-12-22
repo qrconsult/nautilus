@@ -72,7 +72,7 @@ from apps.strategies.studio import StrategyStudioService
 from apps.strategies.watchlist import PLAN_STRATEGY_LABELS
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
-from apps.execution.signal_review import build_signal_lists, latest_by_plan, manual_card_passes
+from apps.execution.signal_review import attach_latest_reviews, build_signal_lists, latest_by_plan, manual_card_passes
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.services import LLMSanityChecker
 from apps.decision.telegram import TelegramNotifier
@@ -2096,6 +2096,7 @@ def signals_desk_view(request):
     review_version = _review_version(account, now)
     fresh_radar = _fresh_radar(account, now).select_related('pair').order_by('-computed_at', '-pk')
     groups = build_signal_lists(account, raw_proposals, fresh_radar, now, settings=global_settings)
+    attach_latest_reviews(groups[tab], request.user)
     cards = {row['obj'].pk: row for rows in groups.values() for row in rows if row['obj']}
 
     try:

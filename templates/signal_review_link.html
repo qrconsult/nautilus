@@ -1,0 +1,3 @@
+{% load l10n %}
+<a href="{% url 'advisor' %}?account_id={{ account.pk|unlocalize }}&amp;idea_id={{ item.idea.pk|unlocalize }}&amp;tab={{ tab }}">Проверить в Advisor</a>
+{% if item.review %} · {{ item.review.get_verdict_display }} · {{ item.review.answered_at|date:'d.m H:i T' }}{% endif %}

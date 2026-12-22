@@ -7,10 +7,11 @@ from math import isfinite
 from django.db.models import OuterRef, Q, Subquery
 
 from apps.accounts.models import SystemGlobalSettings
-from apps.execution.models import SignalIdea
+from apps.execution.models import SignalIdea, SignalReview, TradeProposal
+from apps.market_data.models import DerivativesMetric
 from apps.strategies.backtest import BacktestEngine, TIMEFRAME_MINUTES
 from apps.strategies.gate import GateDecision, ResearchGate
-from apps.strategies.models import SignalPlanLink, SignalValidation
+from apps.strategies.models import RadarSnapshot, SignalPlanLink, SignalValidation
 from apps.strategies.snapshots import RadarSnapshotService
 from apps.execution.signal_validation import holding_bars
 
@@ -175,10 +176,8 @@ def _same_terms(original, current):
             and original.get('step_r') == current.get('step_r'))
 
 
-def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
-    """Merge pending cards and fresh RadarSnapshot rows before display filtering."""
+def _current_candidates(account, proposals, radar_rows, now):
     candidates = {}
-    groups = {'passed': [], 'observed': []}
 
     def add(source, obj, signal, expires):
         if obj.account_id != account.pk or obj.pair.exchange_id != account.pk or expires <= now:
@@ -203,6 +202,13 @@ def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
     for snap in radar_rows:
         for signal, expires in _radar_signals(snap, now):
             add('radar', snap, signal, expires)
+    return candidates
+
+
+def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
+    """Merge pending cards and fresh RadarSnapshot rows before display filtering."""
+    candidates = _current_candidates(account, proposals, radar_rows, now)
+    groups = {'passed': [], 'observed': []}
     if not candidates:
         return groups
 
@@ -244,6 +250,76 @@ def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
             group, reason = 'observed', 'Условия карточки отличаются от исходного снимка.'
         groups[group].append({'idea': original, 'obj': prop, 'reason': reason})
     return groups
+
+
+def attach_latest_reviews(rows, user):
+    latest = SignalReview.objects.filter(user=user, idea_id=OuterRef('idea_id')).order_by('-answered_at', '-pk')
+    reviews = SignalReview.objects.filter(idea_id__in=[r['idea'].pk for r in rows],
+                                          pk=Subquery(latest.values('pk')[:1])).defer('answer')
+    by_idea = {review.idea_id: review for review in reviews}
+    for row in rows:
+        row['review'] = by_idea.get(row['idea'].pk)
+
+
+def _daily_pifagor(rows, now):
+    result = {'status': 'missing'}
+    for row in rows:
+        data = (row.scan_payload or {}).get('pifagor')
+        if not isinstance(data, dict) or data.get('timeframe') != '1d' or not data.get('bars'):
+            continue
+        stamp = _timestamp(data.get('last_candle_at'))
+        if not stamp:
+            continue
+        times = {'computed_at': row.computed_at.isoformat(), 'last_candle_at': stamp.isoformat()}
+        if (row.computed_at <= now - timedelta(minutes=RadarSnapshotService.STALE_AFTER_MINUTES)
+                or stamp + timedelta(days=1) > row.computed_at or stamp <= now - timedelta(days=2)):
+            if result['status'] == 'missing':
+                result = {'status': 'stale', **times}
+            continue
+        return {**data, **times, 'status': 'fresh'}
+    return result
+
+
+def review_snapshot(idea, now):
+    """Match current desk identity without creating ideas or rerunning any strategy."""
+    scope = dict(account_id=idea.account_id, pair_id=idea.pair_id)
+    proposals = TradeProposal.objects.filter(**scope, status='PENDING', expires_at__gt=now).select_related('pair')
+    radar = list(RadarSnapshot.objects.filter(**scope, computed_at__lte=now).select_related('pair')
+                 .order_by('-computed_at', '-pk'))
+    current = _current_candidates(idea.account, proposals, radar if idea.pair.is_active else [], now)
+    match = current.get(idea.identity)
+    try:
+        changed = bool(match and not _same_terms(idea.signal, match[0].signal))
+    except (ValueError, TypeError, OverflowError):
+        changed = True
+    metric = DerivativesMetric.objects.filter(pair=idea.pair, timestamp__lte=now, mark_price__gt=0).order_by('-timestamp').first()
+    price, price_at = (metric.mark_price, metric.timestamp) if metric else (None, None)
+    price_source = 'metric' if metric else ''
+    if not metric:
+        cutoff = now - timedelta(minutes=RadarSnapshotService.STALE_AFTER_MINUTES)
+        for row in radar:
+            if row.computed_at > cutoff and row.mark_price and row.mark_price > 0:
+                price, price_at, price_source = row.mark_price, row.computed_at, 'radar'
+                break
+    entry = idea.signal.get('entry_price')
+    try:
+        change = (float(price) / float(entry) - 1) * 100
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        change = None
+    return {
+        'available': bool(match and not changed and idea.expires_at > now), 'changed': changed,
+        'expired': idea.expires_at <= now, 'price': price, 'price_at': price_at, 'change': change,
+        'price_source': price_source,
+        'facts': {
+            'idea_id': idea.pk, 'pair': idea.pair.symbol, 'side': idea.side, 'strategy': idea.strategy,
+            'timeframe': idea.timeframe, 'signal_at': idea.signal_at, 'expires_at': idea.expires_at,
+            'original_group': idea.original_group, 'original_reason': idea.reason,
+            'original': {k: idea.signal.get(k) for k in ('entry_type', 'entry_price', 'stop_loss',
+                         'take_profit', 'step_r', 'params', 'reason', 'source', 'radar_mode')},
+            'requested_at': now, 'mark_price': price, 'price_at': price_at, 'price_source': price_source,
+            'pifagor': _daily_pifagor(radar, now),
+        },
+    }
 
 
 def manual_card_passes(proposal, settings, now):

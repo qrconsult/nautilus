@@ -9,8 +9,9 @@ from decimal import Decimal
 
 import ccxt
 from django.contrib.auth.decorators import login_required
-from django.http import JsonResponse
-from django.shortcuts import render
+from django.http import Http404, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 from django.utils import timezone
 
@@ -43,6 +44,8 @@ from apps.execution.terminal_api import (
     _resolve_user_account,
 )
 from apps.execution.views import _as_of_iso, _freshness_warning
+from apps.execution.models import SignalIdea, SignalReview
+from apps.execution.signal_review import review_snapshot
 from apps.exchanges.models import ExchangeAccount
 from apps.market_data.fundamentals_ingestion import is_russian_text as _is_russian_title
 from apps.market_data.models import Candle
@@ -1422,8 +1425,40 @@ def api_studio_run(request):
 # 7. Interactive AI Trading Advisor (/advisor/)
 # ---------------------------------------------------------------------------
 
+def get_review_idea(user, account, idea_id) -> SignalIdea:
+    if not str(idea_id).isascii() or not str(idea_id).isdigit() or len(str(idea_id)) > 18:
+        raise Http404
+    return get_object_or_404(SignalIdea.objects.select_related('account', 'pair'), pk=idea_id,
+                             account=account, account__user=user, pair__exchange=account)
+
+
+def _advisor_review(request):
+    account_id = request.GET.get('account_id', '')
+    if not account_id.isascii() or not account_id.isdigit() or len(account_id) > 18:
+        raise Http404
+    account = get_object_or_404(ExchangeAccount, pk=account_id, user=request.user)
+    idea = get_review_idea(request.user, account, request.GET['idea_id'])
+    tab = 'observed' if request.GET.get('tab') == 'observed' else 'passed'
+    now = timezone.now()
+    snapshot = review_snapshot(idea, now)
+    if request.method == 'POST' and request.POST.get('action') == 'review_signal' and snapshot['available']:
+        profile = UserTradingProfile.objects.filter(user=request.user).first()
+        result = NautilusAdvisorService.review_signal(account, snapshot['facts'], profile)
+        SignalReview.objects.create(idea=idea, user=request.user, requested_at=now, answered_at=timezone.now(),
+                                    price=snapshot['price'], price_at=snapshot['price_at'],
+                                    price_source=snapshot['price_source'], **result)
+        return redirect(f"{reverse('advisor')}?account_id={account.pk}&idea_id={idea.pk}&tab={tab}")
+    return render(request, 'advisor.html', {
+        'nav_active': 'advisor', 'account': account, 'idea': idea, 'snapshot': snapshot,
+        'reviews': idea.reviews.filter(user=request.user).order_by('-answered_at', '-pk'),
+        'return_url': f"{reverse('signals_desk')}?account_id={account.pk}&tab={tab}#idea-{idea.pk}",
+    })
+
+
 @login_required
 def advisor_view(request):
+    if 'idea_id' in request.GET:
+        return _advisor_review(request)
     from apps.exchanges.models import TradingPair
     accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
     pairs = _ensure_default_pairs(account)

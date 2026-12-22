@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.db.models import Q
 from apps.exchanges.models import ExchangeAccount, TradingPair
@@ -179,6 +180,19 @@ class SignalIdea(models.Model):
     def identity(self):
         stamp = self.signal_at or (self.source, self.source_id)
         return self.pair_id, self.strategy, self.timeframe, self.side, stamp
+
+
+class SignalReview(models.Model):
+    VERDICTS = [('CONFIRM', 'Подтверждает'), ('WAIT', 'Ждать'), ('REJECT', 'Отклоняет'), ('NONE', 'Нет заключения')]
+    idea = models.ForeignKey(SignalIdea, related_name='reviews', on_delete=models.CASCADE)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    requested_at = models.DateTimeField()
+    answered_at = models.DateTimeField()
+    price = models.DecimalField(max_digits=20, decimal_places=8, null=True)
+    price_at = models.DateTimeField(null=True)
+    price_source = models.CharField(max_length=8, blank=True)
+    answer = models.TextField()
+    verdict = models.CharField(max_length=8, choices=VERDICTS)
 
 
 class TradeProposal(models.Model):

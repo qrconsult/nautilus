@@ -237,7 +237,7 @@ class EligibilityTests(SignalTestBase):
                 _fixed_plan(self.pair, 'studio_rules', '12h')
 
 
-class DeskTests(SignalTestBase):
+class DeskFixture(SignalTestBase):
     def setUp(self):
         super().setUp()
         UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
@@ -262,6 +262,151 @@ class DeskTests(SignalTestBase):
         return RadarSnapshot.objects.create(account=self.account, pair=self.pair, strategy_mode='AUTO',
                                             scan_payload={**self.signal, **changes}, action='LONG')
 
+class AdvisorTests(DeskFixture):
+    def setUp(self):
+        super().setUp()
+        self.prop = self.card()
+        self.desk = self.url + '&tab=observed'
+        self.idea = self.client.get(self.desk).context['active_cards'][0]['idea']
+        self.review = f'/advisor/?account_id={self.account.pk}&idea_id={self.idea.pk}&tab=observed'
+        self.config = self.enterContext(patch('apps.decision.advisor.NautilusAdvisorService.get_config',
+                                              return_value={'backend': 'hermes_cli'}))
+        self.provider = self.enterContext(patch('apps.decision.advisor._call_hermes_cli',
+                                                return_value='WAIT\nДождитесь закрытия свечи.'))
+
+    def send(self):
+        return self.client.post(self.review, {'action': 'review_signal', 'entry_price': '987654'})
+
+    def test_read_only_and_return(self):
+        self.assertContains(self.client.get(self.desk), 'Проверить в Advisor')
+        page = self.client.get(self.review + '&next=https://evil.invalid/')
+        self.assertContains(page, f'/signals/?account_id={self.account.pk}&amp;tab=observed#idea-{self.idea.pk}')
+        self.assertContains(page, 'Стоп 95')
+        self.provider.assert_not_called()
+
+    def test_access(self):
+        from django.contrib.auth import get_user_model
+        other = get_user_model().objects.create_user('other')
+        UserTradingProfile.objects.create(user=other, has_completed_onboarding=True)
+        self.client.force_login(other)
+        self.assertEqual(self.client.get(self.review).status_code, 404)
+        self.assertEqual(self.send().status_code, 404)
+        self.provider.assert_not_called()
+
+    def test_exact_repeat_and_price(self):
+        from apps.market_data.models import DerivativesMetric
+        from apps.exchanges.models import TradingPair
+        pair = self.pair
+        for i in range(13):
+            self.pair = TradingPair.objects.create(exchange=self.account, symbol=f'ALT{i}/USDT:USDT',
+                                                   base_asset=f'ALT{i}', min_notional=5)
+            self.card(strategy=f'unrelated_{i}', pair=self.pair.symbol)
+        self.pair = pair
+        DerivativesMetric.objects.create(pair=self.pair, timestamp=self.now, mark_price=103,
+                                         funding_rate=0, open_interest=1)
+        self.assertEqual(self.send().status_code, 302)
+        prompt = self.provider.call_args.args[0]
+        self.assertIn('triple_supertrend', prompt)
+        self.assertIn('"stop_loss": "95', prompt)
+        self.assertNotIn('987654', prompt)
+        self.assertNotIn('unrelated_', prompt)
+        self.assertIn('"status": "missing"', prompt)
+        self.assertContains(self.client.get(self.desk), 'Ждать')
+        self.provider.return_value = 'CONFIRM\nПодтверждаю.'
+        self.send()
+        first, last = self.idea.reviews.order_by('requested_at')
+        self.assertEqual(first.price, 103)
+        self.assertEqual(first.price_at, self.now)
+        self.assertEqual(first.user, self.user)
+        self.assertLessEqual(first.answered_at, last.requested_at)
+        self.assertEqual(first.verdict, 'WAIT')
+        self.assertEqual(last.verdict, 'CONFIRM')
+        self.assertContains(self.client.get(self.desk), 'Подтверждает')
+        self.assertContains(self.client.get(self.review), 'Дождитесь закрытия свечи.')
+        self.assertEqual(self.provider.call_count, 2)
+        self.assertFalse(Position.objects.exists())
+
+    def test_expired_or_removed(self):
+        self.prop.entry_price = 101
+        self.prop.save()
+        self.assertContains(self.client.get(self.review), 'Условия изменились')
+        self.send()
+        self.prop.delete()
+        self.assertNotContains(self.client.get(self.review), 'value="review_signal"')
+        self.send()
+        self.idea.expires_at = self.now - timedelta(minutes=1)
+        self.idea.save()
+        self.assertContains(self.client.get(self.review), 'Срок истёк')
+        self.send()
+        self.provider.assert_not_called()
+
+    def test_expiry_with_live_proposal(self):
+        self.idea.expires_at = self.now - timedelta(minutes=1)
+        self.idea.save()
+        self.assertNotContains(self.send(), 'value="review_signal"')
+        self.provider.assert_not_called()
+
+    def test_provider_failure_and_unstructured_reply(self):
+        self.provider.side_effect = [RuntimeError('secret'), 'Не советую REJECT', 'REJECT\nСтоп пробит.']
+        for _ in range(3):
+            self.assertEqual(self.send().status_code, 302)
+        self.assertEqual(list(self.idea.reviews.order_by('pk').values_list('verdict', flat=True)),
+                         ['NONE', 'NONE', 'REJECT'])
+        page = self.client.get(self.review)
+        self.assertNotContains(page, 'secret')
+        self.assertContains(page, 'Нет заключения')
+
+    def test_pifagor_closed_daily_only(self):
+        stamp = (self.now.replace(hour=0) - timedelta(days=1)).isoformat()
+        snap = self.radar(pifagor={'timeframe': '1d', 'last_candle_at': stamp, 'bars': 150,
+                                  'safety_trade': {'zone': 'BUY_1'},
+                                  'dca_pifagor': {'available_metrics': 3, 'total': 10}})
+        self.assertEqual(self.send().status_code, 302)
+        prompt = self.provider.call_args.args[0]
+        for value in (stamp, 'BUY_1', '"available_metrics": 3', '"total": 10', 'BTC'):
+            self.assertIn(value, prompt)
+        RadarSnapshot.objects.filter(pk=snap.pk).update(computed_at=self.now - timedelta(hours=1))
+        self.send()
+        self.assertNotIn('BUY_1', self.provider.call_args.args[0])
+        self.assertIn('"status": "stale"', self.provider.call_args.args[0])
+
+    def test_radar_only_price_is_labelled_and_future_candle_excluded(self):
+        self.prop.delete()
+        snap = self.radar(timeframe='4h', signal_at=(self.now - timedelta(hours=4)).isoformat(),
+                          pifagor={'timeframe': '1d', 'last_candle_at': self.now.isoformat(), 'bars': 150,
+                                   'trader_01': {'zone': 'OVERBOUGHT'}})
+        snap.mark_price = 104
+        snap.save()
+        page = self.client.get(self.desk)
+        idea = page.context['observed_radar'][0]['idea']
+        self.review = f'/advisor/?account_id={self.account.pk}&idea_id={idea.pk}&tab=observed'
+        self.assertContains(page, f'idea_id={idea.pk}&amp;tab=observed')
+        self.assertContains(self.client.get(self.review), 'Цена из снимка радара')
+        self.send()
+        self.assertNotIn('OVERBOUGHT', self.provider.call_args.args[0])
+        self.assertEqual(idea.reviews.get().price, 104)
+        self.assertEqual(idea.reviews.get().price_at, snap.computed_at)
+        snap.delete()
+        self.send()
+        self.provider.assert_called_once()
+
+    def test_single_attempt_without_chat_context_or_model_discovery(self):
+        from apps.decision.advisor import ProviderRetryableError
+        self.config.return_value = {'backend': 'opencode_cli'}
+        with patch('apps.decision.advisor._call_opencode_cli_once', side_effect=ProviderRetryableError()) as call:
+            self.send()
+            call.assert_called_once()
+        self.config.return_value = {'backend': 'openai_compat', 'model': 'test'}
+        with patch('apps.decision.advisor._same_provider_fallback_models') as discovery, \
+                patch('apps.decision.llm_client.chat_completions_with_fallback', return_value='WAIT') as call:
+            self.send()
+            discovery.assert_not_called()
+            self.assertEqual(call.call_args.args[2], ['test'])
+            self.assertNotIn('RAG', call.call_args.args[3][0]['content'])
+            self.assertEqual(len(call.call_args.args[3]), 2)
+
+
+class DeskTests(DeskFixture):
     @patch('apps.strategies.snapshots.RadarSnapshotService.refresh_for_account', side_effect=AssertionError)
     def test_empty_watchlist_reads_all_fresh_cached_timeframes_without_scan(self, refresh):
         self.radar(evals_by_tf={'12h': self.signal, '4h': self.hour4})
