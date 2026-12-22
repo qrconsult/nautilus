@@ -679,8 +679,8 @@
                     <i class="bi bi-arrow-clockwise"></i> Обновить цены и ротацию
                 </button>
                 <label class="d-inline-flex align-items-center gap-1 small muted m-0" style="cursor:pointer;">
-                    <input type="checkbox" id="autoRotateToggle" checked>
-                    Из кэша (60с)
+                    <input type="checkbox" id="autoRotateToggle">
+                    Обновлять цены и сопровождать позиции каждые 60 с
                 </label>
                 <span id="liveRotateMsg" class="small muted"></span>
             </div>
@@ -906,6 +906,13 @@
                                 <div class="muted mt-2" style="font-size:11.5px;">
                                     Поля выше заполнять не обязательно — если вошли по другой цене, впишите её, иначе оставьте пустыми и нажмите «Я вошёл».
                                 </div>
+                                {% elif prop.mode == 'MANUAL' %}
+                                <form method="POST">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="account_id" value="{{ account.id|unlocalize }}">
+                                    <input type="hidden" name="proposal_id" value="{{ prop.pk|unlocalize }}">
+                                    <button type="submit" name="action" value="skip_signal" class="btn btn-outline-secondary btn-sm">Пропустить</button>
+                                </form>
                                 {% endif %}
                             </div>
                         </div>
@@ -1800,11 +1807,18 @@
         });
     }
 
-    window.setInterval(function () {
-        if (autoToggle && autoToggle.checked && !document.hidden) {
-            pollLive(false);
-        }
-    }, 60000);
+    if (autoToggle) {
+        var refreshKey = 'nautilus.signals.acc.refresh.' + accountId;
+        autoToggle.checked = readJsonStorage(refreshKey, false) === true;
+        autoToggle.addEventListener('change', function () {
+            writeJsonStorage(refreshKey, autoToggle.checked);
+        });
+        window.setInterval(function () {
+            if (document.hidden) return;
+            if (autoToggle.checked) pollLive(true);
+            else pollLive(false);
+        }, 60000);
+    }
 
     {% if request.user.is_staff %}
     // --- 5. Разовый цикл и управление внешним воркером (только staff) ---

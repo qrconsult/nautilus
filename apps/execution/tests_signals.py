@@ -28,21 +28,22 @@ from apps.strategies.services import (
 from apps.strategies.snapshots import RadarSnapshotService
 
 
-class SignalCoPilotTests(TestCase):
-    def _validated_signal(self, pair, strategy, params):
-        from apps.strategies.dsr import TRIALS_MULTIPLICITY
-        from apps.strategies.gate import ResearchGate
-        from apps.strategies.models import SignalValidation
-        params = dict(params, max_hold_bars=24)
-        SignalValidation.objects.create(
-            pair=pair, strategy=strategy, timeframe='4h', engine_version=ResearchGate.ENGINE_VERSION,
-            data_end=timezone.now(), status='PASSED', oos_trades=100, oos_net_return_pct=5,
-            deflated_sharpe_trials=TRIALS_MULTIPLICITY, deflated_sharpe_multiplicity=0.99,
-            params=params, folds=1, fold_results=[{'params': params}],
-        )
-        return {'strategy': strategy, 'timeframe': '4h', 'params': params,
-                'signal_at': (timezone.now() - timedelta(hours=4)).isoformat()}
+def validated_signal(pair, strategy, params):
+    from apps.strategies.dsr import TRIALS_MULTIPLICITY
+    from apps.strategies.gate import ResearchGate
+    from apps.strategies.models import SignalValidation
+    params = dict(params, max_hold_bars=24)
+    SignalValidation.objects.create(
+        pair=pair, strategy=strategy, timeframe='4h', engine_version=ResearchGate.ENGINE_VERSION,
+        data_end=timezone.now(), status='PASSED', oos_trades=100, oos_net_return_pct=5,
+        deflated_sharpe_trials=TRIALS_MULTIPLICITY, deflated_sharpe_multiplicity=0.99,
+        params=params, folds=1, fold_results=[{'params': params}],
+    )
+    return {'strategy': strategy, 'timeframe': '4h', 'params': params,
+            'signal_at': (timezone.now() - timedelta(hours=4)).isoformat()}
 
+
+class SignalCoPilotTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username="trader", password="secret")
         UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
@@ -701,7 +702,7 @@ class SignalCoPilotTests(TestCase):
             stop_loss_price=Decimal("88200.00"),
             reason="Test 4h signal",
             take_profit_price=Decimal('99000'),
-            signal=self._validated_signal(self.pair, 'triple_supertrend', TripleSuperTrendStrategy().params),
+            signal=validated_signal(self.pair, 'triple_supertrend', TripleSuperTrendStrategy().params),
             expires_at=timezone.now() + timedelta(hours=4),
         )
         resp = self.client.post("/signals/", {
@@ -1134,7 +1135,7 @@ class SignalCoPilotTests(TestCase):
             take_profit_price=Decimal("9.22600000"),
             reason="Боковик (сила тренда ADX 18), цена перекуплена и отклонилась от средней на +2.3σ (RSI 69).",
             signal={
-                **self._validated_signal(link_pair, 'mean_reversion', MeanReversionStrategy().params),
+                **validated_signal(link_pair, 'mean_reversion', MeanReversionStrategy().params),
                 "step_r": None,
                 "trailing_ladder": [],
                 "qty": "125.334574",
@@ -2347,7 +2348,7 @@ class SignalCoPilotTests(TestCase):
             entry_price=Decimal("100.00"),
             stop_loss_price=Decimal("98.00"),
             take_profit_price=Decimal("106.00"),
-            signal=self._validated_signal(self.pair, 'triple_supertrend', TripleSuperTrendStrategy().params),
+            signal=validated_signal(self.pair, 'triple_supertrend', TripleSuperTrendStrategy().params),
             expires_at=now + timedelta(hours=4),
         )
         self.client.force_login(self.user)

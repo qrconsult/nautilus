@@ -244,3 +244,10 @@ def build_signal_lists(account, proposals, radar_rows, now, *, settings=None):
             group, reason = 'observed', 'Условия карточки отличаются от исходного снимка.'
         groups[group].append({'idea': original, 'obj': prop, 'reason': reason})
     return groups
+
+
+def manual_card_passes(proposal, settings, now):
+    """Recheck the locked MANUAL proposal and its original terms before confirmation."""
+    return proposal.mode == 'MANUAL' and bool(build_signal_lists(
+        proposal.account, [proposal], [], now, settings=settings,
+    )['passed'])

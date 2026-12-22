@@ -298,7 +298,12 @@ class TerminalApiTests(TestCase):
 
     @patch('apps.execution.services.ExchangeGateway')
     def test_zero_key_end_to_end_manual_flow(self, mock_gateway):
-        proposal = self._proposal()
+        from apps.execution.tests_signals import validated_signal
+        from apps.strategies.services import TripleSuperTrendStrategy
+        proposal = self._proposal(
+            signal=validated_signal(self.pair, 'triple_supertrend', TripleSuperTrendStrategy().params),
+            take_profit_price=Decimal('115'),
+        )
         response = self._action({
             'action': 'take_signal', 'account_id': self.account.id, 'proposal_id': proposal.id,
         })

@@ -32,6 +32,7 @@ from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.telegram import TelegramNotifier
 from apps.execution.models import Position, TradeProposal
 from apps.execution.services import ExecutionEngine
+from apps.execution.signal_review import manual_card_passes
 from apps.execution.views import _annotate_manual_position, _annotate_proposal
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.indicators import (
@@ -1027,6 +1028,9 @@ def _take_signal(data: dict, user, global_settings) -> JsonResponse:
             allowed, reason = _check_live_gates(proposal.pair, global_settings)
             if not allowed:
                 return _error(reason, 400)
+
+        if proposal.mode == 'MANUAL' and not manual_card_passes(proposal, global_settings, timezone.now()):
+            return _error('Карточка не прошла проверку. Доступно только наблюдение.', 400)
 
         sig = proposal.signal if isinstance(proposal.signal, dict) else {}
         try:

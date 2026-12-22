@@ -275,6 +275,7 @@ class DeskTests(SignalTestBase):
         self.assertContains(page, 'Вне рабочего набора')
         self.assertNotContains(page, 'value="take_signal"')
         self.assertNotContains(page, 'value="materialize_')
+        self.assertNotContains(page, 'value="skip_signal"')
         self.assertEqual(TradeProposal.objects.count(), 0)
         self.assertFalse(Position.objects.exists())
 
@@ -336,6 +337,65 @@ class DeskTests(SignalTestBase):
         self.assertEqual(prop.signal.get('params'), self.params)
         self.assertEqual(prop.signal.get('source'), 'builtin')
         self.assertContains(self.client.get(self.url), 'Прошли проверку (1)')
+
+    @patch('apps.execution.views.CryptoCollector')
+    def test_overview_rechecks_manual_card_against_latest_validation(self, collector):
+        prop = self.card()
+        self.result()
+        self.assertContains(self.client.get(self.url), 'value="take_signal"')
+        self.result(status='FAILED')
+        body = dict(action='confirm_proposal', account_id=self.account.pk, proposal_id=prop.pk)
+        self.client.post('/overview/', body)
+        prop.refresh_from_db()
+        self.assertEqual(prop.status, 'PENDING')
+        self.assertFalse(Position.objects.exists())
+        self.result()
+        self.client.post('/overview/', body)
+        prop.refresh_from_db()
+        self.assertEqual(prop.status, 'CONFIRMED')
+        self.assertEqual(prop.position.mode, 'MANUAL')
+
+    def test_terminal_cannot_take_observed_manual_proposal(self):
+        prop = self.card()
+        for mode in ('MANUAL', 'PAPER'):
+            response = self.client.post('/api/terminal/action/', dict(
+                action='take_signal', account_id=self.account.pk, proposal_id=prop.pk, mode=mode,
+            ), content_type='application/json')
+            self.assertEqual(response.status_code, 400)
+            self.assertFalse(Position.objects.exists())
+
+    def test_observed_manual_card_can_be_skipped_only(self):
+        prop = self.card()
+        url = self.url + '&tab=observed'
+        page = self.client.get(url)
+        self.assertContains(page, 'value="skip_signal"', count=1)
+        self.assertNotContains(page, 'value="take_signal"')
+        self.assertNotContains(page, 'name="actual_entry_price"')
+        response = self.client.post(url, dict(action='skip_signal', proposal_id=prop.pk))
+        self.assertIn('tab=observed', response['Location'])
+        prop.refresh_from_db()
+        self.assertEqual(prop.status, 'REJECTED')
+        self.assertFalse(Position.objects.exists())
+
+    def test_periodic_price_refresh_is_opt_in_and_manages_manual_positions(self):
+        from decimal import Decimal
+        from types import SimpleNamespace
+        for tab in ('passed', 'observed'):
+            page = self.client.get(self.url + '&tab=' + tab)
+            self.assertContains(page, 'id="autoRotateToggle"')
+            self.assertNotContains(page, 'id="autoRotateToggle" checked')
+            self.assertContains(page, 'readJsonStorage(refreshKey, false)')
+            self.assertContains(page, 'writeJsonStorage(refreshKey, autoToggle.checked)')
+            self.assertContains(page, 'if (autoToggle.checked) pollLive(true)')
+        prices = {self.pair.symbol: Decimal('105')}
+        with patch('apps.execution.views.CryptoCollector') as collector, \
+                patch('apps.execution.views.ExecutionEngine.update_positions_trailing') as trailing, \
+                patch('apps.execution.views.rotate_stale_proposals', return_value=[]) as rotate:
+            collector.return_value.fetch_and_save_derivatives.return_value = SimpleNamespace(mark_price=Decimal('105'))
+            response = self.client.get(f'/api/signals/live/?account_id={self.account.pk}&refresh=1')
+        self.assertEqual(response.status_code, 200)
+        trailing.assert_called_once_with(self.account, prices, modes={'MANUAL'})
+        rotate.assert_called_once_with(self.account, current_prices=prices)
 
     def test_unverified_card_cannot_be_taken_by_direct_post_before_first_get(self):
         prop = self.card()

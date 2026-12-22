@@ -72,7 +72,7 @@ from apps.strategies.studio import StrategyStudioService
 from apps.strategies.watchlist import PLAN_STRATEGY_LABELS
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
-from apps.execution.signal_review import build_signal_lists, latest_by_plan
+from apps.execution.signal_review import build_signal_lists, latest_by_plan, manual_card_passes
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.services import LLMSanityChecker
 from apps.decision.telegram import TelegramNotifier
@@ -404,6 +404,10 @@ def dashboard_view(request):
                     proposal.decided_at = timezone.now()
                     proposal.save(update_fields=["status", "decided_at"])
                     messages.info(request, "Proposal rejected.")
+                    return redirect(f"/overview/?account_id={proposal.account_id}")
+
+                if proposal.mode == 'MANUAL' and not manual_card_passes(proposal, global_settings, timezone.now()):
+                    messages.warning(request, 'Карточка не прошла проверку. Доступно только наблюдение.')
                     return redirect(f"/overview/?account_id={proposal.account_id}")
 
                 if proposal.mode == "LIVE":
@@ -1922,9 +1926,7 @@ def signals_desk_view(request):
                     messages.warning(request, "Срок действия сигнала истёк — дождитесь следующей 4h свечи.")
                     return _signals_redirect()
 
-                if not build_signal_lists(
-                    account, [proposal], [], timezone.now(), settings=global_settings,
-                )['passed']:
+                if not manual_card_passes(proposal, global_settings, timezone.now()):
                     messages.warning(request, 'Карточка не прошла проверку. Доступно только наблюдение.')
                     return _signals_redirect()
 
