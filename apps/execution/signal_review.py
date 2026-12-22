@@ -1,14 +1,16 @@
 """Research evidence for the signals desk. Never grants trading permission."""
 
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from math import isfinite
 
-from django.db.models import OuterRef, Q, Subquery
+from django.db.models import F, OuterRef, Q, Subquery
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.execution.models import SignalIdea, SignalReview, TradeProposal
-from apps.market_data.models import DerivativesMetric
+from apps.execution.outcome_evaluator import SignalOutcomeEvaluator
+from apps.market_data.models import Candle, DerivativesMetric
 from apps.strategies.backtest import BacktestEngine, TIMEFRAME_MINUTES
 from apps.strategies.gate import GateDecision, ResearchGate
 from apps.strategies.models import RadarSnapshot, SignalPlanLink, SignalValidation
@@ -150,6 +152,116 @@ def _complete(idea, strategy, now):
     if idea.side == 'LONG':
         return stop < entry and (target is None or entry < target)
     return stop > entry and (target is None or entry > target)
+
+
+def _idea_stats(outcomes):
+    values = [r for r in outcomes if isinstance(r, (int, float))]
+    n = len(values)
+    return dict(total=len(outcomes), n=n, win_rate=sum(r > 0 for r in values) / n if n else None,
+                mean_r=sum(values) / n if n else None, pending=outcomes.count('pending'),
+                unfilled=outcomes.count('unfilled'), missing=outcomes.count('missing'),
+                excluded=outcomes.count('excluded'))
+
+
+def _idea_window(idea):
+    sig = idea.signal
+    studio = sig.get('source') == 'studio'
+    strategy = 'studio_rules' if studio else idea.strategy
+    if (not idea.comparable or sig.get('entry_type', 'MARKET') != 'MARKET'
+            or sig.get('timeframe') != idea.timeframe or idea.side not in ('LONG', 'SHORT')
+            or not _complete(idea, strategy, idea.created_at)):
+        return None
+    params = sig['params']
+    step = sig.get('step_r') if studio else params.get('step_r')
+    if (sig.get('step_r', step) != step
+            or sig.get('max_hold_bars', params['max_hold_bars']) != params['max_hold_bars']):
+        return None
+    if strategy in ('trend_breakout', 'triple_supertrend', 'volatility_squeeze', 'studio_rules'):
+        if type(step) not in (int, float) or not isfinite(step) or step <= 0:
+            return None
+    elif step:
+        return None
+    # Studio stores only a recipe hash. Without original validation we cannot
+    # rule out unsupported DCA, Safety Trade or external veto conditions.
+    if strategy == 'studio_rules' and (not studio or idea.original_group != 'passed'):
+        return None
+    period = timedelta(minutes=TIMEFRAME_MINUTES[idea.timeframe])
+    if idea.signal_at + period > idea.created_at or idea.signal_at.timestamp() % period.total_seconds():
+        return None
+    tf = '15m' if idea.timeframe == '15m' else '1h'
+    delta = timedelta(minutes=TIMEFRAME_MINUTES[tf])
+    seen = idea.created_at.astimezone(timezone.utc)
+    start = seen.replace(minute=seen.minute // TIMEFRAME_MINUTES[tf] * TIMEFRAME_MINUTES[tf],
+                         second=0, microsecond=0) + delta
+    return tf, delta, start, start + params['max_hold_bars'] * period
+
+
+def _window_candles(ranges):
+    """Merge overlapping periods, bounding both the history read and SQL parameters."""
+    candles = defaultdict(dict)
+    filters = []
+    for (pair, tf), periods in ranges.items():
+        merged = []
+        for start, end in sorted(periods):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = merged[-1][0], max(end, merged[-1][1])
+            else:
+                merged.append((start, end))
+        for left, right in merged:
+            filters.append(Q(pair_id=pair, timeframe=tf, timestamp__gte=left, timestamp__lt=right))
+    for offset in range(0, len(filters), 100):
+        query = Q()
+        for period in filters[offset:offset + 100]:
+            query |= period
+        rows = Candle.objects.filter(query).values_list(
+            'pair_id', 'timeframe', 'timestamp', 'open', 'high', 'low', 'close',
+        )
+        for pair, tf, stamp, *prices in rows.iterator():
+            candles[pair, tf][stamp] = tuple(map(float, prices))
+    return candles
+
+
+def summarize_ideas(ideas, *, now=None):
+    """Use first snapshots with pair selected; never consult today's eligibility or positions."""
+    now = now or datetime.now(timezone.utc)
+    unique = {idea.pk: idea for idea in ideas if idea.created_at <= now}
+    verdicts = {}
+    reviews = SignalReview.objects.filter(
+        idea_id__in=unique, user_id=F('idea__account__user_id'), answered_at__lte=now,
+        requested_at__gte=F('idea__created_at'), requested_at__lte=F('answered_at'),
+        verdict__in=('CONFIRM', 'WAIT', 'REJECT'),
+    )
+    for review in reviews.order_by('answered_at', 'pk').only('idea_id', 'answered_at', 'verdict'):
+        verdicts.setdefault(review.idea_id, review)
+
+    labels = {'passed': 'Прошли проверку', 'observed': 'Наблюдение', 'CONFIRM': 'AI: подтверждает',
+              'WAIT': 'AI: ждать', 'REJECT': 'AI: отклоняет', 'unreviewed': 'Без вердикта до входа'}
+    outcomes = {key: [] for key in labels}
+    windows = {}
+    ranges = defaultdict(list)
+    for pk, idea in unique.items():
+        window = windows[pk] = _idea_window(idea)
+        if window:
+            tf, delta, start, end = window
+            if start < idea.expires_at and start + delta <= now:
+                closed_until = start + ((now - start) // delta) * delta
+                ranges[idea.pair_id, tf].append((start, min(end, closed_until)))
+
+    candles = _window_candles(ranges)
+    for pk, idea in unique.items():
+        window = windows[pk]
+        if not window:
+            outcomes[idea.original_group].append('excluded')
+            continue
+        tf, delta, start, _ = window
+        result = 'unfilled'
+        if start < idea.expires_at:
+            result = SignalOutcomeEvaluator.simulate_idea(idea.signal, start, delta, candles[idea.pair_id, tf], now)
+        outcomes[idea.original_group].append(result)
+        review = verdicts.get(pk)
+        key = review.verdict if review and review.answered_at < min(start, idea.expires_at) else 'unreviewed'
+        outcomes[key].append(result)
+    return {key: dict(label=labels[key], **_idea_stats(values)) for key, values in outcomes.items()}
 
 
 def _snapshots(account, ideas):

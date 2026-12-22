@@ -941,6 +941,34 @@
         </div>
     </div>
 
+    <section class="ds-card mb-4" id="idea-comparison">
+        <div class="ds-card-header">Сравнение идей · симуляция</div>
+        <div class="ds-card-body">
+            <p>До 500 последних идей счёта по исходной группе. Ниже — те же сопоставимые идеи по первому вердикту AI до входа. Доля прибыльных и среднее R рассчитаны по завершённым входам.</p>
+            <div class="table-responsive">
+                <table class="ds-table">
+                    <thead><tr><th>Группа</th><th>Идей</th><th>Завершено</th><th>PnL &gt; 0</th><th>Среднее R</th><th>В работе</th><th>Без входа</th><th>Нет данных</th><th>Несопоставимы</th></tr></thead>
+                    <tbody>
+                    {% for row in idea_stats.values %}
+                        <tr>
+                            <th scope="row">{{ row.label }}</th><td>{{ row.total }}</td><td>{{ row.n }}</td>
+                            <td>{% if row.n %}{% widthratio row.win_rate 1 100 %}%{% else %}—{% endif %}</td>
+                            <td>{% if row.n %}{{ row.mean_r|floatformat:2 }}{% else %}—{% endif %}</td>
+                            <td>{{ row.pending }}</td><td>{{ row.unfilled }}</td><td>{{ row.missing }}</td><td>{{ row.excluded }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <details class="mt-2">
+                <summary>Как считаются входы и издержки</summary>
+                <p class="mt-2">Вход MARKET на открытии следующего часа UTC после первого показа (для 15m — следующей четверти часа). В отличие от бэктеста вход отложен. При истечении срока, отклонении открытия более 0,5% от плана или выходе за уровни входа нет. Пропуски свечей не заполняются.</p>
+                <p>1R — расстояние от цены исполнения до исходного стопа. В каждой закрытой свече стоп проверяется раньше цели. Трейлинг обновляется после полного периода стратегии от входа. В конце срока удержания выход по закрытию.</p>
+                <p>Комиссия 0,05% и проскальзывание 0,05% на каждой стороне. Funding не учтён. Выбор идей для AI может влиять на сравнение. Фактические ручные позиции учитываются отдельно.</p>
+            </details>
+        </div>
+    </section>
+
     <!-- Open Manual Positions -->
     <div class="ds-card mb-4">
         <div class="ds-card-header">

@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from math import isfinite
 from typing import Iterable
 
 from django.db.models import Q
@@ -575,6 +576,59 @@ class SignalOutcomeEvaluator:
         return any(marker in low for marker in _DISQUALIFYING_ERROR_MARKERS)
 
     @classmethod
+    def _exit_metrics(cls, raw_exit, fill_price, size_usd, risk_usd, is_long):
+        exit_px = raw_exit * (1.0 - cls.SLIPPAGE if is_long else 1.0 + cls.SLIPPAGE)
+        qty = size_usd / fill_price
+        gross = (exit_px - fill_price) * qty if is_long else (fill_price - exit_px) * qty
+        net_pnl = gross - size_usd * 2.0 * cls.TAKER_FEE
+        return exit_px, net_pnl, (net_pnl / size_usd) * 100.0, net_pnl / risk_usd
+
+    @classmethod
+    def simulate_idea(cls, signal, start, delta, candles, now):
+        """Closed fine bars from a fixed MARKET open. Return net R or exclusion state."""
+        long = signal['action'] == 'LONG'
+        direction = 1 if long else -1
+        entry, stop = float(signal['entry_price']), float(signal['stop_loss'])
+        target = float(signal['take_profit']) if signal.get('take_profit') is not None else None
+        params = signal['params']
+        step = signal.get('step_r') if signal.get('source') == 'studio' else params.get('step_r')
+        period = timedelta(minutes=TIMEFRAME_MINUTES[signal['timeframe']]) // delta
+        count = params['max_hold_bars'] * period
+        best_r = 0.0
+        for i in range(count):
+            stamp = start + i * delta
+            if stamp + delta > now:
+                return 'pending'
+            bar = candles.get(stamp)
+            if bar is None:
+                return 'missing'
+            op, high, low, close = bar
+            if not (0 < low <= min(op, close) <= max(op, close) <= high and isfinite(high)):
+                return 'missing'
+            if i == 0:
+                fill = cls._market_fill(op, long)
+                risk = direction * (fill - stop)
+                if (abs(op - entry) / entry > MARKET_ENTRY_MAX_DEV or risk <= 0
+                        or direction * (op - stop) <= 0
+                        or target is not None and direction * (target - fill) <= 0):
+                    return 'unfilled'
+            # Stop wins ambiguous bars; adverse gaps execute at the open.
+            stop_hit = low <= stop if long else high >= stop
+            if stop_hit:
+                raw_exit = min(op, stop) if long else max(op, stop)
+            elif target is not None and (high >= target if long else low <= target):
+                raw_exit = target
+            elif i + 1 == count:
+                raw_exit = close
+            else:
+                if step:
+                    best_r = max(best_r, direction * ((high if long else low) - fill) / risk)
+                    if (i + 1) % period == 0 and best_r >= step:
+                        stop = fill + direction * (int(best_r // step) - 1) * step * risk
+                continue
+            return cls._exit_metrics(raw_exit, fill, 1.0, risk / fill, long)[3]
+
+    @classmethod
     def _market_fill(cls, open_price: float, is_long: bool) -> float:
         """Цена рыночного входа: открытие следующей свечи со slippage в сторону сделки."""
         return open_price * (1.0 + cls.SLIPPAGE if is_long else 1.0 - cls.SLIPPAGE)
@@ -685,8 +739,7 @@ class SignalOutcomeEvaluator:
         eval_now: datetime,
         tf_delta: timedelta,
     ) -> None:
-        fill_price = raw_fill * (1.0 + cls.SLIPPAGE if is_long else 1.0 - cls.SLIPPAGE)
-        qty = size_usd / fill_price
+        fill_price = cls._market_fill(raw_fill, is_long)
         risk_price = abs(entry - stop)
         risk_usd = size_usd * risk_price / entry
 
@@ -698,12 +751,7 @@ class SignalOutcomeEvaluator:
             step_r = 1.0
 
         def compute_exit_metrics(raw_exit: float) -> tuple[float, float, float, float]:
-            exit_px = raw_exit * (1.0 - cls.SLIPPAGE if is_long else 1.0 + cls.SLIPPAGE)
-            gross = (exit_px - fill_price) * qty if is_long else (fill_price - exit_px) * qty
-            net_pnl = gross - size_usd * 2.0 * cls.TAKER_FEE
-            pnl_pct = (net_pnl / size_usd) * 100.0
-            r_val = net_pnl / risk_usd
-            return exit_px, net_pnl, pnl_pct, r_val
+            return cls._exit_metrics(raw_exit, fill_price, size_usd, risk_usd, is_long)
 
         # Conservative SL check on the remainder of the entry bar itself.
         _, _, fill_high, fill_low, _, _ = sim_bars[fill_pos]

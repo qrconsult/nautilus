@@ -262,6 +262,114 @@ class DeskFixture(SignalTestBase):
         return RadarSnapshot.objects.create(account=self.account, pair=self.pair, strategy_mode='AUTO',
                                             scan_payload={**self.signal, **changes}, action='LONG')
 
+class OutcomeTests(DeskFixture):
+    def setUp(self):
+        super().setUp()
+        self.start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=10)
+        self.hour = timedelta(hours=1)
+
+    def idea(self, day=0, group='passed', **signal):
+        from apps.execution.models import SignalIdea
+        stamp = self.start + timedelta(days=day)
+        idea = SignalIdea.objects.create(
+            account=self.account, pair=self.pair, original_group=group, comparable=True,
+            strategy='triple_supertrend', timeframe='12h', side='LONG', source='radar', source_id=1,
+            signal_at=stamp - 12*self.hour, expires_at=stamp + 2*self.hour,
+            signal=dict(self.signal, signal_at=(stamp - 12*self.hour).isoformat(), **signal),
+        )
+        idea.created_at = stamp
+        idea.save(update_fields=['created_at'])
+        return idea
+
+    def bar(self, idea, offset=1, high=102, low=98, price=100):
+        Candle.objects.create(pair=self.pair, timeframe='1h', timestamp=idea.created_at + offset*self.hour,
+                              open=price, high=high, low=low, close=price, volume=1)
+
+    def test_group_and_first_timely_verdict_once_per_idea(self):
+        from django.contrib.auth import get_user_model
+        from apps.execution.signal_review import summarize_ideas
+        win, loss, gap, stale = [self.idea(i) for i in range(4)]
+        self.bar(win, high=111)
+        self.bar(loss, high=111, low=94)
+        self.bar(gap, offset=2, high=111)
+        self.bar(stale, price=101, high=111)
+        loss.reviews.create(user=get_user_model().objects.create_user(username='other-reviewer'),
+                            requested_at=loss.created_at, answered_at=loss.created_at, verdict='CONFIRM')
+        for idea, minute, verdict in [(win, 1, 'NONE'), (win, 2, 'WAIT'), (win, 3, 'CONFIRM'),
+                                      (loss, 60, 'REJECT'), (loss, 61, 'CONFIRM')]:
+            idea.reviews.create(user=self.user, requested_at=idea.created_at, verdict=verdict,
+                                answered_at=idea.created_at + timedelta(minutes=minute))
+        with self.assertNumQueries(2):
+            result = summarize_ideas([win, win, loss, gap, stale])
+        stats = result['passed']
+        self.assertEqual((stats['n'], stats['missing'], stats['unfilled']), (2, 1, 1))
+        self.assertEqual(stats['win_rate'], 0.5)
+        self.assertAlmostEqual(stats['mean_r'], (102.5 * .9995 - 100.05 * 1.001) / 5.05)
+        self.assertEqual([result[k]['n'] for k in ('WAIT', 'CONFIRM', 'REJECT', 'unreviewed')], [1, 0, 0, 1])
+        self.assertFalse(TradeProposal.objects.exists())
+        self.assertFalse(Position.objects.exists())
+
+    def test_net_r_summary(self):
+        from apps.execution.signal_review import _idea_stats
+        stats = _idea_stats([2, -1, 'missing', 'unfilled'])
+        self.assertEqual(stats['n'], 2)
+        self.assertEqual(stats['win_rate'], 0.5)
+        self.assertEqual(stats['mean_r'], 0.5)
+
+    def test_closed_bars_only_gap_expiry_and_incomplete_plan(self):
+        from apps.execution.signal_review import summarize_ideas
+        expired, gap, unsupported, pending = [self.idea(i) for i in range(4)]
+        expired.expires_at = expired.created_at + self.hour
+        unsupported.signal['entry_type'] = 'LIMIT'
+        self.bar(expired, high=111)
+        self.bar(gap)
+        self.bar(gap, offset=3, high=111)
+        self.bar(pending, high=111)
+        stats = summarize_ideas([expired, gap, pending, unsupported], now=pending.created_at + self.hour)['passed']
+        self.assertEqual([stats[k] for k in ('n', 'missing', 'unfilled', 'pending', 'excluded')], [0, 1, 1, 1, 1])
+        self.assertIsNone(stats['mean_r'])
+
+    def test_trailing_on_next_signal_period_and_desk_history(self):
+        idea = self.idea(group='observed')
+        self.bar(idea, high=106)
+        for i in range(2, 13):
+            self.bar(idea, i)
+        self.bar(idea, 13, high=111)
+        response = self.client.get(self.url)
+        self.assertContains(response, 'Сравнение идей')
+        stats = response.context['idea_stats']['observed']
+        self.assertEqual(stats['n'], 1)
+        self.assertEqual(stats['win_rate'], 0)
+        # The next open gaps below the new stop (100.05), so the raw exit is 100.
+        self.assertAlmostEqual(stats['mean_r'], (100 * .9995 - 100.05 * 1.001) / 5.05)
+
+    def test_validated_studio_short_without_target_uses_saved_step_and_quarter_hour(self):
+        from apps.execution.signal_review import summarize_ideas
+        idea = self.idea()
+        idea.strategy = 'custom'
+        idea.side = 'SHORT'
+        idea.timeframe = '15m'
+        idea.signal.update(source='studio', strategy='custom', action='SHORT', timeframe='15m',
+                           params={'config_hash': 'abc', 'max_hold_bars': 96}, stop_loss=105, take_profit=None)
+        for i in (1, 2):
+            Candle.objects.create(pair=self.pair, timeframe='15m', timestamp=idea.created_at + i*self.hour/4,
+                                  open=100, high=101, low=94, close=100, volume=1)
+        stats = summarize_ideas([idea])['passed']
+        self.assertEqual(stats['n'], 1)
+        self.assertLess(stats['mean_r'], 0)
+
+    def test_time_exit_counts_first_bar_and_stops_at_deadline(self):
+        from apps.execution.signal_review import summarize_ideas
+        idea = self.idea()
+        idea.timeframe = '1h'
+        idea.signal.update(timeframe='1h', params=dict(self.params, max_hold_bars=48))
+        for i in range(1, 49):
+            self.bar(idea, i, price=101 if i == 48 else 100)
+        self.bar(idea, 49, low=94)
+        self.assertEqual(summarize_ideas([idea], now=idea.created_at+48*self.hour)['passed']['pending'], 1)
+        self.assertEqual(summarize_ideas([idea])['passed']['win_rate'], 1)
+
+
 class AdvisorTests(DeskFixture):
     def setUp(self):
         super().setUp()

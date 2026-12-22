@@ -72,7 +72,10 @@ from apps.strategies.studio import StrategyStudioService
 from apps.strategies.watchlist import PLAN_STRATEGY_LABELS
 from apps.core.models import SystemHeartbeat
 from apps.execution.models import ReconciliationEvent
-from apps.execution.signal_review import attach_latest_reviews, build_signal_lists, latest_by_plan, manual_card_passes
+from apps.execution.models import SignalIdea
+from apps.execution.signal_review import (
+    attach_latest_reviews, build_signal_lists, latest_by_plan, manual_card_passes, summarize_ideas,
+)
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.services import LLMSanityChecker
 from apps.decision.telegram import TelegramNotifier
@@ -2540,6 +2543,9 @@ def signals_desk_view(request):
         'passed': groups['passed'],
         'observed': groups['observed'],
         'active_cards': active_cards,
+        'idea_stats': summarize_ideas(SignalIdea.objects.filter(
+            account=account, pair__exchange=account,
+        ).select_related('pair').order_by('-created_at', '-pk')[:500]),
         'observed_radar': [row for row in groups['observed'] if not row['obj']],
         'archived_proposals': archived_proposals,
         'archive_stats': archive_stats,
