@@ -150,6 +150,7 @@ def _evaluate_studio_strategy(
     active_studio: dict,
     pair: TradingPair,
     explicit_tf: str | None,
+    *, manual: bool,
 ) -> dict:
     eff_tf = explicit_tf or active_studio.get('timeframe') or '4h'
     studio_cfg = {**active_studio, 'timeframe': eff_tf}
@@ -165,7 +166,8 @@ def _evaluate_studio_strategy(
         'strategy_label': active_studio.get('name') or 'Strategy Studio',
         'source': 'studio',
         'timeframe': eff_tf,
-        'params': manual_params('studio_rules', eff_tf, {'config_hash': config_hash(studio_cfg)}),
+        **({'params': manual_params('studio_rules', eff_tf, {'config_hash': config_hash(studio_cfg)})}
+           if manual else {}),
         'signal_at': res.get('signal_at') or _latest_closed_candle_iso(pair, eff_tf),
         'entry_price': entry_price,
         'entry_type': str(res.get('entry_type') or active_studio.get('entry_type') or 'MARKET').upper(),
@@ -191,9 +193,11 @@ def evaluate_active_strategy(
     global_settings: SystemGlobalSettings | None = None,
     timeframe: str | None = None,
     strategy_mode: str | None = None,
+    *, manual: bool = False,
 ) -> dict:
     """Evaluate active strategy cleanly across built-in modes and Strategy Studio."""
     gs = global_settings or SystemGlobalSettings.get_settings()
+    manual = manual or gs.execution_mode == 'SIGNALS'
     explicit_tf = timeframe if timeframe in VALID_RADAR_TIMEFRAMES else None
     mode = (strategy_mode or gs.strategy_mode or 'AUTO').upper()
 
@@ -205,7 +209,7 @@ def evaluate_active_strategy(
     if use_studio:
         if active_studio:
             try:
-                return _evaluate_studio_strategy(active_studio, pair, explicit_tf)
+                return _evaluate_studio_strategy(active_studio, pair, explicit_tf, manual=manual)
             except Exception as exc:
                 if mode == 'STUDIO_ACTIVE':
                     return {
@@ -265,7 +269,7 @@ def evaluate_active_strategy(
         }
 
     evaluated = _evaluate_candidates(
-        candidates, pair, account, mode, explicit_tf, stop_at_actionable=True,
+        candidates, pair, account, mode, explicit_tf, stop_at_actionable=True, manual=manual,
     )
     return evaluated[0]
 
@@ -278,6 +282,7 @@ def _evaluate_candidates(
     explicit_tf: str | None,
     *,
     stop_at_actionable: bool = True,
+    manual: bool = True,
 ) -> list[dict]:
     """Прогнать стратегии-кандидаты по паре и вернуть их решения по порядку.
 
@@ -295,25 +300,26 @@ def _evaluate_candidates(
             if isinstance(strat, (ModerateTrendStrategy, FundingOISqueezeStrategy)):
                 strat_key = (type(strat).__name__, pair.id, 'fixed')
             else:
-                strat_key = (type(strat).__name__, pair.id, getattr(strat, 'timeframe', explicit_tf or '4h'))
+                strat_key = (type(strat).__name__, pair.id, getattr(strat, 'timeframe', explicit_tf or '4h'), manual)
         if strat_key is not None and strat_key in strat_cache:
             raw = strat_cache[strat_key]
         else:
-            raw = strat.analyze(pair.symbol, account=account) or {}
+            options = {'manual': True} if manual and isinstance(strat, TripleSuperTrendStrategy) else {}
+            raw = strat.analyze(pair.symbol, account=account, **options) or {}
             if strat_key is not None:
                 strat_cache[strat_key] = raw
-        resolved_tf = str(raw.get('timeframe') or getattr(strat, 'timeframe', None) or explicit_tf or '4h')
+        input_tf = getattr(strat, 'timeframe', None) if manual else None
+        resolved_tf = str(raw.get('timeframe') or input_tf or explicit_tf or '4h')
         entry_price = raw.get('entry_price')
         stop_loss = raw.get('stop_loss') or raw.get('stop_loss_price')
         take_profit = raw.get('take_profit') or raw.get('take_profit_price')
         stop_pct, tp_pct, rr_ratio = _compute_risk_metrics(entry_price, stop_loss, take_profit)
-        strategy = str(raw.get('strategy') or getattr(strat, 'STRATEGY_KEY', None) or mode or 'auto')
+        key = getattr(strat, 'STRATEGY_KEY', None) if manual else None
+        strategy = str(raw.get('strategy') or key or mode or 'auto')
         entry = {
             'pair': raw.get('pair') or pair.symbol,
             'action': str(raw.get('action') or 'HOLD').upper(),
             'strategy': strategy,
-            'params': manual_params(strategy, resolved_tf, raw.get('params', getattr(strat, 'params', {})) or {},
-                                    raw.get('step_r')),
             'strategy_label': label,
             'source': 'builtin',
             'timeframe': resolved_tf,
@@ -331,6 +337,9 @@ def _evaluate_candidates(
             'metrics': raw.get('metrics') or {},
             'rule_votes': raw.get('rule_votes') or [],
         }
+        if manual:
+            params = raw.get('params', getattr(strat, 'params', {})) or {}
+            entry['params'] = manual_params(strategy, resolved_tf, params, raw.get('step_r'))
         if entry['action'] in ('LONG', 'SHORT') and stop_at_actionable:
             return [entry]
         evaluated.append(entry)
@@ -370,7 +379,7 @@ def evaluate_active_strategy_multitf(
     mode = str(strategy_mode or gs.strategy_mode or 'AUTO').upper()
     if mode == 'WATCHLIST':
         # У связки ровно один таймфрейм: матрица по четырём была бы выдумкой.
-        res = evaluate_active_strategy(pair, account, gs, strategy_mode='WATCHLIST')
+        res = evaluate_active_strategy(pair, account, gs, strategy_mode='WATCHLIST', manual=True)
         res['tf_matrix'] = []
         res['evals_by_tf'] = {}
         return res
@@ -379,7 +388,7 @@ def evaluate_active_strategy_multitf(
     eval_by_req_tf: dict[str, dict] = {}
     with evaluation_cache():
         for tf in timeframes:
-            res = evaluate_active_strategy(pair, account, gs, timeframe=tf, strategy_mode=strategy_mode)
+            res = evaluate_active_strategy(pair, account, gs, timeframe=tf, strategy_mode=strategy_mode, manual=True)
             evals.append(res)
             eval_by_req_tf[tf] = res
             if res.get('action') in ('LONG', 'SHORT'):
@@ -414,7 +423,7 @@ def evaluate_active_strategy_multitf(
 
     fallback = next((e for e in evals if e.get('timeframe') == '4h'), evals[0] if evals else None)
     if fallback is None:
-        res = evaluate_active_strategy(pair, account, gs, strategy_mode=strategy_mode)
+        res = evaluate_active_strategy(pair, account, gs, strategy_mode=strategy_mode, manual=True)
         res['tf_matrix'] = tf_matrix
         res['evals_by_tf'] = eval_by_req_tf
         return res

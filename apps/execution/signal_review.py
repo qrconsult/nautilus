@@ -281,14 +281,23 @@ def _snapshots(account, ideas):
     return saved
 
 
-def _same_terms(original, current):
+def _same_levels(original, current):
     for field in ('entry_price', 'stop_loss', 'take_profit'):
         left, right = original.get(field), current.get(field)
         if left != right and (left is None or right is None or round(float(left), 8) != round(float(right), 8)):
             return False
+    return True
+
+
+def _same_plan(original, current):
     return (original.get('params') == current.get('params')
+            and original.get('max_hold_bars') == current.get('max_hold_bars')
             and original.get('entry_type', 'MARKET') == current.get('entry_type', 'MARKET')
             and original.get('step_r') == current.get('step_r'))
+
+
+def _same_terms(original, current):
+    return _same_plan(original, current) and _same_levels(original, current)
 
 
 def _current_candidates(account, proposals, radar_rows, now):
@@ -423,8 +432,15 @@ def review_snapshot(idea, now):
                  .order_by('-computed_at', '-pk'))
     current = _current_candidates(idea.account, proposals, radar if idea.pair.is_active else [], now)
     match = current.get(idea.identity)
+    radar_repriced = False
     try:
         changed = bool(match and not _same_terms(idea.signal, match[0].signal))
+        # A dated radar scan recomputes levels at the current mark. A proposal
+        # with the same identity still represents fixed execution terms.
+        if (changed and idea.signal_at and idea.source == match[0].source == 'radar'
+                and _same_plan(idea.signal, match[0].signal)):
+            radar_repriced = True
+            changed = False
     except (ValueError, TypeError, OverflowError):
         changed = True
     current_tab = None
@@ -442,6 +458,7 @@ def review_snapshot(idea, now):
         change = None
     return {
         'available': bool(current_tab and not changed), 'changed': changed, 'current_tab': current_tab,
+        'radar_repriced': radar_repriced,
         'expired': idea.expires_at <= now, 'price': price, 'price_at': price_at, 'change': change,
         'price_source': price_source, 'price_status': price_status, 'radar_snapshot_at': radar_at,
         'facts': {
@@ -451,6 +468,7 @@ def review_snapshot(idea, now):
             'original': {k: idea.signal.get(k) for k in ('entry_type', 'entry_price', 'stop_loss',
                          'take_profit', 'step_r', 'params', 'reason', 'source', 'radar_mode')},
             'requested_at': now, 'mark_price': price, 'price_at': price_at, 'price_source': price_source,
+            'radar_repriced': radar_repriced, 'change_from_entry_pct': change,
             'price_status': price_status, 'radar_snapshot_at': radar_at.isoformat() if radar_at else None,
             'pifagor': _daily_pifagor(radar, now),
         },

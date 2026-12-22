@@ -500,10 +500,13 @@ class TripleSuperTrendStrategy:
             return pair_qs.filter(exchange=account).first()
         return pair_qs.filter(exchange__isnull=False).order_by('id').first() or pair_qs.first()
 
-    def analyze(self, symbol="BTC/USDT:USDT", account=None) -> dict:
+    def analyze(self, symbol="BTC/USDT:USDT", account=None, *, manual=False) -> dict:
         from apps.strategies.backtest import Bar, _ema, _supertrend
 
         tf = self.timeframe
+        # WATCHLIST execution historically selects evidence using TIMEFRAME.
+        # Only the manual desk identifies actionable signals by the input bars.
+        signal_tf = tf if manual else self.TIMEFRAME
         pair = self._resolve_pair(symbol, account)
         if not pair:
             return {
@@ -580,8 +583,7 @@ class TripleSuperTrendStrategy:
                     return {
                         "pair": symbol,
                         "strategy": "triple_supertrend",
-                        "timeframe": tf,
-                        "params": self.params,
+                        "timeframe": signal_tf,
                         "action": "LONG",
                         "confidence": 0.75,
                         "entry_price": price,
@@ -592,7 +594,7 @@ class TripleSuperTrendStrategy:
                         "step_r": self.step_r,
                         "trailing_ladder": ladder,
                         "reason": (
-                            f"Triple SuperTrend {tf} LONG: {bull_now}/3 линий вверх (было {bull_prev}/3), "
+                            f"Triple SuperTrend {signal_tf} LONG: {bull_now}/3 линий вверх (было {bull_prev}/3), "
                             f"цена > EMA200 ({ema_trend[i]:.2f}), funding={funding*100:.4f}%. "
                             f"Начальный стоп {stop_pct*100:.2f}%, ступенчатый трейлинг {self.step_r:g}R."
                         ),
@@ -610,8 +612,7 @@ class TripleSuperTrendStrategy:
                     return {
                         "pair": symbol,
                         "strategy": "triple_supertrend",
-                        "timeframe": tf,
-                        "params": self.params,
+                        "timeframe": signal_tf,
                         "action": "SHORT",
                         "confidence": 0.75,
                         "entry_price": price,
@@ -622,7 +623,7 @@ class TripleSuperTrendStrategy:
                         "step_r": self.step_r,
                         "trailing_ladder": ladder,
                         "reason": (
-                            f"Triple SuperTrend {tf} SHORT: {bear_now}/3 линий вниз (было {bear_prev}/3), "
+                            f"Triple SuperTrend {signal_tf} SHORT: {bear_now}/3 линий вниз (было {bear_prev}/3), "
                             f"цена < EMA200 ({ema_trend[i]:.2f}), funding={funding*100:.4f}%. "
                             f"Начальный стоп {stop_pct*100:.2f}%, ступенчатый трейлинг {self.step_r:g}R."
                         ),
@@ -783,7 +784,6 @@ class _BacktestParityLiveStrategy:
             "strategy": self.STRATEGY_KEY,
             "strategy_label": self.LABEL,
             "timeframe": tf,
-            "params": dict(self.params),
             "action": action,
             "confidence": 0.78,
             "entry_price": price,

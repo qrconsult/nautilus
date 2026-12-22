@@ -40,6 +40,47 @@ class SignalTestBase(ResearchTestBase):
 
 
 class EligibilityTests(SignalTestBase):
+    def test_watchlist_live_keeps_original_gate_despite_passing_12h_evidence(self):
+        from apps.market_data.tasks import _signal_gate_timeframe
+        self.settings.strategy_mode = 'WATCHLIST'
+        self.settings.execution_mode = 'YOLO'
+        strategy = ResearchGate.strategy_for_mode('WATCHLIST')
+        self.assertEqual(strategy, 'trend_breakout')
+        for tf, status in [('4h', 'FAILED'), ('12h', 'PASSED')]:
+            BacktestResult.objects.create(
+                pair=self.pair, strategy=strategy, timeframe=tf, engine_version=ResearchGate.ENGINE_VERSION,
+                status=status, data_end=self.now, oos_trades=10, oos_net_return_pct=5,
+                oos_max_drawdown_pct=5, is_oos_positive=status == 'PASSED',
+                deflated_sharpe_multiplicity=0.9, deflated_sharpe_trials=TRIALS_MULTIPLICITY,
+            )
+        self.assertTrue(ResearchGate.evaluate(self.pair, self.settings, strategy=strategy, timeframe='12h').allowed)
+        with (
+            patch('apps.strategies.resolver._builtin_strategies', return_value=[(
+                TripleSuperTrendStrategy(timeframe='12h'), 'Triple')]),
+            patch('apps.strategies.services.DataQualityChecker.check_pair', return_value={'ok': True}),
+            patch('apps.strategies.services.fetch_closed_candles_tuples',
+                  return_value=[(self.now, 100, 101, 99, 100, 1)] * 220),
+            patch('apps.strategies.backtest._ema', return_value=[99] * 220),
+            patch('apps.strategies.backtest._supertrend', return_value=([99] * 220, [-1] * 219 + [1])),
+        ):
+            signal = evaluate_active_strategy(self.pair, self.account, self.settings)
+            self.assertEqual(signal['action'], 'LONG')
+            tf = _signal_gate_timeframe(signal, self.settings)
+            self.assertFalse(ResearchGate.evaluate(self.pair, self.settings, strategy=strategy, timeframe=tf).allowed)
+            self.assertEqual(tf, '4h')
+            self.assertNotIn('params', signal)
+            self.settings.execution_mode = 'SIGNALS'
+            manual = evaluate_active_strategy(self.pair, self.account, self.settings)
+            self.assertEqual((manual['timeframe'], manual['params']['max_hold_bars']), ('12h', 12))
+
+    def test_nonmanual_fixed_strategy_retains_original_fallbacks(self):
+        self.settings.execution_mode = 'HYBRID'
+        with patch.object(FundingOISqueezeStrategy, 'analyze', return_value={'action': 'LONG'}):
+            signal = evaluate_active_strategy(self.pair, self.account, self.settings,
+                                              timeframe='12h', strategy_mode='FUNDING_SQUEEZE')
+        self.assertEqual((signal['strategy'], signal['timeframe']), ('FUNDING_SQUEEZE', '12h'))
+        self.assertNotIn('params', signal)
+
     def classify(self, result):
         from apps.execution.signal_review import classify_signal
         return classify_signal(self.pair, self.signal, result, self.settings)
@@ -140,7 +181,7 @@ class EligibilityTests(SignalTestBase):
             FundingHistory(pair=self.pair, timestamp=b.timestamp, rate=0, interval_hours=8, source='bybit')
             for b in bars[::8]
         ])
-        self.settings = SystemGlobalSettings()
+        self.settings = SystemGlobalSettings(execution_mode='SIGNALS')
         self.signal = evaluate_active_strategy(self.pair, self.account, self.settings,
                                                timeframe='1h', strategy_mode='TREND_BREAKOUT')
         self.assertEqual(self.signal['action'], 'LONG')
@@ -223,6 +264,7 @@ class EligibilityTests(SignalTestBase):
         self.assertFalse(self.classify(self.result(params=self.signal['params'])).allowed)
 
     def test_studio_fixed_plan_uses_effective_recipe_and_excludes_external_veto(self):
+        self.settings.execution_mode = 'SIGNALS'
         from apps.execution.signal_validation import _fixed_plan
         from apps.strategies.studio import _sanitize_strategy
         cfg = _sanitize_strategy({'name': 'Manual', 'timeframe': '12h', 'rules': {}})
@@ -526,6 +568,30 @@ class AdvisorTests(DeskFixture):
         self.send()
         self.assertNotIn('BUY_1', self.provider.call_args.args[0])
         self.assertIn('"status": "stale"', self.provider.call_args.args[0])
+
+    def test_radar_repricing_reviews_original_with_new_quote_but_blocks_new_params(self):
+        snap = self.radar(**self.hour4)
+        idea = self.client.get(self.desk).context['observed_radar'][0]['idea']
+        self.review = f'/advisor/?account_id={self.account.pk}&idea_id={idea.pk}&tab=observed'
+        snap.scan_payload.update(entry_price=104, stop_loss=99, take_profit=114)
+        snap.mark_price = 104
+        snap.save()
+        self.assertEqual(self.client.get(self.desk).context['observed_radar'][0]['idea'].pk, idea.pk)
+        page = self.client.get(self.review)
+        self.assertContains(page, 'value="review_signal"')
+        self.assertContains(page, 'Радар пересчитал уровни')
+        self.assertAlmostEqual(page.context['snapshot']['change'], 4)
+        snap.mark_price = 105
+        snap.save()
+        self.send()
+        self.assertEqual(idea.reviews.get().price, 105)
+        prompt = self.provider.call_args.args[0]
+        for term in ('"entry_price": 100', '"stop_loss": 95', '"take_profit": 110', '"radar_repriced": true'):
+            self.assertIn(term, prompt)
+        snap.scan_payload['params']['min_confirm'] = 2
+        snap.save()
+        self.assertNotContains(self.send(), 'value="review_signal"')
+        self.assertEqual(self.provider.call_count, 1)
 
     def test_radar_only_price_is_labelled_and_future_candle_excluded(self):
         self.prop.delete()

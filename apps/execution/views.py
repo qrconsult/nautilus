@@ -1811,7 +1811,7 @@ def signals_desk_view(request):
                         for tf_item in scan_tfs:
                             if scan_strategy == 'STUDIO_ACTIVE':
                                 sig = evaluate_active_strategy(
-                                    p, account, global_settings, timeframe=tf_item, strategy_mode='STUDIO_ACTIVE',
+                                    p, account, global_settings, timeframe=tf_item, strategy_mode='STUDIO_ACTIVE', manual=True,
                                 )
                                 candidates_sigs = [sig]
                             else:

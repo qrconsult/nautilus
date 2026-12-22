@@ -635,6 +635,7 @@
     <div class="ds-card p-3 mb-3">
         <strong>Исходные уровни</strong>
         <p>Вход {{ idea.signal.entry_price|default:'—' }} · Стоп {{ idea.signal.stop_loss|default:'—' }} · Цель {{ idea.signal.take_profit|default:'—' }}</p>
+        {% if snapshot.radar_repriced %}<p><strong>Радар пересчитал уровни при обновлении цены.</strong> Советник проверит исходный снимок. Сверьте цену с исходным входом.</p>{% endif %}
         {% if snapshot.price %}
         <p>{% if snapshot.price_source == 'radar' %}Цена из снимка радара {{ snapshot.price }} · снимок {{ snapshot.radar_snapshot_at|date:'d.m.Y H:i:s T' }}, время котировки неизвестно{% else %}Последняя цена {{ snapshot.price }} · {{ snapshot.price_at|date:'d.m.Y H:i:s T' }}{% endif %}
             {% if snapshot.change != None %} · от входа {% if snapshot.change > 0 %}+{% endif %}{{ snapshot.change|floatformat:2 }}%{% endif %}</p>
