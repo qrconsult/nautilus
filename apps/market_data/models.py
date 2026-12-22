@@ -182,3 +182,24 @@ class GeopoliticalEvent(models.Model):
 
     def __str__(self):
         return f"[{self.event_date}] {self.region}/{self.topic}: {self.title[:60]}"
+
+
+class MoveScan(models.Model):
+    account = models.OneToOneField('exchanges.ExchangeAccount', on_delete=models.CASCADE)
+    seen_at = models.DateTimeField()
+    snapshot = models.JSONField(default=dict)
+
+
+class MoveEvent(models.Model):
+    account = models.ForeignKey('exchanges.ExchangeAccount', on_delete=models.CASCADE)
+    symbol = models.CharField(max_length=100)
+    alerted_at = models.DateTimeField()
+    stage = models.CharField(max_length=16)
+    evidence = models.JSONField(default=dict)
+    observation = models.JSONField(default=dict)
+    control_symbol = models.CharField(max_length=100, blank=True)
+    control = models.JSONField(default=dict)
+    finished = models.BooleanField(default=False)
+
+    class Meta:
+        indexes = [models.Index(fields=['account', '-alerted_at'])]

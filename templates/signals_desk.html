@@ -660,6 +660,33 @@
     </div>
 
     <!-- Active Signals (Pending Proposals) -->
+    {% if moves %}
+    <div id="moves-panel">{% include 'market_moves.html' %}</div>
+    <script>
+    (() => {
+        const box = document.getElementById('moves-panel');
+        let busy = false;
+        async function refreshMoves() {
+            if (busy || document.hidden) return;
+            busy = true;
+            try {
+                const response = await fetch('?account_id={{ account.id }}&fragment=moves', {cache:'no-store'});
+                if (!response.ok || response.redirected) throw new Error();
+                const html = await response.text();
+                if (!html.includes('id="market-moves"')) throw new Error();
+                const expanded = Array.from(box.querySelectorAll('details[open]'), el => el.id);
+                box.innerHTML = html;
+                box.querySelectorAll('details').forEach(el => { el.open = expanded.includes(el.id); });
+            } catch {
+                const note = box.querySelector('[data-move-time]');
+                if (note) note.textContent = 'Нет связи. Снимок может устареть.';
+            } finally { busy = false; }
+        }
+        document.addEventListener('visibilitychange', refreshMoves);
+        setInterval(refreshMoves, 30000);
+    })();
+    </script>
+    {% endif %}
     <div class="ds-card mb-4" id="signal-ideas">
         <div class="ds-card-header flex-wrap gap-2">
             <div>
@@ -942,9 +969,14 @@
     </div>
 
     <section class="ds-card mb-4" id="idea-comparison">
-        <div class="ds-card-header">Сравнение идей · симуляция</div>
+        <div class="ds-card-header flex-wrap gap-2">Сравнение идей · симуляция
+            <nav class="d-flex gap-2" aria-label="Выборка для сравнения">
+                <a class="exchange-tab {% if not study_only %}active{% endif %}" href="{% querystring compare=None %}#idea-comparison">Весь счёт</a>
+                <a class="exchange-tab {% if study_only %}active{% endif %}" href="{% querystring compare='study' %}#idea-comparison">BTC и ETH</a>
+            </nav>
+        </div>
         <div class="ds-card-body">
-            <p>До 500 последних идей счёта по исходной группе. Ниже — те же сопоставимые идеи по первому вердикту AI до входа. Доля прибыльных и среднее R рассчитаны по завершённым входам.</p>
+            <p>{% if study_only %}Только BTC и ETH: Triple SuperTrend и Trend Breakout, 1h и 4h. {% endif %}До 500 последних идей по исходной группе. Ниже — те же сопоставимые идеи по первому вердикту AI до входа. Доля прибыльных и среднее R рассчитаны по завершённым входам.</p>
             <div class="table-responsive">
                 <table class="ds-table">
                     <thead><tr><th>Группа</th><th>Идей</th><th>Завершено</th><th>PnL &gt; 0</th><th>Среднее R</th><th>В работе</th><th>Без входа</th><th>Нет данных</th><th>Несопоставимы</th></tr></thead>

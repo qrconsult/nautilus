@@ -359,7 +359,7 @@ def _pairs_that_must_stay(
     return must_stay, truncated
 
 
-def run_market_data_scheduler():
+def run_market_data_scheduler(*, include_study=True):
     """
     Фоновый автопилотный цикл:
     1. Сбор свечей, Funding Rate и OI по всем монетам (строго в рамках своей биржи).
@@ -985,7 +985,7 @@ def run_market_data_scheduler():
             except Exception as snap_exc:
                 logger.warning("RadarSnapshot refresh failed for %s: %s", acc, snap_exc)
 
-        if execution_mode == 'SIGNALS' and acc.pk == 1:
+        if include_study and execution_mode == 'SIGNALS' and acc.pk == 1:
             from apps.market_data.study import collect_study
 
             try:

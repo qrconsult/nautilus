@@ -1562,6 +1562,13 @@ def signals_desk_view(request):
     - сопровождает открытые ручные позиции (MANUAL) со ступенчатым трейлингом и алертами в Telegram;
     - показывает свежий контекст роликов @crypto_frontman.
     """
+    from apps.market_data.move_tracker import panel
+    from apps.market_data.study_bars import SYMBOLS
+    if request.GET.get('fragment') == 'moves' and request.method == 'GET':
+        selected = ExchangeAccount.objects.filter(user=request.user, pk=safe_int(request.GET.get('account_id'))).first()
+        if not selected:
+            return JsonResponse({'ok': False}, status=404)
+        return render(request, 'market_moves.html', {'moves': panel(selected)})
     global_settings = SystemGlobalSettings.get_settings()
     risk_policy = RiskManager.get_active_policy()
 
@@ -2528,8 +2535,15 @@ def signals_desk_view(request):
             .first()
         )
 
+    study_only = request.GET.get('compare') == 'study'
+    ideas = SignalIdea.objects.filter(account=account, pair__exchange=account)
+    if study_only:
+        ideas = ideas.filter(pair__symbol__in=SYMBOLS, timeframe__in=['1h', '4h'],
+                             strategy__in=['triple_supertrend', 'trend_breakout'])
     context = {
         'nav_active': 'signals',
+        'study_only': study_only,
+        'moves': panel(account),
         'accounts': accounts,
         'account': account,
         'pairs': pairs,
@@ -2543,9 +2557,7 @@ def signals_desk_view(request):
         'passed': groups['passed'],
         'observed': groups['observed'],
         'active_cards': active_cards,
-        'idea_stats': summarize_ideas(SignalIdea.objects.filter(
-            account=account, pair__exchange=account,
-        ).select_related('pair').order_by('-created_at', '-pk')[:500]),
+        'idea_stats': summarize_ideas(ideas.select_related('pair').order_by('-created_at', '-pk')[:500]),
         'observed_radar': [row for row in groups['observed'] if not row['obj']],
         'archived_proposals': archived_proposals,
         'archive_stats': archive_stats,

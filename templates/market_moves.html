@@ -1,0 +1,37 @@
+{% if moves %}
+<section class="ds-card mb-4" id="market-moves">
+    <div class="ds-card-header flex-wrap gap-2">
+        <strong>Резкие движения</strong>
+        <span class="small {% if moves.stale %}warn{% else %}muted{% endif %}" data-move-time>
+            {% if moves.waiting %}Ожидаем первый снимок Bybit{% else %}
+            {% if moves.stale %}Данные устарели · {% endif %}{{ moves.seen_at|date:'d.m H:i:s T' }} · контрактов {{ moves.count }} · проверено подробно {{ moves.checked }}{% if moves.errors %} · ошибок {{ moves.errors }}{% endif %}
+            {% endif %}
+        </span>
+    </div>
+    <div class="ds-card-body">
+        <p class="small muted">Наблюдение за USDT-контрактами Bybit. Проверяем рост на 5% за 30 минут после первой тревоги. Сигнал не доказывает манипуляцию.</p>
+        {% for e in moves.events %}
+        <details class="py-2" id="move-{{ e.pk }}">
+            <summary><strong>{{ e.symbol }}</strong> · {{ e.alerted_at|date:'d.m H:i:s' }} · {% if e.stage == 'early' %}Необычная активность{% else %}Импульс начался{% endif %} ·
+                {% if e.observation.hit_seconds %}Цель достигнута за {{ e.observation.hit_seconds }} с{% elif e.observation.status == 'miss' %}Цель не достигнута{% elif e.observation.status == 'thin' %}Не хватило объёма{% elif e.observation.status == 'missing' %}Нет данных{% else %}Наблюдаем{% endif %}
+            </summary>
+            <div class="small mt-2" style="overflow-wrap:anywhere">{{ e.evidence.reason }}</div>
+            <div class="small muted">Оборот 24ч: {{ e.evidence.quote.turnover|floatformat:0 }} USDT.
+                {% if e.observation.entry %}Модельный вход: {{ e.observation.entry|floatformat:-10 }}. Максимум: {{ e.observation.peak|floatformat:2|default:'—' }}%. Минимум от входа: {{ e.observation.drawdown|floatformat:2 }}%.{% endif %}
+                {% if e.observation.thin_exit %}Недостаточная заявка на покупку при проверке выхода.{% endif %}
+                {% if e.observation.gap %}Был перерыв в данных.{% endif %}
+                Сравнение: {{ e.control_symbol|default:'нет похожего контракта' }}.
+            </div>
+        </details>
+        {% empty %}<p>Пока нет подтверждённых всплесков.</p>{% endfor %}
+        <details class="mt-2" id="move-method"><summary>Точность предупреждений и правила проверки</summary>
+            {% for group in moves.groups %}
+            <p class="small mt-2"><strong>{{ group.title }}</strong> · всего {{ group.total }}. Без цели: {{ group.misses }}, без данных: {{ group.missing }}, мало объёма: {{ group.thin }}.
+            {% if group.paired %}На {{ group.paired }} завершённых парах сравнения: достигли +5% после тревоги {{ group.hits }}, в контрольной группе {{ group.control_hits }}.{% else %}Пока нет завершённых пар для сравнения.{% endif %}</p>
+            {% endfor %}
+            <p class="small muted">До 500 последних событий за 90 дней, выше показаны 20. Скринер проверяет до шести кандидатов за минуту: суточный оборот до 20 млн USDT, спред до 0,30%, рост лучшей цены покупки от 0,30% или её рост при увеличении открытого интереса от 0,50%. При росте цены от 1% ставим отметку «Импульс начался». Объём закрытой минуты от трёх медиан, доля активных покупок от 65%.</p>
+            <p class="small muted">Условная покупка на 100 USDT по следующему ask, выход по наблюдаемому bid при достаточном объёме. Комиссии и проскальзывание не включены. Минутные снимки могут пропустить короткие движения. Контроль: другая монета без тревоги на момент выбора, оборот в пределах от половины до двойного, спред отличается не более чем на 0,10 п.п. Это оценка движения цены, не доходности сделки.</p>
+        </details>
+    </div>
+</section>
+{% endif %}

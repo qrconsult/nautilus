@@ -447,6 +447,26 @@ class OutcomeTests(DeskFixture):
         self.assertEqual(summarize_ideas([idea])['passed']['win_rate'], 1)
 
 
+class MoveDeskTests(DeskFixture):
+    def test_compare_only_btc_eth_plans(self):
+        self.card()
+        self.radar(**self.hour4)
+        page = self.client.get(self.url + '&compare=study')
+        self.assertContains(page, 'BTC и ETH')
+        self.assertEqual(page.context['idea_stats']['observed']['total'], 1)
+        self.assertEqual(self.client.get(self.url).context['idea_stats']['observed']['total'], 2)
+
+    def test_radar_fragment(self):
+        self.assertEqual(self.client.get('/signals/?account_id=999999&fragment=moves').status_code, 404)
+        from apps.market_data.models import MoveScan
+        MoveScan.objects.create(account=self.account, seen_at=timezone.now(), snapshot={
+            'quotes': {'BTC/USDT:USDT': {}}, 'checked': 0, 'errors': 0,
+        })
+        page = self.client.get(self.url + '&fragment=moves')
+        self.assertContains(page, 'Резкие движения')
+        self.assertNotContains(page, 'id="signal-ideas"')
+
+
 class AdvisorTests(DeskFixture):
     def setUp(self):
         super().setUp()

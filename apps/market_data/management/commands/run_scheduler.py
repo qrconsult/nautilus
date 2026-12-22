@@ -3,6 +3,8 @@ import os
 import time
 
 from django.core.management.base import BaseCommand
+from django.db import close_old_connections
+from django.utils import timezone
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apps.market_data.tasks import run_market_data_scheduler
 
@@ -110,7 +112,7 @@ def run_verdicts():
     return result
 
 
-def run_full_cycle(force_secondary: bool = False):
+def run_full_cycle(force_secondary: bool = False, *, include_study=True):
     """Один цикл: данные, RSS, funding и ротация пар по расписанию."""
     global _LAST_FUNDING_BACKFILL_TS, _LAST_RSS_SYNC_TS, _LAST_ROTATION_TS
 
@@ -119,7 +121,7 @@ def run_full_cycle(force_secondary: bool = False):
         _LAST_RSS_SYNC_TS = None
         _LAST_ROTATION_TS = None
 
-    count = run_market_data_scheduler()
+    count = run_market_data_scheduler(include_study=include_study)
     now_mono = time.monotonic()
 
     # Теневой проход идёт сразу после сбора данных и до RSS: сбор первичен,
@@ -142,6 +144,26 @@ def run_full_cycle(force_secondary: bool = False):
     return count
 
 
+def run_study():
+    from apps.accounts.models import SystemGlobalSettings
+    from apps.exchanges.models import ExchangeAccount, TradingPair
+    from apps.market_data.services import CryptoCollector
+    from apps.market_data.study import collect_study, SYMBOLS
+    account = ExchangeAccount.objects.filter(pk=1, exchange_id='bybit', is_active=True).first()
+    settings = SystemGlobalSettings.objects.order_by('pk').first()
+    if account and settings and settings.execution_mode == 'SIGNALS':
+        pairs = TradingPair.objects.filter(exchange=account, symbol__in=SYMBOLS, is_active=True)
+        collect_study(account, pairs, settings, CryptoCollector)
+
+
+def scheduled_job(job, **kwargs):
+    close_old_connections()
+    try:
+        job(**kwargs)
+    finally:
+        close_old_connections()
+
+
 class Command(BaseCommand):
     help = "Запуск фонового планировщика сбора данных и детекции сигналов"
 
@@ -159,27 +181,22 @@ class Command(BaseCommand):
             register_worker_pid()
         self.stdout.write(self.style.SUCCESS("Запуск квантового автопилота (APScheduler)..."))
 
-        # Выполняем один прогон сразу при старте
-        self.stdout.write("Выполняю первичный опрос рынка...")
-        try:
-            count = run_full_cycle(force_secondary=bool(options.get('once')))
-            self.stdout.write(self.style.SUCCESS(f"Первичный опрос завершен. Обновлено пар: {count}"))
-        except Exception as e:
-            self.stdout.write(self.style.ERROR(f"Ошибка первичного опроса: {e}"))
-
         if options.get('once'):
+            run_full_cycle(force_secondary=True)
             self.stdout.write(self.style.SUCCESS("Однократный цикл завершён."))
             return
 
-        # Настройка планировщика: запуск каждые 5 минут
+        from apps.market_data.move_tracker import run_moves
         scheduler = BlockingScheduler()
-        scheduler.add_job(
-            run_full_cycle,
-            'interval',
-            minutes=5,
-            id='market_data_collector',
-            replace_existing=True
-        )
+        first = timezone.now()
+        for name, job, minutes, kwargs in (
+            ('market_moves', run_moves, 1, {}),
+            ('btc_eth_study', run_study, 5, {}),
+            ('market_data_collector', run_full_cycle, 5, {'include_study': False}),
+        ):
+            scheduler.add_job(scheduled_job, 'interval', args=[job], kwargs=kwargs, minutes=minutes,
+                              id=name, replace_existing=True, next_run_time=first,
+                              coalesce=True, max_instances=1, misfire_grace_time=30)
 
         try:
             self.stdout.write(self.style.SUCCESS("Планировщик активен. Опрос каждые 5 минут. Нажмите CTRL+C для остановки."))
