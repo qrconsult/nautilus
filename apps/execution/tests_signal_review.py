@@ -304,7 +304,7 @@ class OutcomeTests(DeskFixture):
         stats = result['passed']
         self.assertEqual((stats['n'], stats['missing'], stats['unfilled']), (2, 1, 1))
         self.assertEqual(stats['win_rate'], 0.5)
-        self.assertAlmostEqual(stats['mean_r'], (102.5 * .9995 - 100.05 * 1.001) / 5.05)
+        self.assertAlmostEqual(stats['mean_r'], (102.5 * .9995 * .9995 - 100.05 * 1.0005) / 5.05)
         self.assertEqual([result[k]['n'] for k in ('WAIT', 'CONFIRM', 'REJECT', 'unreviewed')], [1, 0, 0, 1])
         self.assertFalse(TradeProposal.objects.exists())
         self.assertFalse(Position.objects.exists())
@@ -341,32 +341,67 @@ class OutcomeTests(DeskFixture):
         self.assertEqual(stats['n'], 1)
         self.assertEqual(stats['win_rate'], 0)
         # The next open gaps below the new stop (100.05), so the raw exit is 100.
-        self.assertAlmostEqual(stats['mean_r'], (100 * .9995 - 100.05 * 1.001) / 5.05)
+        self.assertAlmostEqual(stats['mean_r'], (100 * .9995 * .9995 - 100.05 * 1.0005) / 5.05)
 
     def test_validated_studio_short_without_target_uses_saved_step_and_quarter_hour(self):
         from apps.execution.signal_review import summarize_ideas
         idea = self.idea()
         idea.strategy = 'custom'
         idea.side = 'SHORT'
-        idea.timeframe = '15m'
-        idea.signal.update(source='studio', strategy='custom', action='SHORT', timeframe='15m',
-                           params={'config_hash': 'abc', 'max_hold_bars': 96}, stop_loss=105, take_profit=None)
-        for i in (1, 2):
+        idea.timeframe = '1h'
+        idea.signal.update(source='studio', strategy='custom', action='SHORT', timeframe='1h',
+                           params={'config_hash': 'abc', 'max_hold_bars': 48}, stop_loss=105, take_profit=None)
+        for i in range(1, 6):
             Candle.objects.create(pair=self.pair, timeframe='15m', timestamp=idea.created_at + i*self.hour/4,
                                   open=100, high=101, low=94, close=100, volume=1)
         stats = summarize_ideas([idea])['passed']
         self.assertEqual(stats['n'], 1)
-        self.assertLess(stats['mean_r'], 0)
+        self.assertAlmostEqual(stats['mean_r'], (99.95 * .9995 - 100.05 * 1.0005) / 5.05)
+
+    def test_radar_real_expiry_requires_finer_closed_history(self):
+        from apps.execution.signal_review import build_signal_lists, summarize_ideas
+        seen = self.start + timedelta(minutes=5)
+        snap = self.radar(links=[dict(self.signal, timeframe=tf, params=dict(self.params, max_hold_bars=limit),
+                                      signal_at=(self.start - timedelta(minutes=minutes)).isoformat())
+                                 for tf, minutes, limit in [('1h', 60, 48), ('15m', 15, 96)]])
+        snap.computed_at = seen
+        with patch('django.utils.timezone.now', return_value=seen):
+            rows = build_signal_lists(self.account, [], [snap], seen, settings=self.settings)['observed']
+        hourly, quarter = [row['idea'] for row in rows]
+        self.assertEqual(hourly.expires_at, self.start + self.hour)
+        self.assertEqual(quarter.expires_at, self.start + self.hour / 4)
+        self.bar(hourly, high=111)
+        self.assertEqual(summarize_ideas([hourly, quarter])['observed']['missing'], 2)
+        for minute, high, low in [(0, 101, 94), (15, 111, 99)]:
+            Candle.objects.create(pair=self.pair, timeframe='15m', timestamp=self.start + timedelta(minutes=minute),
+                                  open=100, high=high, low=low, close=100, volume=1)
+        hourly.reviews.create(user=self.user, requested_at=seen, answered_at=self.start+self.hour/4, verdict='WAIT')
+        before = summarize_ideas([hourly], now=self.start + timedelta(minutes=29))
+        self.assertEqual(before['observed']['pending'], 1)
+        result = summarize_ideas([hourly, quarter], now=self.start + timedelta(minutes=30))
+        self.assertEqual(result['observed']['missing'], 1)
+        self.assertEqual(result['observed']['win_rate'], 1)
+        self.assertEqual(result['WAIT']['n'], 0)
+        hourly.created_at = self.start + timedelta(minutes=45)
+        self.assertEqual(summarize_ideas([hourly])['observed']['unfilled'], 1)
+
+    def test_net_fees_use_each_actual_fill_notional(self):
+        from apps.execution.signal_review import summarize_ideas
+        long, short = self.idea(), self.idea(1, action='SHORT', stop_loss=105, take_profit=90)
+        short.side = 'SHORT'
+        self.bar(long, high=111)
+        self.bar(short, low=89)
+        for idea, entry, exit_px, sign in [(long, 100.05, 109.945, 1), (short, 99.95, 90.045, -1)]:
+            expected = (sign * (exit_px - entry) - .0005 * (entry + exit_px)) / 5.05
+            self.assertAlmostEqual(summarize_ideas([idea])['passed']['mean_r'], expected)
 
     def test_time_exit_counts_first_bar_and_stops_at_deadline(self):
         from apps.execution.signal_review import summarize_ideas
         idea = self.idea()
-        idea.timeframe = '1h'
-        idea.signal.update(timeframe='1h', params=dict(self.params, max_hold_bars=48))
-        for i in range(1, 49):
-            self.bar(idea, i, price=101 if i == 48 else 100)
-        self.bar(idea, 49, low=94)
-        self.assertEqual(summarize_ideas([idea], now=idea.created_at+48*self.hour)['passed']['pending'], 1)
+        for i in range(1, 145):
+            self.bar(idea, i, price=101 if i == 144 else 100)
+        self.bar(idea, 145, low=94)
+        self.assertEqual(summarize_ideas([idea], now=idea.created_at+144*self.hour)['passed']['pending'], 1)
         self.assertEqual(summarize_ideas([idea])['passed']['win_rate'], 1)
 
 

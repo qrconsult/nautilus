@@ -188,11 +188,11 @@ def _idea_window(idea):
     period = timedelta(minutes=TIMEFRAME_MINUTES[idea.timeframe])
     if idea.signal_at + period > idea.created_at or idea.signal_at.timestamp() % period.total_seconds():
         return None
-    tf = '15m' if idea.timeframe == '15m' else '1h'
-    delta = timedelta(minutes=TIMEFRAME_MINUTES[tf])
+    # Both groups need an open strictly inside the original validity window.
+    tf, minutes = {'15m': ('5m', 5), '1h': ('15m', 15)}.get(idea.timeframe, ('1h', 60))
+    delta = timedelta(minutes=minutes)
     seen = idea.created_at.astimezone(timezone.utc)
-    start = seen.replace(minute=seen.minute // TIMEFRAME_MINUTES[tf] * TIMEFRAME_MINUTES[tf],
-                         second=0, microsecond=0) + delta
+    start = seen.replace(minute=seen.minute // minutes * minutes, second=0, microsecond=0) + delta
     return tf, delta, start, start + params['max_hold_bars'] * period
 
 
@@ -239,11 +239,12 @@ def summarize_ideas(ideas, *, now=None):
     outcomes = {key: [] for key in labels}
     windows = {}
     ranges = defaultdict(list)
+    supported = dict(Candle.TIMEFRAME_CHOICES)
     for pk, idea in unique.items():
         window = windows[pk] = _idea_window(idea)
         if window:
             tf, delta, start, end = window
-            if start < idea.expires_at and start + delta <= now:
+            if tf in supported and start < idea.expires_at and start + delta <= now:
                 closed_until = start + ((now - start) // delta) * delta
                 ranges[idea.pair_id, tf].append((start, min(end, closed_until)))
 
@@ -256,7 +257,9 @@ def summarize_ideas(ideas, *, now=None):
         tf, delta, start, _ = window
         result = 'unfilled'
         if start < idea.expires_at:
-            result = SignalOutcomeEvaluator.simulate_idea(idea.signal, start, delta, candles[idea.pair_id, tf], now)
+            result = 'missing' if tf not in supported else SignalOutcomeEvaluator.simulate_idea(
+                idea.signal, start, delta, candles[idea.pair_id, tf], now,
+            )
         outcomes[idea.original_group].append(result)
         review = verdicts.get(pk)
         key = review.verdict if review and review.answered_at < min(start, idea.expires_at) else 'unreviewed'

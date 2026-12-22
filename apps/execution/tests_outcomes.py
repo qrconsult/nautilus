@@ -147,6 +147,8 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertGreater(float(res_long.outcome_pnl_usd), 0.0)
         # Gross TP without fees/slippage = $1000 * (110 - 100) / 100 = $100
         self.assertLess(float(res_long.outcome_pnl_usd), 100.0)
+        # Legacy proposals charge both fees against the opening $1000.
+        self.assertAlmostEqual(float(res_long.outcome_pnl_usd), (109.945 - 100.05) * 1000 / 100.05 - 1, places=4)
         self.assertGreater(res_long.outcome_r, 1.8)
         self.assertGreaterEqual(res_long.outcome_mfe_r, 2.0)
 
@@ -182,6 +184,7 @@ class SignalOutcomeEvaluatorTests(TestCase):
         self.assertTrue(res_short.outcome_is_final)
         self.assertGreater(float(res_short.outcome_pnl_usd), 0.0)
         self.assertLess(float(res_short.outcome_pnl_usd), 100.0)
+        self.assertAlmostEqual(float(res_short.outcome_pnl_usd), (99.95 - 90.045) * 1000 / 99.95 - 1, places=4)
         self.assertGreater(res_short.outcome_r, 1.8)
 
     def test_worst_case_sl_beats_tp_on_same_candle(self):

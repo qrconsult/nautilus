@@ -576,11 +576,13 @@ class SignalOutcomeEvaluator:
         return any(marker in low for marker in _DISQUALIFYING_ERROR_MARKERS)
 
     @classmethod
-    def _exit_metrics(cls, raw_exit, fill_price, size_usd, risk_usd, is_long):
+    def _exit_metrics(cls, raw_exit, fill_price, size_usd, risk_usd, is_long, *, fee_on_turnover=False):
         exit_px = raw_exit * (1.0 - cls.SLIPPAGE if is_long else 1.0 + cls.SLIPPAGE)
         qty = size_usd / fill_price
         gross = (exit_px - fill_price) * qty if is_long else (fill_price - exit_px) * qty
-        net_pnl = gross - size_usd * 2.0 * cls.TAKER_FEE
+        # Existing proposal outcomes use two fees on the initial notional.
+        turnover = size_usd + qty * exit_px if fee_on_turnover else size_usd * 2.0
+        net_pnl = gross - turnover * cls.TAKER_FEE
         return exit_px, net_pnl, (net_pnl / size_usd) * 100.0, net_pnl / risk_usd
 
     @classmethod
@@ -626,7 +628,7 @@ class SignalOutcomeEvaluator:
                     if (i + 1) % period == 0 and best_r >= step:
                         stop = fill + direction * (int(best_r // step) - 1) * step * risk
                 continue
-            return cls._exit_metrics(raw_exit, fill, 1.0, risk / fill, long)[3]
+            return cls._exit_metrics(raw_exit, fill, 1.0, risk / fill, long, fee_on_turnover=True)[3]
 
     @classmethod
     def _market_fill(cls, open_price: float, is_long: bool) -> float:
