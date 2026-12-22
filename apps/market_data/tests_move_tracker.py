@@ -22,6 +22,16 @@ class MoveTrackerTests(TestCase):
         record(self.account, dict(ts=ts, quotes=quotes, alerts=alerts, checked=1, errors=0),
                datetime.fromtimestamp(ts, timezone.utc))
 
+    def test_finished_events_are_never_purged(self):
+        from .models import MoveEvent
+        old = MoveEvent.objects.create(
+            account=self.account, symbol='OLD/USDT:USDT',
+            alerted_at=datetime.fromtimestamp(self.t - 100 * 86400, timezone.utc),
+            stage='early', observation={'status': 'thin'}, finished=True,
+        )
+        self.tick(0)
+        self.assertTrue(MoveEvent.objects.filter(pk=old.pk).exists())
+
     def test_first_alert_is_not_entry_and_repeated_alert_does_not_reset(self):
         from .models import MoveEvent
         self.tick(0, 97, True)

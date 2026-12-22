@@ -1,5 +1,9 @@
+import uuid
+
 from django.db import models
 from apps.exchanges.models import TradingPair
+
+from .orderbook_execution import EXECUTION_STATUSES
 
 
 class Candle(models.Model):
@@ -191,6 +195,7 @@ class MoveScan(models.Model):
 
 
 class MoveEvent(models.Model):
+    event_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
     account = models.ForeignKey('exchanges.ExchangeAccount', on_delete=models.CASCADE)
     symbol = models.CharField(max_length=100)
     alerted_at = models.DateTimeField()
@@ -200,6 +205,113 @@ class MoveEvent(models.Model):
     control_symbol = models.CharField(max_length=100, blank=True)
     control = models.JSONField(default=dict)
     finished = models.BooleanField(default=False)
+    algorithm = models.CharField(max_length=32, default='PRICE_MOMENTUM_V1', db_index=True)
+    model_version = models.CharField(max_length=32, default='v1')
 
     class Meta:
-        indexes = [models.Index(fields=['account', '-alerted_at'])]
+        indexes = [
+            models.Index(fields=['account', '-alerted_at']),
+            models.Index(fields=['algorithm', 'account', '-alerted_at'],
+                         name='move_alg_acct_alert_idx'),
+        ]
+
+
+class MoveFeatureSnapshot(models.Model):
+    WINDOW_CHOICES = [
+        ('1s', '1 секунда'),
+        ('10s', '10 секунд'),
+        ('30s', '30 секунд'),
+        ('1m', '1 минута'),
+        ('5m', '5 минут'),
+    ]
+
+    event = models.ForeignKey(
+        MoveEvent, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='feature_snapshots',
+    )
+    account = models.ForeignKey('exchanges.ExchangeAccount', on_delete=models.CASCADE)
+    symbol = models.CharField(max_length=100)
+    algorithm = models.CharField(max_length=32)
+    model_version = models.CharField(max_length=32)
+    captured_at = models.DateTimeField(db_index=True)
+    window = models.CharField(max_length=16, choices=WINDOW_CHOICES)
+    features = models.JSONField(default=dict)
+    quality = models.JSONField(default=dict)
+    sequence = models.BigIntegerField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['account', 'symbol', 'algorithm', 'captured_at']),
+            models.Index(fields=['event', 'captured_at']),
+            models.Index(fields=['algorithm', 'model_version', 'captured_at']),
+        ]
+
+
+class MoveBookSnapshot(models.Model):
+    SNAPSHOT_TYPES = [
+        ('REST_SNAPSHOT', 'REST snapshot'),
+        ('WS_SNAPSHOT', 'WebSocket snapshot'),
+        ('RECONSTRUCTED', 'Reconstructed snapshot'),
+    ]
+
+    event = models.ForeignKey(
+        MoveEvent, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='book_snapshots',
+    )
+    account = models.ForeignKey('exchanges.ExchangeAccount', on_delete=models.CASCADE)
+    symbol = models.CharField(max_length=100)
+    algorithm = models.CharField(max_length=32)
+    model_version = models.CharField(max_length=32)
+    exchange_timestamp = models.DateTimeField(null=True, blank=True)
+    received_at = models.DateTimeField(db_index=True)
+    sequence = models.BigIntegerField(null=True, blank=True)
+    update_id = models.BigIntegerField(null=True, blank=True)
+    snapshot_type = models.CharField(max_length=24, choices=SNAPSHOT_TYPES, default='REST_SNAPSHOT')
+    is_valid = models.BooleanField(default=False)
+    invalid_reason = models.CharField(max_length=255, blank=True)
+    bids = models.JSONField(default=list)
+    asks = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['account', 'symbol', 'received_at']),
+            models.Index(fields=['event', 'received_at']),
+            models.Index(fields=['is_valid', 'received_at']),
+        ]
+
+
+class MoveExecution(models.Model):
+    STATUS_CHOICES = [(status, status) for status in EXECUTION_STATUSES]
+
+    event = models.ForeignKey(MoveEvent, on_delete=models.PROTECT, related_name='executions')
+    execution_status = models.CharField(max_length=24, choices=STATUS_CHOICES, default='PENDING')
+    notional_usd = models.DecimalField(max_digits=18, decimal_places=2, default=100)
+    quantity = models.DecimalField(max_digits=24, decimal_places=10, null=True, blank=True)
+    entry_vwap = models.DecimalField(max_digits=24, decimal_places=10, null=True, blank=True)
+    exit_vwap = models.DecimalField(max_digits=24, decimal_places=10, null=True, blank=True)
+    entry_available_usd = models.DecimalField(max_digits=24, decimal_places=4, null=True, blank=True)
+    exit_available_usd = models.DecimalField(max_digits=24, decimal_places=4, null=True, blank=True)
+    entry_slippage_bps = models.DecimalField(max_digits=20, decimal_places=6, null=True, blank=True)
+    exit_slippage_bps = models.DecimalField(max_digits=20, decimal_places=6, null=True, blank=True)
+    fees_usd = models.DecimalField(max_digits=18, decimal_places=8, default=0)
+    funding_usd = models.DecimalField(max_digits=18, decimal_places=8, default=0)
+    net_pnl_usd = models.DecimalField(max_digits=18, decimal_places=8, null=True, blank=True)
+    invalid_reason = models.CharField(max_length=255, blank=True)
+    entry_book = models.ForeignKey(
+        MoveBookSnapshot, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='entry_executions',
+    )
+    exit_book = models.ForeignKey(
+        MoveBookSnapshot, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='exit_executions',
+    )
+    diagnostics = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['event', '-created_at']),
+            models.Index(fields=['execution_status', 'created_at']),
+        ]

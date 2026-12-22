@@ -101,7 +101,8 @@ def record(account, snapshot, now):
                       control_symbol=control, evidence={**alert, 'spread': spread(q), 'quote': q,
                                                         'control_quote': quotes.get(control)})
     MoveScan.objects.update_or_create(account=account, defaults={'snapshot': snapshot, 'seen_at': now})
-    events.filter(alerted_at__lt=now-timedelta(days=90), finished=True).delete()
+    # Историю радара не удаляем: события с недостатком ликвидности — часть
+    # выборки для оценки качества обнаружения и исполнения.
 
 
 def run_moves():
