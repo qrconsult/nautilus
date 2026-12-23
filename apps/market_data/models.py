@@ -315,3 +315,5 @@ class MoveExecution(models.Model):
             models.Index(fields=['event', '-created_at']),
             models.Index(fields=['execution_status', 'created_at']),
         ]
+
+from .liquidity_hunter import models as _liquidity_hunter_models  # noqa: F401

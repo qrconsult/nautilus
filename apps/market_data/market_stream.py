@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from statistics import median
 
 
 def _decimal(value) -> Decimal:
@@ -195,6 +196,8 @@ class TradeFlow:
                 'buy_ratio': 0.0, 'cvd_usd': 0.0, 'vwap': 0.0,
                 'price_change_pct': 0.0, 'first_price': None, 'last_price': None,
                 'high_price': None, 'low_price': None, 'total_size': 0.0,
+                'buy_trades': 0, 'sell_trades': 0, 'avg_trade_usd': 0.0,
+                'median_trade_usd': 0.0, 'large_trade_share': 0.0,
             }
         buy_usd = sell_usd = volume = total_size = 0.0
         for t in rows:
@@ -207,6 +210,7 @@ class TradeFlow:
                 sell_usd += value
         first_price = float(rows[0].price)
         last_price = float(rows[-1].price)
+        values = [float(t.price * t.size) for t in rows]
         return {
             'trades': len(rows),
             'volume_usd': volume,
@@ -221,6 +225,11 @@ class TradeFlow:
             'high_price': max(float(t.price) for t in rows),
             'low_price': min(float(t.price) for t in rows),
             'total_size': total_size,
+            'buy_trades': sum(1 for t in rows if t.side == 'Buy'),
+            'sell_trades': sum(1 for t in rows if t.side == 'Sell'),
+            'avg_trade_usd': volume / len(rows) if rows else 0.0,
+            'median_trade_usd': median(values) if values else 0.0,
+            'large_trade_share': sum(1 for v in values if v >= 1000) / len(values) if values else 0.0,
         }
 
 
