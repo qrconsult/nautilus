@@ -30,7 +30,11 @@
         { key: 'patterns', label: 'Свечные паттерны' },
         { key: 'figures', label: 'Графические фигуры' },
         { key: 'forecast_cone', label: 'Конус 5Y' },
-        { key: 'macro_forecast_cone', label: 'Макро+Нарратив конус' }
+        { key: 'macro_forecast_cone', label: 'Макро+Нарратив конус' },
+        { key: 'alts_strategy', label: 'ALTS Strategy (89 VWMA)' },
+        { key: 'safety_trade', label: 'Safety Trade (12 SMA)' },
+        { key: 'trader_01', label: 'Trader 01 (40 VWMA)' },
+        { key: 'dca_pifagor', label: 'DCA Pifagor (дно · 15 метрик)' }
     ];
 
     var cfg = {};
@@ -59,6 +63,10 @@
 
     var chart = null;
     var searchTimer = null;
+    var indSaveTimer = null;
+    var chartLoadSeq = 0;
+    var prefsSeq = 0;
+    var favoriteSaveQueue = Promise.resolve();
 
     /* ------------------------------------------------------------- helpers */
 
@@ -399,6 +407,7 @@
         var items = allItems.filter(function (p) {
             if (state.watchFilter === 'signals') return p.action === 'LONG' || p.action === 'SHORT';
             if (state.watchFilter === 'positions') return !!p.has_open_position;
+            if (state.watchFilter === 'favorites') return !!p.is_favorite;
             return true;
         });
         $$('#railFilters [data-filter]').forEach(function (btn) {
@@ -417,8 +426,11 @@
                 : '';
             var activeCls = p.symbol === state.symbol ? ' active' : '';
             var posDot = p.has_open_position ? '<span class="watch-posdot" title="Открытая позиция"></span>' : '';
+            var favorite = !!p.is_favorite;
+            var favoriteLabel = favorite ? 'Убрать из избранного' : 'Добавить в избранное';
             html += '<div class="watch-row' + activeCls + '" data-action="focus-symbol" data-symbol="' + symbol + '">' +
                 '<span class="watch-dot ' + dotCls + '" title="' + escapeHtml(action || 'HOLD') + '"></span>' +
+                '<button type="button" class="watch-favorite' + (favorite ? ' active' : '') + '" data-action="toggle-favorite" data-symbol="' + symbol + '" aria-pressed="' + (favorite ? 'true' : 'false') + '" aria-label="' + favoriteLabel + ' ' + symbol + '" title="' + favoriteLabel + '">' + (favorite ? '★' : '☆') + '</button>' +
                 '<div class="watch-main"><div class="watch-sym">' + symbol + '</div>' +
                 '<div class="watch-fund">F ' + fundText + (chgHtml ? ' · ' + chgHtml : '') + '</div></div>' +
                 '<div class="watch-right"><span class="watch-price">' + n4(p.mark_price) + '</span>' + posDot + '</div>' +
@@ -426,18 +438,20 @@
                 '</div>';
         });
         var bootstrap = state.bootstrap || {};
-        var emptyText = allItems.length
-            ? 'Нет пар под выбранный фильтр.'
-            : (bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.');
+        var emptyText = state.watchFilter === 'favorites'
+            ? 'Пока нет избранных тикеров. Нажмите ☆ рядом с нужной парой.'
+            : (allItems.length
+                ? 'Нет пар под выбранный фильтр.'
+                : (bootstrap.empty_reason || 'Нет активных пар. Добавьте тикер через поиск выше.'));
         var emptyBlock = '<div class="rail-empty">' +
             '<div style="margin-bottom:10px;">' + escapeHtml(emptyText) + '</div>' +
-            (!allItems.length
+            (!allItems.length && state.watchFilter === 'all'
                 ? '<button type="button" class="btn-term btn-term-primary btn-term-sm" data-action="seed-pool" style="width:100%;">Загрузить топ-пары (BTC/ETH/SOL…)</button>'
                 : '') +
             '</div>';
         host.innerHTML = html || emptyBlock;
         var count = $('#railCount');
-        if (count) count.textContent = String(allItems.length);
+        if (count) count.textContent = String(items.length);
         var activeRow = host.querySelector('.watch-row.active');
         if (activeRow && typeof activeRow.scrollIntoView === 'function') {
             activeRow.scrollIntoView({ block: 'nearest' });
@@ -1012,8 +1026,9 @@
             renderRightPanel();
             return Promise.resolve();
         }
-        if (notice) notice.classList.add('hidden');
+        var seq = ++chartLoadSeq;
         return apiGet(chartUrl()).then(function (payload) {
+            if (seq !== chartLoadSeq) return;
             state.chartPayload = payload || {};
             if (chart) {
                 if (state.chartEngine === 'tradingview' && !(state.bootstrap || {}).tv_symbol) {
@@ -1029,6 +1044,7 @@
             fillTicketFromMark();
             renderRightPanel();
         }).catch(function (err) {
+            if (seq !== chartLoadSeq) return;
             toast('Не удалось загрузить график: ' + err.message, 'error');
         });
     }
@@ -1085,8 +1101,9 @@
     }
 
     function persistPrefs(patch) {
+        var mySeq = ++prefsSeq;
         return apiPost(API.preferences, patch).then(function (r) {
-            if (r && r.preferences) {
+            if (mySeq === prefsSeq && r && r.preferences) {
                 var p = r.preferences;
                 if (p.timeframe) state.timeframe = p.timeframe;
                 if (p.chart_engine) state.chartEngine = p.chart_engine;
@@ -1154,6 +1171,35 @@
         apiPost(API.watchlist, { action: 'remove', account_id: state.accountId, symbol: symbol })
             .then(function () { toast('Тикер убран из списка: ' + symbol, 'info'); return loadBootstrap(); })
             .catch(function (err) { toast(err.message, 'error'); });
+    }
+
+    function toggleFavorite(symbol) {
+        var items = toArray((state.bootstrap || {}).watchlist);
+        var item = items.find(function (p) { return p.symbol === symbol; });
+        if (!item) return;
+        var previous = !!item.is_favorite;
+        item.is_favorite = !previous;
+        renderWatchlist();
+
+        favoriteSaveQueue = favoriteSaveQueue.catch(function () {}).then(function () {
+            var favorites = items.filter(function (p) { return !!p.is_favorite; })
+                .map(function (p) { return p.symbol; });
+            return apiPost(API.preferences, {
+                account_id: state.accountId,
+                favorite_symbols: favorites
+            });
+        }).then(function (response) {
+            var saved = response && response.preferences && response.preferences.favorite_symbols;
+            if (!Array.isArray(saved)) return;
+            var savedSet = new Set(saved);
+            items.forEach(function (p) { p.is_favorite = savedSet.has(p.symbol); });
+            renderWatchlist();
+        }).catch(function (err) {
+            item.is_favorite = previous;
+            renderWatchlist();
+            toast(err.message, 'error');
+        });
+        return favoriteSaveQueue;
     }
 
     function setTimeframe(tf) {
@@ -1318,6 +1364,7 @@
             switch (action) {
                 case 'focus-symbol': focusSymbol(symbol); break;
                 case 'remove-watch': ev.stopPropagation(); removeWatch(symbol); break;
+                case 'toggle-favorite': ev.stopPropagation(); toggleFavorite(symbol); break;
                 case 'add-market': addMarket(symbol); break;
                 case 'seed-pool':
                     apiPost(API.watchlist, { action: 'seed_liquid_pool', account_id: state.accountId, limit: 8 })
@@ -1420,8 +1467,20 @@
                     state.indicators = $$('input[data-ind]:checked', popover).map(function (b) {
                         return b.getAttribute('data-ind');
                     });
+                    var prefsPatch = { indicators: state.indicators };
+                    if (box.checked && state.chartEngine === 'tradingview') {
+                        state.chartEngine = 'lightweight';
+                        prefsPatch.chart_engine = 'lightweight';
+                        var tvBtn = $('#tvToggle');
+                        if (tvBtn) tvBtn.classList.remove('active');
+                        if (chart) chart.setEngine('lightweight', {});
+                        toast('Переключено на локальный график для отображения индикаторов Nautilus', 'info');
+                    }
                     if (chart) chart.setIndicators(state.indicators);
-                    persistPrefs({ indicators: state.indicators }).then(loadChart);
+                    window.clearTimeout(indSaveTimer);
+                    indSaveTimer = window.setTimeout(function () {
+                        persistPrefs(prefsPatch).then(loadChart);
+                    }, 180);
                 });
             });
         }

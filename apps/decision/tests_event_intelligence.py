@@ -221,7 +221,8 @@ class Wave1ExtractionClusteringImpactTests(TestCase):
                 self.assertEqual(ev.topic, 'etf_regulation')
 
     def test_clustering_novelty_decay_and_zero_lookahead_event_impact(self):
-        t0 = datetime(2026, 11, 10, 12, 0, tzinfo=dt_timezone.utc)
+        # Keep the fixture inside cluster_recent's rolling lookback window.
+        t0 = timezone.now() - timedelta(days=10)
         # Create hourly candles around t0 up to +7d
         candles = []
         for h in range(-5, 175):

@@ -268,9 +268,11 @@ class FundamentalIngestionTests(TestCase):
             'sync_all',
             return_value={'results': {'acled': {'skipped': True, 'count': 0}}, 'errors': {}, 'total_count': 0},
         ) as mock_sync:
-            call_command('sync_fundamentals', '--backfill-days', '30', '--only', 'acled', '--reindex-rag', stdout=out)
+            with patch('apps.decision.vector_store.index_rag_documents', return_value={'indexed': 0}) as mock_reindex:
+                call_command('sync_fundamentals', '--backfill-days', '30', '--only', 'acled', '--reindex-rag', stdout=out)
 
         mock_sync.assert_called_once_with(backfill_days=30, only=['acled'])
+        mock_reindex.assert_called_once_with()
         self.assertIn('acled', out.getvalue())
 
     @tag('network')

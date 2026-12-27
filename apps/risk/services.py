@@ -2,7 +2,7 @@ import logging
 import math
 from decimal import Decimal
 
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from apps.risk.models import RiskSettings
@@ -94,6 +94,8 @@ class RiskManager:
         desired_size_usd: Decimal,
         entry_price: Decimal = None,
         stop_price: Decimal = None,
+        require_reduce_only_stop: bool = False,
+        mode: str = '',
     ) -> tuple[bool, str]:
         policy = cls.get_active_policy()
 
@@ -114,6 +116,11 @@ class RiskManager:
             return False, "Для LONG стоп должен быть ниже цены входа"
         if side == 'SHORT' and stop_price <= entry_price:
             return False, "Для SHORT стоп должен быть выше цены входа"
+        if require_reduce_only_stop and str(mode or '').upper() == 'LIVE' and not getattr(account, 'api_key', ''):
+            return False, (
+                "Для стратегии усреднения в режиме LIVE обязателен биржевой reduceOnly стоп-ордер "
+                "(отсутствует API-ключ аккаунта)"
+            )
 
         balance = Decimal(str(account.balance_usdt or '0'))
         if balance <= 0:
@@ -231,7 +238,7 @@ class RiskManager:
         - биржевые и локальные активные ордера отменяются;
         - PnL и комиссии фиксируются, баланс пересчитывается.
         """
-        from apps.execution.services import ExecutionEngine
+        from apps.execution.services import ExecutionEngine, PartialLiveCloseError
         from apps.execution.exchange_gateway import ExchangeGateway
 
         results = {
@@ -263,30 +270,33 @@ class RiskManager:
             try:
                 exit_price = pos.current_price or pos.entry_price
                 if pos.mode == 'LIVE' and gateway:
-                    fill = gateway.close_market_order(pos.pair.symbol, pos.side, pos.size)
-                    if fill.get('price'):
-                        exit_price = fill['price']
-                    ExecutionEngine.sync_live_balance(account)
+                    ExecutionEngine._close_live_position(pos, 'KILL SWITCH', gateway=gateway)
+                    results['closed_positions'] += 1
+                    continue
+                if pos.mode == 'LIVE':
+                    raise RuntimeError('LIVE gateway unavailable; position remains open for reconciliation.')
                 ExecutionEngine.finalize_close(
                     pos, Decimal(str(exit_price)),
                     reason="KILL SWITCH", order_type='MARKET',
-                    exchange_already_closed=(pos.mode == 'LIVE'),
-                    exit_fee=(
-                        fill.get('fee') if pos.mode == 'LIVE' and gateway else None
-                    ),
-                    apply_slippage=(pos.mode == 'PAPER'),
+                    apply_slippage=True,
                 )
                 results["closed_positions"] += 1
+            except PartialLiveCloseError as e:
+                results['errors'].append(f"{pos.pair.symbol}: {e}")
+                logger.error(f"KILL SWITCH: partial LIVE close for {pos.pair.symbol}: {e}")
             except Exception as e:
                 results["errors"].append(f"{pos.pair.symbol}: {e}")
                 logger.error(f"KILL SWITCH: не удалось закрыть {pos.pair.symbol}: {e}")
 
         # Отмена активных ордеров (сначала на бирже, затем локально)
-        pending_orders = Order.objects.filter(position__account=account, status='NEW').select_related('position__pair')
+        pending_orders = Order.objects.filter(
+            Q(position__account=account) | Q(account=account), status='NEW',
+        ).exclude(position__status='OPEN', order_type='STOP_MARKET').select_related('position__pair')
         for order in pending_orders:
-            if gateway and order.exchange_order_id and order.position:
+            symbol = order.position.pair.symbol if order.position_id else order.symbol
+            if gateway and order.exchange_order_id and symbol:
                 try:
-                    gateway.cancel_order(order.position.pair.symbol, order.exchange_order_id)
+                    gateway.cancel_order(symbol, order.exchange_order_id)
                 except Exception as e:
                     results["errors"].append(f"cancel {order.exchange_order_id}: {e}")
             order.status = 'CANCELLED'

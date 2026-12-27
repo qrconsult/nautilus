@@ -22,3 +22,9 @@ dependencies = [
     "requests>=2.34.2",
     "whitenoise>=6.7",
 ]
+
+[dependency-groups]
+test = [
+    "pytest>=8.0",
+    "pytest-django>=4.8",
+]

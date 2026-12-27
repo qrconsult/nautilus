@@ -1170,3 +1170,66 @@ class AdvisorMultiTickerAndCancelTests(TestCase):
         payload = resp.json()
         self.assertFalse(payload['ok'])
         self.assertTrue(payload['cancelled'])
+
+    def test_context_includes_atr_risk_plan_pending_and_broad_market_detection(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.execution.models import TradeProposal
+
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.xrp_perp,
+            mode='MANUAL',
+            side='LONG',
+            size_usd=100,
+            entry_price=0.81,
+            stop_loss_price=0.78,
+            take_profit_price=0.87,
+            status='PENDING',
+            signal={'strategy_label': 'Triple SuperTrend'},
+            expires_at=timezone.now() + timedelta(hours=12),
+        )
+        with patch('apps.decision.rag._memory_root', return_value=Path(tempfile.gettempdir()) / 'nonexistent_kn_dir'):
+            single_ctx = NautilusAdvisorService._build_market_context(
+                'Оцени BTC и XRP: где уровни?', self.account, 'BTC/USDT:USDT', '1d',
+            )
+            broad_ctx = NautilusAdvisorService._build_market_context(
+                'Куда сейчас зайти в лонг?', self.account, 'BTC/USDT:USDT', '1d',
+            )
+        self.assertIn('Волатильность ATR(14):', single_ctx['facts_text'])
+        self.assertIn('Ориентир риск-плана', single_ctx['facts_text'])
+        self.assertIn('ATR14=', '\n'.join(single_ctx['tech_lines']))
+        self.assertIn('Активные торговые предложения (PENDING', single_ctx['facts_text'])
+        self.assertIn('LONG XRP/USDT:USDT', single_ctx['facts_text'])
+        self.assertEqual(broad_ctx['pair_symbol'], 'ВСЕ')
+        self.assertIn('Режим обзора: ВСЕ уникальные пары', broad_ctx['facts_text'])
+
+    def test_signal_arbiter_noop_embeddings_flag(self):
+        from apps.decision.arbiter import SignalArbiter
+        from apps.decision.vector_store import NoopEmbeddingProvider
+
+        with patch('apps.decision.rag.KnowledgeRAGService.search', return_value={'results': []}) as mock_search:
+            SignalArbiter.evaluate(
+                {'action': 'HOLD', 'pair': 'BTC/USDT:USDT', 'strategy': 'test'},
+                use_remote_embeddings=False,
+            )
+        self.assertIsInstance(mock_search.call_args.kwargs.get('embedding_provider'), NoopEmbeddingProvider)
+
+    def test_same_provider_fallback_models_prefers_paid_after_free(self):
+        import time as _time
+        from apps.decision.advisor import _MODELS_CACHE, _same_provider_fallback_models
+
+        base = 'https://plusvibe.example/v1'
+        _MODELS_CACHE[('openai_compat', base)] = (
+            _time.monotonic(),
+            {
+                'ok': True,
+                'backend': 'openai_compat',
+                'models': ['deepseek-v4-flash-0731:free', 'deepseek-v4.1-flash-1017', 'glm-5.3-flash:free'],
+            },
+        )
+        try:
+            fallbacks = _same_provider_fallback_models(base, 'k', 'deepseek-v4-flash-0731:free')
+        finally:
+            _MODELS_CACHE.pop(('openai_compat', base), None)
+        self.assertEqual(fallbacks, ['deepseek-v4.1-flash-1017', 'glm-5.3-flash:free'])

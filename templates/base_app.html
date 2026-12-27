@@ -50,6 +50,11 @@
                     <i class="bi bi-grid-1x2"></i>
                     <span class="sb-label">Сводка</span>
                 </a>
+                <a href="/portfolios/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+                   class="sb-link {% if nav_active == 'portfolios' %}active{% endif %}" title="Портфели (B2)">
+                    <i class="bi bi-briefcase"></i>
+                    <span class="sb-label">Портфели</span>
+                </a>
                 <a href="/signals/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
                    class="sb-link {% if nav_active == 'signals' %}active{% endif %}" title="Сигналы и радар">
                     <i class="bi bi-broadcast"></i>

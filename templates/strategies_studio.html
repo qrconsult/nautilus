@@ -27,13 +27,27 @@
         </div>
     </div>
 
-    <div class="ds-alert ds-alert-info small mb-3">
-        <div>Данные: {{ data_as_of|default:"нет" }}
-            {% if freshness_warning %}
-            <span class="ds-badge ds-badge-warn ms-2">устарело</span>
-            <span class="ms-1">{{ freshness_warning }}</span>
+    <div class="ds-alert {% if freshness_warning %}ds-alert-warning{% else %}ds-alert-info{% endif %} small mb-3 js-freshness-banner"
+         id="strategiesFreshness"
+         data-as-of="{{ data_as_of|default:'' }}"
+         data-freshness-state="{% if not data_as_of %}unknown{% elif freshness_warning %}stale{% else %}fresh{% endif %}">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            {% if not data_as_of %}
+            <span class="ds-badge ds-badge-muted" data-freshness-badge>UNKNOWN</span>
+            <span class="fw-semibold">дата среза недоступна</span>
+            {% elif freshness_warning %}
+            <span class="ds-badge ds-badge-warn" data-freshness-badge>STALE</span>
+            <span class="fw-semibold">данные устарели</span>
+            {% else %}
+            <span class="ds-badge ds-badge-long" data-freshness-badge>FRESH</span>
+            <span class="fw-semibold">данные актуальны</span>
             {% endif %}
+            <span class="small">Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет данных" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span></span>
+            <span class="small text-muted-ds" data-as-of-age>возраст: —</span>
         </div>
+        {% if freshness_warning %}
+        <div class="mt-1">{{ freshness_warning }}</div>
+        {% endif %}
         <div class="text-muted-ds mt-1">Быстрая проверка на 500 свечах, не walk-forward/OOS.</div>
     </div>
 
@@ -159,7 +173,7 @@
                             <span class="ds-badge ds-badge-info">Фильтр риска</span>
                         </div>
                         <details class="small">
-                            <summary class="text-muted-ds" style="cursor:pointer;padding:2px 0;">Дополнительные блоки (11) — нажать для настройки</summary>
+                            <summary class="text-muted-ds" style="cursor:pointer;padding:2px 0;">Дополнительные блоки (15) — нажать для настройки</summary>
                             <div class="d-flex flex-column gap-2 pt-2">
                                 <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
                                     <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rAdxEn"> <strong>ADX — сила тренда</strong></label>
@@ -205,6 +219,22 @@
                                     <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rFundEn"> <strong>Фандинг / OI</strong></label>
                                     <div class="d-flex align-items-center gap-1 text-muted-ds">Hi <input type="number" id="rFundHi" step="0.001" class="ds-input" style="width:52px;padding:3px 6px;"> Lo <input type="number" id="rFundLo" step="0.001" class="ds-input" style="width:52px;padding:3px 6px;"></div>
                                 </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rAltsEn"> <strong>Пифагор: ALTS (VWMA)</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rAltsP" class="ds-input" style="width:46px;padding:3px 6px;"> -% <input type="number" id="rAltsDisc" step="1" class="ds-input" style="width:46px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rSafetyEn"> <strong>Пифагор: Safety Trade (SMA)</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rSafetyP" class="ds-input" style="width:46px;padding:3px 6px;"> L% <input type="number" id="rSafetyL1" step="0.5" class="ds-input" style="width:44px;padding:3px 6px;"> S% <input type="number" id="rSafetyS1" step="0.5" class="ds-input" style="width:44px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rT01En"> <strong>Пифагор: Trader 01 (VWMA)</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">P <input type="number" id="rT01P" class="ds-input" style="width:46px;padding:3px 6px;"> &times;1 <input type="number" id="rT01U1" step="0.01" class="ds-input" style="width:48px;padding:3px 6px;"> &times;2 <input type="number" id="rT01U2" step="0.01" class="ds-input" style="width:48px;padding:3px 6px;"></div>
+                                </div>
+                                <div class="p-2 rounded d-flex align-items-center justify-content-between gap-2" style="background:var(--bg-canvas);border:1px solid var(--border);">
+                                    <label class="d-flex align-items-center gap-2 small"><input type="checkbox" id="rDcaPifEn"> <strong>Пифагор: DCA Дно (0/15, заглушка)</strong></label>
+                                    <div class="d-flex align-items-center gap-1 text-muted-ds">Мин <input type="number" id="rDcaPifMin" class="ds-input" style="width:44px;padding:3px 6px;"></div>
+                                </div>
                             </div>
                         </details>
                     </div>
@@ -245,6 +275,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="/static/js/nautilus-freshness.js?v=20261225a"></script>
 <script>
 (function () {
     var accountId = '{{ account.id|default:"" }}';
@@ -329,6 +360,10 @@
         check('rSt2En', r.supertrend2 && r.supertrend2.enabled); set('rSt2P', r.supertrend2 && r.supertrend2.period); set('rSt2M', r.supertrend2 && r.supertrend2.mult);
         check('rSt3En', r.supertrend3 && r.supertrend3.enabled); set('rSt3P', r.supertrend3 && r.supertrend3.period); set('rSt3M', r.supertrend3 && r.supertrend3.mult);
         check('rFundEn', r.funding_oi && r.funding_oi.enabled); set('rFundHi', r.funding_oi && r.funding_oi.high_threshold); set('rFundLo', r.funding_oi && r.funding_oi.low_threshold);
+        check('rAltsEn', r.alts_vwma && r.alts_vwma.enabled); set('rAltsP', r.alts_vwma && r.alts_vwma.period); set('rAltsDisc', r.alts_vwma && r.alts_vwma.upper_discount_pct);
+        check('rSafetyEn', r.safety_trade && r.safety_trade.enabled); set('rSafetyP', r.safety_trade && r.safety_trade.period); set('rSafetyL1', r.safety_trade && r.safety_trade.long_1_pct); set('rSafetyS1', r.safety_trade && r.safety_trade.short_1_pct);
+        check('rT01En', r.trader_01 && r.trader_01.enabled); set('rT01P', r.trader_01 && r.trader_01.period); set('rT01U1', r.trader_01 && r.trader_01.upper_1_mult); set('rT01U2', r.trader_01 && r.trader_01.upper_2_mult);
+        check('rDcaPifEn', r.dca_pifagor && r.dca_pifagor.enabled); set('rDcaPifMin', r.dca_pifagor && r.dca_pifagor.min_score);
         renderList();
     }
 
@@ -363,6 +398,10 @@
                 supertrend2: { enabled: on('rSt2En'), period: num('rSt2P', 7), mult: num('rSt2M', 3.0) },
                 supertrend3: { enabled: on('rSt3En'), period: num('rSt3P', 21), mult: num('rSt3M', 1.5) },
                 funding_oi: { enabled: on('rFundEn'), high_threshold: num('rFundHi', 0.01), low_threshold: num('rFundLo', -0.01) },
+                alts_vwma: { enabled: on('rAltsEn'), period: num('rAltsP', 89), upper_discount_pct: num('rAltsDisc', 50), fib_ratio: (current && current.rules && current.rules.alts_vwma && current.rules.alts_vwma.fib_ratio) || 1.618 },
+                safety_trade: { enabled: on('rSafetyEn'), period: num('rSafetyP', 12), long_1_pct: num('rSafetyL1', 9), long_2_pct: (current && current.rules && current.rules.safety_trade && current.rules.safety_trade.long_2_pct) || 19, short_1_pct: num('rSafetyS1', 13), short_2_pct: (current && current.rules && current.rules.safety_trade && current.rules.safety_trade.short_2_pct) || 27 },
+                trader_01: { enabled: on('rT01En'), period: num('rT01P', 40), upper_1_mult: num('rT01U1', 1.414), upper_2_mult: num('rT01U2', 1.886) },
+                dca_pifagor: { enabled: on('rDcaPifEn'), min_score: num('rDcaPifMin', 10) },
                 rag_arbiter: { enabled: on('rRagEn') }
             }
         };

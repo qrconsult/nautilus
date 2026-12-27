@@ -1,6 +1,8 @@
 import logging
 import os
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+import random
+import time
 
 import ccxt
 
@@ -45,6 +47,7 @@ class ExchangeGateway:
             'apiKey': account.api_key,
             'secret': account.api_secret,
             'enableRateLimit': True,
+            'timeout': 15_000,
             'options': {'defaultType': 'swap'},
         }
         if account.api_password:
@@ -56,6 +59,7 @@ class ExchangeGateway:
             'apiKey': account.api_key,
             'secret': account.api_secret,
             'enableRateLimit': True,
+            'timeout': 15_000,
         }
         if account.api_password:
             self._base_config['password'] = account.api_password
@@ -89,8 +93,23 @@ class ExchangeGateway:
 
     # ---------- Market data ----------
 
+    @staticmethod
+    def _read_with_retry(operation, *args, **kwargs):
+        """Retry idempotent exchange reads with bounded exponential backoff."""
+        retryable = (ccxt.RateLimitExceeded, ccxt.DDoSProtection, ccxt.NetworkError, ccxt.RequestTimeout)
+        for attempt in range(3):
+            try:
+                return operation(*args, **kwargs)
+            except retryable:
+                if attempt == 2:
+                    raise
+                time.sleep(min(2.0, 0.25 * (2 ** attempt) + random.uniform(0, 0.15)))
+
     def fetch_price(self, symbol: str) -> Decimal:
-        ticker = self.exchange.fetch_ticker(symbol)
+        try:
+            ticker = self._read_with_retry(self.exchange.fetch_ticker, symbol)
+        except ccxt.BaseError as e:
+            raise ExchangeGatewayError(f"Не удалось получить цену {symbol}: {e}")
         price = ticker.get('last') or ticker.get('close')
         if not price:
             raise ExchangeGatewayError(f"Не удалось получить цену {symbol}")
@@ -98,7 +117,7 @@ class ExchangeGateway:
 
     def fetch_spot_price(self, spot_symbol: str) -> Decimal:
         try:
-            ticker = self._get_spot_exchange().fetch_ticker(spot_symbol)
+            ticker = self._read_with_retry(self._get_spot_exchange().fetch_ticker, spot_symbol)
         except ccxt.BaseError as e:
             raise ExchangeGatewayError(f"Не удалось получить spot-цену {spot_symbol}: {e}")
         price = ticker.get('last') or ticker.get('close')
@@ -177,6 +196,27 @@ class ExchangeGateway:
         except (InvalidOperation, ValueError, ccxt.ExchangeError) as e:
             raise ExchangeGatewayError(f"Не удалось привести spot-объем к точности биржи: {e}")
 
+    def price_to_precision(
+        self, symbol: str, price: Decimal,
+        price_tick: Decimal | None = None,
+        round_up: bool = False,
+    ) -> Decimal:
+        value = Decimal(str(price))
+        tick = Decimal(str(price_tick or 0))
+        if tick > 0:
+            units = (value / tick).to_integral_value(
+                rounding=ROUND_CEILING if round_up else ROUND_FLOOR,
+            )
+            value = units * tick
+        try:
+            precise = self.exchange.price_to_precision(symbol, float(value))
+            rounded = Decimal(str(precise))
+        except (InvalidOperation, ValueError, ccxt.ExchangeError) as e:
+            raise ExchangeGatewayError(f"Не удалось привести цену к точности биржи: {e}")
+        if rounded <= 0:
+            raise ExchangeGatewayError(f"Цена после округления должна быть больше нуля ({symbol}).")
+        return rounded
+
     def align_carry_quantity(self, spot_symbol: str, perp_symbol: str, raw_qty: Decimal) -> Decimal:
         """
         Выравнивает базовый объём carry под шаг количества ОБЕИХ ног (spot + perp),
@@ -187,11 +227,13 @@ class ExchangeGateway:
             return Decimal('0')
         spot_q = self.spot_amount_to_precision(spot_symbol, q)
         if spot_q > q:
-            spot_q = q
+            raise ExchangeGatewayError("Биржа округлила spot-объем вверх; carry-позиция не открыта.")
         perp_q = self.amount_to_precision(perp_symbol, spot_q)
         if perp_q > spot_q:
-            perp_q = spot_q
+            raise ExchangeGatewayError("Биржа округлила perp-объем вверх; carry-позиция не открыта.")
         final_q = self.spot_amount_to_precision(spot_symbol, perp_q)
+        if final_q > perp_q:
+            raise ExchangeGatewayError("Биржа округлила итоговый carry-объем вверх.")
         return min(final_q, perp_q)
 
     def _client_params(self, client_order_id: str | None) -> dict:
@@ -215,21 +257,78 @@ class ExchangeGateway:
             params['clientOid'] = client_order_id
         return params
 
-    @staticmethod
-    def _extract_fill(order: dict, fallback_amount: Decimal, fallback_price: Decimal | None = None) -> dict:
+    def _fee_in_quote(
+        self, symbol: str, fee_cost: Decimal, fee_currency: str,
+        fill_price: Decimal | None,
+    ) -> Decimal | None:
+        parts = str(symbol or '').split(':', 1)[0].split('/')
+        if len(parts) != 2:
+            return fee_cost if not fee_currency else None
+        base, quote = parts[0].upper(), parts[1].upper()
+        currency = str(fee_currency or quote).upper()
+        if currency == quote:
+            return fee_cost
+        if currency == base:
+            return fee_cost * fill_price if fill_price is not None else None
+
+        spot = self._get_spot_exchange()
+        direct_symbol = f'{currency}/{quote}'
+        try:
+            ticker = self._read_with_retry(spot.fetch_ticker, direct_symbol)
+            conversion_price = ticker.get('last') or ticker.get('close')
+            if conversion_price:
+                return fee_cost * Decimal(str(conversion_price))
+        except ccxt.BaseError:
+            pass
+
+        inverse_symbol = f'{quote}/{currency}'
+        try:
+            ticker = self._read_with_retry(spot.fetch_ticker, inverse_symbol)
+            conversion_price = ticker.get('last') or ticker.get('close')
+            if conversion_price:
+                return fee_cost / Decimal(str(conversion_price))
+        except ccxt.BaseError:
+            pass
+        logger.warning(
+            "[%s] fee conversion unavailable for %s %s -> %s",
+            self.account.exchange_id, fee_cost, currency, quote,
+        )
+        return None
+
+    def _extract_fill(self, order: dict, fallback_price: Decimal | None = None, symbol: str = '') -> dict:
         fill_price = order.get('average') or order.get('price') or fallback_price
         filled = order.get('filled')
         if filled is None or float(filled) <= 0:
-            filled = fallback_amount
-        fee_obj = order.get('fee') or {}
-        fee_cost = fee_obj.get('cost')
-        fee_currency = (fee_obj.get('currency') or '').upper()
+            raise ExchangeGatewayError(
+                f"Биржа не подтвердила исполненный объём ордера {order.get('id') or '(без id)'}; "
+                "позиция не будет записана как полностью исполненная."
+            )
+        raw_fees = order.get('fees') or ([order.get('fee')] if order.get('fee') else [])
+        fee_cost = Decimal('0') if raw_fees else None
+        fee_quote = Decimal('0') if raw_fees else None
+        quote_currency = str(symbol).split(':', 1)[0].split('/')[-1].upper()
+        for fee_obj in raw_fees:
+            if not isinstance(fee_obj, dict) or fee_obj.get('cost') is None:
+                fee_cost = None
+                fee_quote = None
+                break
+            cost = Decimal(str(fee_obj['cost']))
+            fee_cost = (fee_cost or Decimal('0')) + cost
+            converted = self._fee_in_quote(
+                symbol, cost, str(fee_obj.get('currency') or quote_currency),
+                Decimal(str(fill_price)) if fill_price else None,
+            )
+            if converted is None:
+                fee_quote = None
+                break
+            fee_quote = (fee_quote or Decimal('0')) + converted
         return {
             'id': order.get('id'),
             'price': Decimal(str(fill_price)) if fill_price else None,
             'filled': Decimal(str(filled)),
-            'fee': Decimal(str(fee_cost)) if fee_cost is not None else None,
-            'fee_currency': fee_currency,
+            'fee': fee_quote,
+            'fee_amount': fee_cost,
+            'fee_currency': quote_currency,
             'raw': order,
         }
 
@@ -259,7 +358,7 @@ class ExchangeGateway:
                 fallback_price = self.fetch_spot_price(spot_symbol)
             except ExchangeGatewayError:
                 fallback_price = None
-        return self._extract_fill(order, amount, fallback_price)
+        return self._extract_fill(order, fallback_price, symbol=spot_symbol)
 
     def close_spot_market_sell(
         self, spot_symbol: str, amount: Decimal,
@@ -281,7 +380,7 @@ class ExchangeGateway:
                 fallback_price = self.fetch_spot_price(spot_symbol)
             except ExchangeGatewayError:
                 fallback_price = None
-        return self._extract_fill(order, amount, fallback_price)
+        return self._extract_fill(order, fallback_price, symbol=spot_symbol)
 
     def open_market_order(
         self, symbol: str, position_side: str, amount: Decimal,
@@ -296,23 +395,29 @@ class ExchangeGateway:
         except ccxt.BaseError as e:
             raise ExchangeGatewayError(f"Биржа отклонила вход: {e}")
 
+        if str(order.get('status') or '').lower() in ('open', 'partially_filled'):
+            order_id = order.get('id')
+            if not order_id or not self.cancel_order(symbol, str(order_id)):
+                raise ExchangeGatewayError(
+                    f"LIVE-вход {order_id or '(без id)'} остался частично исполненным; "
+                    "не удалось отменить остаток ордера."
+                )
+            refreshed = self.fetch_order(str(order_id), symbol)
+            if not refreshed:
+                raise ExchangeGatewayError(
+                    f"Не удалось подтвердить отмену остатка LIVE-входа {order_id}."
+                )
+            order = refreshed
+
         fill_price = order.get('average') or order.get('price')
         if not fill_price:
             try:
                 fill_price = self.fetch_price(symbol)
             except ExchangeGatewayError:
                 fill_price = None
-        filled = order.get('filled')
-        fee_obj = order.get('fee') or {}
-        fee = fee_obj.get('cost')
-        return {
-            'id': order.get('id'),
-            'price': Decimal(str(fill_price)) if fill_price else None,
-            'filled': Decimal(str(filled)) if filled is not None and float(filled) > 0 else Decimal(str(amount)),
-            'fee': Decimal(str(fee)) if fee is not None else None,
-            'fee_currency': (fee_obj.get('currency') or '').upper(),
-            'raw': order,
-        }
+        return self._extract_fill(
+            order, Decimal(str(fill_price)) if fill_price else None, symbol=symbol,
+        )
 
     def close_market_order(
         self, symbol: str, position_side: str, amount: Decimal,
@@ -328,39 +433,52 @@ class ExchangeGateway:
         except ccxt.BaseError as e:
             raise ExchangeGatewayError(f"Биржа отклонила закрытие: {e}")
 
+        if str(order.get('status') or '').lower() in ('open', 'partially_filled'):
+            order_id = order.get('id')
+            if not order_id or not self.cancel_order(symbol, str(order_id)):
+                raise ExchangeGatewayError(
+                    f"LIVE-закрытие {order_id or '(без id)'} осталось частично исполненным; "
+                    "не удалось отменить остаток ордера."
+                )
+            refreshed = self.fetch_order(str(order_id), symbol)
+            if not refreshed:
+                raise ExchangeGatewayError(
+                    f"Не удалось подтвердить отмену остатка LIVE-закрытия {order_id}."
+                )
+            order = refreshed
+
         fill_price = order.get('average') or order.get('price')
-        filled = order.get('filled')
-        fee_obj = order.get('fee') or {}
-        fee = fee_obj.get('cost')
-        return {
-            'id': order.get('id'),
-            'price': Decimal(str(fill_price)) if fill_price else None,
-            'filled': Decimal(str(filled)) if filled is not None and float(filled) > 0 else Decimal(str(amount)),
-            'fee': Decimal(str(fee)) if fee is not None else None,
-            'fee_currency': (fee_obj.get('currency') or '').upper(),
-            'raw': order,
-        }
+        return self._extract_fill(
+            order, Decimal(str(fill_price)) if fill_price else None, symbol=symbol,
+        )
 
     def place_stop_order(
         self, symbol: str, position_side: str, amount: Decimal,
         stop_price: Decimal, client_order_id: str | None = None,
+        price_tick: Decimal | None = None,
     ) -> dict:
         """
         Выставляет защитный stop-market ордер (reduceOnly) на бирже.
         Пробует унифицированные типы, НЕ откатывается в голый market
         (иначе стоп мог бы немедленно исполниться как маркет).
         """
-        params = {'stopPrice': float(stop_price), 'reduceOnly': True}
+        # Round a long's sell stop up and a short's buy stop down so precision
+        # does not move the trigger farther from the current market price.
+        precise_stop = self.price_to_precision(
+            symbol, stop_price, price_tick=price_tick,
+            round_up=str(position_side).upper() == 'LONG',
+        )
+        params = {'stopPrice': float(precise_stop), 'reduceOnly': True}
         params.update(self._client_params(client_order_id))
         order_side = self._order_side_for_close(position_side)
         last_error = None
         for order_type in ('stop', 'stop_market', 'STOP_MARKET'):
             try:
                 order = self.exchange.create_order(
-                    symbol, order_type, order_side, float(amount), None, params,
+                    symbol, order_type, order_side, float(self.amount_to_precision(symbol, amount)), None, params,
                 )
                 if order and order.get('id'):
-                    return {'id': order.get('id'), 'raw': order}
+                    return {'id': order.get('id'), 'price': precise_stop, 'raw': order}
                 last_error = ExchangeGatewayError(f"Биржа вернула ордер без id ({order_type})")
             except ccxt.BaseError as e:
                 last_error = e
@@ -373,14 +491,30 @@ class ExchangeGateway:
         Нужен, чтобы ретрай не открыл вторую позицию.
         """
         try:
+            exchange_id = (self.account.exchange_id or '').lower()
+            if exchange_id.startswith('binance'):
+                params = {'origClientOrderId': client_order_id}
+            elif exchange_id.startswith('bybit'):
+                params = {'orderLinkId': client_order_id}
+            elif exchange_id.startswith('okx'):
+                params = {'clOrdId': client_order_id}
+            elif exchange_id.startswith(('bitget', 'kucoin')):
+                params = {'clientOid': client_order_id}
+            else:
+                params = {'clientOrderId': client_order_id}
             if hasattr(self.exchange, 'fetch_order'):
                 try:
-                    return self.exchange.fetch_order(None, symbol, {'clientOrderId': client_order_id})
+                    return self._read_with_retry(self.exchange.fetch_order, None, symbol, params)
                 except ccxt.BaseError:
                     pass
             if hasattr(self.exchange, 'fetch_orders'):
-                for order in self.exchange.fetch_orders(symbol, limit=50):
-                    if str(order.get('clientOrderId')) == str(client_order_id):
+                for order in self._read_with_retry(self.exchange.fetch_orders, symbol, limit=50):
+                    info = order.get('info') or {}
+                    known_ids = {
+                        order.get('clientOrderId'), order.get('client_order_id'),
+                        *(info.get(key) for key in ('clientOrderId', 'orderLinkId', 'newClientOrderId', 'clOrdId', 'clientOid')),
+                    }
+                    if str(client_order_id) in {str(value) for value in known_ids if value is not None}:
                         return order
         except ccxt.BaseError as e:
             logger.warning(f"[{self.account.exchange_id}] Поиск ордера {client_order_id} не удался: {e}")
@@ -528,10 +662,10 @@ class ExchangeGateway:
         positions = self.fetch_open_positions()
         if positions is None:
             return None
-        base = symbol.split('/')[0].upper()
+        expected = str(symbol or '').strip().upper()
         for p in positions:
-            p_symbol = str(p.get('symbol') or '')
-            if p_symbol == symbol or p_symbol.split('/')[0].upper() == base:
+            p_symbol = str(p.get('symbol') or '').strip().upper()
+            if p_symbol == expected:
                 return True
         return False
 
@@ -549,10 +683,10 @@ class ExchangeGateway:
         positions = self.fetch_open_positions()
         if positions is None:
             return None
-        base = symbol.split('/')[0].upper()
+        expected = str(symbol or '').strip().upper()
         for p in positions:
-            p_symbol = str(p.get('symbol') or '')
-            if p_symbol == symbol or p_symbol.split('/')[0].upper() == base:
+            p_symbol = str(p.get('symbol') or '').strip().upper()
+            if p_symbol == expected:
                 contracts = p.get('contracts')
                 if contracts is None:
                     info = p.get('info') or {}

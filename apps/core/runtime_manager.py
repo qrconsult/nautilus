@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import logging
-import os
-import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from django.core.management import call_command
@@ -15,6 +14,20 @@ logger = logging.getLogger(__name__)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _open_runtime_lease_session():
+    """Open and acquire the shared lease for the in-app scheduler loop.
+
+    Kept as a module-level seam: unit tests of loop/thread mechanics patch it,
+    while integration tests exercise the real SchedulerGuard/lease path.
+    """
+    from scheduler_safety.integration.channels import SchedulerChannel
+    from scheduler_safety.integration.runtime import open_channel_session
+
+    runtime = open_channel_session(SchedulerChannel.RUNTIME_MANAGER)
+    runtime.acquire()
+    return runtime
 
 
 class RuntimeServiceManager:
@@ -27,6 +40,7 @@ class RuntimeServiceManager:
     _lock = threading.Lock()
     _stop_events: dict[str, threading.Event] = {}
     _threads: dict[str, threading.Thread] = {}
+    _lease_sessions: dict[str, object] = {}
     _manually_stopped: set[str] = set()
     _last_fundamentals_daily_sync: datetime | None = None
     _state: dict[str, dict] = {
@@ -75,8 +89,10 @@ class RuntimeServiceManager:
     @classmethod
     def _run_scheduler_once(cls) -> str:
         from apps.market_data.tasks import run_market_data_scheduler
+        from scheduler_safety.integration.context import require_lease_checkpoint
 
         run_market_data_scheduler(include_study=False)
+        require_lease_checkpoint('runtime_manager_before_verdicts')
         # Тот же защищённый проход, что и во внешнем воркере: иначе в режиме
         # in-app карточки создаются, а вердиктов нет и тень молча не наполняется.
         from apps.market_data.management.commands.run_scheduler import run_verdicts
@@ -216,36 +232,42 @@ class RuntimeServiceManager:
 
     @classmethod
     def ensure_scheduler_running(cls, interval_min: int = 5) -> bool:
-        """Auto-start the 5-minute scheduler loop in live server processes unless disabled/external."""
-        if os.getenv('NAUTILUS_AUTO_START_SCHEDULER', '1').strip() in ('0', 'false', 'False', 'no'):
-            return False
-        if 'test' in sys.argv or 'pytest' in sys.modules:
-            return False
-        try:
-            from django.conf import settings as django_settings
-            if getattr(django_settings, 'TESTING', False):
-                return False
-        except Exception:
-            pass
-        if cls.external_scheduler_active():
-            return False
-        with cls._lock:
-            if cls._state['scheduler']['running'] or 'scheduler' in cls._manually_stopped:
-                return cls._state['scheduler']['running']
-        delay_sec = 25
-        try:
-            from django.utils import timezone as dj_tz
-            from apps.core.models import SystemHeartbeat
+        """Legacy auto-start is explicitly disabled in the SQLite single-host profile.
 
-            hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
-            if hb and hb.last_seen:
-                age_sec = (dj_tz.now() - hb.last_seen).total_seconds()
-                if 0 <= age_sec < interval_min * 60:
-                    delay_sec = max(25, int(interval_min * 60 - age_sec))
-        except Exception:
-            pass
-        cls.start_loop('scheduler', interval_min=interval_min, initial_delay_sec=delay_sec)
-        return True
+        It never starts a loop or thread; new local starts go through the
+        guarded ``start_loop`` channel only.
+        """
+        from scheduler_safety.integration.channels import SchedulerChannel
+        from scheduler_safety.observability import (
+            LoggingSafetyEventSink,
+            SafetyEventType,
+            emit_safety_event,
+        )
+        from scheduler_safety.types import ReasonCode
+
+        emit_safety_event(
+            LoggingSafetyEventSink(),
+            SafetyEventType.CHANNEL_DISABLED,
+            reason_code=ReasonCode.CHANNEL_DISABLED,
+            channel=SchedulerChannel.ENSURE_SCHEDULER_RUNNING.value,
+            message='legacy auto-start disabled by SQLite single-host safety policy',
+        )
+        return False
+
+    @classmethod
+    def _release_lease_session(cls, service, session, *, stop_event=None) -> None:
+        with cls._lock:
+            if stop_event is not None and cls._stop_events.get(service) is not stop_event:
+                return
+            if cls._lease_sessions.get(service) is not session:
+                return
+            cls._lease_sessions.pop(service, None)
+        release = getattr(session, 'release', None)
+        if callable(release):
+            try:
+                release()
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.warning("Scheduler lease release failed for %s: %s", service, exc)
 
     @classmethod
     def start_loop(
@@ -261,15 +283,28 @@ class RuntimeServiceManager:
                 cls._state[service]['last_status'] = 'Заблокирован внешним планировщиком'
             return dict(cls._state[service])
 
+        lease_session = None
+        if service == 'scheduler':
+            with cls._lock:
+                if cls._state[service]['running']:
+                    return dict(cls._state[service])
+            lease_session = _open_runtime_lease_session()
+
         with cls._lock:
-            cls._manually_stopped.discard(service)
-            if cls._state[service]['running']:
+            if service == 'scheduler' and cls._state[service]['running']:
+                if lease_session is not None:
+                    release = getattr(lease_session, 'release', None)
+                    if callable(release):
+                        release()
                 return dict(cls._state[service])
+            cls._manually_stopped.discard(service)
             if interval_min is not None:
                 cls._state[service]['interval_min'] = max(1, min(int(interval_min), 120))
             interval_sec = cls._state[service]['interval_min'] * 60
             stop_event = threading.Event()
             cls._stop_events[service] = stop_event
+            if lease_session is not None:
+                cls._lease_sessions[service] = lease_session
             if service == 'scheduler':
                 from apscheduler.schedulers.background import BackgroundScheduler
                 from apps.market_data.management.commands.run_scheduler import add_observers
@@ -289,35 +324,112 @@ class RuntimeServiceManager:
         runner = runners[service]
 
         def _loop():
-            if initial_delay_sec > 0:
-                stop_event.wait(initial_delay_sec)
-            while not stop_event.is_set():
+            from scheduler_safety.integration.context import (
+                LeaseAbortedError,
+                active_lease_scope,
+            )
+            from scheduler_safety.guard import StartRejected
+            from scheduler_safety.lease import FencingMismatch, LeaseProbeFailed
+            from scheduler_safety.types import ReasonCode
+
+            def _run_loop():
+                def _wait_or_lease_lost(seconds: float) -> bool:
+                    """Wait for interval/stop; return False when the lease was lost."""
+                    deadline = time.monotonic() + max(0.0, float(seconds))
+                    while not stop_event.is_set():
+                        handle = getattr(lease_session, 'handle', None)
+                        if handle is not None and (
+                            handle.lease_lost or handle.lease_suspected or handle.released
+                        ):
+                            return False
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return True
+                        stop_event.wait(min(1.0, remaining))
+                    return True
+
+                lease_lost_reason = None
                 try:
-                    msg = runner()
-                    with cls._lock:
-                        if cls._stop_events.get(service) is not stop_event or stop_event.is_set():
-                            return
-                        cls._state[service]['last_run'] = _now_iso()
-                        cls._state[service]['last_status'] = msg
-                        cls._state[service]['last_error'] = None
-                except Exception as exc:
-                    from apps.market_data.fundamentals_ingestion import _sanitize_error_message
+                    if initial_delay_sec > 0:
+                        if not _wait_or_lease_lost(initial_delay_sec):
+                            handle = getattr(lease_session, 'handle', None)
+                            reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+                            lease_lost_reason = reason.value if hasattr(reason, 'value') else str(reason)
+                            logger.warning(
+                                "Background service %s stopped: lease lost while waiting to start (%s)",
+                                service, lease_lost_reason,
+                            )
+                    while not stop_event.is_set() and not lease_lost_reason:
+                        try:
+                            if lease_session is not None:
+                                if not lease_session.verify_cycle():
+                                    handle = getattr(lease_session, 'handle', None)
+                                    reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+                                    raise LeaseAbortedError(reason, 'runtime_manager')
+                                msg = runner()
+                            else:
+                                msg = runner()
+                            with cls._lock:
+                                if cls._stop_events.get(service) is not stop_event or stop_event.is_set():
+                                    return
+                                cls._state[service]['last_run'] = _now_iso()
+                                cls._state[service]['last_status'] = msg
+                                cls._state[service]['last_error'] = None
+                        except (LeaseAbortedError, StartRejected, FencingMismatch, LeaseProbeFailed) as exc:
+                            reason = getattr(exc, 'reason_code', ReasonCode.LEASE_LOST)
+                            lease_lost_reason = reason.value if hasattr(reason, 'value') else str(reason)
+                            logger.warning(
+                                "Background service %s stopped: lease/guard failure (%s)",
+                                service, lease_lost_reason,
+                            )
+                            break
+                        except Exception as exc:
+                            from apps.market_data.fundamentals_ingestion import _sanitize_error_message
 
-                    safe_err = _sanitize_error_message(exc)
-                    logger.warning("Background service %s error: %s", service, safe_err)
-                    with cls._lock:
-                        if cls._stop_events.get(service) is not stop_event or stop_event.is_set():
-                            return
-                        cls._state[service]['last_run'] = _now_iso()
-                        cls._state[service]['last_error'] = safe_err[:220]
-                        cls._state[service]['last_status'] = 'Ошибка цикла'
-                stop_event.wait(interval_sec)
+                            safe_err = _sanitize_error_message(exc)
+                            logger.warning("Background service %s error: %s", service, safe_err)
+                            with cls._lock:
+                                if cls._stop_events.get(service) is not stop_event or stop_event.is_set():
+                                    return
+                                cls._state[service]['last_run'] = _now_iso()
+                                cls._state[service]['last_error'] = safe_err[:220]
+                                cls._state[service]['last_status'] = 'Ошибка цикла'
+                        if not _wait_or_lease_lost(interval_sec):
+                            handle = getattr(lease_session, 'handle', None)
+                            reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+                            lease_lost_reason = reason.value if hasattr(reason, 'value') else str(reason)
+                            logger.warning(
+                                "Background service %s stopped: lease lost while idle (%s)",
+                                service, lease_lost_reason,
+                            )
+                            break
 
-            with cls._lock:
-                if cls._stop_events.get(service) is not stop_event:
-                    return
-                cls._state[service]['running'] = False
-                cls._state[service]['last_status'] = 'Остановлена'
+                    with cls._lock:
+                        if cls._stop_events.get(service) is not stop_event:
+                            return
+                        cls._state[service]['running'] = False
+                        if lease_lost_reason:
+                            cls._state[service]['last_status'] = f'Остановлен (lease потерян: {lease_lost_reason})'
+                            cls._state[service]['last_error'] = lease_lost_reason
+                        else:
+                            cls._state[service]['last_status'] = 'Остановлена'
+                finally:
+                    if lease_session is not None:
+                        cls._release_lease_session(service, lease_session, stop_event=stop_event)
+
+            # The lease context must cover the whole local loop (including
+            # idle intervals) so observer jobs run in other threads always see
+            # the active lease and fail closed as soon as it is lost.
+            if lease_session is not None:
+                with active_lease_scope(
+                    lease_session,
+                    'runtime_manager',
+                    process_global=True,
+                    event_sink=getattr(lease_session, 'event_sink', None),
+                ):
+                    _run_loop()
+            else:
+                _run_loop()
 
         t = threading.Thread(target=_loop, name=f"nautilus-{service}", daemon=True)
         with cls._lock:
@@ -329,6 +441,7 @@ class RuntimeServiceManager:
     def stop_loop(cls, service: str) -> dict:
         if service not in ('scheduler', 'arbitrage_rss', 'fundamentals'):
             raise ValueError(f"Неизвестная фоновая служба: {service}")
+        session = None
         with cls._lock:
             cls._manually_stopped.add(service)
             ev = cls._stop_events.get(service)
@@ -337,9 +450,17 @@ class RuntimeServiceManager:
             if service == 'scheduler' and getattr(cls, '_observers', None):
                 cls._observers.shutdown(wait=False)
                 cls._observers = None
+            session = cls._lease_sessions.pop(service, None) if service == 'scheduler' else None
             cls._state[service]['running'] = False
             cls._state[service]['last_status'] = 'Остановлена'
-            return dict(cls._state[service])
+        if session is not None:
+            release = getattr(session, 'release', None)
+            if callable(release):
+                try:
+                    release()
+                except Exception as exc:  # pragma: no cover - best effort
+                    logger.warning("Scheduler lease release failed for %s: %s", service, exc)
+        return dict(cls._state[service])
 
     @classmethod
     def start_history_sync(cls, days: int = 365, timeframe: str = '4h',

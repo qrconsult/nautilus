@@ -1,0 +1,19 @@
+{% if tf_matrix %}
+<div class="mt-1 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:11.5px;">
+    {% for item in tf_matrix %}
+    <div class="d-flex flex-wrap justify-content-between gap-2 py-1 {% if not forloop.last %}border-bottom{% endif %}" style="border-color:var(--border) !important;">
+        <div>
+            <span class="mono fw-semibold">{{ item.tf_display }}</span>
+            <span class="ds-badge {% if item.action == 'LONG' %}ds-badge-long{% elif item.action == 'SHORT' %}ds-badge-short{% else %}ds-badge-muted{% endif %} ms-1" style="font-size:10px;">{{ item.action }}</span>
+            <span class="text-secondary ms-1">{{ item.strategy_label }}</span>
+        </div>
+        <div class="small muted">
+            {% if item.stop_pct %}SL {{ item.stop_pct }}%{% if item.take_profit_pct %} / TP {{ item.take_profit_pct }}%{% endif %}{% endif %}
+        </div>
+        <div class="w-100 muted" style="font-size:11px;">{{ item.reason }}</div>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<div class="small muted p-2">Нет подробностей по ТФ.</div>
+{% endif %}

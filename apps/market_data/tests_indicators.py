@@ -121,6 +121,9 @@ class IndicatorsServiceTests(TestCase):
             'st_1', 'st_2', 'st_3',
             'bb_upper', 'bb_mid', 'bb_lower',
             'dc_upper', 'dc_lower',
+            'alts_upper', 'alts_lower', 'alts_vwma',
+            'st_long1', 'st_short1', 'st_long2', 'st_short2', 'st_sma12',
+            't01_u1', 't01_l1', 't01_u2', 't01_l2', 't01_vwma',
         }
         self.assertEqual(set(payload['overlays'].keys()), expected_overlays)
         self.assertEqual(set(payload['subpanes'].keys()), {'rsi14', 'wt1', 'wt2', 'volume'})

@@ -34,3 +34,41 @@ jobs:
 
       - name: Run tests
         run: uv run python manage.py test -v 2
+
+  scheduler-safety-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: scheduler_safety_test
+          POSTGRES_PASSWORD: scheduler_safety_test_pw
+          POSTGRES_DB: scheduler_safety_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U scheduler_safety_test -d scheduler_safety_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SECRET_KEY: ci-secret-key
+      DEBUG: "True"
+      FERNET_KEY: ""
+      SCHEDULER_SAFETY_TEST_POSTGRES_DSN: postgresql://scheduler_safety_test:scheduler_safety_test_pw@127.0.0.1:5432/scheduler_safety_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run scheduler_safety PostgreSQL integration contour
+        run: uv run python -m pytest scheduler_safety/tests -q --disable-warnings

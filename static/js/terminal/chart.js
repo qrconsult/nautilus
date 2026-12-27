@@ -29,7 +29,10 @@
         dc: '#818cf8',
         rsi: '#a78bfa',
         wt1: '#22d3ee',
-        wt2: '#f472b6'
+        wt2: '#f472b6',
+        alts: '#38bdf8',
+        safety: '#fbbf24',
+        t01: '#c084fc'
     };
 
     // Timeframe -> TradingView Embed interval.
@@ -52,7 +55,20 @@
         bb_mid:  { label: 'BB',      color: C.bb,     width: 1,   dashed: false },
         bb_lower:{ label: 'BB↓',     color: C.bb,     width: 1,   dashed: true },
         dc_upper:{ label: 'DC↑',     color: C.dc,     width: 1,   dashed: true },
-        dc_lower:{ label: 'DC↓',     color: C.dc,     width: 1,   dashed: true }
+        dc_lower:{ label: 'DC↓',     color: C.dc,     width: 1,   dashed: true },
+        alts_vwma:  { label: 'ALTS89',  color: C.alts,   width: 1.5, dashed: false },
+        alts_upper: { label: 'ALTS-50%',color: C.long,   width: 1.5, dashed: true },
+        alts_lower: { label: 'ALTS Fib',color: C.short,  width: 1,   dashed: true },
+        st_sma12:   { label: 'SMA12',   color: C.safety, width: 1.5, dashed: false },
+        st_short1:  { label: 'ST+13%',  color: C.warn,   width: 1,   dashed: true },
+        st_short2:  { label: 'ST+27%',  color: C.short,  width: 1.5, dashed: true },
+        st_long1:   { label: 'ST-9%',   color: C.long,   width: 1,   dashed: true },
+        st_long2:   { label: 'ST-19%',  color: C.long,   width: 1.5, dashed: true },
+        t01_vwma:   { label: 'T01 40',  color: C.t01,    width: 1.5, dashed: false },
+        t01_u1:     { label: 'T01×1.41',color: C.warn,   width: 1,   dashed: true },
+        t01_u2:     { label: 'T01×1.89',color: C.short,  width: 1.5, dashed: true },
+        t01_l1:     { label: 'T01÷1.41',color: C.long,   width: 1,   dashed: true },
+        t01_l2:     { label: 'T01÷1.89',color: C.long,   width: 1.5, dashed: true }
     };
 
     var SUB_STYLE = {
@@ -82,7 +98,20 @@
     function fmt(n) {
         var v = Number(n);
         if (!isFinite(v)) return '—';
-        return v.toFixed(2);
+        var av = Math.abs(v);
+        if (av >= 100) return v.toFixed(2);
+        if (av >= 1) return v.toFixed(4);
+        if (av >= 0.01) return v.toFixed(5);
+        return v.toFixed(6);
+    }
+
+    function priceFormatFor(candles) {
+        var last = Array.isArray(candles) && candles.length ? candles[candles.length - 1] : null;
+        var v = last ? Math.abs(Number(last.close)) : 0;
+        if (isFinite(v) && v >= 100) return { type: 'price', precision: 2, minMove: 0.01 };
+        if (isFinite(v) && v >= 1) return { type: 'price', precision: 4, minMove: 0.0001 };
+        if (isFinite(v) && v >= 0.01) return { type: 'price', precision: 5, minMove: 0.00001 };
+        return { type: 'price', precision: 6, minMove: 0.000001 };
     }
 
     function fmtVol(n) {
@@ -322,6 +351,7 @@
                 timeframe: this.timeframe,
                 tv_symbol: this.payload.tv_symbol || null
             });
+            this._updateNotice();
             return;
         }
         this._clearFallback();
@@ -339,6 +369,9 @@
         this._destroyChart();
         this.chart = LC.createChart(el, this._baseOptions(el.clientWidth, el.clientHeight));
 
+        var normCandles = normalizeCandles(this.payload.candles);
+        var pf = priceFormatFor(normCandles);
+
         // --- main candlestick series ---------------------------------------
         this.candleSeries = this.chart.addCandlestickSeries({
             upColor: C.long,
@@ -347,9 +380,10 @@
             wickUpColor: C.long,
             wickDownColor: C.short,
             priceLineVisible: true,
-            lastValueVisible: true
+            lastValueVisible: true,
+            priceFormat: pf
         });
-        this.candleSeries.setData(normalizeCandles(this.payload.candles));
+        this.candleSeries.setData(normCandles);
 
         // --- volume histogram on bottom 18% of the main pane ---------------
         this.volumeSeries = this.chart.addHistogramSeries({
@@ -377,7 +411,8 @@
                 lineStyle: lineStyle(style.dashed ? 'Dashed' : 'Solid'),
                 priceLineVisible: false,
                 lastValueVisible: false,
-                crosshairMarkerVisible: true
+                crosshairMarkerVisible: true,
+                priceFormat: pf
             });
             var points = normalizePoints(data, style);
             series.setData(points);
@@ -407,7 +442,16 @@
         this._updateNotice();
         this.resize();
 
-        try { this.chart.timeScale().fitContent(); } catch (e) { /* noop */ }
+        try {
+            if (normCandles.length > 180) {
+                this.chart.timeScale().setVisibleLogicalRange({
+                    from: normCandles.length - 160,
+                    to: normCandles.length + 6
+                });
+            } else {
+                this.chart.timeScale().fitContent();
+            }
+        } catch (e) { /* noop */ }
         this._syncRangeMainToSub();
     };
 
@@ -711,8 +755,42 @@
         if (!el) return;
         var candles = (this.payload && this.payload.candles) || [];
         var hasEma200 = this.enabledIndicators.indexOf('ema200') !== -1;
-        if (candles.length < 220 && hasEma200) {
-            el.textContent = 'Загружено ' + candles.length + ' свечей (для EMA200 нужно 220) — нажмите «Сканировать пару»';
+        var dca = this.payload && this.payload.dca_pifagor ? this.payload.dca_pifagor : null;
+        var parts = [];
+        var tooltip = '';
+        if (this.engine === 'tradingview' && this.enabledIndicators.length) {
+            parts.push('Индикаторы Nautilus (вкл. Пифагор) отображаются только на локальном графике — выключите кнопку TV');
+        } else {
+            if (candles.length < 220 && hasEma200) {
+                parts.push('Загружено ' + candles.length + ' свечей (для EMA200 нужно 220) — нажмите «Сканировать пару»');
+            }
+            if (dca && this.enabledIndicators.indexOf('dca_pifagor') !== -1) {
+                var avail = Number(dca.available_metrics || 0);
+                var total = Number(dca.total || 15);
+                var score = Number(dca.score || 0);
+                if (avail > 0) {
+                    var trig = Array.isArray(dca.triggered_metrics) ? dca.triggered_metrics : [];
+                    var statusText = dca.triggered ? ' · СИГНАЛ ДНА' : '';
+                    var trigText = trig.length ? ' · сработали: ' + trig.join(', ') : '';
+                    parts.push('DCA Pifagor: ' + score + '/' + total + ' (метрик: ' + avail + '/' + total + statusText + trigText + ')');
+                } else {
+                    parts.push('DCA Pifagor: 0/' + total + ' (обновление on-chain метрик…)');
+                }
+                if (Array.isArray(dca.metrics) && dca.metrics.length) {
+                    tooltip = dca.metrics.map(function (m) {
+                        var mark = m.triggered ? '[✓]' : (m.available ? '[·]' : '[—]');
+                        var valStr = m.available && m.value !== null && m.value !== undefined ? String(m.value) : 'н/д';
+                        var thr = m.threshold_label ? ' (' + m.threshold_label + ')' : '';
+                        var prov = m.provider ? ' · ' + m.provider : '';
+                        var lag = m.delayed ? ' [7д лаг]' : '';
+                        return mark + ' ' + m.label + ': ' + valStr + thr + prov + lag;
+                    }).join('\n');
+                }
+            }
+        }
+        el.title = tooltip;
+        if (parts.length) {
+            el.textContent = parts.join(' · ');
             el.classList.remove('hidden');
         } else {
             el.textContent = '';
@@ -745,6 +823,7 @@
             this._hideTv();
             if (this.payload) this._renderLightweight();
         }
+        this._updateNotice();
     };
 
     NautilusChart.prototype._hideTv = function () {

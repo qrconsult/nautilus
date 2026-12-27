@@ -13,7 +13,14 @@ from django.conf import settings
 from apps.decision.arbiter import SignalArbiter
 from apps.exchanges.models import TradingPair
 from apps.market_data.bootstrap_pool import get_pair_market_snapshot
-from apps.market_data.indicators import _bollinger, _donchian
+from apps.market_data.indicators import (
+    _alts_strategy_bands,
+    _bollinger,
+    _donchian,
+    _safety_trade_bands,
+    _trader_01_bands,
+    compute_dca_pifagor_stub,
+)
 from apps.market_data.models import Candle
 from apps.market_data.quality import closed_candle_cutoff
 from apps.strategies.backtest import (
@@ -153,6 +160,79 @@ DEFAULT_STRATEGIES = [
             'rag_arbiter': {'enabled': True},
         },
     },
+    {
+        'id': 'preset_pifagor_alts',
+        'name': 'Пифагор: ALTS Strategy (89 VWMA, 1d)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '1d',
+        'min_votes': 1,
+        'stop_mode': 'pct',
+        'stop_atr_mult': 2.0,
+        'stop_pct': 15.0,
+        'take_profit_r': 3.0,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': False, 'period': 200},
+            'supertrend': {'enabled': False, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': False, 'period': 14, 'oversold': 35, 'overbought': 65},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': False, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
+            'alts_vwma': {'enabled': True, 'period': 89, 'upper_discount_pct': 50.0, 'fib_ratio': 1.618},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
+        'id': 'preset_pifagor_safety_trade',
+        'name': 'Пифагор: Safety Trade (12 SMA, 1d)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '1d',
+        'min_votes': 1,
+        'stop_mode': 'pct',
+        'stop_atr_mult': 2.0,
+        'stop_pct': 5.0,
+        'take_profit_r': 0.0,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': False, 'period': 200},
+            'supertrend': {'enabled': False, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': False, 'period': 14, 'oversold': 35, 'overbought': 65},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': False, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
+            'safety_trade': {
+                'enabled': True, 'period': 12,
+                'long_1_pct': 9.0, 'long_2_pct': 19.0,
+                'short_1_pct': 13.0, 'short_2_pct': 27.0,
+            },
+            'rag_arbiter': {'enabled': True},
+        },
+    },
+    {
+        'id': 'preset_pifagor_trader01',
+        'name': 'Пифагор: Trader 01 (40 VWMA, 1d)',
+        'builtin': True,
+        'active': False,
+        'timeframe': '1d',
+        'min_votes': 1,
+        'stop_mode': 'atr',
+        'stop_atr_mult': 2.5,
+        'stop_pct': 5.0,
+        'take_profit_r': 2.5,
+        'trailing_step_r': 1.0,
+        'rules': {
+            'ema_trend': {'enabled': False, 'period': 200},
+            'supertrend': {'enabled': False, 'period': 11, 'mult': 2.0},
+            'rsi': {'enabled': False, 'period': 14, 'oversold': 35, 'overbought': 65},
+            'wavetrend': {'enabled': False, 'n1': 10, 'n2': 21},
+            'donchian': {'enabled': False, 'period': 20},
+            'bollinger': {'enabled': False, 'period': 20, 'std_mult': 2.0},
+            'trader_01': {'enabled': True, 'period': 40, 'upper_1_mult': 1.414, 'upper_2_mult': 1.886},
+            'rag_arbiter': {'enabled': True},
+        },
+    },
 ]
 
 
@@ -163,6 +243,9 @@ BUILTIN_TO_STRATEGY_MODE = {
     'preset_mean_reversion': 'MEAN_REVERSION',
     'preset_moderate_trend': 'MODERATE_TREND',
     'preset_neuro_ensemble': 'STUDIO_ACTIVE',
+    'preset_pifagor_alts': 'STUDIO_ACTIVE',
+    'preset_pifagor_safety_trade': 'STUDIO_ACTIVE',
+    'preset_pifagor_trader01': 'STUDIO_ACTIVE',
 }
 STRATEGY_MODE_TO_BUILTIN = {
     mode: pid for pid, mode in BUILTIN_TO_STRATEGY_MODE.items() if mode != 'STUDIO_ACTIVE'
@@ -227,6 +310,7 @@ NEW_RULE_KEYS = (
     'adx_filter', 'atr_volatility', 'ema_cross', 'macd',
     'stochastic', 'volume_spike', 'mfi', 'cci',
     'supertrend2', 'supertrend3', 'funding_oi',
+    'alts_vwma', 'safety_trade', 'trader_01', 'dca_pifagor',
 )
 
 # Диапазоны параметров блоков. Заимствованы из практики публичных
@@ -256,6 +340,19 @@ RULE_RANGES: dict[str, dict[str, tuple[float, float]]] = {
     'funding_oi': {
         'high_threshold': (-1.0, 1.0), 'low_threshold': (-1.0, 1.0),
         'min_oi_change': (0, 100),
+    },
+    'alts_vwma': {
+        'period': (10, 200), 'upper_discount_pct': (5.0, 90.0), 'fib_ratio': (1.1, 3.0),
+    },
+    'safety_trade': {
+        'period': (5, 100), 'long_1_pct': (1.0, 50.0), 'long_2_pct': (2.0, 70.0),
+        'short_1_pct': (1.0, 60.0), 'short_2_pct': (2.0, 90.0),
+    },
+    'trader_01': {
+        'period': (5, 200), 'upper_1_mult': (1.05, 4.0), 'upper_2_mult': (1.1, 6.0),
+    },
+    'dca_pifagor': {
+        'min_score': (1, 15),
     },
     'rag_arbiter': {},
 }
@@ -370,6 +467,20 @@ def _sanitize_core(raw: dict) -> dict:
             'funding_oi': _rule('funding_oi', {
                 'enabled': False, 'high_threshold': 0.01,
                 'low_threshold': -0.01, 'min_oi_change': 0,
+            }),
+            'alts_vwma': _rule('alts_vwma', {
+                'enabled': False, 'period': 89, 'upper_discount_pct': 50.0, 'fib_ratio': 1.618,
+            }),
+            'safety_trade': _rule('safety_trade', {
+                'enabled': False, 'period': 12,
+                'long_1_pct': 9.0, 'long_2_pct': 19.0,
+                'short_1_pct': 13.0, 'short_2_pct': 27.0,
+            }),
+            'trader_01': _rule('trader_01', {
+                'enabled': False, 'period': 40, 'upper_1_mult': 1.414, 'upper_2_mult': 1.886,
+            }),
+            'dca_pifagor': _rule('dca_pifagor', {
+                'enabled': False, 'min_score': 10,
             }),
             'rag_arbiter': _rule('rag_arbiter', {'enabled': True}),
         },
@@ -548,6 +659,44 @@ def _precompute_series(
         # Исторический OI в Studio не загружается: блок работает как фильтр
         # текущего фандинга, а при включённом min_oi_change голоса не даёт.
         out['oi_change'] = [None] * len(bars)
+    if rules['alts_vwma']['enabled']:
+        base, upper, lower = _alts_strategy_bands(
+            bars,
+            period=int(rules['alts_vwma']['period']),
+            upper_discount_pct=float(rules['alts_vwma']['upper_discount_pct']),
+            fib_ratio=float(rules['alts_vwma']['fib_ratio']),
+        )
+        out['alts_vwma'] = base
+        out['alts_upper'] = upper
+        out['alts_lower'] = lower
+    if rules['safety_trade']['enabled']:
+        st_b = _safety_trade_bands(
+            closes,
+            period=int(rules['safety_trade']['period']),
+            short_1_pct=float(rules['safety_trade']['short_1_pct']),
+            short_2_pct=float(rules['safety_trade']['short_2_pct']),
+            long_1_pct=float(rules['safety_trade']['long_1_pct']),
+            long_2_pct=float(rules['safety_trade']['long_2_pct']),
+        )
+        out['st_sma12'] = st_b['mid']
+        out['st_short1'] = st_b['short_1']
+        out['st_short2'] = st_b['short_2']
+        out['st_long1'] = st_b['long_1']
+        out['st_long2'] = st_b['long_2']
+    if rules['trader_01']['enabled']:
+        t01_b = _trader_01_bands(
+            bars,
+            period=int(rules['trader_01']['period']),
+            upper_1_mult=float(rules['trader_01']['upper_1_mult']),
+            upper_2_mult=float(rules['trader_01']['upper_2_mult']),
+        )
+        out['t01_vwma'] = t01_b['mid']
+        out['t01_u1'] = t01_b['upper_1']
+        out['t01_u2'] = t01_b['upper_2']
+        out['t01_l1'] = t01_b['lower_1']
+        out['t01_l2'] = t01_b['lower_2']
+    if rules['dca_pifagor']['enabled']:
+        out['dca_pifagor_stub'] = compute_dca_pifagor_stub(bars)
     return out
 
 
@@ -736,6 +885,41 @@ def _score_bar(i: int, bars: list[Bar], series: dict, cfg: dict) -> tuple[str, i
             if vote != 'HOLD':
                 _add_vote(vote, 'Funding/OI', rate)
 
+    if rules['alts_vwma']['enabled']:
+        upper = _at('alts_upper')
+        if upper is not None and close < upper:
+            _add_vote('LONG', f"ALTS VWMA{int(rules['alts_vwma']['period'])}", upper)
+
+    if rules['safety_trade']['enabled']:
+        sma12 = _at('st_sma12')
+        l1 = _at('st_long1')
+        s1 = _at('st_short1')
+        if sma12 is not None and l1 is not None and s1 is not None:
+            if close <= l1:
+                _add_vote('LONG', 'Safety Trade (SMA12)', sma12)
+            elif close >= s1:
+                _add_vote('SHORT', 'Safety Trade (SMA12)', sma12)
+
+    if rules['trader_01']['enabled']:
+        l1 = _at('t01_l1')
+        u1 = _at('t01_u1')
+        if l1 is not None and close <= l1:
+            _add_vote('LONG', f"Trader 01 VWMA{int(rules['trader_01']['period'])}", l1)
+        elif u1 is not None and close >= u1:
+            _add_vote('SHORT', f"Trader 01 VWMA{int(rules['trader_01']['period'])}", u1)
+
+    if rules['dca_pifagor']['enabled']:
+        dca_live = series.get('dca_pifagor_live')
+        if dca_live and i == len(bars) - 1:
+            score_val = int(dca_live.get('score') or 0)
+            min_score = int(rules['dca_pifagor'].get('min_score') or 10)
+            if score_val >= min_score:
+                _add_vote('LONG', f"DCA Pifagor ({score_val}/15)", score_val)
+            else:
+                details.append({'rule': f"DCA Pifagor ({score_val}/15)", 'vote': 'HOLD', 'value': score_val})
+        else:
+            details.append({'rule': 'DCA Pifagor (0/15 — только live 1d)', 'vote': 'HOLD', 'value': 0})
+
     min_v = int(cfg['min_votes'])
     action = 'HOLD'
     if long_votes >= min_v and long_votes > short_votes:
@@ -745,7 +929,14 @@ def _score_bar(i: int, bars: list[Bar], series: dict, cfg: dict) -> tuple[str, i
     return action, long_votes, short_votes, details
 
 
-def _compute_stop_tp(side: str, entry: float, atr_val: float | None, cfg: dict) -> tuple[float, float | None]:
+def _compute_stop_tp(
+    side: str,
+    entry: float,
+    atr_val: float | None,
+    cfg: dict,
+    series: dict | None = None,
+    i: int | None = None,
+) -> tuple[float, float | None]:
     if cfg['stop_mode'] == 'atr' and atr_val and atr_val > 0:
         dist = atr_val * float(cfg['stop_atr_mult'])
     else:
@@ -756,6 +947,30 @@ def _compute_stop_tp(side: str, entry: float, atr_val: float | None, cfg: dict) 
     tp = None
     if tp_r > 0:
         tp = entry + dist * tp_r if side == 'LONG' else entry - dist * tp_r
+
+    if (
+        series is not None
+        and i is not None
+        and (cfg.get('rules') or {}).get('safety_trade', {}).get('enabled')
+    ):
+        sma_series = series.get('st_sma12') or []
+        l2_series = series.get('st_long2') or []
+        s2_series = series.get('st_short2') or []
+        sma_val = sma_series[i] if i < len(sma_series) else None
+        pct_buf = max(0.01, float(cfg.get('stop_pct') or 5.0) / 100.0)
+        if side == 'LONG':
+            l2_val = l2_series[i] if i < len(l2_series) else None
+            if l2_val is not None and l2_val > 0:
+                stop = min(l2_val * 0.97, entry * (1.0 - pct_buf))
+            if sma_val is not None and sma_val > entry:
+                tp = sma_val
+        elif side == 'SHORT':
+            s2_val = s2_series[i] if i < len(s2_series) else None
+            if s2_val is not None and s2_val > 0:
+                stop = max(s2_val * 1.03, entry * (1.0 + pct_buf))
+            if sma_val is not None and sma_val < entry:
+                tp = sma_val
+
     return round(stop, 6), (round(tp, 6) if tp else None)
 
 
@@ -975,12 +1190,24 @@ class StrategyStudioService:
             }
 
         series = _precompute_series(bars, cfg, market_context=market_context)
+        if cfg['rules']['dca_pifagor']['enabled']:
+            from apps.market_data.indicators import _load_deep_btc_daily_bars, compute_dca_pifagor
+            from apps.market_data.onchain_dca import load_cached_onchain_snapshot
+
+            daily_bars = bars if cfg['timeframe'] == '1d' and len(bars) >= 1400 else cls._load_bars(pair, '1d', limit=1600)
+            macro_btc = None if len(daily_bars) >= 1400 else _load_deep_btc_daily_bars(limit=1600)
+            series['dca_pifagor_live'] = compute_dca_pifagor(
+                bars,
+                daily_bars=daily_bars,
+                macro_btc_daily_bars=macro_btc,
+                onchain_snapshot=load_cached_onchain_snapshot(trigger_async_refresh=False),
+            )
         i = len(bars) - 1
         action, lv, sv, details = _score_bar(i, bars, series, cfg)
         entry = round(bars[i].close, 6)
         stop, tp = (None, None)
         if action in ('LONG', 'SHORT'):
-            stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg)
+            stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg, series=series, i=i)
 
         # Сила сетапа: насколько цена ушла от EMA-тренда в единицах ATR.
         # Чем дальше, тем сильнее направленное движение — так планировщик
@@ -990,6 +1217,34 @@ class StrategyStudioService:
         ema_val = series['ema'][i] if series.get('ema') else None
         if atr_val and atr_val > 0 and ema_val is not None:
             setup_strength = round(abs(entry - ema_val) / atr_val, 4)
+
+        rules = cfg['rules']
+        metrics: dict = {}
+        if rules['alts_vwma']['enabled']:
+            metrics['alts_vwma'] = round(series['alts_vwma'][i], 6) if series['alts_vwma'][i] is not None else None
+            metrics['alts_upper'] = round(series['alts_upper'][i], 6) if series['alts_upper'][i] is not None else None
+            metrics['alts_lower'] = round(series['alts_lower'][i], 6) if series['alts_lower'][i] is not None else None
+        if rules['safety_trade']['enabled']:
+            metrics['safety_sma12'] = round(series['st_sma12'][i], 6) if series['st_sma12'][i] is not None else None
+            metrics['safety_long1'] = round(series['st_long1'][i], 6) if series['st_long1'][i] is not None else None
+            metrics['safety_long2'] = round(series['st_long2'][i], 6) if series['st_long2'][i] is not None else None
+            metrics['safety_short1'] = round(series['st_short1'][i], 6) if series['st_short1'][i] is not None else None
+            metrics['safety_short2'] = round(series['st_short2'][i], 6) if series['st_short2'][i] is not None else None
+        if rules['trader_01']['enabled']:
+            metrics['trader01_vwma'] = round(series['t01_vwma'][i], 6) if series['t01_vwma'][i] is not None else None
+            metrics['trader01_u1'] = round(series['t01_u1'][i], 6) if series['t01_u1'][i] is not None else None
+            metrics['trader01_u2'] = round(series['t01_u2'][i], 6) if series['t01_u2'][i] is not None else None
+            metrics['trader01_l1'] = round(series['t01_l1'][i], 6) if series['t01_l1'][i] is not None else None
+            metrics['trader01_l2'] = round(series['t01_l2'][i], 6) if series['t01_l2'][i] is not None else None
+        dca_payload = series.get('dca_pifagor_live') or series.get('dca_pifagor_stub')
+        if rules['dca_pifagor']['enabled'] and dca_payload:
+            metrics['dca_pifagor'] = {
+                'score': dca_payload['score'],
+                'threshold': dca_payload['threshold'],
+                'total': dca_payload['total'],
+                'available_metrics': dca_payload.get('available_metrics', 0),
+                'status': dca_payload['status'],
+            }
 
         # Арбитр намеренно не вызывается здесь: resolver.py уже использует этот
         # контур, а terminal_api.py применяет арбитр позже с полным контекстом.
@@ -1009,6 +1264,9 @@ class StrategyStudioService:
             'short_votes': sv,
             'min_votes': cfg['min_votes'],
             'setup_strength': setup_strength,
+            'require_reduce_only_stop': bool(rules['safety_trade']['enabled']),
+            'enforce_arbiter_veto': bool(rules['alts_vwma']['enabled'] and rules['rag_arbiter']['enabled']),
+            'metrics': metrics,
             'rule_votes': details,
             'arbiter': arbiter,
         }
@@ -1155,7 +1413,7 @@ class StrategyStudioService:
             action, _, _, _ = _score_bar(i, bars, series, cfg)
             if action in ('LONG', 'SHORT'):
                 entry = b.close
-                stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg)
+                stop, tp = _compute_stop_tp(action, entry, series['atr'][i], cfg, series=series, i=i)
                 risk = abs(entry - stop)
                 if risk > 0:
                     pos = {'side': action, 'entry': entry, 'stop': stop, 'tp': tp, 'risk': risk}

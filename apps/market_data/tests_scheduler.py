@@ -24,9 +24,29 @@ from apps.market_data.tasks import (
 )
 from apps.execution.models import Position, TradeProposal
 from apps.strategies.models import CarryPosition, RadarSnapshot
+from scheduler_safety.tests.isolation_guard import (
+    reset_scheduler_env,
+    restore_scheduler_env,
+    snapshot_scheduler_env,
+)
 
 
-class SchedulerTasksTests(SimpleTestCase):
+class _UnguardedSchedulerTestMixin:
+    """Match pytest conftest env reset for direct scheduler calls.
+
+    Django test runner loads the local .env (lease mode/enrollment), so
+    direct scheduler calls fail closed unless the sanctioned test-only
+    opt-out is active for the test.
+    """
+
+    def setUp(self):
+        self._scheduler_env = snapshot_scheduler_env()
+        reset_scheduler_env(allow_unguarded=True)
+        self.addCleanup(restore_scheduler_env, self._scheduler_env)
+        super().setUp()
+
+
+class SchedulerTasksTests(_UnguardedSchedulerTestMixin, SimpleTestCase):
     def test_scheduler_source_from_environment(self):
         with patch.dict(os.environ, {'NAUTILUS_SCHEDULER_SOURCE': 'docker'}):
             self.assertEqual(scheduler_source(), 'docker')
@@ -34,12 +54,23 @@ class SchedulerTasksTests(SimpleTestCase):
             self.assertEqual(scheduler_source(), 'in_app')
 
     def test_scheduler_calls_funding_and_rss(self):
+        from types import SimpleNamespace
+
+        fake_session = SimpleNamespace(
+            verify_cycle=lambda: True,
+            release=lambda: None,
+            event_sink=None,
+            handle=None,
+        )
+        fake_channel = SimpleNamespace(value='cli_once')
         with patch.dict(os.environ, {}, clear=False), \
              patch('apps.market_data.management.commands.run_scheduler.run_market_data_scheduler', return_value=0), \
              patch('apps.market_data.management.commands.run_scheduler.backfill_funding') as funding, \
              patch('apps.market_data.management.commands.run_scheduler.sync_rss') as rss, \
              patch('apps.market_data.management.commands.run_scheduler.run_verdicts'), \
-             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0):
+             patch('apps.market_data.management.commands.run_scheduler.maybe_rotate_pairs', return_value=0), \
+             patch.object(run_scheduler_cmd.Command, '_open_guarded_session',
+                          return_value=(fake_session, fake_channel)):
             os.environ.pop('NAUTILUS_SCHEDULER_SOURCE', None)
             call_command('run_scheduler', once=True, verbosity=0)
             self.assertEqual(os.environ.get('NAUTILUS_SCHEDULER_SOURCE'), 'worker')
@@ -147,8 +178,9 @@ class SchedulerTasksTests(SimpleTestCase):
             self.assertEqual(funding.call_count, 2)
 
 
-class SchedulerProcessIsolationTests(TestCase):
+class SchedulerProcessIsolationTests(_UnguardedSchedulerTestMixin, TestCase):
     def setUp(self):
+        super().setUp()
         self.user = User.objects.create_user(username='sched-iso', password='pw')
         profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
         profile.has_completed_onboarding = True
@@ -269,7 +301,7 @@ class SchedulerProcessIsolationTests(TestCase):
         mock_eval_account.assert_called_once_with(self.account)
 
 
-class SchedulerSignalCardLimitTests(TestCase):
+class SchedulerSignalCardLimitTests(_UnguardedSchedulerTestMixin, TestCase):
     """Р—Р° С†РёРєР» СЃРѕР·РґР°С‘С‚СЃСЏ РЅРµ Р±РѕР»СЊС€Рµ N РєР°СЂС‚РѕС‡РµРє вЂ” С‚РѕР»СЊРєРѕ СЃР°РјС‹Рµ СЃРёР»СЊРЅС‹Рµ СЃРµС‚Р°РїС‹.
 
     Р‘РµР· Р»РёРјРёС‚Р° СЃС‚СЂР°С‚РµРіРёСЏ РЅР° 1000 РїР°СЂ РґР°С‘С‚ 500 РєР°СЂС‚РѕС‡РµРє Р·Р° С†РёРєР»: СЌС‚Рѕ РІС…РѕРґ РїРѕ
@@ -286,6 +318,7 @@ class SchedulerSignalCardLimitTests(TestCase):
     }
 
     def setUp(self):
+        super().setUp()
         self.user = User.objects.create_user(username='sched-limit', password='pw')
         profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
         profile.has_completed_onboarding = True
@@ -395,12 +428,13 @@ class SchedulerSignalCardLimitTests(TestCase):
         self.assertEqual(TradeProposal.objects.filter(account=self.account).count(), 4)
 
 
-class SchedulerBatchCollectionTests(TestCase):
+class SchedulerBatchCollectionTests(_UnguardedSchedulerTestMixin, TestCase):
     """РЎРЅРёРјРѕРє СЂС‹РЅРєР°, РѕС‚Р±РѕСЂ РїРѕ Р»РёРєРІРёРґРЅРѕСЃС‚Рё Рё СЃРІРµС‡Рё РІ РїРѕС‚РѕРєР°С…."""
 
     SYMBOLS = ('AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT')
 
     def setUp(self):
+        super().setUp()
         self.user = User.objects.create_user(username='sched-batch', password='pw')
         profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
         profile.has_completed_onboarding = True

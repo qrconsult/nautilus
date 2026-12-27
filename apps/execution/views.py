@@ -10,7 +10,7 @@ from django.core.management import call_command
 from django.shortcuts import render, redirect
 from django.http import JsonResponse
 from django.db import transaction
-from django.db.models import Count, Max
+from django.db.models import Count, Max, Q
 from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -88,6 +88,38 @@ logger = logging.getLogger(__name__)
 # Lab pages must say how old the data behind their numbers is. One day is the
 # shared threshold for the «устарело» badge on all four lab pages.
 FRESHNESS_MAX_AGE = timedelta(days=1)
+LIVE_SCANS_PAGE_SIZE = 25
+CARRY_PAGE_SIZE = 50
+ARCHIVE_PAGE_SIZE = 50
+ARCHIVE_FILTERS = ('all', 'win', 'loss', 'taken', 'missed')
+_ARCHIVE_RETURN_STATUSES = tuple(
+    status for status in sorted(FINAL_OUTCOME_STATUSES) if status != 'BREAKEVEN'
+)
+
+
+def _archive_filter_q(filter_key: str):
+    """SQL filter matching the archive's existing outcome win/loss semantics."""
+    if filter_key == 'win':
+        return Q(outcome_status__in=_ARCHIVE_RETURN_STATUSES) & (
+            Q(outcome_pnl_usd__gt=0)
+            | Q(
+                outcome_pnl_usd__isnull=True,
+                outcome_status__in=('TP_HIT', 'TRAILING_PROFIT', 'TIME_EXIT_WIN'),
+            )
+        )
+    if filter_key == 'loss':
+        return Q(outcome_status__in=_ARCHIVE_RETURN_STATUSES) & (
+            Q(outcome_pnl_usd__lte=0)
+            | Q(
+                outcome_pnl_usd__isnull=True,
+                outcome_status__in=('SL_HIT', 'TIME_EXIT_LOSS'),
+            )
+        )
+    if filter_key == 'taken':
+        return Q(status='CONFIRMED')
+    if filter_key == 'missed':
+        return ~Q(status='CONFIRMED')
+    return Q()
 
 
 def _as_of_iso(value) -> str | None:
@@ -117,6 +149,168 @@ def _freshness_warning(data_as_of: str | None, now=None) -> str:
 def _pair_or_empty(pair) -> str:
     """Безопасное получение symbol: POST-обработчики не должны падать, если пара не выбрана."""
     return pair.symbol if pair else ""
+
+
+def _signals_passed_empty_reason(account, plan_links, plan_other_account, groups, raw_proposals):
+    """Explain why the Passed tab is empty without changing the admission rules.
+
+    This is an explanatory helper only: it reads existing plan links/validation
+    state and returns a small view model for the template.
+    """
+    if groups.get('passed'):
+        return None
+
+    enabled_links = [link for link in plan_links if getattr(link, 'is_enabled', False)]
+    if not enabled_links:
+        detail = (
+            f'Для счёта «{account.name}» не включена ни одна связка рабочего набора '
+            '(SignalPlanLink). Без рабочего набора карточка не может пройти проверку.'
+        )
+        if plan_other_account is not None:
+            detail += f' Рабочий набор настроен на счёте «{plan_other_account.name}».'
+            return {
+                'code': 'no_plan_links',
+                'title': 'Почему прошедших проверку карточек нет',
+                'detail': detail,
+                'action_label': f'Открыть счёт «{plan_other_account.name}»',
+                'action_url': f'/signals/?account_id={plan_other_account.id}&tab=passed',
+            }
+        return {
+            'code': 'no_plan_links',
+            'title': 'Почему прошедших проверку карточек нет',
+            'detail': detail,
+            'action_label': 'Перейти в наблюдение',
+            'action_url': f'/signals/?account_id={account.id}&tab=observed',
+        }
+
+    pair_ids = {link.pair_id for link in enabled_links}
+    validations = latest_by_plan(SignalValidation, pair_ids)
+    matched = [
+        validations.get((link.pair_id, link.strategy, link.timeframe))
+        for link in enabled_links
+    ]
+    if not any(validation is not None for validation in matched):
+        return {
+            'code': 'no_validation',
+            'title': 'Почему прошедших проверку карточек нет',
+            'detail': (
+                f'В рабочем наборе счёта «{account.name}» включено связок: {len(enabled_links)}, '
+                'но для них нет результатов walk-forward проверки (SignalValidation). '
+                'Пока проверка не выполнена, карточки остаются в наблюдении.'
+            ),
+            'action_label': 'Открыть Research Gate',
+            'action_url': f'/research/?account_id={account.id}',
+        }
+
+    failed = [v for v in matched if v is not None and v.status != 'PASSED']
+    if not any(v is not None and v.status == 'PASSED' for v in matched):
+        first_reason = next(
+            (str(getattr(v, 'failure_reason', '') or '').strip() for v in failed
+             if str(getattr(v, 'failure_reason', '') or '').strip()),
+            '',
+        )
+        detail = (
+            f'Последняя walk-forward проверка по связкам счёта «{account.name}» не пройдена: '
+            f'PASSED 0 из {len(enabled_links)} связок.'
+        )
+        if first_reason:
+            detail += f' Причина: {first_reason}'
+        return {
+            'code': 'validation_failed',
+            'title': 'Почему прошедших проверку карточек нет',
+            'detail': detail,
+            'action_label': 'Открыть Research Gate',
+            'action_url': f'/research/?account_id={account.id}',
+        }
+
+    pending_count = len(raw_proposals or [])
+    detail = (
+        'Walk-forward проверки для рабочего набора есть, но ни одна карточка не прошла '
+        'правила допуска Research Gate.'
+    )
+    if pending_count:
+        detail += f' В наблюдении ожидают решения pending-заявок: {pending_count}.'
+    return {
+        'code': 'gate_rejected',
+        'title': 'Почему прошедших проверку карточек нет',
+        'detail': detail,
+        'action_label': 'Перейти в наблюдение',
+        'action_url': f'/signals/?account_id={account.id}&tab=observed',
+    }
+
+
+def _signals_breakdown(raw_proposals, groups):
+    """Read-only counters for the Signals Desk categories.
+
+    Pending and Observed cards intentionally overlap: a pending proposal may be
+    in observation because it has not passed the gate. Total Observed is the
+    unique observed set = observed cards + radar ideas.
+    """
+    observed_rows = list(groups.get('observed') or [])
+    passed_rows = list(groups.get('passed') or [])
+    observed_cards = [row for row in observed_rows if row.get('obj')]
+    radar_ideas = [row for row in observed_rows if not row.get('obj')]
+    pending_proposals = list(raw_proposals or [])
+    pending_ids = {
+        getattr(prop, 'pk', None) for prop in pending_proposals
+        if getattr(prop, 'pk', None) is not None
+    }
+    observed_card_ids = {
+        getattr(row['obj'], 'pk', None) for row in observed_cards
+        if getattr(row['obj'], 'pk', None) is not None
+    }
+    passed_card_ids = {
+        getattr(row['obj'], 'pk', None) for row in passed_rows
+        if getattr(row['obj'], 'pk', None) is not None
+    }
+    return {
+        'pending_total': len(pending_proposals),
+        'passed_total': len(passed_card_ids),
+        'observed_cards_total': len(observed_cards),
+        'radar_ideas_total': len(radar_ideas),
+        'observed_total': len(observed_rows),
+        'pending_observed_overlap': len(pending_ids & observed_card_ids),
+        'pending_passed_overlap': len(pending_ids & passed_card_ids),
+    }
+
+
+def _scan_details_fragment_context(account, pair, request_get):
+    """Read-only tf_matrix payload for one radar row (lazy detail fragment)."""
+    raw_tf = str(request_get.get('radar_tf') or 'ALL').strip()
+    radar_tf = raw_tf if raw_tf in VALID_RADAR_TIMEFRAMES else 'ALL'
+    settings = SystemGlobalSettings.get_settings()
+    radar_strategy = str(
+        request_get.get('radar_strategy') or settings.strategy_mode or 'AUTO'
+    ).strip().upper() or 'AUTO'
+    snap = (
+        RadarSnapshot.objects.filter(
+            account=account, pair=pair, strategy_mode=radar_strategy,
+        )
+        .order_by('-computed_at', '-pk')
+        .first()
+    )
+    tf_matrix = []
+    if snap is not None and isinstance(snap.scan_payload, dict):
+        payload = snap.scan_payload
+        if radar_strategy == 'WATCHLIST':
+            strategy = str(request_get.get('strategy') or '')
+            timeframe = str(request_get.get('timeframe') or '')
+            link = next((
+                item for item in (payload.get('links') or [])
+                if isinstance(item, dict)
+                and str(item.get('strategy') or '') == strategy
+                and str(item.get('timeframe') or '') == timeframe
+            ), None)
+            if link is not None:
+                tf_matrix = link.get('tf_matrix') or []
+        else:
+            tf_matrix = payload.get('tf_matrix') or []
+    return {
+        'tf_matrix': tf_matrix,
+        'pair': pair,
+        'radar_tf': radar_tf,
+        'radar_strategy': radar_strategy,
+    }
 
 
 def _snapshot_freshness_for_account(account, global_settings=None) -> tuple[float | None, bool]:
@@ -447,6 +641,7 @@ def dashboard_view(request):
                         trailing_step_r=sig_meta.get('step_r'),
                         strategy_name=str(sig_meta.get('strategy') or ''),
                         leverage=sig_meta.get('recommended_leverage') or 1,
+                        require_reduce_only_stop=bool(sig_meta.get('require_reduce_only_stop', False)),
                     )
                     proposal.position = pos
                     proposal.status = "CONFIRMED"
@@ -631,6 +826,8 @@ def dashboard_view(request):
         'latest_backtest': BacktestResult.objects.filter(pair=pair).order_by('-created_at').first() if pair else None,
         'exchange_health': [ExchangeHealth.summary(acc) for acc in accounts],
     }
+    from apps.strategies.portfolio_paper import portfolio_kpis
+    context['portfolio_kpis'] = portfolio_kpis()
     return render(request, 'dashboard.html', context)
 
 
@@ -678,7 +875,36 @@ def carry_radar_view(request):
 
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     trade_mode = profile.trading_mode
-    rows = CarryRadarService.rows(account, settings, trade_mode=trade_mode)
+    all_rows = CarryRadarService.rows(account, settings, trade_mode=trade_mode)
+    actionable_count = sum(1 for r in all_rows if r['display_status'] == 'READY')
+    candidate_count = sum(1 for r in all_rows if r['display_status'] == 'CANDIDATE')
+
+    raw_status = (request.GET.get('carry_status') or 'all').strip()
+    if raw_status.upper() in ('READY', 'CANDIDATE'):
+        carry_status = raw_status.upper()
+    else:
+        carry_status = 'all'
+    carry_q = (request.GET.get('carry_q') or '').strip()
+    filtered_rows = all_rows
+    if carry_status != 'all':
+        filtered_rows = [r for r in filtered_rows if r.get('display_status') == carry_status]
+    if carry_q:
+        needle = carry_q.upper()
+        filtered_rows = [
+            r for r in filtered_rows if needle in str(r.get('pair') or '').upper()
+        ]
+    carry_total = len(all_rows)
+    carry_filtered_total = len(filtered_rows)
+    carry_pages = max(1, (carry_filtered_total + CARRY_PAGE_SIZE - 1) // CARRY_PAGE_SIZE)
+    carry_page = safe_int(request.GET.get('carry_page')) or 1
+    if carry_page < 1:
+        carry_page = 1
+    if carry_page > carry_pages:
+        carry_page = carry_pages
+    carry_start = (carry_page - 1) * CARRY_PAGE_SIZE
+    page_rows = filtered_rows[carry_start:carry_start + CARRY_PAGE_SIZE]
+    carry_has_prev = carry_page > 1
+    carry_has_next = carry_page < carry_pages
 
     # Rows are computed live from DerivativesMetric by CarryEngine, so the
     # banner must use the freshest metric of this account's active pairs —
@@ -694,10 +920,23 @@ def carry_radar_view(request):
         'nav_active': 'carry',
         'accounts': accounts,
         'account': account,
-        'rows': rows,
+        'rows': page_rows,
+        'kpi_row': all_rows[0] if all_rows else None,
+        'rows_total': carry_total,
+        'rows_filtered_total': carry_filtered_total,
+        'carry_status': carry_status,
+        'carry_q': carry_q,
+        'carry_page': carry_page,
+        'carry_pages': carry_pages,
+        'carry_page_start': carry_start + 1 if page_rows else 0,
+        'carry_page_end': carry_start + len(page_rows),
+        'carry_has_prev': carry_has_prev,
+        'carry_has_next': carry_has_next,
+        'carry_prev_page': carry_page - 1 if carry_has_prev else None,
+        'carry_next_page': carry_page + 1 if carry_has_next else None,
         'min_net_apr': float(settings.carry_min_net_apr_pct),
-        'actionable_count': sum(1 for r in rows if r['display_status'] == 'READY'),
-        'candidate_count': sum(1 for r in rows if r['display_status'] == 'CANDIDATE'),
+        'actionable_count': actionable_count,
+        'candidate_count': candidate_count,
         'settings': settings,
         'trade_mode': trade_mode,
         'job_id': str(request.GET.get('job_id') or ''),
@@ -1569,6 +1808,20 @@ def signals_desk_view(request):
         if not selected:
             return JsonResponse({'ok': False}, status=404)
         return render(request, 'market_moves.html', {'moves': panel(selected)})
+    if request.GET.get('fragment') == 'scan-details' and request.method == 'GET':
+        selected = ExchangeAccount.objects.filter(
+            user=request.user, pk=safe_int(request.GET.get('account_id')),
+        ).first()
+        pair = TradingPair.objects.filter(
+            exchange=selected, pk=safe_int(request.GET.get('pair_id')), is_active=True,
+        ).first() if selected else None
+        if not selected or pair is None:
+            return JsonResponse({'ok': False}, status=404)
+        return render(
+            request,
+            'signals_scan_details.html',
+            _scan_details_fragment_context(selected, pair, request.GET),
+        )
     global_settings = SystemGlobalSettings.get_settings()
     risk_policy = RiskManager.get_active_policy()
 
@@ -2146,7 +2399,7 @@ def signals_desk_view(request):
         )
         pending_proposals.append(cards[prop.pk])
 
-    archived_qs = (
+    archived_base_qs = (
         TradeProposal.objects.filter(
             account=account, account__user=request.user,
             status__in=('EXPIRED', 'REJECTED', 'CONFIRMED', 'FAILED'),
@@ -2156,9 +2409,21 @@ def signals_desk_view(request):
     )
     # Сводка считается по всему архиву, а не по видимой странице: иначе
     # старые исходы молча выпадают из PnL и статистике нельзя верить.
-    archived_all = list(archived_qs)
+    archived_all = list(archived_base_qs)
     archive_stats = SignalOutcomeEvaluator.summarize(archived_all)
-    archived_raw = archived_all[:50]
+    archive_filter = (request.GET.get('archive_filter') or 'all').strip().lower()
+    if archive_filter not in ARCHIVE_FILTERS:
+        archive_filter = 'all'
+    archive_filter_qs = archived_base_qs.filter(_archive_filter_q(archive_filter))
+    archive_filtered_total = archive_filter_qs.count()
+    archive_pages = max(1, (archive_filtered_total + ARCHIVE_PAGE_SIZE - 1) // ARCHIVE_PAGE_SIZE)
+    archive_page = safe_int(request.GET.get('archive_page')) or 1
+    if archive_page < 1:
+        archive_page = 1
+    if archive_page > archive_pages:
+        archive_page = archive_pages
+    archive_start_index = (archive_page - 1) * ARCHIVE_PAGE_SIZE
+    archived_raw = list(archive_filter_qs[archive_start_index:archive_start_index + ARCHIVE_PAGE_SIZE])
     archived_proposals = []
     for arch in archived_raw:
         ann = _annotate_proposal(arch, account=account, risk_policy=risk_policy)
@@ -2183,6 +2448,10 @@ def signals_desk_view(request):
                 str(getattr(arch, 'outcome_entry_type', '') or '').strip().upper(), ''
             ),
         })
+    archive_page_start = archive_start_index + 1 if archived_proposals else 0
+    archive_page_end = archive_start_index + len(archived_proposals)
+    archive_has_prev = archive_page > 1
+    archive_has_next = archive_page < archive_pages
 
     raw_open_manual = (
         Position.objects.filter(account=account, mode='MANUAL', status='OPEN')
@@ -2241,6 +2510,7 @@ def signals_desk_view(request):
         strategy_mode=radar_strategy,
         global_settings=global_settings,
         metric_by_pair=latest_metrics_by_pair,
+        compute_missing=False,
     )
     is_watchlist = str(radar_strategy or '').upper() == 'WATCHLIST'
 
@@ -2290,6 +2560,23 @@ def signals_desk_view(request):
         else:
             funding_pct = None
 
+        live_scans.append({
+            'pair': p,
+            'scan': scan,
+            'reconcile_status': reconcile_status,
+            'proposal_id': matched_prop.id if matched_prop else None,
+            'has_open_position': has_open,
+            'has_card': matched_prop is not None,
+            'mark_price': mark_price,
+            'funding_pct': funding_pct,
+            'updated_at': metric.timestamp if metric else (snap.computed_at if snap else None),
+            '_matched_prop': matched_prop,
+        })
+
+    def _finalize_live_scan(row):
+        matched_prop = row.pop('_matched_prop', None)
+        scan = row['scan']
+        p = row['pair']
         ai_row = None
         if matched_prop is not None:
             # Обратный OneToOne без связанной строки бросает исключение, а не
@@ -2300,24 +2587,16 @@ def signals_desk_view(request):
                 verdict = None
             if verdict is not None:
                 ai_row = _ai_verdict_row(verdict)
-
-        live_scans.append({
-            'pair': p,
+        mark_price = row['mark_price']
+        row.update({
             'display_symbol': _display_symbol(p.symbol)[0],
-            'scan': scan,
             'tf_matrix': scan.get('tf_matrix') or [],
             'signal_at_display': _fmt_signal_dt(scan.get('signal_at')),
-            'reconcile_status': reconcile_status,
-            'proposal_id': matched_prop.id if matched_prop else None,
             'proposal_created_display': _fmt_signal_dt(matched_prop.created_at) if matched_prop else '',
-            'has_open_position': has_open,
             'ai': ai_row,
-            'has_card': matched_prop is not None,
-            'mark_price': mark_price,
             'mark_price_fmt': _fmt_price(mark_price) if mark_price else None,
-            'funding_pct': funding_pct,
-            'updated_at': metric.timestamp if metric else (snap.computed_at if snap else None),
         })
+        return row
 
     for p in pair_list:
         snap = snap_by_pair.get(p.id)
@@ -2356,6 +2635,20 @@ def signals_desk_view(request):
         r['pair'].symbol,
         str(r['scan'].get('timeframe') or ''),
     ))
+    live_scans_total = len(live_scans)
+    live_scans_pages = max(1, (live_scans_total + LIVE_SCANS_PAGE_SIZE - 1) // LIVE_SCANS_PAGE_SIZE)
+    live_scans_page = safe_int(request.GET.get('lr_page')) or 1
+    if live_scans_page < 1:
+        live_scans_page = 1
+    if live_scans_page > live_scans_pages:
+        live_scans_page = live_scans_pages
+    live_scans_start = (live_scans_page - 1) * LIVE_SCANS_PAGE_SIZE
+    live_scans_page_rows = [
+        _finalize_live_scan(row)
+        for row in live_scans[live_scans_start:live_scans_start + LIVE_SCANS_PAGE_SIZE]
+    ]
+    live_scans_has_prev = live_scans_page > 1
+    live_scans_has_next = live_scans_page < live_scans_pages
     radar_counts = {
         'total': len(live_scans),
         'signals': radar_long + radar_short,
@@ -2535,6 +2828,14 @@ def signals_desk_view(request):
             .first()
         )
 
+    passed_empty_reason = (
+        _signals_passed_empty_reason(
+            account, plan_links, plan_other_account, groups, raw_proposals,
+        )
+        if tab == 'passed' and not groups['passed'] else None
+    )
+    signal_breakdown = _signals_breakdown(raw_proposals, groups)
+
     study_only = request.GET.get('compare') == 'study'
     ideas = SignalIdea.objects.filter(account=account, pair__exchange=account)
     if study_only:
@@ -2561,17 +2862,37 @@ def signals_desk_view(request):
         'observed_radar': [row for row in groups['observed'] if not row['obj']],
         'archived_proposals': archived_proposals,
         'archive_stats': archive_stats,
+        'archive_filter': archive_filter,
+        'archive_filtered_total': archive_filtered_total,
+        'archive_page': archive_page,
+        'archive_pages': archive_pages,
+        'archive_page_start': archive_page_start,
+        'archive_page_end': archive_page_end,
+        'archive_has_prev': archive_has_prev,
+        'archive_has_next': archive_has_next,
+        'archive_prev_page': archive_page - 1 if archive_has_prev else None,
+        'archive_next_page': archive_page + 1 if archive_has_next else None,
         'outcome_label_hint': _OUTCOME_LABEL_HINT,
         'manual_positions': manual_positions,
         'closed_manual_positions': closed_manual_positions,
         'closed_manual_pnl': closed_manual_pnl.quantize(Decimal('0.01')),
-        'live_scans': live_scans,
+        'live_scans': live_scans_page_rows,
+        'live_scans_total': live_scans_total,
+        'live_scans_page': live_scans_page,
+        'live_scans_pages': live_scans_pages,
+        'live_scans_page_size': LIVE_SCANS_PAGE_SIZE,
+        'live_scans_has_prev': live_scans_has_prev,
+        'live_scans_has_next': live_scans_has_next,
+        'live_scans_prev_page': live_scans_page - 1 if live_scans_has_prev else None,
+        'live_scans_next_page': live_scans_page + 1 if live_scans_has_next else None,
         'radar_counts': radar_counts,
         'radar_tf': radar_tf,
         'radar_tf_options': radar_tf_options,
         'radar_strategy': radar_strategy,
         'plan_rows': plan_rows,
         'plan_other_account': plan_other_account,
+        'passed_empty_reason': passed_empty_reason,
+        'signal_breakdown': signal_breakdown,
         'ai_shadow': ai_shadow,
         'ai_configured': ai_configured,
         'ai_status_error': ai_status_error,
@@ -2701,6 +3022,17 @@ def api_signals_live_view(request):
     hb = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
     last_hb = timezone.localtime(hb.last_seen).strftime('%d.%m %H:%M') if hb and hb.last_seen else ''
     snapshots_age_minutes, snapshots_stale = _snapshot_freshness_for_account(account)
+    from apps.core.scheduler_observability import scheduler_state_payload
+
+    activity = RuntimeServiceManager.scheduler_activity()
+    effective_payload = scheduler_state_payload(legacy_activity=activity)
+    scheduler_payload = {
+        **effective_payload,
+        'interval_min': scheduler_status.get('interval_min') or 5,
+        'last_heartbeat_display': last_hb,
+        'snapshots_age_minutes': snapshots_age_minutes,
+        'snapshots_stale': snapshots_stale,
+    }
     return JsonResponse({
         'ok': True,
         'pending_ids': [p.id for p in pending],
@@ -2713,12 +3045,5 @@ def api_signals_live_view(request):
         'tz_label': _tz_short_label(),
         'radar_snapshot_age_minutes': snapshots_age_minutes,
         'radar_snapshots_stale': snapshots_stale,
-        'scheduler': {
-            'running': bool(scheduler_status.get('running')) or RuntimeServiceManager.external_scheduler_active(),
-            'external': RuntimeServiceManager.external_scheduler_active(),
-            'interval_min': scheduler_status.get('interval_min') or 5,
-            'last_heartbeat_display': last_hb,
-            'snapshots_age_minutes': snapshots_age_minutes,
-            'snapshots_stale': snapshots_stale,
-        },
+        'scheduler': scheduler_payload,
     })

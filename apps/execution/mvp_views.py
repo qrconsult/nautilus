@@ -1089,6 +1089,18 @@ def api_system_services(request):
             scheduler['last_status'] = 'Остановлен (процесс не найден)'
         heartbeat['fresh'] = activity['heartbeat_fresh']
         heartbeat['process_alive'] = activity['process_alive']
+        from apps.core.scheduler_observability import scheduler_state_payload
+
+        effective_payload = scheduler_state_payload(legacy_activity=activity)
+        scheduler.update(effective_payload)
+        heartbeat.update({
+            'state': effective_payload['state'],
+            'reason_code': effective_payload['reason_code'],
+            'heartbeat_state': effective_payload['heartbeat_state'],
+            'heartbeat_age_seconds': effective_payload['heartbeat_age_seconds'],
+            'enrollment_complete': effective_payload['enrollment_complete'],
+            'lease_domain_id': effective_payload['lease_domain_id'],
+        })
         services['scheduler'] = scheduler
         return JsonResponse({'ok': True, 'services': services})
     if request.method != 'POST':
@@ -1123,7 +1135,10 @@ def api_system_services(request):
                         'pid': launched['pid'],
                         'status': launched['status'],
                     })
-                stopped = stop_worker()
+                manual = bool(
+                    data.get('manual_confirmed') or data.get('confirm_stale')
+                )
+                stopped = stop_worker(manual_confirmed=manual)
                 return JsonResponse({
                     'ok': True, 'stopped': True, 'pid': stopped['pid'],
                 })
@@ -1139,7 +1154,14 @@ def api_system_services(request):
                         "Планировщик уже работает внешним процессом; повторный запуск заблокирован.",
                         409,
                     )
-                RuntimeServiceManager.start_loop(service, interval_min=data.get('interval_min'))
+                try:
+                    RuntimeServiceManager.start_loop(service, interval_min=data.get('interval_min'))
+                except Exception as exc:
+                    from scheduler_safety.guard import StartRejected
+
+                    if isinstance(exc, StartRejected):
+                        return _error(str(exc), 409)
+                    raise
             elif action == 'stop':
                 RuntimeServiceManager.stop_loop(service)
             else:

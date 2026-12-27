@@ -529,6 +529,7 @@ def api_terminal_bootstrap(request):
         strategy_mode=eff_mode,
         global_settings=global_settings,
         metric_by_pair=metric_by_pair,
+        compute_missing=False,
     )
 
     open_pos_pair_ids = set(
@@ -582,6 +583,10 @@ def api_terminal_bootstrap(request):
         })
 
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
+    preferences = profile.get_terminal_preferences(account.id)
+    favorite_symbols = set(preferences['favorite_symbols'])
+    for row in watchlist:
+        row['is_favorite'] = row['symbol'] in favorite_symbols
     policy = RiskManager.get_active_policy()
 
     open_positions = (
@@ -633,7 +638,7 @@ def api_terminal_bootstrap(request):
         ),
         'empty_action': None if pair else 'refresh_data',
         'watchlist': watchlist,
-        'preferences': profile.get_terminal_preferences(),
+        'preferences': preferences,
         'is_staff': bool(request.user.is_staff),
         'global_settings': {
             'execution_mode': global_settings.execution_mode,
@@ -696,10 +701,15 @@ def api_terminal_chart(request):
     else:
         indicators = [k.strip() for k in raw_indicators.split(',') if k.strip() in ALLOWED_INDICATORS]
     fetch = request.GET.get('fetch', '1') != '0'
+    raw_limit = request.GET.get('limit')
+    try:
+        chart_limit = max(50, min(int(raw_limit), 5000)) if raw_limit is not None else 2000
+    except (TypeError, ValueError):
+        chart_limit = 2000
 
     try:
         payload = dict(compute_chart_payload(
-            pair, timeframe, indicators, fetch_if_missing=fetch,
+            pair, timeframe, indicators, limit=chart_limit, fetch_if_missing=fetch,
         ))
     except ValueError as exc:
         return _error(exc, 400)
@@ -725,7 +735,7 @@ def api_terminal_chart(request):
         gate = ResearchGate.status_for_pair(
             pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
         )
-        arbiter = SignalArbiter.evaluate(signal, account=account)
+        arbiter = SignalArbiter.evaluate(signal, account=account, use_remote_embeddings=False)
         snapshot = get_pair_market_snapshot(pair)
         policy = RiskManager.get_active_policy()
         trade_card = _json_safe(
@@ -734,6 +744,7 @@ def api_terminal_chart(request):
     payload.update({
         'ok': True,
         'is_active': bool(pair.is_active),
+        'bars_count': len(payload.get('candles') or []),
         'price_lines': price_lines,
         'markers': markers,
         'signal': signal,
@@ -755,6 +766,44 @@ def api_terminal_preferences(request):
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
     current = profile.get_terminal_preferences()
     updated = dict(current)
+    raw_preferences = (
+        profile.terminal_preferences if isinstance(profile.terminal_preferences, dict) else {}
+    )
+
+    favorite_account = None
+    if 'favorite_symbols' in data:
+        _, favorite_account = _resolve_user_account(request.user, data.get('account_id'))
+        raw_favorites = data.get('favorite_symbols')
+        if not isinstance(raw_favorites, list):
+            return _error("favorite_symbols должен быть списком символов.", 400)
+        requested = []
+        seen_symbols = set()
+        for value in raw_favorites:
+            if not isinstance(value, str):
+                continue
+            symbol = value.strip()
+            if symbol and len(symbol) <= 64 and symbol not in seen_symbols:
+                requested.append(symbol)
+                seen_symbols.add(symbol)
+        if len(requested) > 500:
+            return _error("Можно сохранить не более 500 избранных тикеров на счёт.", 400)
+        available = set(
+            TradingPair.objects.filter(
+                exchange=favorite_account, is_active=True, symbol__in=requested,
+            ).values_list('symbol', flat=True)
+        )
+        unknown = [symbol for symbol in requested if symbol not in available]
+        if unknown:
+            return _error(f"Тикер не найден среди активных пар счёта: {unknown[0]}.", 400)
+        favorite_map = raw_preferences.get('favorite_symbols_by_account')
+        favorite_map = dict(favorite_map) if isinstance(favorite_map, dict) else {}
+        favorite_map[str(favorite_account.id)] = requested
+        updated['favorite_symbols_by_account'] = favorite_map
+        updated['favorite_symbols'] = requested
+    elif isinstance(raw_preferences.get('favorite_symbols_by_account'), dict):
+        # Regular preference saves (timeframe, chart engine, etc.) must not
+        # erase the account-scoped favorites stored alongside them.
+        updated['favorite_symbols_by_account'] = raw_preferences['favorite_symbols_by_account']
 
     if 'timeframe' in data and data['timeframe'] in UserTradingProfile.ALLOWED_TERMINAL_TIMEFRAMES:
         updated['timeframe'] = data['timeframe']
@@ -789,7 +838,9 @@ def api_terminal_preferences(request):
     profile.save(update_fields=['terminal_preferences', 'trading_mode', 'updated_at'])
     return JsonResponse({
         'ok': True,
-        'preferences': profile.get_terminal_preferences(),
+        'preferences': profile.get_terminal_preferences(
+            favorite_account.id if favorite_account else None,
+        ),
         'trading_mode': profile.trading_mode,
         'trading_mode_synced': trade_mode_synced,
     })
@@ -1046,6 +1097,7 @@ def _take_signal(data: dict, user, global_settings) -> JsonResponse:
                 trailing_step_r=sig.get('step_r') or 1.0,
                 strategy_name=str(sig.get('strategy') or 'triple_supertrend'),
                 leverage=sig.get('recommended_leverage') or 1,
+                require_reduce_only_stop=bool(sig.get('require_reduce_only_stop', False)),
             )
         except Exception as exc:
             return _error(f"Не удалось открыть позицию: {exc}", 400)

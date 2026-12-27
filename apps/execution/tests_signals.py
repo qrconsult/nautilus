@@ -18,7 +18,7 @@ from apps.execution.streaming import RealtimeMonitor
 from apps.market_data.models import Candle, DerivativesMetric
 from apps.market_data.tasks import run_market_data_scheduler
 from apps.risk.models import RiskSettings
-from apps.strategies.models import RadarSnapshot, SignalPlanLink
+from apps.strategies.models import RadarSnapshot, SignalPlanLink, SignalValidation
 from apps.strategies.services import (
     MeanReversionStrategy,
     TrendBreakoutStrategy,
@@ -26,6 +26,11 @@ from apps.strategies.services import (
     VolatilitySqueezeStrategy,
 )
 from apps.strategies.snapshots import RadarSnapshotService
+from scheduler_safety.tests.isolation_guard import (
+    reset_scheduler_env,
+    restore_scheduler_env,
+    snapshot_scheduler_env,
+)
 
 
 def validated_signal(pair, strategy, params):
@@ -45,6 +50,12 @@ def validated_signal(pair, strategy, params):
 
 class SignalCoPilotTests(TestCase):
     def setUp(self):
+        # Django test runner loads the local .env (lease mode/enrollment),
+        # unlike pytest conftest. Reset scheduler env for these signal-logic
+        # tests so direct scheduler calls use the sanctioned test-only opt-out.
+        self._scheduler_env = snapshot_scheduler_env()
+        reset_scheduler_env(allow_unguarded=True)
+        self.addCleanup(restore_scheduler_env, self._scheduler_env)
         self.user = User.objects.create_user(username="trader", password="secret")
         UserTradingProfile.objects.create(user=self.user, has_completed_onboarding=True)
         self.account = ExchangeAccount.objects.create(
@@ -615,6 +626,13 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.context["plan_rows"], [])
         self.assertIsNone(resp.context["plan_other_account"])
+        reason = resp.context["passed_empty_reason"]
+        self.assertIsNotNone(reason)
+        self.assertEqual(reason["code"], "no_plan_links")
+        self.assertIn("не включена ни одна связка", reason["detail"])
+        self.assertEqual(reason["action_url"], f"/signals/?account_id={self.account.id}&tab=observed")
+        self.assertContains(resp, 'data-reason-code="no_plan_links"')
+        self.assertContains(resp, "tab=observed")
 
     def test_signals_desk_points_to_account_that_holds_the_plan(self):
         from apps.strategies.models import SignalPlanLink
@@ -646,8 +664,454 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.context["plan_rows"], [])
         self.assertEqual(resp.context["plan_other_account"], research)
+        self.assertEqual(resp.context["passed_empty_reason"]["code"], "no_plan_links")
+        self.assertIn(research.name, resp.context["passed_empty_reason"]["detail"])
+        self.assertIn(f"account_id={research.id}", resp.context["passed_empty_reason"]["action_url"])
+        self.assertIn("tab=passed", resp.context["passed_empty_reason"]["action_url"])
         self.assertContains(resp, "Рабочий набор настроен на счёте")
         self.assertContains(resp, f"?account_id={research.id}")
+
+    def test_signals_desk_passed_empty_reason_no_validation(self):
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy="trend_breakout", timeframe="1d",
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}&tab=passed")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["passed"], [])
+        reason = resp.context["passed_empty_reason"]
+        self.assertEqual(reason["code"], "no_validation")
+        self.assertIn("walk-forward", reason["detail"])
+        self.assertIn("SignalValidation", reason["detail"])
+        self.assertContains(resp, 'data-reason-code="no_validation"')
+        self.assertContains(resp, f"/research/?account_id={self.account.id}")
+
+    def test_signals_desk_passed_empty_reason_validation_failed(self):
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy="trend_breakout", timeframe="1d",
+        )
+        SignalValidation.objects.create(
+            pair=self.pair,
+            strategy="trend_breakout",
+            timeframe="1d",
+            engine_version="wf-v1",
+            data_end=timezone.now(),
+            status="FAILED",
+            failure_reason="OOS отрицательный",
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}&tab=passed")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["passed"], [])
+        reason = resp.context["passed_empty_reason"]
+        self.assertEqual(reason["code"], "validation_failed")
+        self.assertIn("OOS отрицательный", reason["detail"])
+        self.assertIn("PASSED 0 из 1", reason["detail"])
+        self.assertContains(resp, 'data-reason-code="validation_failed"')
+
+    def test_signals_desk_passed_empty_reason_gate_rejected(self):
+        SignalPlanLink.objects.create(
+            pair=self.pair, strategy="trend_breakout", timeframe="1d",
+        )
+        SignalValidation.objects.create(
+            pair=self.pair,
+            strategy="trend_breakout",
+            timeframe="1d",
+            engine_version="wf-v1",
+            data_end=timezone.now(),
+            status="PASSED",
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}&tab=passed")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["passed"], [])
+        reason = resp.context["passed_empty_reason"]
+        self.assertEqual(reason["code"], "gate_rejected")
+        self.assertIn("Research Gate", reason["detail"])
+        self.assertContains(resp, 'data-reason-code="gate_rejected"')
+
+    def test_passed_empty_reason_is_none_when_passed_exists(self):
+        from apps.execution.views import _signals_passed_empty_reason
+
+        reason = _signals_passed_empty_reason(
+            self.account, [], None, {"passed": [{"obj": object()}]}, [],
+        )
+
+        self.assertIsNone(reason)
+
+    def test_signals_breakdown_contract_and_overlap(self):
+        from apps.execution.views import _signals_breakdown
+        from types import SimpleNamespace
+
+        pending_1 = SimpleNamespace(pk=101)
+        pending_2 = SimpleNamespace(pk=102)
+        pending_3 = SimpleNamespace(pk=103)
+        passed_1 = SimpleNamespace(pk=104)
+        groups = {
+            "passed": [{"obj": passed_1}],
+            "observed": [
+                {"obj": pending_2},
+                {"obj": None},
+                {"obj": None},
+            ],
+        }
+
+        breakdown = _signals_breakdown(
+            [pending_1, pending_2, pending_3], groups,
+        )
+
+        self.assertEqual(breakdown["pending_total"], 3)
+        self.assertEqual(breakdown["passed_total"], 1)
+        self.assertEqual(breakdown["observed_cards_total"], 1)
+        self.assertEqual(breakdown["radar_ideas_total"], 2)
+        self.assertEqual(breakdown["observed_total"], 3)
+        self.assertEqual(
+            breakdown["observed_total"],
+            breakdown["observed_cards_total"] + breakdown["radar_ideas_total"],
+        )
+        self.assertEqual(breakdown["pending_observed_overlap"], 1)
+        self.assertEqual(breakdown["pending_passed_overlap"], 0)
+
+    def test_signals_page_separates_categories_and_overlap(self):
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("100.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            take_profit_price=Decimal("110.00"),
+            signal={"strategy": "trend_breakout", "timeframe": "4h", "params": {}},
+            expires_at=timezone.now() + timedelta(hours=4),
+            status="PENDING",
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}&tab=observed")
+
+        self.assertEqual(resp.status_code, 200)
+        breakdown = resp.context["signal_breakdown"]
+        self.assertEqual(breakdown["pending_total"], 1)
+        self.assertEqual(breakdown["passed_total"], 0)
+        self.assertEqual(breakdown["observed_cards_total"], 1)
+        self.assertEqual(breakdown["pending_observed_overlap"], 1)
+        self.assertEqual(
+            breakdown["observed_total"],
+            breakdown["observed_cards_total"] + breakdown["radar_ideas_total"],
+        )
+        self.assertContains(resp, 'id="signalBreakdown"')
+        self.assertContains(resp, 'data-pending-total="1"')
+        self.assertContains(resp, 'data-observed-cards-total="1"')
+        self.assertContains(resp, 'data-pending-observed-overlap="1"')
+        self.assertContains(resp, 'id="radarIdeasSection"')
+        self.assertContains(resp, "Total Observed")
+        self.assertContains(resp, "независимые категории")
+
+    def test_signals_kpi_uses_radar_action_label_and_semantics(self):
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "LONG/SHORT радара")
+        self.assertNotContains(resp, "Готовых входов")
+        self.assertContains(resp, "действие радара, не Passed")
+        self.assertContains(resp, "не карточки, прошедшие проверку Research Gate")
+        self.assertIn("signals", resp.context["radar_counts"])
+        self.assertIn("total", resp.context["radar_counts"])
+
+    def test_signals_counter_reports_cards_radar_and_total_observed(self):
+        TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("100.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            take_profit_price=Decimal("110.00"),
+            signal={"strategy": "trend_breakout", "timeframe": "4h", "params": {}},
+            expires_at=timezone.now() + timedelta(hours=4),
+            status="PENDING",
+        )
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}&tab=observed")
+
+        self.assertEqual(resp.status_code, 200)
+        breakdown = resp.context["signal_breakdown"]
+        html = resp.content.decode("utf-8")
+        self.assertIn('id="activeSignalsCountBadge"', html)
+        self.assertIn('data-tab="observed"', html)
+        self.assertIn('data-cards-total="1"', html)
+        self.assertIn(f'data-radar-ideas-total="{breakdown["radar_ideas_total"]}"', html)
+        self.assertIn(f'data-observed-total="{breakdown["observed_total"]}"', html)
+        self.assertIn("Карточки: 1 из 1", html)
+        self.assertIn("Radar Ideas:", html)
+        self.assertIn("Total Observed:", html)
+        self.assertIn("Pending и Observed cards пересекаются", html)
+        self.assertNotIn("Показано 1 из 1", html)
+
+    def test_signals_counter_empty_list_has_no_misleading_badge(self):
+        self.client.force_login(self.user)
+
+        resp = self.client.get(f"/signals/?account_id={self.account.id}&tab=passed")
+
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+        self.assertIn('id="signalBreakdown"', html)
+        self.assertNotIn('id="activeSignalsCountBadge"', html)
+        self.assertNotIn("Показано 0 из 0", html)
+        self.assertIn('id="passedEmptyReason"', html)
+
+    def _create_radar_snapshot(self, symbol, mode, tf_reason="TF_REASON_MARKER"):
+        pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol=symbol,
+            base_asset=symbol.split("/")[0],
+            quote_asset="USDT",
+            min_notional=Decimal("5.0"),
+            is_active=True,
+        )
+        RadarSnapshot.objects.create(
+            account=self.account,
+            pair=pair,
+            strategy_mode=mode,
+            action="HOLD",
+            timeframe="1d",
+            computed_at=timezone.now(),
+            scan_payload={
+                "action": "HOLD",
+                "strategy": "trend_breakout",
+                "strategy_label": "Trend Breakout",
+                "timeframe": "1d",
+                "reason": "test hold",
+                "tf_matrix": [
+                    {
+                        "tf_display": "1h",
+                        "action": "HOLD",
+                        "strategy_label": "Trend Breakout",
+                        "reason": tf_reason,
+                    },
+                ],
+            },
+        )
+        return pair
+
+    @patch("apps.execution.views.LIVE_SCANS_PAGE_SIZE", new=2)
+    def test_signals_live_scans_server_pagination_preserves_rows_and_totals(self):
+        mode = (SystemGlobalSettings.get_settings().strategy_mode or "AUTO").upper()
+        pairs = [self.pair]
+        pairs.append(self._create_radar_snapshot("AAA/USDT:USDT", mode))
+        pairs.append(self._create_radar_snapshot("ZZZ/USDT:USDT", mode))
+        self.client.force_login(self.user)
+
+        resp1 = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_strategy={mode}&radar_tf=ALL&tab=observed"
+        )
+        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp1.context["live_scans_total"], 3)
+        self.assertEqual(resp1.context["live_scans_pages"], 2)
+        self.assertEqual(resp1.context["live_scans_page"], 1)
+        self.assertEqual(len(resp1.context["live_scans"]), 2)
+        self.assertEqual(resp1.context["radar_counts"]["total"], 3)
+        html1 = resp1.content.decode("utf-8")
+        self.assertIn("Строки радара: 2 из 3", html1)
+        self.assertIn("страница 1 из 2", html1)
+        self.assertIn("lr_page=2", html1)
+
+        resp2 = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_strategy={mode}&radar_tf=ALL&tab=observed&lr_page=2"
+        )
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(resp2.context["live_scans_page"], 2)
+        self.assertEqual(len(resp2.context["live_scans"]), 1)
+        all_pair_ids = [
+            r["pair"].id for r in resp1.context["live_scans"] + resp2.context["live_scans"]
+        ]
+        self.assertEqual(sorted(all_pair_ids), sorted(p.id for p in pairs))
+        self.assertEqual(len(all_pair_ids), len(set(all_pair_ids)))
+
+        clamped = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_strategy={mode}&radar_tf=ALL&lr_page=999"
+        )
+        self.assertEqual(clamped.context["live_scans_page"], 2)
+        invalid = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_strategy={mode}&radar_tf=ALL&lr_page=bad"
+        )
+        self.assertEqual(invalid.context["live_scans_page"], 1)
+        passed = self.client.get(
+            f"/signals/?account_id={self.account.id}&tab=passed&radar_strategy={mode}"
+            "&radar_tf=ALL&side_filter=LONG"
+        )
+        self.assertEqual(passed.status_code, 200)
+        self.assertEqual(passed.context["live_scans_total"], 3)
+        self.assertEqual(len(passed.context["live_scans"]), 2)
+        self.assertContains(passed, "страница 1 из 2")
+        self.assertContains(passed, "side_filter=LONG")
+
+    def test_signals_scan_details_are_lazy_loaded_and_access_scoped(self):
+        mode = (SystemGlobalSettings.get_settings().strategy_mode or "AUTO").upper()
+        self._create_radar_snapshot("LAZY/USDT:USDT", mode, tf_reason="LAZY_DETAIL_MARKER")
+        self.client.force_login(self.user)
+
+        page = self.client.get(
+            f"/signals/?account_id={self.account.id}&radar_strategy={mode}&radar_tf=ALL&tab=observed"
+        )
+        self.assertEqual(page.status_code, 200)
+        html = page.content.decode("utf-8")
+        self.assertIn("Подробно по ТФ (1h–24h)", html)
+        self.assertIn("data-scan-details-url", html)
+        self.assertNotIn("LAZY_DETAIL_MARKER", html)
+
+        fragment = self.client.get(
+            f"/signals/?fragment=scan-details&account_id={self.account.id}&pair_id={self.pair.id}"
+            f"&radar_strategy={mode}&radar_tf=ALL&strategy=trend_breakout&timeframe=1d"
+        )
+        self.assertEqual(fragment.status_code, 200)
+        # self.pair has no snapshot in this test; the disposable pair does.
+        lazy_pair = TradingPair.objects.get(exchange=self.account, symbol="LAZY/USDT:USDT")
+        fragment = self.client.get(
+            f"/signals/?fragment=scan-details&account_id={self.account.id}&pair_id={lazy_pair.id}"
+            f"&radar_strategy={mode}&radar_tf=ALL&strategy=trend_breakout&timeframe=1d"
+        )
+        self.assertEqual(fragment.status_code, 200)
+        self.assertIn("LAZY_DETAIL_MARKER", fragment.content.decode("utf-8"))
+
+        foreign = User.objects.create_user(username="foreign", password="pw")
+        self.client.force_login(foreign)
+        denied = self.client.get(
+            f"/signals/?fragment=scan-details&account_id={self.account.id}&pair_id={lazy_pair.id}"
+            f"&radar_strategy={mode}&radar_tf=ALL"
+        )
+        self.assertEqual(denied.status_code, 404)
+
+    def _create_archived_proposal(self, status, outcome_status, pnl, hours_ago):
+        now = timezone.now()
+        return TradeProposal.objects.create(
+            account=self.account,
+            pair=self.pair,
+            mode="MANUAL",
+            side="LONG",
+            size_usd=Decimal("100.00"),
+            entry_price=Decimal("100.00"),
+            stop_loss_price=Decimal("95.00"),
+            take_profit_price=Decimal("110.00"),
+            status=status,
+            signal={"strategy": "triple_supertrend", "timeframe": "4h"},
+            expires_at=now - timedelta(hours=hours_ago),
+            decided_at=now - timedelta(hours=hours_ago),
+            outcome_status=outcome_status,
+            outcome_mode="SIMULATED",
+            outcome_is_final=outcome_status in (
+                "TP_HIT", "SL_HIT", "BREAKEVEN", "TRAILING_PROFIT",
+                "TIME_EXIT_WIN", "TIME_EXIT_LOSS",
+            ),
+            outcome_pnl_usd=pnl,
+        )
+
+    @patch("apps.execution.views.ARCHIVE_PAGE_SIZE", new=2)
+    def test_archive_server_pagination_filters_and_full_stats(self):
+        created = [
+            self._create_archived_proposal("CONFIRMED", "TP_HIT", Decimal("10"), 1),
+            self._create_archived_proposal("EXPIRED", "SL_HIT", Decimal("-5"), 2),
+            self._create_archived_proposal("REJECTED", "NO_DATA", None, 3),
+            self._create_archived_proposal("EXPIRED", "BREAKEVEN", Decimal("0"), 4),
+            self._create_archived_proposal("FAILED", "TP_HIT", Decimal("2"), 5),
+        ]
+        self.client.force_login(self.user)
+
+        page1 = self.client.get(
+            f"/signals/?account_id={self.account.id}&tab=observed"
+            "&radar_tf=1h&radar_strategy=AUTO&side_filter=LONG&archive_page=1"
+        )
+        self.assertEqual(page1.status_code, 200)
+        self.assertEqual(page1.context["archive_stats"]["total_archived"], 5)
+        self.assertEqual(page1.context["archive_filtered_total"], 5)
+        self.assertEqual(page1.context["archive_pages"], 3)
+        self.assertEqual(page1.context["archive_page"], 1)
+        self.assertEqual(len(page1.context["archived_proposals"]), 2)
+        html1 = page1.content.decode("utf-8")
+        self.assertIn("Показано 1–2 из 5", html1)
+        self.assertIn("Страница 1 из 3", html1)
+        self.assertIn("archive_page=2", html1)
+        self.assertIn("side_filter=LONG", html1)
+
+        page2 = self.client.get(
+            f"/signals/?account_id={self.account.id}&tab=observed"
+            "&radar_tf=1h&radar_strategy=AUTO&side_filter=LONG&archive_page=2"
+        )
+        self.assertEqual(page2.context["archive_stats"]["total_archived"], 5)
+        self.assertEqual(page2.context["archive_page"], 2)
+        self.assertEqual(len(page2.context["archived_proposals"]), 2)
+        page3 = self.client.get(
+            f"/signals/?account_id={self.account.id}&archive_page=3"
+        )
+        self.assertEqual(page3.context["archive_page"], 3)
+        self.assertEqual(len(page3.context["archived_proposals"]), 1)
+        all_ids = [
+            row["obj"].id
+            for resp in (page1, page2, page3)
+            for row in resp.context["archived_proposals"]
+        ]
+        self.assertEqual(sorted(all_ids), sorted(prop.id for prop in created))
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+
+        clamped = self.client.get(
+            f"/signals/?account_id={self.account.id}&archive_page=999"
+        )
+        self.assertEqual(clamped.context["archive_page"], 3)
+        invalid = self.client.get(
+            f"/signals/?account_id={self.account.id}&archive_page=bad"
+        )
+        self.assertEqual(invalid.context["archive_page"], 1)
+
+        for filter_key, expected_total in (
+            ("win", 2), ("loss", 1), ("taken", 1), ("missed", 4),
+        ):
+            resp = self.client.get(
+                f"/signals/?account_id={self.account.id}&tab=observed"
+                f"&archive_filter={filter_key}&archive_page=1"
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.context["archive_filter"], filter_key)
+            self.assertEqual(resp.context["archive_filtered_total"], expected_total)
+            self.assertEqual(resp.context["archive_stats"]["total_archived"], 5)
+            self.assertIn('id="archiveFilterTabs"', resp.content.decode("utf-8"))
+
+        missed2 = self.client.get(
+            f"/signals/?account_id={self.account.id}&tab=observed"
+            "&archive_filter=missed&archive_page=2"
+        )
+        self.assertEqual(missed2.context["archive_filtered_total"], 4)
+        self.assertEqual(missed2.context["archive_page"], 2)
+        self.assertEqual(len(missed2.context["archived_proposals"]), 2)
+
+    @patch("apps.execution.views.ARCHIVE_PAGE_SIZE", new=2)
+    def test_archive_empty_filter_page_keeps_archive_stats_and_filters(self):
+        self._create_archived_proposal("EXPIRED", "SL_HIT", Decimal("-5"), 1)
+        self.client.force_login(self.user)
+
+        resp = self.client.get(
+            f"/signals/?account_id={self.account.id}&archive_filter=win"
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["archive_stats"]["total_archived"], 1)
+        self.assertEqual(resp.context["archive_filtered_total"], 0)
+        self.assertEqual(resp.context["archived_proposals"], [])
+        html = resp.content.decode("utf-8")
+        self.assertIn('id="archiveFilterTabs"', html)
+        self.assertIn("В этой категории архивных сигналов пока нет.", html)
+        self.assertIn("archive_filter=all", html)
+        self.assertIn("Показано 0 из 0", html)
 
     def test_signals_desk_view_full_manual_workflow(self):
         self.user.is_staff = True
@@ -1371,7 +1835,10 @@ class SignalCoPilotTests(TestCase):
         self.assertContains(resp, "btnRefreshNow")
         self.assertContains(resp, "btnWorkerToggle")
         self.assertFalse(resp.context["worker_active"])
-        self.assertNotRegex(
+        # S4.6 fail-closed initial markup: controls stay disabled until the
+        # effective scheduler API confirms state and can_start.
+        self.assertContains(resp, "Проверка состояния планировщика")
+        self.assertRegex(
             resp.content.decode("utf-8"),
             r'id="btnRefreshNow"[^>]*\bdisabled\b',
         )
@@ -1382,8 +1849,10 @@ class SignalCoPilotTests(TestCase):
         with patch("apps.execution.views.read_launch", return_value=None):
             resp = self.client.get("/signals/")
         self.assertEqual(resp.status_code, 200)
-        self.assertNotContains(resp, "btnWorkerToggle")
-        self.assertNotContains(resp, "btnRefreshNow")
+        # Buttons are not rendered for non-staff. The JS source still refers
+        # to their IDs, so check the actual markup rather than raw substrings.
+        self.assertNotIn(b'id="btnWorkerToggle"', resp.content)
+        self.assertNotIn(b'id="btnRefreshNow"', resp.content)
 
     def test_signals_page_warns_about_cards_left_out_of_cycle(self):
         SystemHeartbeat.objects.update_or_create(
@@ -1455,12 +1924,17 @@ class SignalCoPilotTests(TestCase):
         self.client.force_login(self.user)
         with patch("apps.execution.views.read_launch", return_value=None):
             resp = self.client.get("/signals/")
+        # S4.6 supersedes the legacy heartbeat-driven "external worker" badge:
+        # initial controls are fail-closed and the effective scheduler API
+        # decides the final state in the browser. Legacy heartbeat flags must
+        # not enable the controls server-side.
         self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.context["worker_active"])
-        self.assertFalse(resp.context["worker_managed"])
-        self.assertIsNone(resp.context["worker_pid"])
-        self.assertContains(resp, "внешний воркер")
-        self.assertNotIn(b'id="btnWorkerToggle"', resp.content)
+        self.assertNotContains(resp, "внешний воркер")
+        self.assertContains(resp, "Проверка состояния планировщика")
+        self.assertRegex(
+            resp.content.decode("utf-8"),
+            r'id="btnWorkerToggle"[^>]*\bdisabled\b',
+        )
         self.assertRegex(
             resp.content.decode("utf-8"),
             r'id="btnRefreshNow"[^>]*\bdisabled\b',

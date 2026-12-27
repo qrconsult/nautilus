@@ -208,10 +208,12 @@ class SystemGlobalSettings(models.Model):
 
     @classmethod
     def get_settings(cls):
-        obj = cls.objects.first()
-        if not obj:
-            obj = cls.objects.create()
-        return obj
+        obj = cls.objects.order_by('pk').first()
+        if obj is not None:
+            return obj
+        # A fixed primary key makes concurrent first-run requests converge on
+        # one row instead of creating multiple global settings records.
+        return cls.objects.get_or_create(pk=1)[0]
 
 
 class UserTradingProfile(models.Model):
@@ -230,6 +232,7 @@ class UserTradingProfile(models.Model):
         'ema20', 'ema50', 'ema200', 'triple_supertrend',
         'bollinger', 'donchian', 'volume', 'rsi14', 'wavetrend',
         'patterns', 'figures', 'forecast_cone', 'macro_forecast_cone',
+        'alts_strategy', 'safety_trade', 'trader_01', 'dca_pifagor',
     )
     ALLOWED_TERMINAL_TIMEFRAMES = ('15m', '1h', '4h', '12h', '1d')
     ALLOWED_TERMINAL_TRADE_MODES = ('MANUAL', 'PAPER', 'LIVE')
@@ -286,7 +289,7 @@ class UserTradingProfile(models.Model):
         verbose_name = "Торговый профиль пользователя"
         verbose_name_plural = "Торговые профили пользователей"
 
-    def get_terminal_preferences(self) -> dict:
+    def get_terminal_preferences(self, account_id=None) -> dict:
         raw = self.terminal_preferences if isinstance(self.terminal_preferences, dict) else {}
         prefs = {
             'timeframe': self.DEFAULT_TERMINAL_PREFERENCES['timeframe'],
@@ -295,6 +298,7 @@ class UserTradingProfile(models.Model):
             'indicators': list(self.DEFAULT_TERMINAL_PREFERENCES['indicators']),
             'bottom_tab': self.DEFAULT_TERMINAL_PREFERENCES['bottom_tab'],
             'right_tab': self.DEFAULT_TERMINAL_PREFERENCES['right_tab'],
+            'favorite_symbols': [],
         }
         if raw.get('timeframe') in self.ALLOWED_TERMINAL_TIMEFRAMES:
             prefs['timeframe'] = raw['timeframe']
@@ -314,6 +318,19 @@ class UserTradingProfile(models.Model):
                     seen.add(key)
                     clean_ind.append(key)
             prefs['indicators'] = clean_ind
+        favorites_by_account = raw.get('favorite_symbols_by_account')
+        account_favorites = (
+            favorites_by_account.get(str(account_id), [])
+            if account_id is not None and isinstance(favorites_by_account, dict)
+            else []
+        )
+        if isinstance(account_favorites, list):
+            seen_symbols = set()
+            prefs['favorite_symbols'] = [
+                symbol for symbol in account_favorites
+                if isinstance(symbol, str) and symbol and len(symbol) <= 64
+                and symbol not in seen_symbols and not seen_symbols.add(symbol)
+            ][:500]
         return prefs
 
     def __str__(self):

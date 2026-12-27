@@ -14,13 +14,27 @@
         </button>
     </div>
 
-    <div class="ds-alert ds-alert-info small mb-3">
-        <div>Данные: {{ data_as_of|default:"нет" }}
-            {% if freshness_warning %}
-            <span class="ds-badge ds-badge-warn ms-2">устарело</span>
-            <span class="ms-1">{{ freshness_warning }}</span>
+    <div class="ds-alert {% if freshness_warning %}ds-alert-warning{% else %}ds-alert-info{% endif %} small mb-3 js-freshness-banner"
+         id="arbitrageFreshness"
+         data-as-of="{{ data_as_of|default:'' }}"
+         data-freshness-state="{% if not data_as_of %}unknown{% elif freshness_warning %}stale{% else %}fresh{% endif %}">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            {% if not data_as_of %}
+            <span class="ds-badge ds-badge-muted" data-freshness-badge>UNKNOWN</span>
+            <span class="fw-semibold">дата среза недоступна</span>
+            {% elif freshness_warning %}
+            <span class="ds-badge ds-badge-warn" data-freshness-badge>STALE</span>
+            <span class="fw-semibold">данные устарели</span>
+            {% else %}
+            <span class="ds-badge ds-badge-long" data-freshness-badge>FRESH</span>
+            <span class="fw-semibold">данные актуальны</span>
             {% endif %}
+            <span class="small">Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет данных" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span></span>
+            <span class="small text-muted-ds" data-as-of-age>возраст: —</span>
         </div>
+        {% if freshness_warning %}
+        <div class="mt-1">{{ freshness_warning }}</div>
+        {% endif %}
         <div class="text-muted-ds mt-1">Ориентировочный нетто без вывода/перевода.</div>
         {% if cached_scan %}
         <div class="text-muted-ds mt-1">Пороги последнего скана: чистый спред ≥ {{ cached_scan.min_net_spread_pct|default:"0.15" }}%, прибыль ≥ ${{ cached_scan.min_profit_usd|default:"1.0" }}, комиссия {{ cached_scan.fee_round_trip_pct|default:"0.10" }}% туда-обратно.</div>
@@ -180,6 +194,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="/static/js/nautilus-freshness.js?v=20261225a"></script>
 <script>
 (function () {
     function esc(v) {

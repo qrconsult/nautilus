@@ -930,7 +930,7 @@
                         <div class="adv-model-input-row">
                             <input type="text" id="cfgProfileModel" class="ds-input" list="cfgProfileModelOptions" autocomplete="off" placeholder="Фильтр или ввод имени модели…">
                             <datalist id="cfgProfileModelOptions"></datalist>
-                            <button type="button" id="cfgProfileModels" class="ds-btn ds-btn-sm" title="Обновить список моделей у провайдера">↻</button>
+                            <button type="button" id="cfgProfileModels" class="ds-btn ds-btn-sm" title="Загрузить модели">Загрузить модели</button>
                         </div>
                         <select id="cfgProfileModelSelect" class="ds-select" aria-label="Выбор модели профиля">
                             <option value="">— выберите модель —</option>
@@ -1062,7 +1062,7 @@
                             <div class="d-flex gap-2">
                                 <input type="text" id="cfgModel" class="ds-input" list="cfgModelOptions" autocomplete="off" placeholder="Нажмите «Загрузить», чтобы увидеть модели">
                                 <datalist id="cfgModelOptions"></datalist>
-                                <button type="button" id="cfgModelRefresh" class="ds-btn ds-btn-sm" title="Запросить список моделей">↻</button>
+                                <button type="button" id="cfgModelRefresh" class="ds-btn ds-btn-sm" title="Загрузить модели">Загрузить модели</button>
                             </div>
                             <div id="cfgModelHint" class="small text-muted-ds mt-1"></div>
                         </div>
@@ -1439,6 +1439,10 @@
     var activeProviderModels = [];
     var profileModelsReqSeq = 0;
     var activeModelsReqSeq = 0;
+    var profileModelsLoadedKey = '';
+    var profileModelsInFlight = {};
+    var activeModelsLoaded = {};
+    var activeModelsInFlight = {};
 
     function isNonChatModel(name) {
         return /embed|clip|detector|guard|pii|translate/i.test(String(name || ''));
@@ -1539,13 +1543,22 @@
         var btn = document.getElementById('cfgModelRefresh');
         var backendEl = document.getElementById('cfgBackend');
         backend = backend || (backendEl ? backendEl.value : '') || (cfg && cfg.backend) || '';
-        if (!backend) return;
+        if (!backend) return Promise.resolve();
+        var cacheKey = String(backend);
+        if (!refresh && activeModelsLoaded[cacheKey]) {
+            if (hint) hint.textContent = 'Список моделей уже загружен. Нажмите «Загрузить модели», чтобы обновить.';
+            return Promise.resolve();
+        }
+        var inFlight = activeModelsInFlight[cacheKey];
+        if (inFlight && inFlight.seq === activeModelsReqSeq) {
+            return inFlight.promise;
+        }
         var seq = ++activeModelsReqSeq;
         if (btn) { btn.disabled = true; btn.textContent = '…'; }
         if (hint) hint.textContent = 'Запрашиваю список моделей у провайдера…';
         var url = '/api/advisor/config/?action=models&backend=' + encodeURIComponent(backend) + (refresh ? '&refresh=1' : '');
-        window.NautilusHTTP.fetchJson(url).then(function (d) {
-            if (seq !== activeModelsReqSeq) return;
+        var request = window.NautilusHTTP.fetchJson(url).then(function (d) {
+            if (seq !== activeModelsReqSeq) return d;
             var models = d.models || [];
             activeProviderModels = models;
             if (list) {
@@ -1568,15 +1581,35 @@
             if (modelEl && !modelEl.value && models.length) {
                 modelEl.value = models[0];
             }
+            if (d.ok) {
+                activeModelsLoaded[cacheKey] = true;
+            } else {
+                delete activeModelsLoaded[cacheKey];
+            }
+            return d;
         }).catch(function (err) {
             if (seq !== activeModelsReqSeq) return;
             activeProviderModels = [];
+            delete activeModelsLoaded[cacheKey];
             syncChatModelPicker('');
             if (hint) hint.textContent = 'Список недоступен: ' + err.message;
         }).then(function () {
-            if (seq !== activeModelsReqSeq) return;
-            if (btn) { btn.disabled = false; btn.textContent = '↻'; }
+            if (seq === activeModelsReqSeq && btn) {
+                btn.disabled = false;
+                btn.textContent = 'Загрузить модели';
+            }
         });
+        activeModelsInFlight[cacheKey] = {seq: seq, promise: request};
+        request.then(function () {
+            if (activeModelsInFlight[cacheKey] && activeModelsInFlight[cacheKey].promise === request) {
+                delete activeModelsInFlight[cacheKey];
+            }
+        }, function () {
+            if (activeModelsInFlight[cacheKey] && activeModelsInFlight[cacheKey].promise === request) {
+                delete activeModelsInFlight[cacheKey];
+            }
+        });
+        return request;
     }
 
     function renderActiveProviderBanner() {
@@ -1597,6 +1630,8 @@
 
     function applyConfigToForm(c) {
         cfg = c || cfg;
+        activeModelsLoaded = {};
+        activeModelsInFlight = {};
         if (document.getElementById('cfgBackend')) {
             document.getElementById('cfgBackend').value = cfg.backend || 'quant_local';
             document.getElementById('cfgModel').value = cfg.model || '';
@@ -1766,6 +1801,7 @@
         var clearEl = document.getElementById('cfgProfileClearKey');
         if (clearEl) clearEl.checked = false;
         profileModelsCache = [];
+        profileModelsLoadedKey = '';
         syncProfileModelPicker('');
         var hint = document.getElementById('cfgProfileModelHint');
         if (hint) hint.textContent = 'Выберите модель из списка или введите имя вручную.';
@@ -1786,9 +1822,10 @@
         var clearEl = document.getElementById('cfgProfileClearKey');
         if (clearEl) clearEl.checked = false;
         profileModelsCache = [];
+        profileModelsLoadedKey = '';
         syncProfileModelPicker('');
         var hint = document.getElementById('cfgProfileModelHint');
-        if (hint) hint.textContent = 'Обновляю список моделей…';
+        if (hint) hint.textContent = 'Список моделей загрузится по кнопке «Загрузить модели» или при фокусе на селекторе.';
         renderProfileState(profile);
         syncProfileKindUi();
     }
@@ -1834,7 +1871,6 @@
     function refreshAdvisorConfig() {
         return window.NautilusHTTP.fetchJson('/api/advisor/config/').then(function (d) {
             applyConfigToForm(d.config || null);
-            loadProviderModels((cfg && cfg.backend) || 'quant_local', false);
         }).catch(function (err) {
             setProfileStatus('Не удалось обновить состояние советника: ' + err.message);
         });
@@ -1866,9 +1902,6 @@
             sel.value = found ? String(found.id) : '';
             fillProfileForm(found);
             syncLegacyProviderVisibility();
-            if (found) {
-                loadProfileModels(false);
-            }
         }).catch(function (err) {
             setProfileStatus('Не удалось загрузить список профилей: ' + err.message);
         });
@@ -2033,53 +2066,82 @@
     function loadProfileModels(forceRefresh) {
         var list = document.getElementById('cfgProfileModelOptions');
         var hint = document.getElementById('cfgProfileModelHint');
-        if (!list && !document.getElementById('cfgProfileModelSelect')) return;
+        if (!list && !document.getElementById('cfgProfileModelSelect')) return Promise.resolve();
         var form = readProfileForm();
         if (savedKindChanged(form)) {
             profileModelsCache = [];
+            profileModelsLoadedKey = '';
             syncProfileModelPicker('');
             if (hint) hint.textContent = PROFILE_KIND_CHANGED_MSG;
-            return;
+            return Promise.resolve();
         }
         var draft = profileDraftFields(form);
         if (!draft.profile_id && draft.kind === 'openai_compat' && !draft.base_url) {
             profileModelsCache = [];
+            profileModelsLoadedKey = '';
             syncProfileModelPicker('');
             if (hint) hint.textContent = 'Укажите адрес API, чтобы загрузить список моделей.';
-            return;
+            return Promise.resolve();
+        }
+        var cacheKey = JSON.stringify([
+            draft.profile_id || '', draft.kind || '', draft.base_url || '', draft.api_key || ''
+        ]);
+        if (!forceRefresh && profileModelsLoadedKey === cacheKey) {
+            if (hint) hint.textContent = 'Список моделей уже загружен. Нажмите «Загрузить модели», чтобы обновить.';
+            return Promise.resolve();
+        }
+        var inFlight = profileModelsInFlight[cacheKey];
+        if (inFlight && inFlight.seq === profileModelsReqSeq) {
+            return inFlight.promise;
         }
         var seq = ++profileModelsReqSeq;
         draft.refresh = forceRefresh ? 1 : 0;
-        setBtnBusy('cfgProfileModels', true, '…', '↻');
+        setBtnBusy('cfgProfileModels', true, '…', 'Загрузить модели');
         if (hint) hint.textContent = 'Загружаю список моделей…';
         // POST, а не GET: черновой ключ в строке запроса попал бы в журналы
         // доступа сервера.
-        window.NautilusHTTP.fetchJson('/api/advisor/profiles/models/', {
+        var request = window.NautilusHTTP.fetchJson('/api/advisor/profiles/models/', {
             method: 'POST',
             body: draft
         }).then(function (d) {
-            if (seq !== profileModelsReqSeq) return;
+            if (seq !== profileModelsReqSeq) return d;
             var models = d.models || [];
             profileModelsCache = models;
             syncProfileModelPicker('');
             if (d && d.ok === false) {
+                profileModelsLoadedKey = '';
                 if (hint) hint.textContent = d.detail || 'Список моделей недоступен.';
-                return;
+                return d;
             }
+            profileModelsLoadedKey = cacheKey;
             var chatCnt = models.filter(function (name) { return !isNonChatModel(name); }).length;
             var note = models.length
                 ? ('Доступно моделей: ' + models.length + (chatCnt < models.length ? ' (чат: ' + chatCnt + ')' : ''))
                 : (d.detail || 'Список моделей пуст — введите имя вручную.');
             if (hint) hint.textContent = note;
+            return d;
         }).catch(function (err) {
             if (seq !== profileModelsReqSeq) return;
             profileModelsCache = [];
+            profileModelsLoadedKey = '';
             syncProfileModelPicker('');
             if (hint) hint.textContent = 'Список моделей недоступен: ' + err.message;
         }).then(function () {
-            if (seq !== profileModelsReqSeq) return;
-            setBtnBusy('cfgProfileModels', false, '…', '↻');
+            if (seq === profileModelsReqSeq) {
+                setBtnBusy('cfgProfileModels', false, '…', 'Загрузить модели');
+            }
         });
+        profileModelsInFlight[cacheKey] = {seq: seq, promise: request};
+        request.then(function () {
+            if (profileModelsInFlight[cacheKey] && profileModelsInFlight[cacheKey].promise === request) {
+                delete profileModelsInFlight[cacheKey];
+            }
+        }, function () {
+            if (profileModelsInFlight[cacheKey] && profileModelsInFlight[cacheKey].promise === request) {
+                delete profileModelsInFlight[cacheKey];
+            }
+        });
+        return request;
     }
 
     function runProfileTest(mode) {
@@ -2922,6 +2984,7 @@
         } else if (b === 'openai_compat') {
             if (!urlEl.value) urlEl.value = 'http://127.0.0.1:11434/v1';
         }
+        delete activeModelsLoaded[b];
         loadProviderModels(b, false);
     });
 
@@ -2955,7 +3018,6 @@
         }).then(function (d) {
             document.getElementById('cfgApiKey').value = '';
             applyConfigToForm(d.config);
-            loadProviderModels(d.config && d.config.backend, false);
             currentEffort = (d.config && d.config.reasoning_effort) || nextEffort;
             showReasoning = (d.config && d.config.show_reasoning !== undefined) ? !!d.config.show_reasoning : !!nextShow;
             try {
@@ -3000,31 +3062,59 @@
     var cfgProfileKindEl = document.getElementById('cfgProfileKind');
     if (cfgProfileKindEl) cfgProfileKindEl.addEventListener('change', function () {
         syncProfileKindUi();
-        var sel = document.getElementById('cfgProfileSelect');
-        if (sel && !sel.value && isCliKind(this.value)) {
-            loadProfileModels(false);
-        }
+        loadProfileModels(false);
     });
 
     var cfgProfileModelEl = document.getElementById('cfgProfileModel');
     var cfgProfileModelSel = document.getElementById('cfgProfileModelSelect');
-    if (cfgProfileModelEl) cfgProfileModelEl.addEventListener('input', function () {
-        syncProfileModelPicker(this.value);
-    });
-    if (cfgProfileModelSel) cfgProfileModelSel.addEventListener('change', function () {
-        if (cfgProfileModelEl) cfgProfileModelEl.value = this.value;
-        syncProfileModelPicker('');
+    if (cfgProfileModelEl) {
+        cfgProfileModelEl.addEventListener('input', function () {
+            syncProfileModelPicker(this.value);
+        });
+        cfgProfileModelEl.addEventListener('focus', function () {
+            loadProfileModels(false);
+        });
+    }
+    if (cfgProfileModelSel) {
+        cfgProfileModelSel.addEventListener('change', function () {
+            if (cfgProfileModelEl) cfgProfileModelEl.value = this.value;
+            syncProfileModelPicker('');
+        });
+        cfgProfileModelSel.addEventListener('focus', function () {
+            loadProfileModels(false);
+        });
+        cfgProfileModelSel.addEventListener('click', function () {
+            loadProfileModels(false);
+        });
+    }
+
+    var cfgModelEl = document.getElementById('cfgModel');
+    if (cfgModelEl) cfgModelEl.addEventListener('focus', function () {
+        var backend = (document.getElementById('cfgBackend') || {}).value || (cfg && cfg.backend) || '';
+        loadProviderModels(backend, false);
     });
 
     var advChatModelEl = document.getElementById('advChatModel');
     var advChatModelSel = document.getElementById('advChatModelSelect');
-    if (advChatModelEl) advChatModelEl.addEventListener('input', function () {
-        syncChatModelPicker(this.value);
-    });
-    if (advChatModelSel) advChatModelSel.addEventListener('change', function () {
-        if (advChatModelEl) advChatModelEl.value = this.value;
-        syncChatModelPicker('');
-    });
+    if (advChatModelEl) {
+        advChatModelEl.addEventListener('input', function () {
+            syncChatModelPicker(this.value);
+        });
+        advChatModelEl.addEventListener('focus', function () {
+            var backend = (document.getElementById('cfgBackend') || {}).value || (cfg && cfg.backend) || '';
+            loadProviderModels(backend, false);
+        });
+    }
+    if (advChatModelSel) {
+        advChatModelSel.addEventListener('change', function () {
+            if (advChatModelEl) advChatModelEl.value = this.value;
+            syncChatModelPicker('');
+        });
+        advChatModelSel.addEventListener('focus', function () {
+            var backend = (document.getElementById('cfgBackend') || {}).value || (cfg && cfg.backend) || '';
+            loadProviderModels(backend, false);
+        });
+    }
 
     var cfgProfileSaveAndActivateBtn = document.getElementById('cfgProfileSaveAndActivate');
     if (cfgProfileSaveAndActivateBtn) cfgProfileSaveAndActivateBtn.addEventListener('click', function () {
@@ -3193,7 +3283,6 @@
 
     applyConfigToForm(cfg);
     loadProfiles(cfg.profile_id ? String(cfg.profile_id) : '');
-    loadProviderModels(cfg.backend || 'quant_local', false);
     syncReasoningControls();
     renderQueuePanel();
     document.querySelectorAll('.adv-answer-md').forEach(function (el) {

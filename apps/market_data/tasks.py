@@ -227,6 +227,12 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
         account, pair, entry, stop, policy=RiskManager.get_active_policy(),
     )
     arbiter = SignalArbiter.evaluate(signal, influencer_ctx=influencer_ctx, account=account)
+    if signal.get('enforce_arbiter_veto') and arbiter.get('verdict') == 'VETO':
+        logger.info(
+            f"[SIGNALS] Карточка {pair.symbol} заблокирована SignalArbiter (VETO): "
+            f"{'; '.join(arbiter.get('reasons') or [])}"
+        )
+        return None, Decimal('0'), Decimal('0')
     if arbiter.get('verdict') == 'REDUCE_50' and size_usd > 0:
         reduced = (size_usd * Decimal('0.5')).quantize(Decimal('0.01'))
         min_notional = Decimal(str(pair.min_notional or 0))
@@ -267,6 +273,8 @@ def _create_manual_signal_proposal(account, pair, signal: dict, influencer_ctx: 
             'stop_pct': signal.get('stop_pct'),
             'trailing_ladder': signal.get('trailing_ladder') or [],
             'metrics': signal.get('metrics') or {},
+            'require_reduce_only_stop': bool(signal.get('require_reduce_only_stop', False)),
+            'enforce_arbiter_veto': bool(signal.get('enforce_arbiter_veto', False)),
             'influencer_summary': (influencer_ctx or {}).get('summary_line', ''),
             'influencer_bias': (influencer_ctx or {}).get('bias', ''),
             'arbiter': arbiter,
@@ -367,6 +375,14 @@ def run_market_data_scheduler(*, include_study=True):
     3. Сигнальный режим (SIGNALS) или автопилот (EXPERT / HYBRID / YOLO).
     4. Оповещения в Telegram и heartbeat для watchdog.
     """
+    from scheduler_safety.integration.context import (
+        heartbeat_lease_fields,
+        require_lease_checkpoint,
+    )
+
+    lease = require_lease_checkpoint('market_data_cycle_start')
+    lease_details = lease.heartbeat_fields() if lease is not None else {}
+
     started = timezone.now()
     accounts = ExchangeAccount.objects.filter(is_active=True)
     profiles = UserTradingProfile.objects.all()
@@ -399,6 +415,8 @@ def run_market_data_scheduler(*, include_study=True):
         'source': scheduler_source(),
         'pid': os.getpid(),
         'interval_min': 5,
+        # Lease identity is fencing/observability evidence for the resolver.
+        **lease_details,
         # Версия кода процесса и папка запуска: по ним видно, что воркер
         # работает со старой копией, а не что в коде ошибка.
         **build_details(),
@@ -413,6 +431,7 @@ def run_market_data_scheduler(*, include_study=True):
     )
 
     for acc in accounts:
+        require_lease_checkpoint(f'account:{acc.pk}')
         all_pairs = list(TradingPair.objects.filter(exchange=acc, is_active=True))
         if not all_pairs:
             continue
@@ -764,6 +783,21 @@ def run_market_data_scheduler(*, include_study=True):
                         policy=RiskManager.get_active_policy(),
                         capital_pct=allocation_pct,
                     )
+                    arbiter_verdict = None
+                    if signal.get('enforce_arbiter_veto'):
+                        arbiter_verdict = SignalArbiter.evaluate(
+                            signal, influencer_ctx=influencer_ctx, account=acc,
+                        )
+                        verdict_code = arbiter_verdict.get('verdict')
+                        if verdict_code == 'VETO':
+                            logger.info(
+                                f"🛑 Автопилот: SignalArbiter наложил VETO на {signal['action']} {pair.symbol}"
+                            )
+                            continue
+                        if verdict_code == 'REDUCE_50' and size_usd > 0:
+                            reduced = (size_usd * Decimal('0.5')).quantize(Decimal('0.01'))
+                            if reduced >= Decimal(str(pair.min_notional or 0)):
+                                size_usd = reduced
                     if size_usd <= 0:
                         logger.warning(
                             f"Автопилот: риск-сайзинг дал 0 для {pair.symbol} "
@@ -802,6 +836,9 @@ def run_market_data_scheduler(*, include_study=True):
                                 'strategy': str(signal.get('strategy', '')),
                                 'reason': str(signal.get('reason', '')),
                                 'score': str(signal.get('score', '')),
+                                'require_reduce_only_stop': bool(signal.get('require_reduce_only_stop', False)),
+                                'enforce_arbiter_veto': bool(signal.get('enforce_arbiter_veto', False)),
+                                **({'arbiter': arbiter_verdict} if arbiter_verdict is not None else {}),
                             },
                             expires_at=timezone.now() + timedelta(minutes=30),
                         )
@@ -821,7 +858,8 @@ def run_market_data_scheduler(*, include_study=True):
                             entry_price=Decimal(str(signal['entry_price'])),
                             stop_loss_price=Decimal(str(signal['stop_loss'])),
                             take_profit_price=Decimal(str(signal['take_profit'])) if signal.get('take_profit') else None,
-                            mode=trade_mode
+                            mode=trade_mode,
+                            require_reduce_only_stop=bool(signal.get('require_reduce_only_stop', False)),
                         )
                         trades_opened += 1
                         logger.info(
@@ -994,6 +1032,10 @@ def run_market_data_scheduler(*, include_study=True):
                 logger.warning('BTC/ETH study skipped: %s', exc)
 
     finished = timezone.now()
+    require_lease_checkpoint('heartbeat_final')
+    final_lease_details = (
+        lease.heartbeat_fields() if lease is not None else heartbeat_lease_fields()
+    )
     SystemHeartbeat.objects.update_or_create(
         name='market_data_scheduler',
         defaults={
@@ -1003,6 +1045,7 @@ def run_market_data_scheduler(*, include_study=True):
                 'source': scheduler_source(),
                 'pid': os.getpid(),
                 'interval_min': 5,
+                **final_lease_details,
                 'pairs_updated': total_updated,
                 'pairs_selected': pairs_selected,
                 'pairs_skipped': pairs_skipped,

@@ -1,12 +1,13 @@
 ﻿from decimal import Decimal
 from datetime import timedelta
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
-from apps.execution.models import Position
+from apps.execution.models import Order, Position
 from apps.risk.models import RiskSettings
 from apps.risk.services import RiskManager
 from apps.strategies.models import CarryPosition
@@ -185,3 +186,35 @@ class RiskGuardTests(TestCase):
         pos.refresh_from_db()
         self.assertEqual(pos.status, 'OPEN')
         self.assertTrue(any('LIVE carry' in error for error in result['errors']))
+
+    def test_kill_switch_keeps_partial_live_close_open(self):
+        self.account.api_key = 'test-key'
+        self.account.api_secret = 'test-secret'
+        self.account.save(update_fields=['api_key', 'api_secret'])
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='LIVE', side='LONG', status='OPEN',
+            entry_price=Decimal('100'), current_price=Decimal('100'), size=Decimal('1'),
+            stop_loss_price=Decimal('90'),
+        )
+        gateway = MagicMock()
+        gateway.close_market_order.return_value = {
+            'id': 'close-1', 'filled': Decimal('0.4'), 'price': Decimal('110'), 'fee': Decimal('0'),
+        }
+        gateway.fetch_balance_usdt.return_value = Decimal('1000')
+        gateway.place_stop_order.return_value = {'id': 'stop-new', 'price': Decimal('90')}
+
+        with patch('apps.execution.exchange_gateway.ExchangeGateway', return_value=gateway), \
+             patch('apps.execution.services.ExchangeGateway', return_value=gateway):
+            result = RiskManager.execute_kill_switch(self.account)
+
+        pos.refresh_from_db()
+        close_order = Order.objects.get(position=pos, order_type='MARKET')
+        self.assertEqual(pos.status, 'OPEN')
+        self.assertEqual(pos.size, Decimal('0.60000000'))
+        self.assertEqual(close_order.status, 'FILLED')
+        self.assertEqual(close_order.filled_amount, Decimal('0.4'))
+        self.assertEqual(result['closed_positions'], 0)
+        self.assertEqual(result['cancelled_orders'], 0)
+        self.assertTrue(Order.objects.filter(position=pos, order_type='STOP_MARKET', status='NEW').exists())
+        self.assertEqual(len(result['errors']), 1)
+        self.assertIn('частично', result['errors'][0].lower())

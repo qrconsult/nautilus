@@ -51,6 +51,15 @@ class FallbackModelsTests(SimpleTestCase):
             self.assertEqual(fallback_models(''), ['b'])
             self.assertEqual(fallback_models(None), ['b'])
 
+    def test_third_party_base_url_skips_nvidia_fallback_and_keeps_extra(self):
+        with patch.dict('os.environ', {'NAUTILUS_LLM_FALLBACK_MODELS': 'nvidia/nemotron, custom-backup'}, clear=True):
+            chain = fallback_models(
+                'deepseek-v4',
+                base_url='https://plusvibeapi.ru/v1',
+                extra_fallbacks=['glm-5.3', 'deepseek-v4'],
+            )
+        self.assertEqual(chain, ['deepseek-v4', 'glm-5.3', 'custom-backup'])
+
 
 class ChatCompletionsFallbackTests(SimpleTestCase):
     MESSAGES = [{'role': 'user', 'content': 'тест'}]
@@ -133,3 +142,38 @@ class ChatCompletionsFallbackTests(SimpleTestCase):
                 response_format={'type': 'json_object'},
             )
         self.assertEqual(captured[0].get('response_format'), {'type': 'json_object'})
+
+    def test_free_model_uses_short_timeout_and_falls_back_to_paid_with_full_timeout(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            model = json.loads(req.data.decode('utf-8'))['model']
+            calls.append((model, timeout))
+            if model.endswith(':free'):
+                raise TimeoutError('timed out')
+            return _FakeResp(_ok_payload(model, 'ok-paid'))
+
+        with patch('apps.decision.llm_client.urllib.request.urlopen', side_effect=fake_urlopen):
+            used = {}
+            ans = chat_completions_with_fallback(
+                self.BASE, 'key', ['m:free', 'm-paid'], self.MESSAGES,
+                timeout_sec=180, free_timeout_sec=25, used_model_out=used,
+            )
+        self.assertEqual(ans, 'ok-paid')
+        self.assertEqual(used.get('model'), 'm-paid')
+        self.assertEqual(calls, [('m:free', 25.0), ('m-paid', 180.0)])
+
+    def test_single_free_model_keeps_full_timeout(self):
+        timeouts = []
+
+        def fake_urlopen(req, timeout=None):
+            timeouts.append(timeout)
+            return _FakeResp(_ok_payload('m:free', 'ok-single'))
+
+        with patch('apps.decision.llm_client.urllib.request.urlopen', side_effect=fake_urlopen):
+            ans = chat_completions_with_fallback(
+                self.BASE, 'key', ['m:free'], self.MESSAGES,
+                timeout_sec=180, free_timeout_sec=25,
+            )
+        self.assertEqual(ans, 'ok-single')
+        self.assertEqual(timeouts, [180.0])

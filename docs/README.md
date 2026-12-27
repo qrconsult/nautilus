@@ -92,12 +92,13 @@ uv run python manage.py runserver
 ## 7. Проверка после изменений
 
 ```powershell
-uv run python manage.py check
-uv run python manage.py makemigrations --check --dry-run
-uv run python manage.py test
+uv sync --group test
+pytest -q
+python manage.py check --deploy
+python manage.py makemigrations --check
 ```
 
-На момент написания документации: `check` — 0 проблем, `makemigrations --check` — изменений нет, тестовый набор — 233 теста, все проходят. CI описан в `.github/workflows/ci.yml`.
+`pytest -q` исключает тесты с маркером `network`; их можно запустить отдельно через `pytest -m network`. Пошаговый запуск проекта описан в корневом файле [`ЗАПУСК.md`](../ЗАПУСК.md). Последний контрольный прогон: 1084 passed, 1 skipped, 14 deselected, 68 subtests; `makemigrations --check` — без изменений. `check --deploy` при локальном `DEBUG=True` сообщает предупреждения production-настроек.
 
 После цикла улучшений также справедливо:
 
@@ -107,5 +108,5 @@ uv run python manage.py test
 - смена режима торговли требует `is_staff`, кроме `NAUTILUS_SINGLE_ADMIN=YES` для первого пользователя;
 - проверка провайдера Советника (`action='test'`) не делает платных запросов;
 - поиск RAG возвращает `citations`, `freshness_weight` и `deduped`;
-- `inputSchema` MCP `nautilus_open_trade` допускает `LIVE` — гейты остаются в обработчике;
-- PostgreSQL/TimescaleDB подключается только с профилем `production` compose и `DB_ENGINE=postgres`.
+- MCP `nautilus_open_trade` доступен только для MANUAL/PAPER; LIVE исполняется через терминал;
+- Docker Compose использует PostgreSQL/TimescaleDB для web, scheduler и stream.

@@ -194,13 +194,22 @@ class SchedulerOnceVerdictHookTests(TestCase):
         )
 
     def test_scheduler_once_calls_verdict_pass(self):
+        from types import SimpleNamespace
+
         job = LabJob.objects.create(
             kind='scheduler_once', account=self.account, status='RUNNING',
             params_json='{}', created_by_id=self.user.id,
         )
+        fake_session = SimpleNamespace(
+            verify_cycle=lambda: True, release=lambda: None,
+            event_sink=None, handle=None,
+        )
         with patch(
             'apps.core.runtime_manager.RuntimeServiceManager.external_scheduler_active',
             return_value=False,
+        ), patch(
+            'apps.strategies.lab_jobs._open_scheduler_once_lease_session',
+            return_value=fake_session,
         ), patch(
             'apps.market_data.tasks.run_market_data_scheduler', return_value=0,
         ), patch(

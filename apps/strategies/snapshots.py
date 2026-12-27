@@ -12,6 +12,7 @@ from django.utils.dateparse import parse_datetime
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+from apps.market_data.indicators import compute_pifagor_snapshot
 from apps.market_data.quality import evaluation_cache, fetch_latest_metrics_for_pairs
 from apps.strategies.models import RadarSnapshot
 from apps.strategies.resolver import evaluate_active_strategy_multitf, evaluate_plan_links
@@ -132,6 +133,12 @@ class RadarSnapshotService:
             # иначе вторая связка не видна в радаре и в статусах.
             link_evals = evaluate_plan_links(pair, account, global_settings)
             payload['links'] = [cls.build_scan_payload(item) for item in link_evals]
+        try:
+            payload['pifagor'] = _normalize_json_value(
+                compute_pifagor_snapshot(pair, timeframe='1d')
+            )
+        except Exception:
+            payload['pifagor'] = {}
         snap = get_pair_market_snapshot(pair) or {}
 
         mark_price = None
@@ -273,8 +280,9 @@ class RadarSnapshotService:
         strategy_mode: str,
         global_settings=None,
         metric_by_pair=None,
+        compute_missing: bool = True,
     ) -> tuple[dict[int, RadarSnapshot], dict]:
-        """Return snapshots in O(1) even when stale; write-through only missing rows."""
+        """Return cached snapshots and optionally write through missing rows."""
         pair_list = cls._dedupe_pairs(pairs)
         mode = str(strategy_mode or 'AUTO').strip().upper() or 'AUTO'
 
@@ -316,7 +324,7 @@ class RadarSnapshotService:
             p for p in pair_list if p.id not in by_pair or _needs_links(p)
         ]
         recomputed_missing_count = 0
-        if missing_pairs:
+        if missing_pairs and compute_missing:
             created = cls.refresh_for_account(
                 account,
                 pairs=missing_pairs,

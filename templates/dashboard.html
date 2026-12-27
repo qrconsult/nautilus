@@ -78,6 +78,15 @@
                 {% if heartbeat and heartbeat.last_seen %}Пульс: {{ heartbeat.last_seen|timesince }} назад{% else %}Планировщик не запускался{% endif %}
             </div>
         </div>
+        <div class="ds-kpi">
+            <div class="ds-kpi-label">Портфели (B2)</div>
+            <div class="ds-kpi-value num">{{ portfolio_kpis.allocated_count }}/{{ portfolio_kpis.portfolios_count }}</div>
+            <div class="ds-kpi-meta num">
+                PAPER PnL {{ portfolio_kpis.paper_pnl|floatformat:2 }} USDT ·
+                max DD {{ portfolio_kpis.paper_max_drawdown_pct|floatformat:2 }}% ·
+                <a href="/portfolios/">Портфели</a>
+            </div>
+        </div>
     </div>
 
     <!-- Main 2-column SaaS Grid -->
@@ -246,11 +255,11 @@
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
                         <div class="d-flex align-items-center justify-content-between gap-2">
                             <span class="small fw-semibold">Планировщик сигналов</span>
-                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler" {% if scheduler_external %}disabled title="Планировщик запущен внешним процессом"{% endif %}>Включить</button>
+                            <button type="button" class="ds-btn ds-btn-sm" id="btnSvcScheduler" data-svc="scheduler" data-scheduler-action="none" disabled>Проверка…</button>
                         </div>
-                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">{% if scheduler_external %}Управляется внешним процессом (heartbeat {{ scheduler_heartbeat_age }} мин назад){% else %}Проверка…{% endif %}</div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcScheduler">Проверка состояния планировщика…</div>
                         <div class="{% if radar_snapshots_stale %}text-warning{% else %}text-muted-ds{% endif %} mt-1" style="font-size:11px;" id="stSvcSnapshots">{% if radar_snapshot_age_minutes is not None %}{% if radar_snapshots_stale %}Снимки устарели: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% else %}Снимки: {{ radar_snapshot_age_minutes|floatformat:1 }} мин назад{% endif %}{% endif %}</div>
-                        <div class="text-muted-ds mt-1" style="font-size:11px;{% if scheduler_external %}display:none;{% endif %}" id="stSvcWorkerHint">Для фонового воркера: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</div>
+                        <div class="text-muted-ds mt-1" style="font-size:11px;" id="stSvcWorkerHint">Состояние и запуск определяются только по effective lease-статусу.</div>
                     </div>
 
                     <div class="p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);">
@@ -343,14 +352,122 @@
 <script>
 (function () {
     var state = {};
-    var schedExternal = {{ scheduler_external|yesno:"true,false" }};
+
+    // Единая effective-семантика планировщика. Legacy heartbeat/freshness поля
+    // не участвуют в определении active/Start. START разрешён только для
+    // STOPPED с can_start=true; RUNNING/STALE/UNKNOWN/CONFLICT и ошибки API
+    // считаются fail-closed.
+    function resolveSchedulerUi(sched, apiError) {
+        if (apiError) {
+            return {
+                state: 'UNKNOWN',
+                stateLabel: 'Состояние планировщика неизвестно (ошибка API)',
+                running: false,
+                active: false,
+                canStart: false,
+                canStopLocal: false,
+                canStopManaged: false,
+                isKnown: false,
+                isWarning: true
+            };
+        }
+        var s = (sched && typeof sched === 'object') ? sched : null;
+        if (!s) {
+            return {
+                state: 'UNKNOWN',
+                stateLabel: 'Состояние планировщика неизвестно',
+                running: false,
+                active: false,
+                canStart: false,
+                canStopLocal: false,
+                canStopManaged: false,
+                isKnown: false,
+                isWarning: true
+            };
+        }
+        var raw = (typeof s.state === 'string') ? s.state.toUpperCase() : 'UNKNOWN';
+        var known = { STOPPED: true, RUNNING: true, STALE: true, UNKNOWN: true, CONFLICT: true };
+        var stateName = known[raw] ? raw : 'UNKNOWN';
+        var running = stateName === 'RUNNING' && s.running === true;
+        var active = running && (typeof s.active === 'undefined' || s.active === true);
+        var canStart = stateName === 'STOPPED' && s.can_start === true && s.running !== true;
+        var labels = {
+            STOPPED: 'Остановлен',
+            RUNNING: 'Работает (подтверждено lease)',
+            STALE: 'Heartbeat устарел; состояние не подтверждено',
+            CONFLICT: 'Конфликт владельцев scheduler',
+            UNKNOWN: 'Состояние неизвестно'
+        };
+        var label = (typeof s.state_label === 'string' && s.state_label) ? s.state_label : labels[stateName];
+        return {
+            state: stateName,
+            stateLabel: label,
+            running: running,
+            active: active,
+            canStart: canStart,
+            canStopLocal: running && s.can_stop_local === true,
+            canStopManaged: running && s.can_stop_managed === true,
+            isKnown: raw === stateName,
+            isWarning: stateName === 'STALE' || stateName === 'UNKNOWN' || stateName === 'CONFLICT'
+        };
+    }
+
+    function paintSchedulerError(message) {
+        var ui = resolveSchedulerUi(null, true);
+        var btn = document.getElementById('btnSvcScheduler');
+        var st = document.getElementById('stSvcScheduler');
+        var hintEl = document.getElementById('stSvcWorkerHint');
+        if (st) {
+            st.textContent = message || ui.stateLabel;
+            st.className = 'text-warning mt-1';
+        }
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Запуск недоступен';
+            btn.className = 'ds-btn ds-btn-sm';
+            btn.setAttribute('data-scheduler-action', 'none');
+            btn.title = ui.stateLabel;
+        }
+        if (hintEl) hintEl.style.display = 'none';
+    }
 
     function paint(services) {
         state = services || {};
         var hb = state.scheduler_heartbeat || {};
-        var isExt = schedExternal || !!hb.authoritative || !!hb.fresh;
+        var schedUi = resolveSchedulerUi(state.scheduler);
+        var schedBtn = document.getElementById('btnSvcScheduler');
+        var schedSt = document.getElementById('stSvcScheduler');
+        var hintEl = document.getElementById('stSvcWorkerHint');
+        if (schedSt) {
+            schedSt.textContent = schedUi.stateLabel;
+            schedSt.className = (schedUi.isWarning ? 'text-warning' : 'text-muted-ds') + ' mt-1';
+        }
+        if (schedBtn) {
+            if (schedUi.canStart) {
+                schedBtn.disabled = false;
+                schedBtn.textContent = 'Включить';
+                schedBtn.className = 'ds-btn ds-btn-sm ds-btn-long';
+                schedBtn.setAttribute('data-scheduler-action', 'start');
+                schedBtn.title = '';
+            } else if (schedUi.canStopLocal) {
+                schedBtn.disabled = false;
+                schedBtn.textContent = 'Остановить';
+                schedBtn.className = 'ds-btn ds-btn-sm ds-btn-danger';
+                schedBtn.setAttribute('data-scheduler-action', 'stop');
+                schedBtn.title = '';
+            } else {
+                schedBtn.disabled = true;
+                schedBtn.textContent = schedUi.running ? 'Активен' : 'Запуск недоступен';
+                schedBtn.className = 'ds-btn ds-btn-sm';
+                schedBtn.setAttribute('data-scheduler-action', 'none');
+                schedBtn.title = schedUi.stateLabel;
+            }
+        }
+        if (hintEl) {
+            hintEl.style.display = schedUi.state === 'STOPPED' ? '' : 'none';
+        }
+
         var map = [
-            { key: 'scheduler', btn: 'btnSvcScheduler', st: 'stSvcScheduler', toggle: true, ext: isExt },
             { key: 'arbitrage_rss', btn: 'btnSvcArb', st: 'stSvcArb', toggle: true },
             { key: 'sync_history', btn: 'btnSvcHistory', st: 'stSvcHistory', toggle: false }
         ];
@@ -359,19 +476,10 @@
             var btn = document.getElementById(item.btn);
             var st = document.getElementById(item.st);
             if (st) {
-                if (item.ext && !s.running) {
-                    var ageTxt = hb.age_minutes != null ? ('heartbeat ' + hb.age_minutes + ' мин назад') : 'активен';
-                    st.textContent = 'Управляется внешним процессом (' + ageTxt + ')';
-                } else {
-                    st.textContent = (s.last_status || '—') + (s.last_error ? ' · ' + s.last_error : '');
-                }
+                st.textContent = (s.last_status || '—') + (s.last_error ? ' · ' + s.last_error : '');
             }
             if (btn) {
-                if (item.ext) {
-                    btn.disabled = true;
-                    btn.textContent = 'Внешний';
-                    btn.className = 'ds-btn ds-btn-sm';
-                } else if (item.toggle) {
+                if (item.toggle) {
                     btn.disabled = false;
                     btn.textContent = s.running ? 'Остановить' : 'Включить';
                     btn.className = 'ds-btn ds-btn-sm ' + (s.running ? 'ds-btn-danger' : 'ds-btn-long');
@@ -390,11 +498,6 @@
                 snapEl.className = (hb.snapshots_stale ? 'text-warning' : 'text-muted-ds') + ' mt-1';
             }
         }
-        var hintEl = document.getElementById('stSvcWorkerHint');
-        if (hintEl) {
-            var schedState = state.scheduler || {};
-            hintEl.style.display = (isExt || schedState.running) ? 'none' : '';
-        }
     }
 
     function showErr(msg) {
@@ -411,9 +514,26 @@
     }
 
     function refresh() {
+        if (!window.NautilusHTTP) {
+            paintSchedulerError('Клиент API недоступен');
+            showErr('Клиент API недоступен');
+            return;
+        }
         window.NautilusHTTP.fetchJson('/api/system/services/?account_id={{ account.id }}')
-            .then(function (d) { if (d && d.ok) paint(d.services); })
-            .catch(function () {});
+            .then(function (d) {
+                if (d && d.ok) {
+                    var err = document.getElementById('bgServicesErr');
+                    if (err) err.remove();
+                    paint(d.services);
+                } else {
+                    paintSchedulerError('Ошибка ответа API /api/system/services/');
+                    showErr('Ошибка ответа API /api/system/services/');
+                }
+            })
+            .catch(function (e) {
+                paintSchedulerError('Ошибка API: ' + (e && e.message ? e.message : 'нет соединения'));
+                showErr(e && e.message ? e.message : 'Ошибка запроса к /api/system/services/');
+            });
     }
 
     var box = document.getElementById('bgServicesBox');
@@ -423,12 +543,25 @@
             if (!btn || btn.disabled) return;
             var svc = btn.getAttribute('data-svc');
             var cur = state[svc] || {};
-            var payload = svc === 'sync_history'
-                ? {
+            var payload;
+            if (svc === 'sync_history') {
+                payload = {
                     service: 'sync_history', action: 'run_now', days: 365, timeframe: '4h',
                     symbols: (btn.getAttribute('data-symbols') || '').split(',').filter(Boolean)
+                };
+            } else if (svc === 'scheduler') {
+                var ui = resolveSchedulerUi(state.scheduler);
+                var schedAction = btn.getAttribute('data-scheduler-action') || 'none';
+                if (schedAction === 'stop' && ui.canStopLocal) {
+                    payload = { service: svc, action: 'stop' };
+                } else if (ui.canStart && schedAction === 'start') {
+                    payload = { service: svc, action: 'start' };
+                } else {
+                    return;
                 }
-                : { service: svc, action: cur.running ? 'stop' : 'start' };
+            } else {
+                payload = { service: svc, action: cur.running ? 'stop' : 'start' };
+            }
             window.NautilusHTTP.fetchJson('/api/system/services/', {
                 method: 'POST',
                 body: payload
@@ -437,8 +570,15 @@
                 var err = document.getElementById('bgServicesErr');
                 if (err) err.remove();
                 if (d && d.ok) paint(d.services);
+                else {
+                    paintSchedulerError('Ошибка ответа API /api/system/services/');
+                    showErr('Ошибка ответа API /api/system/services/');
+                }
             })
-            .catch(function (e) { showErr(e.message); });
+            .catch(function (e) {
+                showErr(e && e.message ? e.message : 'Ошибка запроса к /api/system/services/');
+                refresh();
+            });
         });
         refresh();
         window.setInterval(refresh, 10000);

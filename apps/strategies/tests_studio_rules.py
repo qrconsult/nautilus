@@ -18,6 +18,7 @@ NEW_KEYS = (
     'adx_filter', 'atr_volatility', 'ema_cross', 'macd',
     'stochastic', 'volume_spike', 'mfi', 'cci',
     'supertrend2', 'supertrend3', 'funding_oi',
+    'alts_vwma', 'safety_trade', 'trader_01', 'dca_pifagor',
 )
 
 

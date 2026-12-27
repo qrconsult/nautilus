@@ -277,6 +277,8 @@ body.term-body-root {
     top: 44px;
     z-index: 60;
     width: 230px;
+    max-height: calc(100vh - 64px);
+    overflow-y: auto;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -440,7 +442,7 @@ body.term-body-root {
 .watch-list { flex: 1 1 auto; overflow-y: auto; padding: 6px; }
 .watch-row {
     display: grid;
-    grid-template-columns: 8px 1fr auto auto;
+    grid-template-columns: 8px auto minmax(0, 1fr) auto auto;
     align-items: center;
     column-gap: 8px;
     padding: 8px 8px;
@@ -462,6 +464,15 @@ body.term-body-root {
     font-size: 12px; font-weight: 650; color: var(--text-primary);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.watch-favorite {
+    width: 20px; height: 24px; padding: 0; border: 0; border-radius: 4px;
+    background: transparent; color: #a9b5c9; font-size: 19px;
+    line-height: 1; cursor: pointer; display: inline-flex; align-items: center;
+    justify-content: center;
+}
+.watch-favorite:hover, .watch-favorite:focus-visible { color: var(--accent-warn); background: var(--bg-canvas); }
+.watch-favorite.active { color: var(--accent-warn); }
+.watch-favorite:focus-visible { outline: 2px solid var(--accent-focus); outline-offset: 1px; }
 .watch-fund { font-size: 10px; color: var(--text-muted); }
 .watch-right { text-align: right; }
 .watch-price { font-size: 12px; font-weight: 600; }
@@ -510,8 +521,7 @@ body.term-body-root {
 .chart-stage.embed-mode .chart-pane,
 .chart-stage.embed-mode #lwChartContainer,
 .chart-stage.embed-mode #subpaneContainer,
-.chart-stage.embed-mode #chartLegend,
-.chart-stage.embed-mode #chartNotice { display: none; }
+.chart-stage.embed-mode #chartLegend { display: none; }
 .chart-stage.embed-mode #tvEmbedContainer { display: block; flex: 1 1 auto; }
 
 .chart-legend {
@@ -532,8 +542,9 @@ body.term-body-root {
 .chart-notice {
     position: absolute;
     top: 34px; left: 14px;
-    z-index: 10;
-    pointer-events: none;
+    z-index: 20;
+    pointer-events: auto;
+    cursor: help;
     background: rgba(245, 158, 11, 0.12);
     border: 1px solid rgba(245, 158, 11, 0.35);
     color: #f7c26b;
@@ -722,8 +733,8 @@ body.term-body-root {
 .rail-filters { display: flex; gap: 4px; margin-top: 6px; }
 .rail-filter-btn {
     flex: 1; border: 1px solid var(--border); background: var(--bg-canvas);
-    color: var(--text-muted); font-size: 10.5px; font-weight: 600;
-    padding: 3px 6px; border-radius: 5px; cursor: pointer;
+    color: var(--text-muted); font-size: 10px; font-weight: 600;
+    padding: 3px 4px; border-radius: 5px; cursor: pointer; white-space: nowrap;
 }
 .rail-filter-btn.active { background: rgba(59,130,246,0.16); color: #93c5fd; border-color: rgba(59,130,246,0.45); }
 .watch-chg { font-size: 10px; font-family: var(--mono); font-weight: 600; }

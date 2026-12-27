@@ -70,6 +70,8 @@ def onboarding_view(request):
         trading_mode = request.POST.get("trading_mode", "PAPER")
         if trading_mode not in {'PAPER', 'LIVE'}:
             trading_mode = 'PAPER'
+        if trading_mode == 'LIVE' and not global_settings.allow_live_trading:
+            trading_mode = 'PAPER'
         if trading_mode == 'LIVE' and not can_switch:
             trading_mode = profile.trading_mode or 'PAPER'
         override_ai = request.POST.get("override_ai") == "on"
@@ -127,6 +129,9 @@ def user_settings_view(request):
             new_mode = request.POST.get("trading_mode")
             if new_mode not in {'PAPER', 'LIVE'}:
                 messages.error(request, "Недопустимый режим торговли.")
+                return redirect(settings_url)
+            if new_mode == 'LIVE' and not global_settings.allow_live_trading:
+                messages.error(request, "LIVE-режим отключён в глобальных настройках.")
                 return redirect(settings_url)
             profile.trading_mode = new_mode
             profile.save(update_fields=['trading_mode', 'updated_at'])

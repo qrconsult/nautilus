@@ -3,6 +3,7 @@ import uuid
 from datetime import timedelta
 from decimal import Decimal, ROUND_DOWN
 
+from django.db import transaction
 from django.utils import timezone
 
 from apps.risk.services import RiskManager
@@ -10,6 +11,10 @@ from apps.execution.models import Position, Order, ReconciliationEvent
 from apps.execution.exchange_gateway import ExchangeGateway, ExchangeGatewayError
 
 logger = logging.getLogger(__name__)
+
+
+class PartialLiveCloseError(ExchangeGatewayError):
+    """The exchange closed part of a LIVE position and the remainder is still open."""
 
 
 class ExecutionEngine:
@@ -96,6 +101,7 @@ class ExecutionEngine:
         trailing_step_r: Decimal | float | None = None,
         strategy_name: str = '',
         leverage: int = 1,
+        require_reduce_only_stop: bool = False,
     ) -> Position:
         if mode not in ('PAPER', 'LIVE', 'MANUAL'):
             raise ValueError(f"Неизвестный режим исполнения: {mode}")
@@ -120,6 +126,8 @@ class ExecutionEngine:
         is_safe, reason = RiskManager.validate_new_position(
             account, pair, side, size_usd,
             entry_price=entry_price, stop_price=stop_loss_price,
+            require_reduce_only_stop=require_reduce_only_stop,
+            mode=mode,
         )
         if not is_safe:
             raise ValueError(f"Отказ Risk Manager: {reason}")
@@ -139,6 +147,7 @@ class ExecutionEngine:
         pos = cls._open_live(
             account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price,
             leverage=safe_leverage,
+            require_reduce_only_stop=require_reduce_only_stop,
         )
         if step_r_dec or strategy_name:
             pos.initial_stop_price = stop_loss_price
@@ -287,7 +296,18 @@ class ExecutionEngine:
         return position
 
     @classmethod
-    def _open_live(cls, account, pair, side, size_usd, entry_price, stop_loss_price, take_profit_price, leverage: int = 1) -> Position:
+    def _open_live(
+        cls,
+        account,
+        pair,
+        side,
+        size_usd,
+        entry_price,
+        stop_loss_price,
+        take_profit_price,
+        leverage: int = 1,
+        require_reduce_only_stop: bool = False,
+    ) -> Position:
         gateway = ExchangeGateway(account)
 
         # На деривативах плечо должно быть выставлено ДО ордера: иначе ордер
@@ -310,29 +330,97 @@ class ExecutionEngine:
                 f"${pair.min_notional} для {pair.symbol}. Увеличьте размер или выберите другой инструмент."
             )
 
+        unresolved_entry = Order.objects.filter(
+            account=account,
+            symbol=pair.symbol,
+            position__isnull=True,
+            order_type='MARKET',
+            side=side,
+            status__in=('NEW', 'FILLED'),
+        ).order_by('-created_at').first()
+        if unresolved_entry:
+            raise ExchangeGatewayError(
+                f"Для {pair.symbol} уже есть входной ордер {unresolved_entry.client_order_id} "
+                "без локальной позиции. Повторный вход заблокирован до reconciliation."
+            )
+
         entry_client_id = cls._new_client_order_id()
+        entry_order = Order.objects.create(
+            account=account,
+            symbol=pair.symbol,
+            client_order_id=entry_client_id,
+            order_type='MARKET',
+            side=side,
+            status='NEW',
+            amount=amount,
+        )
         try:
             fill = gateway.open_market_order(
                 pair.symbol, side, amount, client_order_id=entry_client_id,
             )
-        except ExchangeGatewayError:
+        except ExchangeGatewayError as submit_error:
             # Таймаут/сеть: ордер мог исполниться. Проверяем по clientOrderId,
             # чтобы ретрай не открыл вторую позицию.
             found = gateway.fetch_order_by_client_id(pair.symbol, entry_client_id)
-            if not found or str(found.get('status', '')).lower() not in ('closed', 'filled'):
-                raise
-            fill = {
-                'id': found.get('id'),
-                'price': Decimal(str(found.get('average') or found.get('price') or entry_price)),
-                'fee': Decimal(str((found.get('fee') or {}).get('cost') or 0)),
-                'raw': found,
-            }
+            if not found or str(found.get('status', '')).lower() not in (
+                'closed', 'filled', 'canceled', 'cancelled',
+            ):
+                ReconciliationEvent.objects.create(
+                    account=account, kind='RECONCILIATION_UNVERIFIED', severity='CRITICAL',
+                    symbol=pair.symbol,
+                    message=(
+                        f"Не удалось подтвердить результат LIVE-входа {entry_client_id}; "
+                        f"повторная отправка заблокирована. Ошибка: {submit_error}"
+                    ),
+                )
+                raise ExchangeGatewayError(
+                    f"Результат LIVE-входа {entry_client_id} не подтверждён; "
+                    "проверьте биржу и выполните reconciliation."
+                ) from submit_error
+            fill = gateway._extract_fill(
+                found,
+                fallback_price=Decimal(str(found.get('average') or found.get('price') or entry_price)),
+                symbol=pair.symbol,
+            )
 
         actual_entry = fill.get('price') or gateway.fetch_price(pair.symbol)
+        filled_amount = Decimal(str(fill.get('filled') or 0))
+        if filled_amount <= 0 or filled_amount > amount:
+            ReconciliationEvent.objects.create(
+                account=account, kind='RECONCILIATION_UNVERIFIED', severity='CRITICAL',
+                symbol=pair.symbol,
+                message=f"Некорректный fill входного ордера {entry_client_id}: {filled_amount} из {amount}.",
+            )
+            raise ExchangeGatewayError(
+                f"Биржа подтвердила некорректный объём исполнения {filled_amount} для {pair.symbol}."
+            )
+        entry_fee = fill.get('fee')
+        if entry_fee is None:
+            entry_fee = actual_entry * filled_amount * cls.TAKER_FEE_PCT
+        entry_order.exchange_order_id = str(fill.get('id') or '')
+        entry_order.status = 'FILLED'
+        entry_order.price = actual_entry
+        entry_order.filled_amount = filled_amount
+        entry_order.average_price = actual_entry
+        entry_order.fee = entry_fee
+        entry_order.save(update_fields=[
+            'exchange_order_id', 'status', 'price', 'filled_amount', 'average_price', 'fee',
+        ])
 
         def emergency_close(reason: str):
             try:
-                gateway.close_market_order(pair.symbol, side, amount)
+                close_fill = gateway.close_market_order(
+                    pair.symbol, side, filled_amount,
+                    client_order_id=cls._new_client_order_id(),
+                )
+                if Decimal(str(close_fill.get('filled') or 0)) == filled_amount:
+                    entry_order.status = 'REJECTED'
+                    entry_order.save(update_fields=['status'])
+                    return True
+                close_error = ExchangeGatewayError(
+                    f"Биржа аварийно закрыла {close_fill.get('filled')} из {filled_amount} {pair.symbol}."
+                )
+                raise close_error
             except ExchangeGatewayError as close_error:
                 logger.critical(
                     f"🚨 АВАРИЯ: позиция {side} {pair.symbol} не закрыта после '{reason}': {close_error}"
@@ -340,8 +428,12 @@ class ExecutionEngine:
                 ReconciliationEvent.objects.create(
                     account=account, kind='RECONCILIATION_ERROR', severity='CRITICAL',
                     symbol=pair.symbol,
-                    message=f"Не удалось аварийно закрыть позицию после '{reason}': {close_error}",
+                    message=(
+                        f"Не удалось аварийно закрыть вход {entry_client_id} после '{reason}': "
+                        f"{close_error}"
+                    ),
                 )
+                return False
 
         # После фактического филла стоп должен оставаться с правильной стороны
         if side == 'LONG' and stop_loss_price >= actual_entry:
@@ -356,10 +448,23 @@ class ExecutionEngine:
             )
 
         # Защитный стоп на бирже. Если не выставился — аварийно закрываем позицию.
+        actual_stop = gateway.price_to_precision(
+            pair.symbol, stop_loss_price,
+            price_tick=pair.price_tick,
+            round_up=side == 'LONG',
+        )
+        if (side == 'LONG' and actual_stop >= actual_entry) or (
+            side == 'SHORT' and actual_stop <= actual_entry
+        ):
+            emergency_close("округление стопа пересекло фактический вход")
+            raise ValueError(
+                f"Стоп {actual_stop} после округления оказался за фактическим входом {actual_entry}."
+            )
         stop_client_id = cls._new_client_order_id()
         try:
             stop_order = gateway.place_stop_order(
-                pair.symbol, side, amount, stop_loss_price, client_order_id=stop_client_id,
+                pair.symbol, side, filled_amount, actual_stop,
+                client_order_id=stop_client_id, price_tick=pair.price_tick,
             )
         except ExchangeGatewayError as e:
             logger.critical(f"🚨 Не удалось выставить стоп для {pair.symbol}, аварийное закрытие: {e}")
@@ -370,46 +475,39 @@ class ExecutionEngine:
             )
             raise ValueError(f"Защитный стоп не выставлен, вход отменен: {e}")
 
-        entry_fee = fill.get('fee') or (actual_entry * amount * cls.TAKER_FEE_PCT)
+        actual_stop = Decimal(str(stop_order.get('price') or actual_stop))
 
         try:
-            position = Position.objects.create(
-                account=account,
-                pair=pair,
-                mode='LIVE',
-                side=side,
-                status='OPEN',
-                entry_price=actual_entry,
-                current_price=actual_entry,
-                size=amount,
-                leverage=leverage,
-                stop_loss_price=stop_loss_price,
-                take_profit_price=take_profit_price,
-                unrealized_pnl=-entry_fee,
-            )
-            Order.objects.create(
-                position=position,
-                client_order_id=entry_client_id,
-                exchange_order_id=str(fill.get('id') or ''),
-                order_type='MARKET',
-                side=side,
-                status='FILLED',
-                price=actual_entry,
-                amount=amount,
-                filled_amount=amount,
-                average_price=actual_entry,
-                fee=entry_fee,
-            )
-            Order.objects.create(
-                position=position,
-                client_order_id=stop_client_id,
-                exchange_order_id=str(stop_order.get('id') or ''),
-                order_type='STOP_MARKET',
-                side='SHORT' if side == 'LONG' else 'LONG',
-                status='NEW',
-                price=stop_loss_price,
-                amount=amount,
-            )
+            with transaction.atomic():
+                position = Position.objects.create(
+                    account=account,
+                    pair=pair,
+                    mode='LIVE',
+                    side=side,
+                    status='OPEN',
+                    entry_price=actual_entry,
+                    current_price=actual_entry,
+                    size=filled_amount,
+                    leverage=leverage,
+                    stop_loss_price=actual_stop,
+                    take_profit_price=take_profit_price,
+                    unrealized_pnl=-entry_fee,
+                )
+                entry_order.position = position
+                entry_order.amount = amount
+                entry_order.save(update_fields=['position', 'amount'])
+                Order.objects.create(
+                    position=position,
+                    account=account,
+                    symbol=pair.symbol,
+                    client_order_id=stop_client_id,
+                    exchange_order_id=str(stop_order.get('id') or ''),
+                    order_type='STOP_MARKET',
+                    side='SHORT' if side == 'LONG' else 'LONG',
+                    status='NEW',
+                    price=actual_stop,
+                    amount=filled_amount,
+                )
         except Exception as db_error:
             # Позиция уже на бирже, но локально не записана — это orphan.
             # Безопаснее немедленно закрыть её, чем оставить без учёта.
@@ -432,18 +530,150 @@ class ExecutionEngine:
     # ---------- Сопровождение позиций ----------
 
     @classmethod
-    def _close_live_position(cls, pos: Position, reason: str) -> Decimal:
+    @transaction.atomic
+    def _record_partial_live_close(
+        cls, pos: Position, order: Order, filled: Decimal,
+        exit_price: Decimal, exit_fee: Decimal | None,
+    ) -> Decimal:
+        """Realize a partial exchange fill and resize the protected remainder."""
+        old_size = Decimal(str(pos.size))
+        filled = Decimal(str(filled))
+        if filled <= 0 or filled >= old_size:
+            raise ValueError("Для partial close нужен fill больше нуля и меньше остатка позиции.")
+        exit_price = Decimal(str(exit_price))
+        ratio = filled / old_size
+        entry_order = pos.orders.filter(order_type='MARKET', side=pos.side).order_by('created_at').first()
+        total_entry_fee = Decimal(str(entry_order.fee or 0)) if entry_order else (
+            Decimal(str(pos.entry_price)) * old_size * cls.TAKER_FEE_PCT
+        )
+        allocated_entry_fee = total_entry_fee * ratio
+        if entry_order:
+            entry_order.fee = max(Decimal('0'), total_entry_fee - allocated_entry_fee)
+            entry_order.save(update_fields=['fee'])
+
+        if pos.side == 'LONG':
+            gross = (exit_price - Decimal(str(pos.entry_price))) * filled
+        else:
+            gross = (Decimal(str(pos.entry_price)) - exit_price) * filled
+        if exit_fee is None:
+            exit_fee = exit_price * filled * cls.TAKER_FEE_PCT
+        else:
+            exit_fee = Decimal(str(exit_fee))
+        funding_paid = Decimal(str(pos.funding_paid or 0))
+        allocated_funding = funding_paid * ratio
+        net_pnl = gross - allocated_entry_fee - exit_fee + allocated_funding
+
+        order.status = 'FILLED'
+        order.filled_amount = filled
+        order.average_price = exit_price
+        order.fee = exit_fee
+        order.save(update_fields=['status', 'filled_amount', 'average_price', 'fee'])
+
+        pos.size = old_size - filled
+        pos.funding_paid = funding_paid - allocated_funding
+        pos.realized_pnl = Decimal(str(pos.realized_pnl or 0)) + net_pnl
+        mark = Decimal(str(pos.current_price or pos.entry_price))
+        if pos.side == 'LONG':
+            remaining_gross = (mark - Decimal(str(pos.entry_price))) * pos.size
+        else:
+            remaining_gross = (Decimal(str(pos.entry_price)) - mark) * pos.size
+        remaining_entry_fee = total_entry_fee - allocated_entry_fee
+        pos.unrealized_pnl = remaining_gross - remaining_entry_fee + pos.funding_paid
+        pos.save(update_fields=['size', 'funding_paid', 'realized_pnl', 'unrealized_pnl'])
+
+        account = pos.account
+        account.balance_usdt = Decimal(str(account.balance_usdt or 0)) + net_pnl
+        account.save(update_fields=['balance_usdt'])
+        if pos.mode == 'LIVE':
+            cls.sync_live_balance(account)
+
+        # Replace the exchange stop with one sized to the remaining contracts.
+        cls._set_stop(pos, Decimal(str(pos.stop_loss_price)))
+        return net_pnl
+
+    @classmethod
+    def _close_live_position(cls, pos: Position, reason: str, gateway=None) -> Decimal:
         """
         Рыночное закрытие LIVE-позиции с подтверждением филла.
         Локальная запись финализируется только после успешного close.
         """
-        gateway = ExchangeGateway(pos.account)
-        fill = gateway.close_market_order(pos.pair.symbol, pos.side, pos.size)
+        gateway = gateway or ExchangeGateway(pos.account)
+        close_order = Order.objects.filter(
+            position=pos,
+            order_type='MARKET',
+            side='SHORT' if pos.side == 'LONG' else 'LONG',
+            status='NEW',
+        ).order_by('-id').first()
+        if close_order:
+            found = gateway.fetch_order_by_client_id(pos.pair.symbol, close_order.client_order_id)
+            if not found:
+                raise ExchangeGatewayError(
+                    f"Не удалось проверить ранее отправленное закрытие {close_order.client_order_id}; "
+                    "повторная отправка заблокирована во избежание дубля."
+                )
+            fill = gateway._extract_fill(found, symbol=pos.pair.symbol)
+        else:
+            close_client_id = cls._new_client_order_id()
+            close_order = Order.objects.create(
+                position=pos,
+                account=pos.account,
+                symbol=pos.pair.symbol,
+                client_order_id=close_client_id,
+                order_type='MARKET',
+                side='SHORT' if pos.side == 'LONG' else 'LONG',
+                status='NEW',
+                amount=pos.size,
+            )
+            try:
+                fill = gateway.close_market_order(
+                    pos.pair.symbol, pos.side, pos.size,
+                    client_order_id=close_client_id,
+                )
+            except ExchangeGatewayError:
+                found = gateway.fetch_order_by_client_id(pos.pair.symbol, close_client_id)
+                if not found or str(found.get('status') or '').lower() not in (
+                    'closed', 'filled', 'canceled', 'cancelled', 'expired',
+                ):
+                    raise
+                fill = gateway._extract_fill(found, symbol=pos.pair.symbol)
+        close_order.exchange_order_id = str(fill.get('id') or '')
+        close_order.filled_amount = Decimal(str(fill.get('filled') or 0))
+        close_order.average_price = fill.get('price')
+        close_order.fee = fill.get('fee') or 0
+        if close_order.filled_amount == Decimal(str(pos.size)):
+            close_order.status = 'FILLED'
+        close_order.save(update_fields=[
+            'exchange_order_id', 'filled_amount', 'average_price', 'fee', 'status',
+        ])
+        filled_amount = Decimal(str(fill.get('filled') or 0))
+        if filled_amount != Decimal(str(pos.size)):
+            if 0 < filled_amount < Decimal(str(pos.size)):
+                exit_price = Decimal(str(fill.get('price') or pos.current_price or pos.entry_price))
+                self_pnl = cls._record_partial_live_close(
+                    pos, close_order, filled_amount, exit_price, fill.get('fee'),
+                )
+                ReconciliationEvent.objects.create(
+                    account=pos.account, kind='STREAM_FILL', severity='WARNING',
+                    symbol=pos.pair.symbol,
+                    message=(
+                        f"Частично закрыто {filled_amount} из {pos.size + filled_amount} "
+                        f"{pos.pair.symbol} по {exit_price}; остаток {pos.size}. "
+                        f"Реализованный PnL: {self_pnl}."
+                    ),
+                )
+                raise PartialLiveCloseError(
+                    f"Биржа частично закрыла {filled_amount}; позиция открыта с остатком {pos.size}."
+                )
+            raise ExchangeGatewayError(
+                f"Биржа закрыла {filled_amount} из {pos.size} {pos.pair.symbol}; "
+                "позиция оставлена открытой для сверки."
+            )
         exit_price = fill.get('price') or pos.current_price or pos.entry_price
         cls.finalize_close(
             pos, Decimal(str(exit_price)), reason, order_type='MARKET',
             exchange_order_id=str(fill.get('id') or ''),
             exchange_already_closed=True,
+            closing_order=close_order,
             exit_fee=fill.get('fee'),
         )
         return Decimal(str(exit_price))
@@ -492,6 +722,9 @@ class ExecutionEngine:
                     if pos.mode == 'LIVE':
                         try:
                             cls._close_live_position(pos, "Stop-Loss")
+                        except PartialLiveCloseError as e:
+                            updates.append(str(e))
+                            continue
                         except Exception as e:
                             logger.critical(f"🚨 LIVE stop {sym}: закрытие на бирже не удалось: {e}")
                             cls._record_stop_failure(pos, f"Локальный стоп сработал, но close не удался: {e}")
@@ -515,6 +748,9 @@ class ExecutionEngine:
                     if pos.mode == 'LIVE':
                         try:
                             cls._close_live_position(pos, "Take-Profit")
+                        except PartialLiveCloseError as e:
+                            updates.append(str(e))
+                            continue
                         except Exception as e:
                             logger.critical(f"🚨 LIVE TP {sym}: закрытие на бирже не удалось: {e}")
                             cls._record_stop_failure(pos, f"Take-Profit сработал, но close не удался: {e}")
@@ -580,6 +816,9 @@ class ExecutionEngine:
                     if pos.mode == 'LIVE':
                         try:
                             cls._close_live_position(pos, "Stop-Loss")
+                        except PartialLiveCloseError as e:
+                            updates.append(str(e))
+                            continue
                         except Exception as e:
                             logger.critical(f"🚨 LIVE stop {sym}: закрытие на бирже не удалось: {e}")
                             cls._record_stop_failure(pos, f"Локальный стоп сработал, но close не удался: {e}")
@@ -603,6 +842,9 @@ class ExecutionEngine:
                     if pos.mode == 'LIVE':
                         try:
                             cls._close_live_position(pos, "Take-Profit")
+                        except PartialLiveCloseError as e:
+                            updates.append(str(e))
+                            continue
                         except Exception as e:
                             logger.critical(f"🚨 LIVE TP {sym}: закрытие на бирже не удалось: {e}")
                             cls._record_stop_failure(pos, f"Take-Profit сработал, но close не удался: {e}")
@@ -679,7 +921,7 @@ class ExecutionEngine:
                 gateway = ExchangeGateway(pos.account)
                 new_order = gateway.place_stop_order(
                     pos.pair.symbol, pos.side, pos.size, new_stop,
-                    client_order_id=new_client_id,
+                    client_order_id=new_client_id, price_tick=pos.pair.price_tick,
                 )
             except Exception as e:
                 logger.error(f"Не удалось перенести биржевой стоп {pos.pair.symbol}: {e}")
@@ -689,6 +931,8 @@ class ExecutionEngine:
                     message=f"Не удалось выставить новый стоп {new_stop}: {e}",
                 )
                 return False
+
+            actual_new_stop = Decimal(str(new_order.get('price') or new_stop))
 
             old_order = Order.objects.filter(
                 position=pos, order_type='STOP_MARKET', status='NEW',
@@ -709,18 +953,21 @@ class ExecutionEngine:
 
             if old_order:
                 old_order.client_order_id = new_client_id
-                old_order.price = new_stop
+                old_order.price = actual_new_stop
                 old_order.exchange_order_id = str(new_order.get('id') or '')
                 old_order.save(update_fields=['client_order_id', 'price', 'exchange_order_id'])
             else:
                 Order.objects.create(
                     position=pos, client_order_id=new_client_id,
+                    account=pos.account, symbol=pos.pair.symbol,
                     exchange_order_id=str(new_order.get('id') or ''),
                     order_type='STOP_MARKET', side='SHORT' if pos.side == 'LONG' else 'LONG',
-                    status='NEW', price=new_stop, amount=pos.size,
+                    status='NEW', price=actual_new_stop, amount=pos.size,
                 )
 
-        pos.stop_loss_price = new_stop
+            pos.stop_loss_price = actual_new_stop
+        else:
+            pos.stop_loss_price = new_stop
         return True
 
     @staticmethod
@@ -841,7 +1088,7 @@ class ExecutionEngine:
         entry_order = pos.orders.filter(
             order_type='MARKET', status='FILLED',
         ).order_by('created_at').first()
-        if entry_order and entry_order.fee:
+        if entry_order and entry_order.fee is not None:
             # LIVE entry can fill at a different fee than the configured taker
             # estimate. Prefer the exchange-reported fee when it exists.
             entry_fee = Decimal(str(entry_order.fee))
@@ -870,7 +1117,7 @@ class ExecutionEngine:
         pos.status = 'CLOSED'
         pos.exit_price = exit_price
         pos.closed_at = timezone.now()
-        pos.realized_pnl = net_pnl
+        pos.realized_pnl = Decimal(str(pos.realized_pnl or 0)) + net_pnl
         pos.unrealized_pnl = Decimal('0.0')
         pos.save()
 
@@ -924,9 +1171,7 @@ class ExecutionEngine:
 
     @staticmethod
     def _symbol_matches(exchange_symbol: str, local_symbol: str) -> bool:
-        if exchange_symbol == local_symbol:
-            return True
-        return exchange_symbol.split('/')[0].upper() == local_symbol.split('/')[0].upper()
+        return str(exchange_symbol or '').strip().upper() == str(local_symbol or '').strip().upper()
 
     @staticmethod
     def _event_once(account, kind: str, severity: str, symbol: str, message: str,
@@ -1213,7 +1458,7 @@ class ExecutionEngine:
         try:
             new_order = gateway.place_stop_order(
                 pos.pair.symbol, pos.side, pos.size, pos.stop_loss_price,
-                client_order_id=new_client_id,
+                client_order_id=new_client_id, price_tick=pos.pair.price_tick,
             )
         except Exception as e:
             cls._event_once(
@@ -1225,6 +1470,8 @@ class ExecutionEngine:
 
         Order.objects.create(
             position=pos,
+            account=pos.account,
+            symbol=pos.pair.symbol,
             client_order_id=new_client_id,
             exchange_order_id=str(new_order.get('id') or ''),
             order_type='STOP_MARKET',

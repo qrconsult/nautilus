@@ -25,7 +25,6 @@ import django  # noqa: E402
 django.setup()
 
 from django.contrib.auth.models import User  # noqa: E402
-from apps.accounts.models import SystemGlobalSettings  # noqa: E402
 from apps.decision.advisor import NautilusAdvisorService  # noqa: E402
 from apps.decision.fundamentals import ALL_TRACKED_SERIES, FundamentalRegimeService  # noqa: E402
 from apps.decision.macro_analogs import MacroAnalogService  # noqa: E402
@@ -33,7 +32,6 @@ from apps.decision.rag import KnowledgeRAGService  # noqa: E402
 from apps.execution.models import Position, TradeProposal  # noqa: E402
 from apps.execution.services import ExecutionEngine  # noqa: E402
 from apps.execution.terminal_api import (  # noqa: E402
-    _check_live_gates,
     _ensure_default_pairs,
     _normalize_symbol,
     _resolve_user_account,
@@ -115,14 +113,14 @@ TOOLS = [
     },
     {
         'name': 'nautilus_open_trade',
-        'description': 'Open a MANUAL (keyless signal) or PAPER trade through RiskManager. LIVE is blocked unless ResearchGate & allow_live_trading pass.',
+        'description': 'Open a MANUAL (keyless signal) or PAPER trade through RiskManager. LIVE execution is disabled in MCP.',
         'inputSchema': {
             'type': 'object',
             'required': ['symbol', 'side', 'entry_price', 'stop_loss'],
             'properties': {
                 'symbol': {'type': 'string'},
                 'side': {'type': 'string', 'enum': ['LONG', 'SHORT']},
-                'mode': {'type': 'string', 'enum': ['MANUAL', 'PAPER', 'LIVE'], 'default': 'MANUAL'},
+                'mode': {'type': 'string', 'enum': ['MANUAL', 'PAPER'], 'default': 'MANUAL'},
                 'entry_price': {'type': 'number'},
                 'stop_loss': {'type': 'number'},
                 'size_usd': {'type': 'number'},
@@ -206,13 +204,11 @@ def _parse_as_of(raw) -> datetime | None:
 
 
 def _resolve_user(username: str | None) -> User:
-    if username:
-        user = User.objects.filter(username=username).first()
-        if user:
-            return user
-    user = User.objects.order_by('id').first()
+    if not username:
+        raise RuntimeError("Для MCP необходимо явно указать Django-пользователя через --user.")
+    user = User.objects.filter(username=username).first()
     if not user:
-        raise RuntimeError("В базе данных нет ни одного пользователя Django.")
+        raise RuntimeError(f"Django-пользователь '{username}' не найден.")
     return user
 
 
@@ -378,9 +374,7 @@ def call_tool(name: str, args: dict, username: str | None = None) -> dict:
             raise ValueError(f"Пара {symbol} не найдена на счёте {account.name}.")
         mode = str(args.get('mode') or 'MANUAL').upper()
         if mode == 'LIVE':
-            allowed, reason = _check_live_gates(pair, SystemGlobalSettings.get_settings())
-            if not allowed:
-                raise ValueError(reason)
+            raise ValueError("LIVE-торговля через MCP отключена. Открывайте LIVE-позиции только через терминал.")
         if mode not in ('MANUAL', 'PAPER', 'LIVE'):
             raise ValueError(f"Недопустимый режим: {mode}")
         entry = args['entry_price']

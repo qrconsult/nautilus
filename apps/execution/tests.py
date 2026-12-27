@@ -14,7 +14,7 @@ from apps.accounts.models import UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.exchange_gateway import ExchangeGateway, ExchangeGatewayError
 from apps.execution.models import Order, Position, ReconciliationEvent, TradeProposal
-from apps.execution.services import ExecutionEngine
+from apps.execution.services import ExecutionEngine, PartialLiveCloseError
 from apps.execution.streaming import (
     RealtimeMonitor,
     StreamUnavailable,
@@ -451,6 +451,104 @@ class IdempotencyTests(ExecutionTestCase):
         gateway = ExchangeGateway(self.account)
         params = gateway._client_params('abc123')
         self.assertEqual(params['newClientOrderId'], 'abc123')
+
+    def test_fill_uses_exchange_amount_and_converts_bnb_fee(self):
+        self.account.api_key = 'key'
+        self.account.api_secret = 'secret'
+        self.account.save()
+        gateway = ExchangeGateway(self.account)
+        gateway._spot_exchange = MagicMock()
+        gateway._spot_exchange.fetch_ticker.return_value = {'last': '600'}
+
+        fill = gateway._extract_fill(
+            {
+                'id': 'entry-1', 'status': 'closed', 'filled': '0.4',
+                'average': '100', 'fee': {'cost': '0.001', 'currency': 'BNB'},
+            },
+            symbol=self.pair.symbol,
+        )
+
+        self.assertEqual(fill['filled'], Decimal('0.4'))
+        self.assertEqual(fill['fee'], Decimal('0.600'))
+        gateway._spot_exchange.fetch_ticker.assert_called_once_with('BNB/USDT')
+
+    def test_fill_without_confirmed_amount_is_rejected(self):
+        self.account.api_key = 'key'
+        self.account.api_secret = 'secret'
+        self.account.save()
+        gateway = ExchangeGateway(self.account)
+
+        with self.assertRaises(ExchangeGatewayError):
+            gateway._extract_fill({'id': 'entry-unknown', 'status': 'closed'}, symbol=self.pair.symbol)
+
+
+class LiveExecutionSafetyTests(ExecutionTestCase):
+    def test_entry_client_id_is_persisted_before_exchange_submit(self):
+        def submit(symbol, side, amount, client_order_id=None):
+            pending = Order.objects.get(client_order_id=client_order_id)
+            self.assertIsNone(pending.position_id)
+            self.assertEqual(pending.account, self.account)
+            self.assertEqual(pending.symbol, symbol)
+            self.assertEqual(pending.status, 'NEW')
+            return {
+                'id': 'entry-1', 'price': Decimal('100'),
+                'filled': amount, 'fee': Decimal('0.1'),
+            }
+
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.amount_to_precision.return_value = Decimal('1')
+            gateway.fetch_balance_usdt.return_value = None
+            gateway.open_market_order.side_effect = submit
+            gateway.price_to_precision.return_value = Decimal('95')
+            gateway.place_stop_order.return_value = {'id': 'stop-1', 'price': Decimal('95')}
+            position = ExecutionEngine._open_live(
+                self.account, self.pair, 'LONG', Decimal('100'), Decimal('100'),
+                Decimal('95'), None,
+            )
+
+        entry = Order.objects.get(position=position, order_type='MARKET')
+        self.assertEqual(entry.client_order_id, gateway.open_market_order.call_args.kwargs['client_order_id'])
+        self.assertEqual(position.size, Decimal('1'))
+
+    def test_partial_live_close_resizes_position_and_replaces_stop(self):
+        position = Position.objects.create(
+            account=self.account, pair=self.pair, mode='LIVE', side='LONG',
+            entry_price=Decimal('100'), current_price=Decimal('110'),
+            size=Decimal('1'), stop_loss_price=Decimal('95'),
+        )
+        entry = Order.objects.create(
+            position=position, order_type='MARKET', side='LONG', status='FILLED',
+            amount=Decimal('1'), filled_amount=Decimal('1'), fee=Decimal('0.10'),
+        )
+        stop = Order.objects.create(
+            position=position, order_type='STOP_MARKET', side='SHORT', status='NEW',
+            exchange_order_id='stop-old', price=Decimal('95'), amount=Decimal('1'),
+        )
+
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.fetch_balance_usdt.return_value = None
+            gateway.close_market_order.return_value = {
+                'id': 'close-1', 'price': Decimal('110'),
+                'filled': Decimal('0.4'), 'fee': Decimal('0.02'),
+            }
+            gateway.place_stop_order.return_value = {'id': 'stop-new', 'price': Decimal('95')}
+            gateway.cancel_order.return_value = True
+            with self.assertRaises(PartialLiveCloseError):
+                ExecutionEngine._close_live_position(position, 'manual close')
+
+        position.refresh_from_db()
+        entry.refresh_from_db()
+        stop.refresh_from_db()
+        partial = Order.objects.get(exchange_order_id='close-1')
+        self.assertEqual(position.status, 'OPEN')
+        self.assertEqual(position.size, Decimal('0.60000000'))
+        self.assertEqual(position.realized_pnl, Decimal('3.9400'))
+        self.assertEqual(entry.fee, Decimal('0.060000'))
+        self.assertEqual(partial.filled_amount, Decimal('0.40000000'))
+        self.assertEqual(partial.status, 'FILLED')
+        self.assertEqual(stop.exchange_order_id, 'stop-new')
 
 
 class ReconciliationTests(ExecutionTestCase):

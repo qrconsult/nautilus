@@ -181,6 +181,8 @@ def _evaluate_studio_strategy(
         'long_votes': res.get('long_votes', 0),
         'short_votes': res.get('short_votes', 0),
         'setup_strength': res.get('setup_strength', 0.0),
+        'require_reduce_only_stop': bool(res.get('require_reduce_only_stop', False)),
+        'enforce_arbiter_veto': bool(res.get('enforce_arbiter_veto', False)),
         'reason': str(res.get('reason') or ''),
         'metrics': res.get('metrics') or {},
         'rule_votes': res.get('rule_votes') or [],

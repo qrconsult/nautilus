@@ -626,7 +626,7 @@ class TerminalApiTests(TestCase):
         page = self.client.get(f'/terminal/?account_id={self.account.id}')
         self.assertEqual(page.status_code, 200)
         self.assertContains(page, 'id="radarStaleBadge"')
-        self.assertContains(page, 'terminal/app.js?v=20261201a')
+        self.assertContains(page, 'terminal/app.js?v=20261222b')
 
         js_text = Path(settings.BASE_DIR, 'static', 'js', 'terminal', 'app.js').read_text(encoding='utf-8')
         self.assertIn('snapshots_stale', js_text)
@@ -670,4 +670,31 @@ class TerminalApiTests(TestCase):
         self.assertEqual(upd_resp.status_code, 200)
         self.assertFalse(RadarSnapshot.objects.filter(account=self.account).exists())
         self.assertFalse(RadarSnapshot.objects.filter(strategy_mode='TRIPLE_SUPERTREND').exists())
+
+    def test_terminal_chart_returns_more_than_500_bars_when_available(self):
+        from apps.market_data.indicators import closed_candle_cutoff
+
+        cutoff = closed_candle_cutoff('1h')
+        Candle.objects.filter(pair=self.pair, timeframe='1h').delete()
+        rows = [
+            Candle(
+                pair=self.pair,
+                timeframe='1h',
+                timestamp=cutoff - timedelta(hours=600 - idx),
+                open=Decimal('50000'),
+                high=Decimal('50100'),
+                low=Decimal('49900'),
+                close=Decimal('50050'),
+                volume=Decimal('10'),
+            )
+            for idx in range(600)
+        ]
+        Candle.objects.bulk_create(rows)
+        resp = self.client.get(
+            f'/api/terminal/chart/?account_id={self.account.id}&symbol={self.pair.symbol}&timeframe=1h&fetch=0&indicators=alts_strategy'
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertGreaterEqual(len(data['candles']), 600)
+        self.assertEqual(data['bars_count'], len(data['candles']))
 

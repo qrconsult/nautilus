@@ -259,24 +259,13 @@
             </a>
         {% endfor %}
         <div class="ms-auto d-flex flex-wrap align-items-center gap-2 small muted">
-            {% if worker_active and worker_managed %}
-                <span id="workerBadge" class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин · PID {{ worker_pid }}</span>
-                {% if request.user.is_staff %}
-                    <button type="button" id="btnWorkerToggle" class="ds-btn ds-btn-sm" data-worker-action="stop_worker">Выключить авто-сканер</button>
-                {% endif %}
-            {% elif worker_active %}
-                <span id="workerBadge" class="ds-badge ds-badge-info">внешний воркер</span>
-            {% elif scheduler_status.active %}
-                <span id="workerBadge" class="ds-badge ds-badge-long"><i class="bi bi-broadcast"></i> Авто-сканер каждые {{ scheduler_status.interval_min|default:5 }} мин</span>
-            {% else %}
-                <span id="workerBadge" class="ds-badge ds-badge-warn">Авто-сканер на паузе</span>
-                {% if request.user.is_staff %}
-                    <button type="button" id="btnWorkerToggle" class="ds-btn ds-btn-sm" data-worker-action="start_worker">Включить авто-сканер</button>
-                {% endif %}
-                <span class="d-block w-100 text-muted" style="font-size:11px;">Запустите воркер: <code class="mono">scripts\start_dev.ps1</code> (или <code class="mono">manage.py run_scheduler</code>)</span>
-            {% endif %}
+            <span id="workerBadge" class="ds-badge ds-badge-warn">Проверка состояния планировщика…</span>
             {% if request.user.is_staff %}
-                <button type="button" id="btnRefreshNow" class="ds-btn ds-btn-sm"{% if worker_active %} disabled title="Разовый цикл недоступен, пока работает внешний воркер"{% endif %}><i class="bi bi-arrow-clockwise"></i> Обновить данные сейчас</button>
+                <button type="button" id="btnWorkerToggle" class="ds-btn ds-btn-sm" data-worker-action="none" disabled>Проверка…</button>
+            {% endif %}
+            <span id="workerHint" class="d-block w-100 text-muted" style="font-size:11px;">Состояние и запуск определяются только по effective lease-статусу.</span>
+            {% if request.user.is_staff %}
+                <button type="button" id="btnRefreshNow" class="ds-btn ds-btn-sm" disabled title="Недоступно до подтверждения состояния планировщика"><i class="bi bi-arrow-clockwise"></i> Обновить данные сейчас</button>
             {% endif %}
             {% if radar_snapshot_age_minutes is not None %}
                 <span class="ds-badge {% if radar_snapshots_stale %}ds-badge-warn{% else %}ds-badge-muted{% endif %}">
@@ -630,11 +619,12 @@
                         </div>
                         <div class="col-6 col-md-3">
                             <div class="sig-metric-pill">
-                                <div class="muted small">Готовых входов</div>
+                                <div class="muted small" title="Количество строк радара с действием LONG или SHORT. Это действие радара, а не карточки, прошедшие проверку Research Gate.">LONG/SHORT радара</div>
                                 <div class="fs-6 fw-bold mono">
                                     <span class="{% if radar_counts.signals %}good{% else %}muted{% endif %}">{{ radar_counts.signals }}</span>
                                     <span class="small muted">из {{ radar_counts.total }}</span>
                                 </div>
+                                <div class="muted" style="font-size:11px;">действие радара, не Passed</div>
                             </div>
                         </div>
                         <div class="col-6 col-md-3">
@@ -713,14 +703,76 @@
             </div>
         </div>
         <div class="ds-card-body">
+            <div class="row g-2 mb-2" id="signalBreakdown"
+                 data-pending-total="{{ signal_breakdown.pending_total }}"
+                 data-passed-total="{{ signal_breakdown.passed_total }}"
+                 data-observed-cards-total="{{ signal_breakdown.observed_cards_total }}"
+                 data-radar-ideas-total="{{ signal_breakdown.radar_ideas_total }}"
+                 data-observed-total="{{ signal_breakdown.observed_total }}"
+                 data-pending-observed-overlap="{{ signal_breakdown.pending_observed_overlap }}">
+                <div class="col-6 col-md-3">
+                    <div class="sig-metric-pill h-100">
+                        <div class="small muted">Pending</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ signal_breakdown.pending_total }}</div>
+                        <div class="muted" style="font-size:11px;">карточки в статусе PENDING</div>
+                    </div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="sig-metric-pill h-100">
+                        <div class="small muted">Passed</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ signal_breakdown.passed_total }}</div>
+                        <div class="muted" style="font-size:11px;">карточки, прошедшие gate</div>
+                    </div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="sig-metric-pill h-100">
+                        <div class="small muted">Observed cards</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ signal_breakdown.observed_cards_total }}</div>
+                        <div class="muted" style="font-size:11px;">карточки, не прошедшие gate</div>
+                    </div>
+                </div>
+                <div class="col-6 col-md-3">
+                    <div class="sig-metric-pill h-100">
+                        <div class="small muted">Radar Ideas</div>
+                        <div class="fs-6 fw-bold text-white mono">{{ signal_breakdown.radar_ideas_total }}</div>
+                        <div class="muted" style="font-size:11px;">идеи радара без карточки</div>
+                    </div>
+                </div>
+            </div>
+            <div class="small muted mb-3" id="signalBreakdownFormula">
+                Total Observed ({{ signal_breakdown.observed_total }}) =
+                Observed cards ({{ signal_breakdown.observed_cards_total }}) +
+                Radar Ideas ({{ signal_breakdown.radar_ideas_total }}).
+                Pending ({{ signal_breakdown.pending_total }}) и Observed cards ({{ signal_breakdown.observed_cards_total }})
+                пересекаются: {{ signal_breakdown.pending_observed_overlap }} — это не независимые категории, их нельзя складывать.
+            </div>
             {% if tab == 'passed' and not passed %}
-                <p class="muted mb-0">Нет подтверждённых карточек. {% if observed %}{{ observed.0.reason }}
-                    <a href="{% querystring account_id=account.id tab='observed' %}#signal-ideas">Перейти в наблюдение</a>
-                    {% else %}Сейчас нет актуальных сигналов.{% endif %}</p>
+                {% if passed_empty_reason %}
+                    <div class="ds-alert ds-alert-warning mb-3" id="passedEmptyReason" role="status" data-reason-code="{{ passed_empty_reason.code }}">
+                        <div class="fw-semibold">{{ passed_empty_reason.title }}</div>
+                        <div class="small mt-1">Нет подтверждённых карточек. {{ passed_empty_reason.detail }}</div>
+                        <div class="mt-2 d-flex flex-wrap gap-2 align-items-center">
+                            {% if passed_empty_reason.action_url %}
+                            <a href="{{ passed_empty_reason.action_url }}" class="ds-btn ds-btn-sm">{{ passed_empty_reason.action_label }}</a>
+                            {% endif %}
+                            <a href="{% querystring account_id=account.id tab='observed' %}#signal-ideas" class="small">Перейти в наблюдение</a>
+                        </div>
+                    </div>
+                {% else %}
+                    <p class="muted mb-0">Нет подтверждённых карточек. {% if observed %}{{ observed.0.reason }}
+                        <a href="{% querystring account_id=account.id tab='observed' %}#signal-ideas">Перейти в наблюдение</a>
+                        {% else %}Сейчас нет актуальных сигналов.{% endif %}</p>
+                {% endif %}
             {% elif tab == 'observed' and not observed %}
                 <p class="muted mb-0">Сейчас нет актуальных идей для наблюдения.</p>
             {% endif %}
             {% if active_cards %}
+                <div class="d-flex flex-wrap align-items-baseline gap-2 mt-2 mb-2">
+                    <h6 class="mb-0 text-white">{% if tab == 'passed' %}Passed cards{% else %}Observed cards{% endif %} ({{ active_cards|length }})</h6>
+                    {% if tab == 'observed' %}
+                    <span class="small muted">pending-заявки, не прошедшие gate; пересекаются с Pending</span>
+                    {% endif %}
+                </div>
                 <div id="activeSignalsToolbar" class="sig-filter-bar">
                     <input type="search" class="form-control form-control-sm" data-sig-filter="symbol" placeholder="Пара (BTC, ETH…)" aria-label="Фильтр по паре">
                     <select class="form-select form-select-sm" data-sig-filter="risk" aria-label="Фильтр по риску">
@@ -740,7 +792,18 @@
                         <option value="size_asc">Размер лота ↑</option>
                         <option value="stop_asc">Стоп % ↑</option>
                     </select>
-                    <span id="activeSignalsCountBadge" class="ds-badge ds-badge-info mono ms-auto">Показано {{ active_cards|length }} из {{ active_cards|length }}</span>
+                    <span id="activeSignalsCountBadge" class="ds-badge ds-badge-info mono ms-auto"
+                          data-tab="{{ tab }}"
+                          data-cards-total="{% if tab == 'observed' %}{{ signal_breakdown.observed_cards_total }}{% else %}{{ signal_breakdown.passed_total }}{% endif %}"
+                          data-radar-ideas-total="{{ signal_breakdown.radar_ideas_total }}"
+                          data-observed-total="{{ signal_breakdown.observed_total }}"
+                          title="Счётчик относится только к карточкам. Radar Ideas учитываются отдельно; Pending и Observed cards пересекаются.">
+                        {% if tab == 'observed' %}
+                            Карточки: {{ active_cards|length }} из {{ signal_breakdown.observed_cards_total }} · Radar Ideas: {{ signal_breakdown.radar_ideas_total }} · Total Observed: {{ signal_breakdown.observed_total }}
+                        {% else %}
+                            Показано {{ active_cards|length }} из {{ signal_breakdown.passed_total }} карточек
+                        {% endif %}
+                    </span>
                     <button type="button" id="activeSignalsResetBtn" class="ds-btn ds-btn-sm">Сбросить</button>
                 </div>
 
@@ -953,17 +1016,26 @@
                 </div>
             {% endif %}
             {% if tab == 'observed' %}
-                {% for item in observed_radar %}
-                    {% with idea=item.idea %}
-                    <article id="idea-{{ idea.pk|unlocalize }}" class="py-2 border-bottom border-secondary">
-                        <strong>{{ idea.pair.symbol }} · {{ idea.side }} · {{ idea.strategy }} · {{ idea.timeframe }}</strong>
-                        <span class="small muted">Радар {{ idea.signal.radar_mode }} · до {{ idea.expires_at|date:'d.m H:i T' }}</span>
-                        <div class="small">Вход {{ idea.signal.entry_price|default:'—' }} · Стоп {{ idea.signal.stop_loss|default:'—' }} · Цель {{ idea.signal.take_profit|default:'—' }}</div>
-                        <div class="small muted">{{ item.reason }}</div>
-                        <div class="small">{% include 'signal_review_link.html' %}</div>
-                    </article>
-                    {% endwith %}
-                {% endfor %}
+                <div class="d-flex flex-wrap align-items-baseline gap-2 mt-3 mb-2" id="radarIdeasSection"
+                     data-radar-ideas-total="{{ signal_breakdown.radar_ideas_total }}">
+                    <h6 class="mb-0 text-white">Radar Ideas ({{ signal_breakdown.radar_ideas_total }})</h6>
+                    <span class="small muted">идеи радара без карточки; входят в Total Observed, но не в Observed cards</span>
+                </div>
+                {% if observed_radar %}
+                    {% for item in observed_radar %}
+                        {% with idea=item.idea %}
+                        <article id="idea-{{ idea.pk|unlocalize }}" class="py-2 border-bottom border-secondary">
+                            <strong>{{ idea.pair.symbol }} · {{ idea.side }} · {{ idea.strategy }} · {{ idea.timeframe }}</strong>
+                            <span class="small muted">Радар {{ idea.signal.radar_mode }} · до {{ idea.expires_at|date:'d.m H:i T' }}</span>
+                            <div class="small">Вход {{ idea.signal.entry_price|default:'—' }} · Стоп {{ idea.signal.stop_loss|default:'—' }} · Цель {{ idea.signal.take_profit|default:'—' }}</div>
+                            <div class="small muted">{{ item.reason }}</div>
+                            <div class="small">{% include 'signal_review_link.html' %}</div>
+                        </article>
+                        {% endwith %}
+                    {% endfor %}
+                {% else %}
+                    <p class="small muted mb-0">Radar Ideas сейчас отсутствуют.</p>
+                {% endif %}
             {% endif %}
         </div>
     </div>
@@ -1131,7 +1203,7 @@
     <!-- Bottom 2 Columns: Multi-TF Radar + Knowledge Context -->
     <div class="row g-3 mb-4">
         <div class="col-lg-7">
-            <div class="ds-card h-100">
+            <div class="ds-card h-100" id="radar-status">
                 <div class="ds-card-header flex-wrap gap-2">
                     <div class="d-flex flex-wrap align-items-center gap-2">
                         <span><i class="bi bi-activity text-primary"></i> Статус радара ({{ radar_strategy }})</span>
@@ -1214,33 +1286,15 @@
                                             {% if row.scan.strategy_label %}<span class="text-secondary">{{ row.scan.strategy_label }}</span> · {% endif %}{{ row.scan.reason }}
                                         </div>
                                         {% if row.tf_matrix %}
-                                        <div class="d-flex flex-wrap gap-1 mt-2">
-                                            {% for item in row.tf_matrix %}
-                                                <span class="ds-badge mono {% if item.action == 'LONG' %}ds-badge-long{% elif item.action == 'SHORT' %}ds-badge-short{% else %}ds-badge-muted{% endif %}"
-                                                      style="font-size:10.5px;padding:2px 6px;"
-                                                      title="{{ item.tf_display }}: {{ item.action }} — {{ item.strategy_label }} · {{ item.reason }}">
-                                                    {{ item.tf_display }}: {{ item.action }}
-                                                </span>
-                                            {% endfor %}
+                                        <div class="mt-2">
+                                            <button type="button" class="ds-btn ds-btn-sm scan-details-toggle"
+                                                    data-scan-details-url="{% querystring account_id=account.id fragment='scan-details' pair_id=row.pair.id radar_tf=radar_tf radar_strategy=radar_strategy strategy=row.scan.strategy|default:'' timeframe=row.scan.timeframe|default:'' %}"
+                                                    data-scan-details-target="scanDetails-{{ row.pair.id|unlocalize }}-{{ forloop.counter0 }}"
+                                                    aria-expanded="false">
+                                                <i class="bi bi-chevron-down"></i> Подробно по ТФ (1h–24h)
+                                            </button>
+                                            <div class="mt-1 d-none scan-details-body" id="scanDetails-{{ row.pair.id|unlocalize }}-{{ forloop.counter0 }}"></div>
                                         </div>
-                                        <details class="mt-1">
-                                            <summary class="small text-secondary" style="cursor:pointer;font-size:11px;">Подробно по ТФ (1h–24h)</summary>
-                                            <div class="mt-1 p-2 rounded" style="background:var(--bg-canvas);border:1px solid var(--border);font-size:11.5px;">
-                                                {% for item in row.tf_matrix %}
-                                                <div class="d-flex flex-wrap justify-content-between gap-2 py-1 {% if not forloop.last %}border-bottom{% endif %}" style="border-color:var(--border) !important;">
-                                                    <div>
-                                                        <span class="mono fw-semibold">{{ item.tf_display }}</span>
-                                                        <span class="ds-badge {% if item.action == 'LONG' %}ds-badge-long{% elif item.action == 'SHORT' %}ds-badge-short{% else %}ds-badge-muted{% endif %} ms-1" style="font-size:10px;">{{ item.action }}</span>
-                                                        <span class="text-secondary ms-1">{{ item.strategy_label }}</span>
-                                                    </div>
-                                                    <div class="small muted">
-                                                        {% if item.stop_pct %}SL {{ item.stop_pct }}%{% if item.take_profit_pct %} / TP {{ item.take_profit_pct }}%{% endif %}{% endif %}
-                                                    </div>
-                                                    <div class="w-100 muted" style="font-size:11px;">{{ item.reason }}</div>
-                                                </div>
-                                                {% endfor %}
-                                            </div>
-                                        </details>
                                         {% endif %}
                                     </td>
                                     <td style="vertical-align:top;">
@@ -1258,6 +1312,19 @@
                             {% endfor %}
                         </tbody>
                     </table>
+                </div>
+                <div class="px-3 py-2 border-top d-flex flex-wrap align-items-center gap-2" id="liveScansPager" style="border-color:var(--border) !important;">
+                    <span class="small muted mono">Строки радара: {{ live_scans|length }} из {{ live_scans_total }} · страница {{ live_scans_page }} из {{ live_scans_pages }}</span>
+                    <div class="d-flex flex-wrap gap-1 ms-auto">
+                        {% if live_scans_has_prev %}
+                        <a href="{% querystring lr_page=1 %}#radar-status" class="ds-btn ds-btn-sm">« Первая</a>
+                        <a href="{% querystring lr_page=live_scans_prev_page %}#radar-status" class="ds-btn ds-btn-sm">← Назад</a>
+                        {% endif %}
+                        {% if live_scans_has_next %}
+                        <a href="{% querystring lr_page=live_scans_next_page %}#radar-status" class="ds-btn ds-btn-sm">Вперёд →</a>
+                        <a href="{% querystring lr_page=live_scans_pages %}#radar-status" class="ds-btn ds-btn-sm">Последняя »</a>
+                        {% endif %}
+                    </div>
                 </div>
             </div>
         </div>
@@ -1457,15 +1524,22 @@
                 {% endif %}
             {% endif %}
 
-            {% if archived_proposals %}
+            {% if archive_stats.total_archived %}
                 <div class="px-3 py-2 border-bottom border-secondary d-flex flex-wrap align-items-center gap-2" id="archiveFilterTabs">
-                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab active" data-arch-filter="all">Все ({{ archived_proposals|length }})</button>
-                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="win">Прибыльные</button>
-                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="loss">Убыточные</button>
-                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="taken">Взятые</button>
-                    <button type="button" class="ds-btn ds-btn-sm sig-arch-tab" data-arch-filter="missed">Не вошёл / отмена</button>
-                    <span class="ms-auto small muted mono" id="archiveFilterCountBadge">Показано {{ archived_proposals|length }} из {{ archive_stats.total_archived|default:0 }}</span>
+                    <a href="{% querystring archive_filter='all' archive_page=1 %}#archiveSignalsBox" class="ds-btn ds-btn-sm sig-arch-tab {% if archive_filter == 'all' %}active{% endif %}">Все ({{ archive_stats.total_archived|default:0 }})</a>
+                    <a href="{% querystring archive_filter='win' archive_page=1 %}#archiveSignalsBox" class="ds-btn ds-btn-sm sig-arch-tab {% if archive_filter == 'win' %}active{% endif %}">Прибыльные</a>
+                    <a href="{% querystring archive_filter='loss' archive_page=1 %}#archiveSignalsBox" class="ds-btn ds-btn-sm sig-arch-tab {% if archive_filter == 'loss' %}active{% endif %}">Убыточные</a>
+                    <a href="{% querystring archive_filter='taken' archive_page=1 %}#archiveSignalsBox" class="ds-btn ds-btn-sm sig-arch-tab {% if archive_filter == 'taken' %}active{% endif %}">Взятые</a>
+                    <a href="{% querystring archive_filter='missed' archive_page=1 %}#archiveSignalsBox" class="ds-btn ds-btn-sm sig-arch-tab {% if archive_filter == 'missed' %}active{% endif %}">Не вошёл / отмена</a>
+                    <span class="ms-auto small muted mono" id="archiveFilterCountBadge">
+                        {% if archive_filtered_total %}
+                            Показано {{ archive_page_start }}–{{ archive_page_end }} из {{ archive_filtered_total }}{% if archive_filter != 'all' %} (всего в архиве {{ archive_stats.total_archived|default:0 }}){% endif %}
+                        {% else %}
+                            Показано 0 из 0
+                        {% endif %}
+                    </span>
                 </div>
+                {% if archived_proposals %}
                 <div class="table-responsive sig-arch-scroll">
                     <table class="ds-table">
                         <thead>
@@ -1525,9 +1599,26 @@
                         </tbody>
                     </table>
                 </div>
-                <div id="archiveFilterEmptyMsg" class="text-center py-3 muted small d-none">
+                {% else %}
+                <div id="archiveFilterEmptyMsg" class="text-center py-3 muted small">
                     В этой категории архивных сигналов пока нет.
                 </div>
+                {% endif %}
+                {% if archive_filtered_total %}
+                <div class="px-3 py-2 border-top d-flex flex-wrap align-items-center gap-2" id="archivePager" style="border-color:var(--border) !important;">
+                    <span class="small muted mono">Страница {{ archive_page }} из {{ archive_pages }}</span>
+                    <div class="d-flex flex-wrap gap-1 ms-auto">
+                        {% if archive_has_prev %}
+                        <a href="{% querystring archive_page=1 %}#archiveSignalsBox" class="ds-btn ds-btn-sm">« Первая</a>
+                        <a href="{% querystring archive_page=archive_prev_page %}#archiveSignalsBox" class="ds-btn ds-btn-sm">← Назад</a>
+                        {% endif %}
+                        {% if archive_has_next %}
+                        <a href="{% querystring archive_page=archive_next_page %}#archiveSignalsBox" class="ds-btn ds-btn-sm">Вперёд →</a>
+                        <a href="{% querystring archive_page=archive_pages %}#archiveSignalsBox" class="ds-btn ds-btn-sm">Последняя »</a>
+                        {% endif %}
+                    </div>
+                </div>
+                {% endif %}
             {% else %}
                 <div class="text-center py-3 muted small">Архив ротации пока пуст.</div>
             {% endif %}
@@ -1738,7 +1829,17 @@
         });
 
         if (countBadge) {
-            countBadge.textContent = 'Показано ' + visibleCount + ' из ' + items.length;
+            var totalCards = parseInt(countBadge.getAttribute('data-cards-total') || '', 10);
+            if (isNaN(totalCards)) totalCards = items.length;
+            if (countBadge.getAttribute('data-tab') === 'observed') {
+                var radarIdeas = countBadge.getAttribute('data-radar-ideas-total') || '0';
+                var observedTotal = countBadge.getAttribute('data-observed-total') || '0';
+                countBadge.textContent = 'Карточки: ' + visibleCount + ' из ' + totalCards
+                    + ' · Radar Ideas: ' + radarIdeas
+                    + ' · Total Observed: ' + observedTotal;
+            } else {
+                countBadge.textContent = 'Показано ' + visibleCount + ' из ' + totalCards + ' карточек';
+            }
         }
         if (emptyFilterMsg) {
             emptyFilterMsg.classList.toggle('d-none', !(items.length > 0 && visibleCount === 0));
@@ -1770,39 +1871,7 @@
         applyActiveFilters();
     }
 
-    // --- 3. Archive Filter Tabs ---
-    var archTabs = document.querySelectorAll('[data-arch-filter]');
-    var archRows = document.querySelectorAll('.sig-arch-row');
-    var archCountBadge = document.getElementById('archiveFilterCountBadge');
-    var archEmptyMsg = document.getElementById('archiveFilterEmptyMsg');
-
-    function applyArchiveTab(mode) {
-        var shown = 0;
-        archRows.forEach(function (row) {
-            var isWin = row.getAttribute('data-arch-win') === '1';
-            var isLoss = row.getAttribute('data-arch-loss') === '1';
-            var st = String(row.getAttribute('data-arch-status') || '');
-            var match = true;
-            if (mode === 'win') match = isWin;
-            else if (mode === 'loss') match = isLoss;
-            else if (mode === 'taken') match = (st === 'CONFIRMED');
-            else if (mode === 'missed') match = (st !== 'CONFIRMED');
-            row.classList.toggle('d-none', !match);
-            if (match) shown += 1;
-        });
-        if (archCountBadge) archCountBadge.textContent = 'Показано ' + shown;
-        if (archEmptyMsg) archEmptyMsg.classList.toggle('d-none', !(archRows.length > 0 && shown === 0));
-    }
-
-    archTabs.forEach(function (tab) {
-        tab.addEventListener('click', function () {
-            var mode = String(tab.getAttribute('data-arch-filter') || 'all');
-            archTabs.forEach(function (other) {
-                other.classList.toggle('active', other === tab);
-            });
-            applyArchiveTab(mode);
-        });
-    });
+    // Archive filters and pagination are server-rendered links.
 
     // --- 4. Live price & rotation polling (preserves sessionStorage on reload) ---
     var refreshBtn = document.getElementById('refreshLiveSignalsBtn');
@@ -1883,15 +1952,74 @@
         }, 60000);
     }
 
-    {% if request.user.is_staff %}
-    // --- 5. Разовый цикл и управление внешним воркером (только staff) ---
+    // --- 5. Effective-состояние планировщика и доступность Start ---
+    // Единая effective-семантика планировщика. Legacy heartbeat/freshness поля
+    // не участвуют в определении active/Start. START разрешён только для
+    // STOPPED с can_start=true; RUNNING/STALE/UNKNOWN/CONFLICT и ошибки API
+    // считаются fail-closed.
+    function resolveSchedulerUi(sched, apiError) {
+        if (apiError) {
+            return {
+                state: 'UNKNOWN',
+                stateLabel: 'Состояние планировщика неизвестно (ошибка API)',
+                running: false,
+                active: false,
+                canStart: false,
+                canStopLocal: false,
+                canStopManaged: false,
+                isKnown: false,
+                isWarning: true
+            };
+        }
+        var s = (sched && typeof sched === 'object') ? sched : null;
+        if (!s) {
+            return {
+                state: 'UNKNOWN',
+                stateLabel: 'Состояние планировщика неизвестно',
+                running: false,
+                active: false,
+                canStart: false,
+                canStopLocal: false,
+                canStopManaged: false,
+                isKnown: false,
+                isWarning: true
+            };
+        }
+        var raw = (typeof s.state === 'string') ? s.state.toUpperCase() : 'UNKNOWN';
+        var known = { STOPPED: true, RUNNING: true, STALE: true, UNKNOWN: true, CONFLICT: true };
+        var stateName = known[raw] ? raw : 'UNKNOWN';
+        var running = stateName === 'RUNNING' && s.running === true;
+        var active = running && (typeof s.active === 'undefined' || s.active === true);
+        var canStart = stateName === 'STOPPED' && s.can_start === true && s.running !== true;
+        var labels = {
+            STOPPED: 'Остановлен',
+            RUNNING: 'Работает (подтверждено lease)',
+            STALE: 'Heartbeat устарел; состояние не подтверждено',
+            CONFLICT: 'Конфликт владельцев scheduler',
+            UNKNOWN: 'Состояние неизвестно'
+        };
+        var label = (typeof s.state_label === 'string' && s.state_label) ? s.state_label : labels[stateName];
+        return {
+            state: stateName,
+            stateLabel: label,
+            running: running,
+            active: active,
+            canStart: canStart,
+            canStopLocal: running && s.can_stop_local === true,
+            canStopManaged: running && s.can_stop_managed === true,
+            isKnown: raw === stateName,
+            isWarning: stateName === 'STALE' || stateName === 'UNKNOWN' || stateName === 'CONFLICT'
+        };
+    }
+
     var refreshNowBtn = document.getElementById('btnRefreshNow');
     var workerBtn = document.getElementById('btnWorkerToggle');
     var workerBadge = document.getElementById('workerBadge');
+    var workerHint = document.getElementById('workerHint');
     var workerStatus = document.getElementById('workerStatus');
     var refreshTimer = null;
     var workerTimer = null;
-    var workerActive = !!(refreshNowBtn && refreshNowBtn.disabled);
+    var schedulerUi = resolveSchedulerUi(null, true);
 
     function setWorkerStatus(text, isError) {
         if (!workerStatus) return;
@@ -1935,7 +2063,7 @@
                     if (Date.now() > deadline) {
                         clearInterval(refreshTimer);
                         refreshTimer = null;
-                        refreshNowBtn.disabled = workerActive;
+                        refreshNowBtn.disabled = !schedulerUi.canStart;
                         setWorkerStatus('Разовый цикл не завершился за 6 минут — проверьте журнал задач.', true);
                         return;
                     }
@@ -1945,7 +2073,7 @@
                             if (!job || (job.status !== 'DONE' && job.status !== 'FAILED')) return;
                             clearInterval(refreshTimer);
                             refreshTimer = null;
-                            refreshNowBtn.disabled = workerActive;
+                            refreshNowBtn.disabled = !schedulerUi.canStart;
                             if (job.status === 'FAILED') {
                                 setWorkerStatus('Разовый цикл завершился с ошибкой: ' + (job.error_text || 'без деталей'), true);
                             } else {
@@ -1956,100 +2084,147 @@
                         .catch(function (err) {
                             clearInterval(refreshTimer);
                             refreshTimer = null;
-                            refreshNowBtn.disabled = workerActive;
+                            refreshNowBtn.disabled = !schedulerUi.canStart;
                             setWorkerStatus(err.message, true);
                         });
                 };
                 refreshTimer = setInterval(tick, 2000);
                 tick();
             }).catch(function (err) {
-                refreshNowBtn.disabled = workerActive;
+                refreshNowBtn.disabled = !schedulerUi.canStart;
                 setWorkerStatus(err.message, true);
             });
         });
     }
 
-    function applyWorkerUi(active, managed) {
-        workerActive = !!active;
+    function applySchedulerFailure(message) {
+        schedulerUi = resolveSchedulerUi(null, true);
+        if (workerBadge) {
+            workerBadge.className = 'ds-badge ds-badge-warn';
+            workerBadge.textContent = schedulerUi.stateLabel;
+        }
+        if (workerHint) {
+            workerHint.textContent = 'Состояние планировщика не подтверждено; запуск недоступен.';
+        }
         if (refreshNowBtn) {
-            refreshNowBtn.disabled = workerActive;
+            refreshNowBtn.disabled = true;
         }
         if (workerBtn) {
-            if (!active) {
+            workerBtn.style.display = '';
+            workerBtn.disabled = true;
+            workerBtn.setAttribute('data-worker-action', 'none');
+            workerBtn.textContent = 'Запуск недоступен';
+        }
+        if (message) setWorkerStatus(message, true);
+    }
+
+    function applySchedulerUi(sched) {
+        var apiSched = (sched && typeof sched === 'object') ? sched : {};
+        schedulerUi = resolveSchedulerUi(sched);
+        if (workerBadge) {
+            if (schedulerUi.running) {
+                workerBadge.className = 'ds-badge ds-badge-long';
+                workerBadge.textContent = 'Авто-сканер активен · ' + schedulerUi.stateLabel;
+            } else if (schedulerUi.state === 'STOPPED') {
+                workerBadge.className = 'ds-badge ds-badge-warn';
+                workerBadge.textContent = 'Авто-сканер на паузе';
+            } else {
+                workerBadge.className = 'ds-badge ds-badge-warn';
+                workerBadge.textContent = schedulerUi.stateLabel;
+            }
+        }
+        if (workerHint) {
+            workerHint.textContent = schedulerUi.state === 'STOPPED'
+                ? ('Состояние: ' + schedulerUi.stateLabel + (schedulerUi.canStart ? ' · запуск разрешён lease-guard' : ' · запуск недоступен'))
+                : ('Состояние: ' + schedulerUi.stateLabel);
+        }
+        if (refreshNowBtn) {
+            refreshNowBtn.disabled = !schedulerUi.canStart;
+        }
+        if (workerBtn) {
+            if (schedulerUi.canStart) {
                 workerBtn.style.display = '';
                 workerBtn.disabled = false;
                 workerBtn.setAttribute('data-worker-action', 'start_worker');
                 workerBtn.textContent = 'Включить авто-сканер';
-            } else if (managed) {
+            } else if (schedulerUi.canStopManaged && apiSched.can_stop_managed === true) {
                 workerBtn.style.display = '';
                 workerBtn.disabled = false;
                 workerBtn.setAttribute('data-worker-action', 'stop_worker');
                 workerBtn.textContent = 'Выключить авто-сканер';
             } else {
-                workerBtn.style.display = 'none';
-            }
-        }
-        if (workerBadge) {
-            if (active && !managed) {
-                workerBadge.className = 'ds-badge ds-badge-info';
-                workerBadge.textContent = 'внешний воркер';
-            } else {
-                workerBadge.className = active ? 'ds-badge ds-badge-long' : 'ds-badge ds-badge-warn';
-                workerBadge.textContent = active ? 'Авто-сканер активен' : 'Авто-сканер на паузе';
+                workerBtn.style.display = '';
+                workerBtn.disabled = true;
+                workerBtn.setAttribute('data-worker-action', 'none');
+                workerBtn.textContent = schedulerUi.running ? 'Активен (остановка недоступна)' : 'Запуск недоступен';
             }
         }
     }
 
+    function refreshSchedulerUi() {
+        if (!window.NautilusHTTP) {
+            applySchedulerFailure('Клиент API недоступен');
+            return Promise.resolve();
+        }
+        return window.NautilusHTTP.fetchJson('/api/system/services/?account_id=' + encodeURIComponent(accountId))
+            .then(function (data) {
+                if (!data || !data.ok) throw new Error('Ошибка ответа API /api/system/services/');
+                applySchedulerUi(((data.services || {}).scheduler));
+            })
+            .catch(function (err) {
+                applySchedulerFailure('Ошибка API: ' + (err && err.message ? err.message : 'нет соединения'));
+            });
+    }
+
+    refreshSchedulerUi();
+    window.setInterval(function () {
+        if (!document.hidden) refreshSchedulerUi();
+    }, 10000);
+
     if (workerBtn) {
         workerBtn.addEventListener('click', function () {
             if (workerBtn.disabled) return;
+            var action = workerBtn.getAttribute('data-worker-action') || 'none';
+            if (action !== 'start_worker' && action !== 'stop_worker') return;
+            var stopping = action === 'stop_worker';
             if (!window.NautilusHTTP) {
-                setWorkerStatus('Клиент API недоступен — обновите страницу.', true);
+                applySchedulerFailure('Клиент API недоступен — обновите страницу.');
                 return;
             }
-            var action = workerBtn.getAttribute('data-worker-action') || 'start_worker';
-            var stopping = action === 'stop_worker';
             workerBtn.disabled = true;
             setWorkerStatus(stopping ? 'Остановка воркера…' : 'Запуск воркера…');
-            var deadline = Date.now() + 360000; // ожидание свежего heartbeat до 6 минут
-            window.NautilusHTTP.fetchJson('/api/system/services/?account_id=' + encodeURIComponent(accountId))
-                .then(function (initial) {
-                    var services = (initial && initial.services) || {};
-                    var baseline = (services.scheduler_heartbeat || {}).last_seen || null;
-                    return window.NautilusHTTP.fetchJson('/api/system/services/', {
-                        method: 'POST',
-                        body: { service: 'scheduler', action: action }
-                    }).then(function () { return baseline; });
-                })
-                .then(function (baseline) {
+            var deadline = Date.now() + 360000;
+            window.NautilusHTTP.fetchJson('/api/system/services/', {
+                method: 'POST',
+                body: { service: 'scheduler', action: action }
+            })
+                .then(function () {
                     setWorkerStatus(stopping
                         ? 'Ожидание остановки воркера (до 6 мин)…'
-                        : 'Ожидание первого цикла воркера (до 6 мин)…');
+                        : 'Ожидание подтверждения lease-статуса RUNNING (до 6 мин)…');
                     if (workerTimer) clearInterval(workerTimer);
                     var tick = function () {
                         if (Date.now() > deadline) {
                             clearInterval(workerTimer);
                             workerTimer = null;
-                            workerBtn.disabled = false;
-                            setWorkerStatus('Воркер не подтвердил состояние за 6 минут — проверьте журнал задач.', true);
+                            setWorkerStatus('Воркер не подтвердил эффективное состояние за 6 минут — проверьте журнал задач.', true);
+                            refreshSchedulerUi();
                             return;
                         }
                         window.NautilusHTTP.fetchJson('/api/system/services/?account_id=' + encodeURIComponent(accountId))
                             .then(function (data) {
-                                var services = (data && data.services) || {};
-                                var hb = services.scheduler_heartbeat || {};
-                                var fresh = !!hb.last_seen && hb.last_seen !== baseline;
-                                var done = fresh && (stopping
-                                    ? hb.source === 'stopped' && hb.authoritative === false
-                                    : hb.authoritative === true && hb.source !== 'stopped');
+                                if (!data || !data.ok) throw new Error('Ошибка ответа API /api/system/services/');
+                                applySchedulerUi(((data.services || {}).scheduler));
+                                var done = stopping
+                                    ? (schedulerUi.state === 'STOPPED' && !schedulerUi.running)
+                                    : (schedulerUi.state === 'RUNNING' && schedulerUi.running);
                                 if (done) {
                                     clearInterval(workerTimer);
                                     workerTimer = null;
-                                    workerBtn.disabled = false;
-                                    applyWorkerUi(!stopping, !stopping);
                                     setWorkerStatus(stopping
                                         ? 'Авто-сканер выключен.'
-                                        : 'Авто-сканер включён, первый цикл зафиксирован.');
+                                        : 'Авто-сканер включён, lease-статус RUNNING подтверждён.');
+                                    refreshSchedulerUi();
                                 } else {
                                     var waited = Math.round((Date.now() - (deadline - 360000)) / 1000);
                                     setWorkerStatus((stopping ? 'Ожидание остановки' : 'Ожидание первого цикла') + '… ' + waited + ' с / 360 с');
@@ -2058,20 +2233,63 @@
                             .catch(function (err) {
                                 clearInterval(workerTimer);
                                 workerTimer = null;
-                                workerBtn.disabled = false;
-                                setWorkerStatus(err.message, true);
+                                applySchedulerFailure('Ошибка API: ' + (err && err.message ? err.message : 'нет соединения'));
                             });
                     };
                     workerTimer = setInterval(tick, 3000);
                     tick();
                 })
                 .catch(function (err) {
-                    workerBtn.disabled = false;
-                    setWorkerStatus(err.message, true);
+                    setWorkerStatus(err && err.message ? err.message : 'Ошибка запуска воркера', true);
+                    refreshSchedulerUi();
                 });
         });
     }
-    {% endif %}
+})();
+</script>
+<script>
+(function () {
+    var buttons = document.querySelectorAll('.scan-details-toggle[data-scan-details-url]');
+    buttons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            var target = document.getElementById(btn.getAttribute('data-scan-details-target') || '');
+            if (!target) return;
+            var isOpen = !target.classList.contains('d-none');
+            if (isOpen) {
+                target.classList.add('d-none');
+                btn.setAttribute('aria-expanded', 'false');
+                return;
+            }
+            if (target.getAttribute('data-loaded') === '1') {
+                target.classList.remove('d-none');
+                btn.setAttribute('aria-expanded', 'true');
+                return;
+            }
+            var origHtml = btn.innerHTML;
+            btn.disabled = true;
+            btn.textContent = 'Загрузка…';
+            fetch(btn.getAttribute('data-scan-details-url'), {credentials: 'same-origin', cache: 'no-store'})
+                .then(function (response) {
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    return response.text();
+                })
+                .then(function (html) {
+                    target.innerHTML = html;
+                    target.setAttribute('data-loaded', '1');
+                    target.classList.remove('d-none');
+                    btn.setAttribute('aria-expanded', 'true');
+                })
+                .catch(function () {
+                    target.innerHTML = '<div class="small text-warning p-2">Не удалось загрузить подробности по ТФ.</div>';
+                    target.classList.remove('d-none');
+                    btn.setAttribute('aria-expanded', 'true');
+                })
+                .finally(function () {
+                    btn.disabled = false;
+                    btn.innerHTML = origHtml;
+                });
+        });
+    });
 })();
 </script>
 {% endblock %}

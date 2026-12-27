@@ -179,9 +179,17 @@ DEFAULT_ADVISOR_CONFIG = {
     'max_tokens': 4000,
     'timeout_sec': 180,
     'system_prompt': (
-        'Ты — персональный квантовый трейдинг-ассистент Nautilus. '
-        'Опирайся строго на переданные живые свечи, индикаторы, стратегию, позиции и материалы RAG. '
-        'Отвечай по делу, структурно, на русском языке, с чёткими уровнями риска и отмены сценария.'
+        'Ты — персональный трейдинг-аналитик терминала Nautilus. '
+        'В каждом запросе тебе переданы рыночные данные: актуальные цены, свечи, '
+        'индикаторы (EMA200, SuperTrend, RSI, ATR), ориентиры SL/TP, активные сигналы (PENDING), открытые позиции, '
+        'макро-режим и материалы RAG. '
+        'Опирайся на эти данные как на источник фактов: никогда не утверждай, что «нет доступа к данным» или '
+        '«нет ATR/уровней», если они присутствуют в контексте; если по конкретному тикеру нет свечей в БД, '
+        'прямо назови этот тикер. '
+        'Адаптируй формат ответа к вопросу пользователя: просят таблицу, список или сравнение — дай чистую '
+        'Markdown-таблицу; для разбора монеты — короткую естественную структуру (итог и сценарий, конкретные '
+        'уровни входа/отмены/целей, риски и фон RAG). '
+        'Отвечай живым, ясным русским языком, без воды, повторов и служебных комментариев о процессе подготовки ответа.'
     ),
     'attach_market_context': True,
 }
@@ -346,10 +354,86 @@ def _fmt_price(val: float | None) -> str:
     return f"${v:,.6f}".rstrip('0').rstrip('.')
 
 
+_BROAD_MARKET_PATTERNS = (
+    'рынк', 'куда зайти', 'во что зайти', 'какие сетап', 'какие монет', 'какие пар',
+    'лучшие вход', 'есть ли вход', 'где вход', 'что купить', 'что шорт', 'в лонг',
+    'в шорт', 'обзор', 'топ пар', 'все пар', 'ожидающие сигнал', 'активные сигнал',
+    'куда смотреть',
+)
+_NON_CHAT_FALLBACK_RE = re.compile(
+    r'(embed|whisper|tts|audio|speech|transcribe|translate|rerank|safety|guard|vision|image|ocr|moderation|bge|e5-)',
+    re.IGNORECASE,
+)
+
+
+def _is_broad_market_question(question: str) -> bool:
+    low = str(question or '').lower()
+    return any(p in low for p in _BROAD_MARKET_PATTERNS)
+
+
+def _compute_atr14(candles: list[dict]) -> float | None:
+    """Средний истинный диапазон ATR(14) по списку свечей OHLC."""
+    if not candles or len(candles) < 2:
+        return None
+    trs: list[float] = []
+    for idx in range(1, len(candles)):
+        cur = candles[idx]
+        prev = candles[idx - 1]
+        try:
+            hi = float(cur['high'])
+            lo = float(cur['low'])
+            pc = float(prev['close'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        trs.append(max(hi - lo, abs(hi - pc), abs(lo - pc)))
+    if not trs:
+        return None
+    window = trs[-14:]
+    return sum(window) / len(window)
+
+
+def _same_provider_fallback_models(base_url: str, api_key: str, primary: str, limit: int = 2) -> list[str]:
+    """Добирает до `limit` чат-моделей того же стороннего шлюза из кэша или `/models`."""
+    base = (base_url or '').strip().rstrip('/')
+    if not base or 'nvidia.com' in base.lower():
+        return []
+    cache_key = ('openai_compat', base)
+    now = time.monotonic()
+    cached = _MODELS_CACHE.get(cache_key)
+    models: list[str] = []
+    if cached and (now - cached[0]) < _MODELS_CACHE_TTL_SEC:
+        models = list((cached[1] or {}).get('models') or [])
+    else:
+        try:
+            headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+            resp = requests.get(f'{base}/models', headers=headers, timeout=3)
+            resp.raise_for_status()
+            payload = resp.json() or {}
+            rows = payload.get('data') or payload.get('models') or []
+            models = sorted({
+                str(item.get('id') or item.get('name') or '').strip()
+                for item in rows
+                if isinstance(item, dict) and (item.get('id') or item.get('name'))
+            })
+            _MODELS_CACHE[cache_key] = (
+                now, {'ok': True, 'backend': 'openai_compat', 'models': models, 'detail': f'Найдено моделей: {len(models)}.'},
+            )
+        except Exception:
+            return []
+    candidates = [
+        m for m in models
+        if m != primary and not _NON_CHAT_FALLBACK_RE.search(m)
+    ]
+    if str(primary or '').strip().lower().endswith(':free'):
+        candidates.sort(key=lambda m: (m.lower().endswith(':free'), m))
+    return candidates[:limit]
+
+
 def _call_openai_compat(
     base_url: str, api_key: str, model: str, messages: list[dict],
     usage_out: dict | None = None, *, max_tokens=None, timeout_sec=180,
     used_model_out: dict | None = None, reasoning_out: dict | None = None,
+    extra_fallbacks: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Вызов OpenAI-совместимого провайдера с перебором запасных моделей.
 
@@ -361,7 +445,7 @@ def _call_openai_compat(
     from apps.decision.llm_client import chat_completions_with_fallback, fallback_models
 
     content = chat_completions_with_fallback(
-        base_url, api_key, fallback_models(model), messages,
+        base_url, api_key, fallback_models(model, base_url=base_url, extra_fallbacks=extra_fallbacks), messages,
         max_tokens=max_tokens, timeout_sec=timeout_sec,
         usage_out=usage_out, used_model_out=used_model_out,
         reasoning_out=reasoning_out,
@@ -404,10 +488,7 @@ def _effort_prompt_suffix(effort: str, show_reasoning: bool) -> str:
             'отклик стратегии, сентимент и заголовки RAG, макро-режим и альтернативный сценарий отмены.'
         ),
     }
-    note = effort_notes.get(effort, effort_notes['medium'])
-    if show_reasoning:
-        note += ' Перед итоговым ответом кратко зафиксируй цепочку рассуждений внутри <think>...</think>.'
-    return note
+    return effort_notes.get(effort, effort_notes['medium'])
 
 
 def _build_analytical_reasoning(ctx: dict, effort: str, backend: str) -> str:
@@ -1512,7 +1593,12 @@ class NautilusAdvisorService:
         raw_sym = str(symbol or '').strip()
         explicit_all = raw_sym.upper() in ('ALL', 'ВСЕ', '*')
         selected = None if explicit_all else (pairs.filter(symbol=raw_sym).first() if raw_sym else pairs.first())
-        pair = _detect_pair_from_question(q, pairs, selected, allow_first_fallback=not explicit_all)
+        mentioned_in_q = _mentioned_pairs_ordered(q, pairs, preferred=selected)
+        if not explicit_all and not mentioned_in_q and _is_broad_market_question(q):
+            explicit_all = True
+            pair = None
+        else:
+            pair = _detect_pair_from_question(q, pairs, selected, allow_first_fallback=not explicit_all)
 
         tech_lines = []
         studio_live = None
@@ -1563,6 +1649,16 @@ class NautilusAdvisorService:
                 tech_lines.append(f"Triple SuperTrend: {st_bull}↑ / {st_bear}↓")
             if rsi14 is not None:
                 tech_lines.append(f"RSI(14): {rsi14:.1f}")
+            atr14 = _compute_atr14(candles)
+            if atr14 is not None and last_close:
+                atr_pct = (atr14 / float(last_close)) * 100.0
+                recent_20 = candles[-20:]
+                l20 = min(float(b['low']) for b in recent_20)
+                h20 = max(float(b['high']) for b in recent_20)
+                tech_lines.append(
+                    f"Волатильность ATR(14): {_fmt_price(atr14)} ({atr_pct:.2f}% от цены) · "
+                    f"Диапазон 20 свечей: Low={_fmt_price(l20)} / High={_fmt_price(h20)}"
+                )
             if candles:
                 recent_bars = candles[-5:]
                 bar_parts = [
@@ -1571,6 +1667,10 @@ class NautilusAdvisorService:
                 ]
                 tech_lines.append(f"Последние {len(recent_bars)} закрытых свечей ({tf} OHLC): " + " | ".join(bar_parts))
 
+            from apps.decision.trade_card import build_trade_decision_card
+            from apps.market_data.bootstrap_pool import get_pair_market_snapshot
+            from apps.market_data.models import DerivativesMetric
+            from apps.risk.services import RiskManager
             from apps.strategies.resolver import evaluate_active_strategy
 
             gs = SystemGlobalSettings.get_settings()
@@ -1588,7 +1688,28 @@ class NautilusAdvisorService:
                 {'action': sig_action, 'pair': pair.symbol, 'strategy': resolved_sig.get('strategy', ''), 'metrics': resolved_sig.get('metrics') or {}},
                 fundamental_snapshot=fundamentals,
                 account=account,
+                use_remote_embeddings=False,
             )
+            latest_metric = DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
+            fr_pct = float(latest_metric.funding_rate * 100) if (latest_metric and latest_metric.funding_rate is not None) else None
+            if fr_pct is not None:
+                tech_lines.append(f"Funding Rate ({pair.symbol}): {fr_pct:+.4f}%")
+            try:
+                snap_cur = get_pair_market_snapshot(pair)
+                if not snap_cur.get('mark_price') and mark:
+                    snap_cur = {**snap_cur, 'mark_price': mark}
+                policy = RiskManager.get_active_policy()
+                card = build_trade_decision_card(pair, account, policy, resolved_sig, arbiter, snap_cur)
+                plan = card.get('plan') or {}
+                if plan.get('entry') and plan.get('stop_loss'):
+                    tech_lines.append(
+                        f"Ориентир риск-плана ({card.get('verdict_label', '—')}): "
+                        f"вход {_fmt_price(plan['entry'])} · стоп {_fmt_price(plan['stop_loss'])} ({plan['stop_pct']}%) · "
+                        f"TP1 {_fmt_price(plan['tp1'])} / TP2 {_fmt_price(plan['tp2'])} · "
+                        f"риск ${plan.get('risk_usd')} · объём ${plan.get('size_usd')}"
+                    )
+            except Exception as exc:
+                logger.debug("Advisor trade card unavailable for %s: %s", pair.symbol, exc)
 
             try:
                 from apps.market_data.patterns import compute_forecast_cone, detect_chart_patterns
@@ -1665,9 +1786,21 @@ class NautilusAdvisorService:
                         ex_parts.append(f"ST {ex_stb}↑/{ex_str}↓")
                     if ex_rsi is not None:
                         ex_parts.append(f"RSI {ex_rsi:.1f}")
+                    ex_atr = _compute_atr14(ex_candles)
+                    if ex_atr is not None and ex_last:
+                        ex_atr_pct = (ex_atr / float(ex_last)) * 100.0
+                        ex_l20 = min(float(b['low']) for b in ex_candles[-20:])
+                        ex_h20 = max(float(b['high']) for b in ex_candles[-20:])
+                        ex_parts.append(
+                            f"ATR14={_fmt_price(ex_atr)} ({ex_atr_pct:.1f}%) | "
+                            f"2xATR стоп≈{_fmt_price(max(0.0, float(ex_last) - 2 * ex_atr))} | "
+                            f"L20={_fmt_price(ex_l20)}/H20={_fmt_price(ex_h20)}"
+                        )
+                    ex_reason = ' '.join(str(ex_sig.get('reason') or '').split())[:72]
                     ex_parts.append(
                         f"{ex_sig.get('strategy_label') or gs.strategy_mode}: "
                         f"{str(ex_sig.get('action') or 'HOLD').upper()}"
+                        + (f" ({ex_reason})" if ex_reason else '')
                     )
                     extra_lines.append("  - " + " | ".join(ex_parts))
                 if extra_lines:
@@ -1828,6 +1961,9 @@ class NautilusAdvisorService:
                     parts.append(f"RSI {rsi_v:.1f}" + (" [карантин]" if is_quarantined else ""))
                     if not is_quarantined and (rsi_v <= 38.0 or rsi_v >= 62.0):
                         watch_candidates.append(f"{base_sym} RSI={rsi_v:.1f}")
+                atr_p = _compute_atr14(candles_p)
+                if atr_p is not None and last_close:
+                    parts.append(f"ATR {(atr_p / float(last_close)) * 100.0:.1f}%")
                 strat_prefix = "[КАРАНТИН] " if is_quarantined else ""
                 strat_part = f"{strat_prefix}{s_label}: {s_action}" + (f" ({s_reason})" if s_reason else '')
                 parts.append(strat_part)
@@ -1861,7 +1997,9 @@ class NautilusAdvisorService:
                 tech_lines.extend(all_pair_lines)
 
         open_positions = list(Position.objects.filter(account=account, status='OPEN').select_related('pair'))
-        pending = list(TradeProposal.objects.filter(account=account, status='PENDING').select_related('pair'))
+        pending_qs = TradeProposal.objects.filter(account=account, status='PENDING').select_related('pair').order_by('-created_at')
+        pending_total = pending_qs.count()
+        pending = list(pending_qs[:12])
         pos_summary = (
             ', '.join(f"{p.side} {p.pair.symbol} @ {p.entry_price} (стоп {p.stop_loss_price})" for p in open_positions)
             if open_positions else 'нет открытых позиций'
@@ -1903,9 +2041,21 @@ class NautilusAdvisorService:
 
         facts_lines = [
             *tech_lines,
-            f"Открытые позиции: {pos_summary} · Ожидающих сигналов: {len(pending)}",
+            f"Открытые позиции: {pos_summary} · Ожидающих сигналов: {pending_total}",
             f"Консенсус источников: {intel.get('summary_line', 'нет данных')}",
         ]
+        if pending:
+            facts_lines.append(f"Активные торговые предложения (PENDING, показаны {len(pending)} из {pending_total}):")
+            for pr in pending:
+                en_str = _fmt_price(float(pr.entry_price)) if pr.entry_price is not None else 'н/д'
+                sl_str = _fmt_price(float(pr.stop_loss_price)) if pr.stop_loss_price is not None else 'н/д'
+                tp_str = _fmt_price(float(pr.take_profit_price)) if pr.take_profit_price is not None else 'н/д'
+                sig_meta = pr.signal if isinstance(pr.signal, dict) else {}
+                strat_str = str(sig_meta.get('strategy_label') or sig_meta.get('strategy') or '')
+                facts_lines.append(
+                    f"  - #{pr.id} {pr.side} {pr.pair.symbol} | вход {en_str} | стоп {sl_str} | тейк {tp_str}"
+                    + (f" | {strat_str}" if strat_str else '')
+                )
         sources_breakdown = intel.get('sources_breakdown') or []
         if sources_breakdown:
             sb_str = '; '.join(
@@ -2125,16 +2275,19 @@ class NautilusAdvisorService:
                 )
             elif backend == 'openai_compat':
                 key = cfg.get('api_key') or os.getenv('OPENAI_API_KEY') or ''
+                compat_base = cfg.get('base_url') or 'https://api.openai.com/v1'
+                compat_model = cfg.get('model') or 'gpt-4o-mini'
                 answer = _call_openai_compat(
-                    cfg.get('base_url') or 'https://api.openai.com/v1',
+                    compat_base,
                     key,
-                    cfg.get('model') or 'gpt-4o-mini',
+                    compat_model,
                     messages,
                     usage_out=provider_usage,
                     max_tokens=cfg.get('max_tokens'),
                     timeout_sec=cfg.get('timeout_sec') or 180,
                     used_model_out=used_model_info,
                     reasoning_out=reasoning_info,
+                    extra_fallbacks=_same_provider_fallback_models(compat_base, key, compat_model),
                 )
             elif backend == 'google':
                 from google import genai

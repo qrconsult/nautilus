@@ -21,6 +21,16 @@ STALE_MINUTES = 30
 _STALE_ERROR = 'Задача не обновлялась более 30 минут и признана устаревшей.'
 
 
+def _open_scheduler_once_lease_session():
+    """Open/acquire the one-shot LabJob guard session (patchable test seam)."""
+    from scheduler_safety.integration.channels import SchedulerChannel
+    from scheduler_safety.integration.runtime import open_channel_session
+
+    session = open_channel_session(SchedulerChannel.LABJOB_SCHEDULER_ONCE)
+    session.acquire()
+    return session
+
+
 def _hash_params(params: dict) -> str:
     payload = json.dumps(params or {}, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
@@ -371,10 +381,21 @@ class LabJobManager:
 
     @classmethod
     def _execute_scheduler_once(cls, job: LabJob) -> dict:
-        """Один цикл планировщика; внешний воркер имеет приоритет."""
+        """Один цикл планировщика; внешний воркер имеет приоритет.
+
+        The one-shot cycle runs under the shared SchedulerGuard/lease as the
+        LABJOB_SCHEDULER_ONCE channel and releases it in ``finally``.
+        """
         from apps.core.models import SystemHeartbeat
         from apps.core.runtime_manager import RuntimeServiceManager
         from apps.market_data.tasks import run_market_data_scheduler
+        from scheduler_safety.integration.channels import SchedulerChannel
+        from scheduler_safety.integration.context import (
+            LeaseAbortedError,
+            active_lease_scope,
+            require_lease_checkpoint,
+        )
+        from scheduler_safety.types import ReasonCode
 
         # Проверка в API не гарантирует, что воркер не появился между
         # постановкой задачи и её выполнением: перепроверяем перед запуском.
@@ -383,12 +404,32 @@ class LabJobManager:
                 "Внешний планировщик активен: разовый цикл не запущен."
             )
 
-        updated_count = run_market_data_scheduler()
-        # До чтения heartbeat: длительность теневого прохода не должна попадать
-        # в счётчики цикла. Проход защищён изнутри и вызывающий код не роняет.
-        from apps.market_data.management.commands.run_scheduler import run_verdicts
+        session = _open_scheduler_once_lease_session()
+        try:
+            with active_lease_scope(
+                session,
+                SchedulerChannel.LABJOB_SCHEDULER_ONCE.value,
+                event_sink=getattr(session, 'event_sink', None),
+            ):
+                if not session.verify_cycle():
+                    handle = getattr(session, 'handle', None)
+                    reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+                    raise LeaseAbortedError(reason, 'labjob_scheduler_once')
+                updated_count = run_market_data_scheduler()
+                require_lease_checkpoint('labjob_before_verdicts')
+                # До чтения heartbeat: длительность теневого прохода не должна попадать
+                # в счётчики цикла. Проход защищён изнутри и вызывающий код не роняет.
+                from apps.market_data.management.commands.run_scheduler import run_verdicts
 
-        run_verdicts()
+                run_verdicts()
+                if not session.verify_cycle():
+                    handle = getattr(session, 'handle', None)
+                    reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+                    raise LeaseAbortedError(reason, 'labjob_scheduler_once_end')
+        finally:
+            release = getattr(session, 'release', None)
+            if callable(release):
+                release()
         heartbeat = SystemHeartbeat.objects.filter(name='market_data_scheduler').first()
         details = heartbeat.details if heartbeat and isinstance(heartbeat.details, dict) else {}
 

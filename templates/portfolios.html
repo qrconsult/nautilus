@@ -1,0 +1,150 @@
+{% extends 'base_app.html' %}
+{% block title %}Портфели | Nautilus{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h1 class="h4 mb-0">Портфели (B2)</h1>
+    <span class="text-muted-ds">M1–M4 · PAPER без реальных ордеров · read-only данные</span>
+</div>
+
+<div class="ds-card mb-3">
+    <div class="ds-card-header"><span>Операторская аллокация (M1–M4)</span></div>
+    <div class="ds-card-body">
+        <form id="allocForm" class="d-flex flex-wrap gap-3 align-items-end">
+            <div>
+                <label class="form-label" for="allocPortfolio">Портфель</label>
+                <select id="allocPortfolio" class="form-select">
+                    {% for item in items %}
+                    <option value="{{ item.portfolio.id }}">{{ item.portfolio.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="form-label" for="allocMethod">Метод</label>
+                <select id="allocMethod" class="form-select">
+                    <option>M1</option><option>M2</option><option>M3</option><option>M4</option>
+                </select>
+            </div>
+            <div>
+                <label class="form-label" for="allocVersions">Версии (PASSED/ACTIVE)</label>
+                <select id="allocVersions" class="form-select" multiple size="4">
+                    {% for v in versions %}
+                    <option value="{{ v.id }}">{{ v.strategy.key }} v{{ v.version_number }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-check mb-2">
+                <input class="form-check-input" type="checkbox" id="allocConfirm">
+                <label class="form-check-label" for="allocConfirm">Подтверждаю</label>
+            </div>
+            <button type="submit" class="btn btn-primary mb-2">Аллокация</button>
+        </form>
+        <div id="allocResult" class="mt-2"></div>
+        <div class="text-muted-ds mt-2">
+            Однократная initial-аллокация: повторный вызов для портфеля с membership отклоняется.
+            M5 недоступен. Реальные ордера не создаются.
+        </div>
+    </div>
+</div>
+
+{% for item in items %}
+<div class="ds-card mb-3">
+    <div class="ds-card-header">
+        <span>{{ item.portfolio.name }} [{{ item.portfolio.status }}]</span>
+        <span class="ds-badge ds-badge-muted">allocated {{ item.portfolio.total_allocated_pct }}%</span>
+    </div>
+    <div class="ds-card-body">
+        <div class="row g-3">
+            <div class="col-lg-6">
+                <h6>Состав (memberships)</h6>
+                <table class="table table-sm">
+                    <thead><tr><th>Стратегия</th><th>Версия</th><th>Вес</th></tr></thead>
+                    <tbody>
+                    {% for m in item.portfolio.memberships.all %}
+                        <tr>
+                            <td>{{ m.strategy_version.strategy.key }}</td>
+                            <td>v{{ m.strategy_version.version_number }}</td>
+                            <td class="num">{{ m.weight_pct }}%</td>
+                        </tr>
+                    {% empty %}
+                        <tr><td colspan="3" class="text-muted-ds">Нет membership</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+                <h6>События (append-only)</h6>
+                <ul class="list-unstyled">
+                    {% for e in item.portfolio.events.all %}
+                    <li class="num">{{ e.created_at }} · {{ e.event_type }} · {{ e.new_value.method }}</li>
+                    {% empty %}
+                    <li class="text-muted-ds">Событий нет</li>
+                    {% endfor %}
+                </ul>
+            </div>
+            <div class="col-lg-6">
+                <h6>Portfolio PAPER (виртуально)</h6>
+                {% if item.paper %}
+                <div class="num mb-2">
+                    Equity {{ item.paper.metrics.end_equity }} USDT ·
+                    PnL {{ item.paper.metrics.total_pnl }}
+                    ({{ item.paper.metrics.total_pnl_pct }}%) ·
+                    max DD {{ item.paper.metrics.max_drawdown_pct }}% ·
+                    периодов {{ item.paper.metrics.periods }}
+                </div>
+                <table class="table table-sm">
+                    <thead><tr><th>Позиция</th><th>Вес</th><th>Вирт. стоимость</th><th>PnL</th></tr></thead>
+                    <tbody>
+                    {% for p in item.paper.positions %}
+                        <tr>
+                            <td>{{ p.strategy_key }} v{{ p.version_number }}</td>
+                            <td class="num">{{ p.weight_pct }}%</td>
+                            <td class="num">{{ p.virtual_value }}</td>
+                            <td class="num">{{ p.unrealized_pnl }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+                <div class="text-muted-ds">
+                    Сделки: {% for t in item.paper.trades %}{{ t.type }} ({{ t.timestamp }}){% if not forloop.last %} · {% endif %}{% endfor %}
+                </div>
+                <div class="text-muted-ds mt-1">
+                    Equity (последние точки):
+                    {% for point in item.paper.equity_curve|slice:":-12" %}
+                        {{ point.timestamp }} → {{ point.equity }}{% if not forloop.last %} · {% endif %}
+                    {% endfor %}
+                </div>
+                {% else %}
+                <div class="text-muted-ds">{{ item.paper_error }}</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% empty %}
+<div class="ds-card"><div class="ds-card-body text-muted-ds">Портфелей пока нет.</div></div>
+{% endfor %}
+
+<script>
+document.getElementById('allocForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const resultBox = document.getElementById('allocResult');
+    const versions = Array.from(document.getElementById('allocVersions').selectedOptions)
+        .map((option) => Number(option.value));
+    const response = await fetch('/api/portfolios/allocate/', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+            portfolio_id: Number(document.getElementById('allocPortfolio').value),
+            version_ids: versions,
+            method: document.getElementById('allocMethod').value,
+            confirm: document.getElementById('allocConfirm').checked,
+        }),
+    });
+    const data = await response.json();
+    resultBox.textContent = data.ok
+        ? 'OK: ' + data.weights_pct.join(', ') + '% (event #' + data.event_id + ')'
+        : 'Ошибка: ' + data.error;
+    if (data.ok) {
+        setTimeout(() => window.location.reload(), 800);
+    }
+});
+</script>
+{% endblock %}

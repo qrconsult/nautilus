@@ -52,6 +52,11 @@ from apps.execution.mvp_views import (
 )
 from apps.market_data.views import api_candles_view
 from apps.strategies.lab_api import api_lab_jobs
+from apps.execution.portfolio_views import (
+    portfolios_view,
+    api_portfolios_allocate,
+    api_portfolios_paper,
+)
 from apps.core.views import api_system_logs_view, health_check_view
 
 urlpatterns = [
@@ -114,6 +119,9 @@ urlpatterns = [
     path('api/signals/live/', api_signals_live_view, name='api_signals_live'),
     path('carry/', carry_radar_view, name='carry_radar'),
     path('research/', research_view, name='research'),
+    path('portfolios/', portfolios_view, name='portfolios'),
+    path('api/portfolios/allocate/', api_portfolios_allocate, name='api_portfolios_allocate'),
+    path('api/portfolios/<int:portfolio_id>/paper/', api_portfolios_paper, name='api_portfolios_paper'),
     path('overview/', dashboard_view, name='dashboard'),
     path('', root_view, name='home'),
 ]

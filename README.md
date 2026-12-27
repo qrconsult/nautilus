@@ -1,5 +1,7 @@
 # Nautilus (Crypto Combine)
 
+> Быстрый старт и команды для Windows, Docker и тестов: [ЗАПУСК.md](ЗАПУСК.md).
+
 Самодостаточный локальный торговый терминал и исследовательская платформа на Python/Django: сканер деривативов и свечей по 100+ биржам (CCXT), мульти-таймфреймные сигналы без API-ключей (`MANUAL`), симуляция (`PAPER`), автоматическое исполнение (`LIVE`), межбиржевой и spot-perp carry-арбитраж, макро-геополитический фильтр, гибридная база знаний (RAG) и MCP-сервер для внешних ИИ-агентов.
 
 > **Статус:** Рабочий комплекс (`MANUAL` + `PAPER` + `ResearchGate` + `LIVE Testnet-first`). Реальное исполнение (`LIVE`) по умолчанию заблокировано предохранителями и требует явного подтверждения (`allow_live_trading=True`, пройденный `ResearchGate`, `LIVE_TRADING_CONFIRM=YES`).
@@ -139,9 +141,7 @@
 ```bash
 cp .env.example .env
 # Задайте надёжные SECRET_KEY, FERNET_KEY, POSTGRES_PASSWORD и ALLOWED_HOSTS
-docker compose --profile production up --build -d
-# Для запуска без TimescaleDB (только на встроенном SQLite/Postgres из compose):
-# docker compose up --build -d
+docker compose up --build -d
 docker compose logs -f web scheduler
 ```
 Сервисы в `docker-compose.yml`:
@@ -159,7 +159,7 @@ docker compose logs -f web scheduler
 | `SECRET_KEY` | Да | Секретный ключ Django |
 | `DEBUG` | Нет | `True` для dev, `False` для production |
 | `ALLOWED_HOSTS` | Да (prod) | Список разрешённых хостов/доменов |
-| `DB_ENGINE` | Нет | `sqlite` (по умолчанию) или `postgres` |
+| `DB_ENGINE` | Нет | локально `sqlite`; Docker Compose использует PostgreSQL |
 | `DATABASE_PATH` | Для SQLite | Путь к файлу SQLite (по умолчанию `db.sqlite3`) |
 | `POSTGRES_*` | Для Postgres | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` |
 | `REDIS_URL` | Нет | Опциональный общий Redis-кэш |
@@ -174,21 +174,15 @@ docker compose logs -f web scheduler
 
 ```powershell
 .\.venv\Scripts\python.exe manage.py check
-.\.venv\Scripts\python.exe manage.py makemigrations --check --dry-run
-.\.venv\Scripts\python.exe manage.py test apps.core apps.market_data apps.strategies apps.execution apps.decision
+.\.venv\Scripts\python.exe manage.py check --deploy
+.\.venv\Scripts\python.exe manage.py makemigrations --check
+pytest -q
 ```
 
-**Быстрый локальный цикл (рекомендуется):** тесты с реальными HTTP/CLI-вызовами помечены
-`@tag('network')` и исключаются — прогон занимает 2–4 минуты вместо ~16:
+Обычный `pytest -q` исключает 14 тестов с маркером `network`. Для их отдельного запуска:
 
 ```powershell
-.\scripts\run_tests_fast.ps1
-```
-
-Полный прогон со всеми сетевыми тестами остаётся прежним:
-
-```powershell
-.\.venv\Scripts\python.exe manage.py test
+pytest -m network
 ```
 
 Дополнительная документация по модулям и операциям — в [`docs/README.md`](docs/README.md) и [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).

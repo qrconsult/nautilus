@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -71,8 +72,23 @@ class MoveTrackerTests(TestCase):
         self.assertNotIn('hit_seconds', MoveEvent.objects.get().observation)
 
     def test_independent_jobs(self):
+        from types import SimpleNamespace
         from .management.commands import run_scheduler as cmd
-        with patch.object(cmd, 'BlockingScheduler') as sched, patch.object(cmd, 'run_full_cycle') as full:
+        fake_session = SimpleNamespace(
+            value='cli_run_scheduler',
+            verify_cycle=lambda: True,
+            release=lambda: None,
+            event_sink=None,
+            handle=None,
+        )
+        fake_channel = SimpleNamespace(value='cli_run_scheduler')
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(cmd, 'BlockingScheduler') as sched, \
+             patch.object(cmd, 'run_full_cycle') as full, \
+             patch.object(cmd.Command, '_open_guarded_session',
+                          return_value=(fake_session, fake_channel)):
+            os.environ.pop('NAUTILUS_SCHEDULER_SOURCE', None)
+            os.environ.pop('NAUTILUS_SCHEDULER_CHANNEL', None)
             cmd.Command().handle(once=False)
             full.assert_not_called()
             jobs = {c.kwargs['id']: c.kwargs for c in sched.return_value.add_job.call_args_list}
@@ -96,12 +112,25 @@ class MoveTrackerTests(TestCase):
                          {'market_moves': 1, 'btc_eth_study': 5})
 
     def test_old_thread_cannot_stop_replacement(self):
+        from types import SimpleNamespace
         from apps.core.runtime_manager import RuntimeServiceManager as manager
+
+        def fake_session():
+            return SimpleNamespace(
+                verify_cycle=lambda: True,
+                release=lambda: None,
+                event_sink=None,
+                handle=None,
+            )
+
         with patch.object(manager, 'external_scheduler_active', return_value=False), \
                 patch.object(manager, '_state', {'scheduler': {'interval_min': 5, 'running': False}}), \
                 patch.object(manager, '_stop_events', {}), patch.object(manager, '_threads', {}), \
+                patch.object(manager, '_lease_sessions', {}), \
                 patch.object(manager, '_manually_stopped', set()), \
                 patch.object(manager, '_observers', None, create=True), \
+                patch('apps.core.runtime_manager._open_runtime_lease_session',
+                      side_effect=fake_session), \
                 patch('apps.core.runtime_manager.threading.Thread') as thread, \
                 patch('apscheduler.schedulers.background.BackgroundScheduler') as scheduler:
             manager.start_loop('scheduler')

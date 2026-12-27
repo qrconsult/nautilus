@@ -144,6 +144,28 @@ def _sma(values: list[float | None], period: int) -> list[float | None]:
     return result
 
 
+def _vwma(bars: list[Bar], period: int) -> list[float | None]:
+    """Volume-Weighted Moving Average with zero lookahead."""
+    n = len(bars)
+    result: list[float | None] = [None] * n
+    if period <= 0 or n < period:
+        return result
+    pv_sum = 0.0
+    vol_sum = 0.0
+    for i, b in enumerate(bars):
+        vol = max(0.0, float(b.volume))
+        pv_sum += float(b.close) * vol
+        vol_sum += vol
+        if i >= period:
+            old = bars[i - period]
+            old_vol = max(0.0, float(old.volume))
+            pv_sum -= float(old.close) * old_vol
+            vol_sum -= old_vol
+        if i >= period - 1 and vol_sum > 0.0:
+            result[i] = pv_sum / vol_sum
+    return result
+
+
 def _bollinger_stats(closes: list[float], period: int = 20, std_mult: float = 2.0) -> tuple[
     list[float | None], list[float | None], list[float | None], list[float | None]
 ]:

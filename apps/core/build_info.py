@@ -140,10 +140,10 @@ def describe_stale_process(details: dict | None, last_seen=None) -> dict | None:
         return None
     if not _heartbeat_is_fresh(last_seen):
         return None
-    if not _process_is_alive(details):
-        return None
     actual = current_commit()
     if not actual or actual == running:
+        return None
+    if not _process_is_alive(details):
         return None
     return {
         'running_commit': running,

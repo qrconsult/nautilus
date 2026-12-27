@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 
+from django.db import transaction
+
 from apps.risk.services import RiskManager
 
 
@@ -30,6 +32,7 @@ def parse_decimal_input(raw, field_label: str) -> Decimal:
         raise ValueError(f"Некорректное число для {field_label}.") from exc
 
 
+@transaction.atomic
 def update_account_deposit_and_risk(
     account,
     *,
@@ -43,6 +46,11 @@ def update_account_deposit_and_risk(
     policy = RiskManager.get_active_policy()
 
     if balance_raw not in (None, ''):
+        if account.api_key and not account.is_testnet:
+            raise ValueError(
+                "Нельзя вручную менять баланс LIVE-аккаунта; "
+                "баланс должен поступать из биржи и reconciliation."
+            )
         deposit = parse_decimal_input(balance_raw, 'баланса счёта')
         if deposit <= 0:
             raise ValueError("Депозит счёта должен быть больше 0.")

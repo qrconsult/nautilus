@@ -1,8 +1,9 @@
 import logging
 import os
+import threading
 import time
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import close_old_connections
 from django.utils import timezone
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -113,22 +114,36 @@ def run_verdicts():
 
 
 def run_full_cycle(force_secondary: bool = False, *, include_study=True):
-    """Один цикл: данные, RSS, funding и ротация пар по расписанию."""
+    """Один цикл: данные, RSS, funding и ротация пар по расписанию.
+
+    ``force_secondary`` сбрасывает только внутренние throttling-таймеры; он не
+    даёт права работать без активного lease: проверки ниже выполняются при
+    любом значении флага.
+    """
     global _LAST_FUNDING_BACKFILL_TS, _LAST_RSS_SYNC_TS, _LAST_ROTATION_TS
+    from scheduler_safety.integration.context import (
+        LeaseAbortedError,
+        require_lease_checkpoint,
+    )
+
+    require_lease_checkpoint('cycle_start')
 
     if force_secondary:
         _LAST_FUNDING_BACKFILL_TS = None
         _LAST_RSS_SYNC_TS = None
         _LAST_ROTATION_TS = None
 
+    require_lease_checkpoint('market_data_cycle')
     count = run_market_data_scheduler(include_study=include_study)
     now_mono = time.monotonic()
 
     # Теневой проход идёт сразу после сбора данных и до RSS: сбор первичен,
     # вердикт вторичен и не должен задерживать обновление знаний.
+    require_lease_checkpoint('verdicts')
     run_verdicts()
 
     if _LAST_RSS_SYNC_TS is None or (now_mono - _LAST_RSS_SYNC_TS) >= RSS_SYNC_INTERVAL_SEC:
+        require_lease_checkpoint('rss')
         sync_rss()
         _LAST_RSS_SYNC_TS = now_mono
 
@@ -136,10 +151,37 @@ def run_full_cycle(force_secondary: bool = False, *, include_study=True):
         _LAST_FUNDING_BACKFILL_TS is None
         or (now_mono - _LAST_FUNDING_BACKFILL_TS) >= FUNDING_BACKFILL_INTERVAL_SEC
     ):
+        require_lease_checkpoint('funding')
         backfill_funding()
         _LAST_FUNDING_BACKFILL_TS = now_mono
 
+    require_lease_checkpoint('rotation')
     maybe_rotate_pairs()
+
+    try:
+        require_lease_checkpoint('onchain_start')
+        from scheduler_safety.integration.context import get_active_lease
+
+        lease = get_active_lease()
+        if (
+            lease is not None
+            and lease.guard is not None
+            and lease.handle is not None
+        ):
+            from apps.market_data.onchain_dca import refresh_onchain_snapshot
+
+            refresh_onchain_snapshot(
+                force=False,
+                lease_refresh=lease.onchain_refresh(),
+            )
+        else:
+            from apps.market_data.onchain_dca import load_cached_onchain_snapshot
+
+            load_cached_onchain_snapshot(trigger_async_refresh=True)
+    except LeaseAbortedError:
+        raise
+    except Exception as exc:
+        logger.debug("On-chain DCA cache refresh skipped: %s", exc)
 
     return count
 
@@ -157,9 +199,14 @@ def run_study():
 
 
 def scheduled_job(job, **kwargs):
+    from scheduler_safety.integration.context import require_lease_checkpoint
+
     close_old_connections()
     try:
-        job(**kwargs)
+        require_lease_checkpoint('job_start')
+        result = job(**kwargs)
+        require_lease_checkpoint('job_end')
+        return result
     finally:
         close_old_connections()
 
@@ -179,30 +226,159 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--once', action='store_true', help='выполнить один цикл и выйти')
 
+    def _open_guarded_session(self, *, once: bool, channel_env: str):
+        from scheduler_safety.guard import StartRejected
+        from scheduler_safety.integration.channels import SchedulerChannel
+        from scheduler_safety.integration.runtime import (
+            open_channel_session,
+            redeem_managed_worker_session,
+        )
+        from scheduler_safety.types import ReasonCode
+
+        if once:
+            if channel_env == 'ui_spawn_worker':
+                raise StartRejected(ReasonCode.CHANNEL_DISABLED)
+            channel = SchedulerChannel.CLI_ONCE
+            runtime = open_channel_session(channel)
+            runtime.acquire()
+            return runtime, channel
+        if channel_env == 'ui_spawn_worker':
+            channel = SchedulerChannel.UI_SPAWN_WORKER
+            return redeem_managed_worker_session(), channel
+        if channel_env == 'start_dev':
+            channel = SchedulerChannel.START_DEV
+        else:
+            channel = SchedulerChannel.CLI_RUN_SCHEDULER
+        runtime = open_channel_session(channel)
+        runtime.acquire()
+        return runtime, channel
+
     def handle(self, *args, **options):
+        from scheduler_safety.guard import StartRejected
+        from scheduler_safety.integration.context import (
+            LeaseAbortedError,
+            active_lease_scope,
+        )
+        from scheduler_safety.lease import FencingMismatch, LeaseProbeFailed
+        from scheduler_safety.types import ReasonCode
+
+        once = bool(options.get('once'))
         launched_from_web = os.environ.get('NAUTILUS_SCHEDULER_SOURCE') == 'worker'
         os.environ.setdefault('NAUTILUS_SCHEDULER_SOURCE', 'worker')
-        if launched_from_web:
-            # Записать настоящий PID: на Windows загрузчик .venv/Scripts/python.exe
-            # порождает дочерний процесс, и PID из Popen не совпадает с heartbeat.
-            from apps.core.scheduler_worker import register_worker_pid
+        channel_env = str(os.environ.get('NAUTILUS_SCHEDULER_CHANNEL') or '').strip().lower()
+        session = None
+        try:
+            session, channel = self._open_guarded_session(once=once, channel_env=channel_env)
+        except (StartRejected, LeaseAbortedError) as exc:
+            reason = getattr(exc, 'reason_code', ReasonCode.START_REJECTED)
+            reason_value = reason.value if hasattr(reason, 'value') else str(reason)
+            raise CommandError(
+                f"Запуск планировщика отклонён системой безопасности ({reason_value})."
+            ) from exc
 
-            register_worker_pid()
         self.stdout.write(self.style.SUCCESS("Запуск квантового автопилота (APScheduler)..."))
+        try:
+            if launched_from_web or channel.value == 'ui_spawn_worker':
+                # Записать настоящий PID: на Windows загрузчик .venv/Scripts/python.exe
+                # порождает дочерний процесс, и PID из Popen не совпадает с heartbeat.
+                from apps.core.scheduler_worker import register_worker_pid
 
-        if options.get('once'):
-            run_full_cycle(force_secondary=True)
-            self.stdout.write(self.style.SUCCESS("Однократный цикл завершён."))
-            return
+                identity = getattr(getattr(session, 'handle', None), 'identity', None)
+                register_worker_pid(identity=identity)
+            with active_lease_scope(
+                session,
+                channel.value,
+                process_global=not once,
+                event_sink=getattr(session, 'event_sink', None),
+            ) as lease:
+                if once:
+                    self._run_once(session)
+                    return
+                self._run_loop(session, lease)
+        except (LeaseAbortedError, StartRejected, FencingMismatch, LeaseProbeFailed) as exc:
+            reason = getattr(exc, 'reason_code', ReasonCode.LEASE_LOST)
+            reason_value = reason.value if hasattr(reason, 'value') else str(reason)
+            raise CommandError(
+                f"Цикл планировщика прерван: lease/guard отказ ({reason_value})."
+            ) from exc
+        finally:
+            release = getattr(session, 'release', None)
+            if callable(release):
+                try:
+                    release()
+                except Exception as exc:  # pragma: no cover - release is best effort
+                    logger.warning("Scheduler lease release failed: %s", exc)
+
+    def _require_valid_lease(self, session) -> None:
+        from scheduler_safety.integration.context import LeaseAbortedError
+        from scheduler_safety.types import ReasonCode
+
+        if not session.verify_cycle():
+            handle = getattr(session, 'handle', None)
+            reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+            raise LeaseAbortedError(reason, 'entrypoint')
+
+    def _run_once(self, session) -> None:
+        self._require_valid_lease(session)
+        run_full_cycle(force_secondary=True)
+        self._require_valid_lease(session)
+        self.stdout.write(self.style.SUCCESS("Однократный цикл завершён."))
+
+    def _run_loop(self, session, lease) -> None:
+        from scheduler_safety.integration.context import LeaseAbortedError
+        from scheduler_safety.types import ReasonCode
 
         scheduler = BlockingScheduler()
         add_observers(scheduler)
         scheduler.add_job(scheduled_job, 'interval', args=[run_full_cycle], kwargs={'include_study': False},
                           minutes=5, id='market_data_collector', replace_existing=True,
                           next_run_time=timezone.now(), coalesce=True, max_instances=1, misfire_grace_time=30)
+        lease_lost = threading.Event()
+        stop_monitor = threading.Event()
 
+        def _handle_failed() -> bool:
+            handle = getattr(session, 'handle', None)
+            return bool(
+                handle is not None and (
+                    handle.lease_lost or handle.lease_suspected or handle.released
+                )
+            )
+
+        if _handle_failed():
+            handle = getattr(session, 'handle', None)
+            reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+            raise LeaseAbortedError(reason, 'loop_preflight')
+
+        def _monitor():
+            while not stop_monitor.is_set():
+                if _handle_failed():
+                    lease_lost.set()
+                    if scheduler.running:
+                        try:
+                            scheduler.shutdown(wait=False)
+                        except Exception:
+                            pass
+                        return
+                stop_monitor.wait(0.5)
+
+        monitor = threading.Thread(
+            target=_monitor, name='scheduler-lease-monitor', daemon=True,
+        )
+        monitor.start()
         try:
             self.stdout.write(self.style.SUCCESS("Планировщик активен. Опрос каждые 5 минут. Нажмите CTRL+C для остановки."))
             scheduler.start()
         except (KeyboardInterrupt, SystemExit):
             self.stdout.write(self.style.WARNING("Планировщик остановлен."))
+        finally:
+            stop_monitor.set()
+            try:
+                if scheduler.running:
+                    scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+        if lease_lost.is_set():
+            handle = getattr(session, 'handle', None)
+            reason = getattr(handle, 'lost_reason', None) or ReasonCode.LEASE_LOST
+            reason_value = reason.value if hasattr(reason, 'value') else str(reason)
+            raise LeaseAbortedError(reason, 'loop')

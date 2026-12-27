@@ -79,7 +79,7 @@ class KnowledgeRAGCitationTests(SimpleTestCase):
             self.assertTrue(all('freshness_weight' in r for r in res['results']))
 
 
-class KnowledgeRAGTests(SimpleTestCase):
+class KnowledgeRAGTests(TestCase):
     def test_add_note_and_search_transcripts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

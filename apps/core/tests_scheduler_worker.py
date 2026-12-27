@@ -17,9 +17,14 @@ class WorkerPidRegistrationTests(TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.launch_file = Path(self.tmp.name) / 'scheduler_worker.json'
-        patcher = patch.object(scheduler_worker, 'LAUNCH_FILE', self.launch_file)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.launch_lock_file = Path(self.tmp.name) / 'scheduler_worker.lock'
+        for name, value in (
+            ('LAUNCH_FILE', self.launch_file),
+            ('LAUNCH_LOCK_FILE', self.launch_lock_file),
+        ):
+            patcher = patch.object(scheduler_worker, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_register_worker_pid_replaces_launcher_pid(self):
         self.launch_file.write_text(json.dumps({
@@ -56,7 +61,12 @@ class ExternalSchedulerLivenessTests(TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.launch_file = Path(self.tmp.name) / 'scheduler_worker.json'
         self.log_file = Path(self.tmp.name) / 'worker.log'
-        for name, value in (('LAUNCH_FILE', self.launch_file), ('LOG_FILE', self.log_file)):
+        self.launch_lock_file = Path(self.tmp.name) / 'scheduler_worker.lock'
+        for name, value in (
+            ('LAUNCH_FILE', self.launch_file),
+            ('LOG_FILE', self.log_file),
+            ('LAUNCH_LOCK_FILE', self.launch_lock_file),
+        ):
             patcher = patch.object(scheduler_worker, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -82,11 +92,22 @@ class ExternalSchedulerLivenessTests(TestCase):
         self.assertTrue(scheduler_worker.external_scheduler_alive())
 
     def test_spawn_allowed_when_recorded_process_is_dead(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+
+        reservation = SimpleNamespace(
+            instance_id='instance-1',
+            fencing_token=1,
+            expires_at=datetime.now(timezone.utc),
+            lease_domain_id='sqlite:test',
+        )
         self._heartbeat({'source': 'worker', 'pid': 4242})
         with patch.object(scheduler_worker, 'read_launch', return_value=None), \
              patch('apps.core.runtime_manager.RuntimeServiceManager.'
                    'external_scheduler_active', return_value=True), \
              patch.object(scheduler_worker, 'pid_alive', return_value=False), \
+             patch.object(scheduler_worker, '_prepare_managed_spawn',
+                          return_value=(reservation, None)), \
              patch.object(scheduler_worker.subprocess, 'Popen') as popen, \
              patch.object(scheduler_worker, '_mark_stopped'):
             popen.return_value.pid = 5151
@@ -94,6 +115,7 @@ class ExternalSchedulerLivenessTests(TestCase):
 
         self.assertEqual(launched['pid'], 5151)
         self.assertEqual(launched['status'], 'starting')
+        self.assertEqual(launched['instance_id'], 'instance-1')
 
     def test_spawn_blocked_when_recorded_process_is_alive(self):
         self._heartbeat({'source': 'worker', 'pid': 4242})

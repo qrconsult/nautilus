@@ -2,7 +2,7 @@
 {% load static %}
 
 {% block title %}Терминал | Nautilus{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261201a">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'css/terminal.css' %}?v=20261222b">{% endblock %}
 {% block body_class %}term-body-root{% endblock %}
 
 {% block content %}
@@ -62,6 +62,12 @@
                 <label class="ind-opt"><input type="checkbox" data-ind="figures"> Графические фигуры</label>
                 <label class="ind-opt"><input type="checkbox" data-ind="forecast_cone"> Конус 5Y (2022–2026)</label>
                 <label class="ind-opt"><input type="checkbox" data-ind="macro_forecast_cone"> Макро+Нарратив конус</label>
+                <div class="divider" style="margin:6px 0;"></div>
+                <div class="ind-popover-title" style="margin-top:2px;">Индикаторы Пифагора</div>
+                <label class="ind-opt"><input type="checkbox" data-ind="alts_strategy"> ALTS Strategy (89 VWMA)</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="safety_trade"> Safety Trade (12 SMA)</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="trader_01"> Trader 01 (40 VWMA)</label>
+                <label class="ind-opt"><input type="checkbox" data-ind="dca_pifagor"> DCA Pifagor (дно · 15 метрик)</label>
             </div>
         </div>
 
@@ -112,6 +118,7 @@
                     <button type="button" class="rail-filter-btn active" data-action="set-watch-filter" data-filter="all">Все</button>
                     <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="signals">Сигналы</button>
                     <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="positions">Позиции</button>
+                    <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="favorites">Избранное</button>
                 </div>
             </div>
             <div id="watchList" class="watch-list subtle-scroll"></div>
@@ -350,6 +357,6 @@
 {% block extra_js %}
 <script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script src="{% static 'js/tv.js' %}"></script>
-<script src="{% static 'js/terminal/chart.js' %}?v=20261127c"></script>
-<script src="{% static 'js/terminal/app.js' %}?v=20261201a"></script>
+<script src="{% static 'js/terminal/chart.js' %}?v=20261207d"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261222b"></script>
 {% endblock %}

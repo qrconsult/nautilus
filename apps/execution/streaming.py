@@ -23,6 +23,7 @@ import logging
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from django.db.models import Q
 
 from asgiref.sync import sync_to_async
 from django.utils import timezone
@@ -219,19 +220,78 @@ class RealtimeMonitor:
         fee = _to_decimal((raw_order.get('fee') or {}).get('cost'))
 
         pos = order.position
-        is_closing_fill = (
-            new_status == 'FILLED'
+        terminal_close_update = (
+            new_status in ('FILLED', 'CANCELLED')
             and order.order_type in CLOSE_ORDER_TYPES
             and pos is not None
             and pos.status == 'OPEN'
         )
+        if terminal_close_update and (
+            filled is None or filled <= 0 or filled > Decimal(str(pos.size))
+        ):
+            ReconciliationEvent.objects.create(
+                account=account,
+                kind='RECONCILIATION_UNVERIFIED',
+                severity='CRITICAL',
+                symbol=pos.pair.symbol,
+                message=(
+                    f"User stream прислал {new_status} для {order.order_type} "
+                    f"без корректного filled ({filled}); позиция оставлена открытой."
+                ),
+            )
+            return []
+        is_closing_fill = (
+            new_status in ('FILLED', 'CANCELLED')
+            and order.order_type in CLOSE_ORDER_TYPES
+            and pos is not None
+            and pos.status == 'OPEN'
+            and filled is not None
+            and filled > 0
+        )
+        if (
+            new_status == 'FILLED'
+            and order.status == 'FILLED'
+            and pos is not None
+            and pos.status == 'OPEN'
+            and filled is not None
+            and filled < Decimal(str(order.amount))
+            and filled <= Decimal(str(order.filled_amount or 0))
+        ):
+            return []
         if is_closing_fill:
+            if filled is None or filled <= 0 or filled > Decimal(str(pos.size)):
+                ReconciliationEvent.objects.create(
+                    account=account,
+                    kind='RECONCILIATION_UNVERIFIED',
+                    severity='CRITICAL',
+                    symbol=pos.pair.symbol,
+                    message=(
+                        f"User stream прислал FILLED для {order.order_type} "
+                        f"без корректного filled ({filled}); позиция оставлена открытой."
+                    ),
+                )
+                return []
             exit_price = (
                 average
                 or _to_decimal(raw_order.get('stopPrice'))
                 or pos.current_price
                 or pos.entry_price
             )
+            if filled < Decimal(str(pos.size)):
+                pnl = ExecutionEngine._record_partial_live_close(
+                    pos, order, filled, Decimal(str(exit_price)), fee,
+                )
+                ReconciliationEvent.objects.create(
+                    account=account,
+                    kind='STREAM_FILL',
+                    severity='WARNING',
+                    symbol=pos.pair.symbol,
+                    message=(
+                        f"User stream частично закрыл {filled} {pos.pair.symbol}; "
+                        f"остаток {pos.size}, PnL {pnl}."
+                    ),
+                )
+                return [f"{pos.pair.symbol}: partial exchange fill {filled}, remaining {pos.size}"]
             ExecutionEngine.finalize_close(
                 pos,
                 Decimal(str(exit_price)),
@@ -320,7 +380,7 @@ class RealtimeMonitor:
         exchange_id = str(raw_order.get('id') or '')
         client_id = raw_order.get('clientOrderId') or raw_order.get('client_order_id')
         base = Order.objects.select_related('position__pair', 'position__account').filter(
-            position__account=account,
+            Q(position__account=account) | Q(account=account),
         )
         order = None
         if exchange_id:

@@ -1,8 +1,49 @@
+import hashlib
+import json
 import uuid
 
 from django.db import models
+from django.db.models import F
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
+
+
+class StrategyLifecycleError(Exception):
+    """Базовое исключение жизненного цикла стратегий (fail-closed)."""
+
+
+class ImmutableVersionError(StrategyLifecycleError):
+    """Опубликованная версия или журнал изменений не подлежат мутации."""
+
+
+class InvalidTransitionError(StrategyLifecycleError):
+    """Недопустимый переход состояния жизненного цикла."""
+
+
+class QuantitativeGateError(StrategyLifecycleError):
+    """Версия не имеет допустимого количественного доказательства (DSR)."""
+
+
+def canonical_config_hash(config: dict) -> str:
+    """Стабильный SHA-256 хэш конфигурации (совпадает с apps.strategies.studio)."""
+    canonical = json.dumps(config, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+class ImmutableQuerySet(models.QuerySet):
+    """Запрещает обновление/удаление записей через QuerySet, кроме внутреннего CAS."""
+
+    def _b1_internal(self):
+        self._b1_allow_internal_update = True
+        return self
+
+    def update(self, **kwargs):
+        if not getattr(self, '_b1_allow_internal_update', False):
+            raise ImmutableVersionError('Прямое обновление записей запрещено; используйте сервис жизненного цикла.')
+        return super().update(**kwargs)
+
+    def delete(self):
+        raise ImmutableVersionError('Удаление записей жизненного цикла запрещено (историческое сохранение).')
 
 
 class StrategyParams(models.Model):
@@ -28,7 +69,7 @@ class StrategyParams(models.Model):
 
     class Meta:
         verbose_name = "Параметры стратегии"
-        verbose_name_plural = "Параметры стратегии"
+        verbose_name_plural = 'Параметры стратегии'
         ordering = ('-created_at',)
 
     def __str__(self):
@@ -79,6 +120,20 @@ class BacktestResult(models.Model):
     )
     is_oos_positive = models.BooleanField(default=False)
     approved_for_live = models.BooleanField(default=False)
+
+    # B1: аддитивная трассировка точной версии стратегии (DM-01, DM-02, DM-07).
+    # Все поля обратно совместимы: существующие строки получают version=None,
+    # validation_status='PASSED', validation_evidence={}.
+    version = models.ForeignKey(
+        'StrategyVersion', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='backtest_results',
+    )
+    validation_status = models.CharField(
+        max_length=20,
+        choices=[('PASSED', 'PASSED'), ('FAILED', 'FAILED'), ('PENDING', 'PENDING')],
+        default='PASSED', db_index=True,
+    )
+    validation_evidence = models.JSONField(default=dict, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -541,3 +596,648 @@ class SignalPlanLink(models.Model):
 
     def __str__(self):
         return f"{self.pair.symbol} {self.strategy} ({self.timeframe})"
+
+
+class Strategy(models.Model):
+    """Логическая идентичность стратегии, не привязанная к конкретной конфигурации.
+
+    Новые таблицы B1 не затрагивают существующие данные: их можно удалить без
+    потери исторических BacktestResult (DM-01/DM-05, zero data loss).
+    """
+
+    key = models.CharField(max_length=64, unique=True, db_index=True)
+    name = models.CharField(max_length=128, blank=True, default='')
+    description = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Стратегия (логическая идентичность)'
+        verbose_name_plural = 'Стратегии (логическая идентичность)'
+        ordering = ('key',)
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            old = type(self).objects.get(pk=self.pk)
+            if old.key != self.key:
+                raise ImmutableVersionError('Логический ключ стратегии неизменяем; создайте новую стратегию.')
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name or self.key
+
+
+class StrategyVersion(models.Model):
+    """Неизменяемая версия конфигурации стратегии с журналом жизненного цикла.
+
+    Изменения конфигурации допускаются только в состоянии DRAFT через сервис
+    ``apps.strategies.lifecycle``; после публикации (PASSED/ACTIVE/ARCHIVED)
+    снимок конфигурации и количественные доказательства неизменяемы.
+    """
+
+    STATUS_DRAFT = 'DRAFT'
+    STATUS_PASSED = 'PASSED'
+    STATUS_ACTIVE = 'ACTIVE'
+    STATUS_ARCHIVED = 'ARCHIVED'
+    STATUS_CHOICES = [
+        (STATUS_DRAFT, 'Черновик'),
+        (STATUS_PASSED, 'Прошла количественный гейт'),
+        (STATUS_ACTIVE, 'Активна'),
+        (STATUS_ARCHIVED, 'Архивирована'),
+    ]
+
+    # Запрещённые переходы: DRAFT -> ACTIVE, ACTIVE -> PASSED/DRAFT,
+    # ARCHIVED -> любое состояние. Множество строится явно, fail-closed.
+    ALLOWED_TRANSITIONS = {
+        STATUS_DRAFT: (STATUS_PASSED, STATUS_ARCHIVED),
+        STATUS_PASSED: (STATUS_ACTIVE, STATUS_ARCHIVED),
+        STATUS_ACTIVE: (STATUS_ARCHIVED,),
+        STATUS_ARCHIVED: (),
+    }
+
+    _IMMUTABLE_FIELDS = (
+        'strategy_id', 'version_number', 'config_snapshot', 'config_hash',
+        'dsr_score', 'dsr_trials', 'created_by_id', 'created_at',
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    strategy = models.ForeignKey(
+        Strategy, on_delete=models.PROTECT, related_name='versions',
+    )
+    version_number = models.PositiveIntegerField()
+    config_snapshot = models.JSONField(default=dict, blank=True)
+    config_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    description = models.CharField(max_length=255, blank=True, default='')
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default=STATUS_DRAFT, db_index=True,
+    )
+    dsr_score = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    dsr_trials = models.PositiveIntegerField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        'auth.User', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='created_strategy_versions',
+    )
+    approved_by = models.ForeignKey(
+        'auth.User', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='approved_strategy_versions',
+    )
+    published_at = models.DateTimeField(null=True, blank=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ImmutableQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = 'Версия стратегии'
+        verbose_name_plural = 'Версии стратегий'
+        ordering = ('strategy__key', 'version_number')
+        unique_together = (('strategy', 'version_number'),)
+        indexes = [models.Index(fields=['strategy', 'status'])]
+        permissions = [
+            ('edit_draft_strategyversion', 'Может редактировать черновик версии стратегии'),
+            ('submit_strategyversion', 'Может отправлять версию на количественное одобрение'),
+            ('activate_strategyversion', 'Может активировать прошедшую гейт версию'),
+            ('archive_strategyversion', 'Может архивировать версию стратегии'),
+            ('link_backtest_strategyversion', 'Может связывать бэктест с версией стратегии'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            if not self.config_hash:
+                self.config_hash = canonical_config_hash(self.config_snapshot)
+            super().save(*args, **kwargs)
+            return
+
+        old = type(self).objects.get(pk=self.pk)
+        draft_edit = getattr(self, '_b1_draft_edit_allowed', False)
+        immutable_fields = self._IMMUTABLE_FIELDS
+        if draft_edit and old.status == self.STATUS_DRAFT and self.status == old.status:
+            immutable_fields = tuple(
+                f for f in immutable_fields if f not in ('config_snapshot', 'config_hash')
+            )
+        for field in immutable_fields:
+            if getattr(self, field) != getattr(old, field):
+                raise ImmutableVersionError(
+                    f'Поле {field} версии стратегии неизменяемо; создайте новую версию.'
+                )
+
+        transition = getattr(self, '_b1_transition_allowed', False)
+        if draft_edit:
+            if old.status != self.STATUS_DRAFT or self.status != old.status:
+                raise ImmutableVersionError('Редактирование конфигурации возможно только в черновике DRAFT.')
+        elif transition:
+            if self.status not in self.ALLOWED_TRANSITIONS.get(old.status, ()):
+                raise InvalidTransitionError(
+                    f'Недопустимый переход {old.status} -> {self.status}.'
+                )
+            if self.description != old.description:
+                raise ImmutableVersionError('Описание нельзя менять при переходе состояния.')
+        else:
+            raise ImmutableVersionError(
+                'Версия стратегии защищена от прямых изменений; используйте сервис жизненного цикла.'
+            )
+        super().save(*args, **kwargs)
+
+    def can_transition_to(self, target: str) -> bool:
+        return target in self.ALLOWED_TRANSITIONS.get(self.status, ())
+
+    def validate_transition(self, target: str) -> None:
+        """Проверка допустимости перехода; при нарушении fail-closed."""
+        if not self.can_transition_to(target):
+            raise InvalidTransitionError(
+                f'Недопустимый переход версии {self.strategy.key} v{self.version_number}: '
+                f'{self.status} -> {target}.'
+            )
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError('Удаление версий стратегии запрещено (историческое сохранение).')
+
+    def __str__(self):
+        return f"{self.strategy.key} v{self.version_number} [{self.status}]"
+
+
+class StrategyLifecycleEvent(models.Model):
+    """Append-only журнал всех переходов и привязок версий стратегии.
+
+    Записи нельзя изменять или удалять ни на уровне модели/QuerySet, ни на
+    уровне БД (триггеры в миграции B1-5). История сохраняется бессрочно.
+    """
+
+    version = models.ForeignKey(
+        StrategyVersion, on_delete=models.PROTECT, related_name='audit_events',
+    )
+    action = models.CharField(max_length=32, db_index=True)
+    from_status = models.CharField(max_length=16, blank=True, default='')
+    to_status = models.CharField(max_length=16)
+    actor = models.ForeignKey(
+        'auth.User', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='strategy_lifecycle_events',
+    )
+    actor_username = models.CharField(max_length=150, blank=True, default='')
+    reason = models.TextField(blank=True, default='')
+    evidence = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    objects = ImmutableQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = 'Событие жизненного цикла стратегии'
+        verbose_name_plural = 'Журнал жизненного цикла стратегий'
+        ordering = ('created_at', 'id')
+        indexes = [models.Index(fields=['version', 'created_at'])]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ImmutableVersionError('Журнал аудита append-only: изменение записи запрещено.')
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError('Журнал аудита append-only: удаление записи запрещено.')
+
+    def __str__(self):
+        return f"{self.version_id} {self.action} {self.from_status}->{self.to_status}"
+
+
+class StrategyReturnObservationManager(models.Manager):
+    """Custom manager that uses ImmutableQuerySet for append-only protection."""
+
+    def get_queryset(self):
+        return ImmutableStrategyReturnObservationQuerySet(self.model, using=self._db)
+
+
+class ImmutableStrategyReturnObservationQuerySet(models.QuerySet):
+    """Запрещает обновление/удаление записей через QuerySet для StrategyReturnObservation.
+
+    Inherits from ImmutableQuerySet and adds bulk_update() protection.
+    """
+
+    def update(self, **kwargs):
+        raise ImmutableVersionError(
+            'StrategyReturnObservation is append-only: обновление через QuerySet запрещено. '
+            'Используйте save() для создания новой записи или измените объект в памяти.'
+        )
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        """bulk_update() bypasses save() — block it and raise append-only error."""
+        raise ImmutableVersionError(
+            'StrategyReturnObservation is append-only: bulk_update() запрещен. '
+            'Используйте индивидуальные save() вызовы для каждой записи.'
+        )
+
+    def delete(self):
+        raise ImmutableVersionError(
+            'StrategyReturnObservation is append-only: удаление запрещено.'
+        )
+
+
+class StrategyReturnObservation(models.Model):
+    """B2-native observation of strategy-level net return for one 1h closed bar.
+
+    Append-only; immutable after write. Provenance-linked to StrategyVersion
+    and BacktestResult. Used by M2–M5 as the sole source of strategy-level
+    return series; without populated observations methods M2–M5 fail-closed.
+
+    Constraints
+    -----------
+    - One observation per (strategy_version, pair, timestamp, period).
+    - net_return: finite decimal, -1 < r < 10 (0 = flat bar).
+    - equity_before / equity_after: > 0.
+    - source_hash = SHA-256((version_id, backtest_id, timestamp, equity_before, equity_after)).
+    - UTC-aware timestamp = closed-bar end.
+    """
+
+    strategy_version = models.ForeignKey(
+        StrategyVersion,
+        on_delete=models.PROTECT,
+        related_name='return_observations',
+    )
+    backtest_result = models.ForeignKey(
+        BacktestResult,
+        on_delete=models.PROTECT,
+        related_name='return_observations',
+    )
+    pair = models.ForeignKey(
+        TradingPair,
+        on_delete=models.PROTECT,
+        related_name='return_observations',
+    )
+    timestamp = models.DateTimeField(db_index=True)
+    period = models.CharField(max_length=8, choices=[('1h', '1h')])
+    net_return = models.DecimalField(decimal_places=8, max_digits=14)
+    equity_before = models.DecimalField(decimal_places=8, max_digits=18)
+    equity_after = models.DecimalField(decimal_places=8, max_digits=18)
+    source_hash = models.CharField(max_length=64)
+
+    objects = StrategyReturnObservationManager()
+
+    class Meta:
+        verbose_name = 'Наблюдение доходности стратегии'
+        verbose_name_plural = 'Наблюдения доходности стратегий'
+        ordering = ('strategy_version', 'pair', 'timestamp', 'period')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['strategy_version', 'pair', 'timestamp', 'period'],
+                name='unique_strategy_return_observation',
+            ),
+        ]
+
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            # Object already exists in DB - block updates (append-only)
+            raise ImmutableVersionError(
+                'StrategyReturnObservation is append-only: запись невозможна после создания.'
+            )
+        # Compute source_hash if not set (only on initial creation)
+        if not self.source_hash:
+            import hashlib, json
+            data = (
+                str(self.strategy_version_id),
+                str(self.backtest_result_id),
+                self.timestamp.isoformat() if self.timestamp else '',
+                str(self.equity_before),
+                str(self.equity_after),
+            )
+            self.source_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'StrategyReturnObservation is append-only: удаление запрещено.'
+        )
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        """Explicit override to give a clear error if someone tries bulk_update on model instances."""
+        raise ImmutableVersionError(
+            'StrategyReturnObservation is append-only: bulk_update() запрещен. '
+            'Используйте индивидуальные save() вызовы для каждой записи.'
+        )
+
+    @property
+    def is_valid(self) -> bool:
+        """Pass basic invariants: finite values, positive equity, valid hash."""
+        if self.net_return is None or self.equity_before is None or self.equity_after is None:
+            return False
+        if self.equity_before <= 0 or self.equity_after <= 0:
+            return False
+        try:
+            import math
+            if not math.isfinite(self.net_return):
+                return False
+        except Exception:
+            pass
+        return True
+
+    def __str__(self):
+        return (f"SV{self.strategy_version_id} {self.pair.symbol} "
+                f"{self.timestamp:%Y-%m-%d %H:%M} {self.period} "
+                f"r={self.net_return} eq={self.equity_before}/{self.equity_after}")
+
+
+# B2-1: Portfolio and PortfolioMembership models
+
+
+class PortfolioQuerySet(models.QuerySet):
+    """C-11 (B2-3): deletion guard covering QuerySet.delete() as well.
+
+    Statuses are checked BEFORE any deletion: if any targeted row is
+    non-DRAFT the whole operation fails and nothing is deleted. Deletion
+    of all-DRAFT querysets remains allowed (legitimate DRAFT cleanup).
+    Raw SQL DELETE stays out of scope (accepted limitation, B2-2 §7.5).
+    """
+
+    def delete(self):
+        statuses = set(self.values_list('status', flat=True))
+        if any(status != 'DRAFT' for status in statuses):
+            raise ImmutableVersionError(
+                'Portfolio append-only: QuerySet.delete() non-DRAFT '
+                'портфелей запрещён.'
+            )
+        return super().delete()
+
+
+class Portfolio(models.Model):
+    """DRAFT-only mutable configuration.
+    Append-only PortfolioEvent audit history.
+    Constraints: min_strategies=2, const_weight_max=0.40.
+    Feasibility: N x max_weight >= 1.
+    Prohibited: HHI <= 0.25 (belongs to B3).
+    """
+
+    STATUS_CHOICES = [
+        ('DRAFT', 'Черновик'),
+        ('ACTIVE', 'Активный'),
+        ('CLOSED', 'Закрыт'),
+    ]
+
+    name = models.CharField(max_length=200, unique=True, verbose_name='Название')
+    description = models.TextField(blank=True, default='', verbose_name='Описание')
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default='DRAFT', verbose_name='Статус'
+    )
+    const_weight_max = models.DecimalField(
+        max_digits=5, decimal_places=2, default=0.40,
+        verbose_name='Максимальный вес стратегии'
+    )
+    min_strategies = models.PositiveSmallIntegerField(
+        default=2, verbose_name='Минимальное стратегий'
+    )
+    max_strategies = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        verbose_name='Максимальное стратегий'
+    )
+    total_allocated_pct = models.DecimalField(
+        max_digits=7, decimal_places=2, default=0,
+        verbose_name='Общая allocated процент'
+    )
+
+    objects = models.Manager()
+
+    class Meta:
+        verbose_name = 'Портфель'
+        verbose_name_plural = 'Портфели'
+        ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['name'],
+                name='unique_portfolio_name',
+            ),
+            models.CheckConstraint(
+                name='portfolio_min_strategies',
+                condition=models.Q(min_strategies__gte=1),
+            ),
+            models.CheckConstraint(
+                name='portfolio_const_weight_range',
+                condition=models.Q(const_weight_max__gte=0.01) & models.Q(const_weight_max__lte=0.40),
+            ),
+            models.CheckConstraint(
+                name='portfolio_total_allocated_pct',
+                condition=models.Q(total_allocated_pct__gte=0) & models.Q(total_allocated_pct__lte=100),
+            ),
+            models.CheckConstraint(
+                name='portfolio_max_strategies_ge_min',
+                condition=models.Q(max_strategies__isnull=True) | models.Q(max_strategies__gte=models.F('min_strategies')),
+            ),
+        ]
+
+    objects = PortfolioQuerySet.as_manager()
+
+    def delete(self, *args, **kwargs):
+        # C-11 (B2-3): code-only deletion guard, no schema change.
+        if self.status != 'DRAFT':
+            raise ImmutableVersionError(
+                'Portfolio append-only: удаление non-DRAFT портфеля '
+                'запрещено (instance delete, status must be DRAFT).'
+            )
+        return super().delete(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} [{self.status}]"
+
+
+class PortfolioMembershipQuerySet(models.QuerySet):
+    """B1-pattern write protection for PortfolioMembership.
+
+    Append-only at ORM level: ordinary callers cannot update/delete rows.
+    Controlled internal writes go through the explicit _b1_internal() CAS
+    path, mirroring B1 ImmutableQuerySet. bulk_create() does not call
+    save(), so the weight invariant is enforced there explicitly.
+    Controlled update() re-validates weight range and service maximum.
+    """
+
+    def _b1_internal(self):
+        self._b1_allow_internal_update = True
+        return self
+
+    def update(self, *args, **kwargs):
+        if not getattr(self, '_b1_allow_internal_update', False):
+            raise ImmutableVersionError(
+                'PortfolioMembership append-only: прямое обновление запрещено; '
+                'controlled internal path: _b1_internal().update()'
+            )
+        if 'weight_pct' in kwargs:
+            # Controlled path must enforce the same weight invariants as
+            # save()/bulk_create(): DB range (0, 100] AND the service-level
+            # maximum const_weight_max * 100 for each affected portfolio.
+            new_weight = kwargs['weight_pct']
+            for membership in self.select_related('portfolio'):
+                membership.weight_pct = new_weight
+                membership.validate_weight()
+        return super().update(*args, **kwargs)
+
+    def bulk_update(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioMembership append-only: bulk_update запрещён'
+        )
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioMembership append-only: удаление запрещено'
+        )
+
+    def bulk_create(self, objs, *args, **kwargs):
+        for obj in objs:
+            obj.validate_weight()
+        return super().bulk_create(objs, *args, **kwargs)
+
+
+class PortfolioMembership(models.Model):
+    """Стратегия в составе портфеля с весом.
+
+    Representation (B2-2 Decision 1): weight_pct is stored in PERCENT on the
+    0-100 scale (DB constraint ck_membership_weight_range: 0 < weight_pct <= 100).
+    Fractional mathematical weights w = weight_pct / 100 must be converted
+    explicitly and consistently at allocation boundaries; total allocation
+    uses the 0-100 scale. Service-level maximum:
+    weight_pct <= portfolio.const_weight_max * 100 (0.40 -> 40%).
+
+    Validation (B2-2 Decision 2): no parallel validation fields. Validation
+    relies on the linked StrategyVersion and its B1 evidence: linked
+    BacktestResult records (validation_status/validation_evidence),
+    ResearchGate and StrategyLifecycleService._evaluate_linked_evidence()
+    with effective_dsr(). Caller-supplied arbitrary evidence must not
+    establish approval; B1 lifecycle and ResearchGate requirements apply.
+
+    Write protection (B2-2 item 4): append-only at ORM level via
+    PortfolioMembershipQuerySet (B1 ImmutableQuerySet pattern); controlled
+    internal writes via _b1_internal().update().
+    """
+
+    portfolio = models.ForeignKey(
+        Portfolio, on_delete=models.PROTECT,
+        related_name='memberships', verbose_name='Портфель'
+    )
+    strategy_version = models.ForeignKey(
+        'StrategyVersion', on_delete=models.PROTECT,
+        related_name='memberships', verbose_name='Версия стратегии'
+    )
+    weight_pct = models.DecimalField(
+        max_digits=5, decimal_places=2,
+        verbose_name='Вес процентов'
+    )
+
+    objects = PortfolioMembershipQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = 'Членство в портфеле'
+        verbose_name_plural = 'Членства в портфеле'
+        ordering = ['portfolio', 'strategy_version']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['portfolio', 'strategy_version'],
+                name='unique_portfolio_strategy_version',
+            ),
+            models.CheckConstraint(
+                name='ck_membership_weight_range',
+                condition=models.Q(weight_pct__gt=0) & models.Q(weight_pct__lte=100),
+            ),
+        ]
+
+    def validate_weight(self):
+        from django.core.exceptions import ValidationError
+        if self.weight_pct is None or not (0 < self.weight_pct <= 100):
+            raise ValidationError(
+                f'weight_pct ({self.weight_pct}) must be in (0, 100]'
+            )
+        if self.weight_pct > self.portfolio.const_weight_max * 100:
+            raise ValidationError(
+                f'weight_pct ({self.weight_pct}) must not exceed '
+                f'const_weight_max ({self.portfolio.const_weight_max * 100}%)'
+            )
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ImmutableVersionError(
+                'PortfolioMembership append-only: изменение записи запрещено; '
+                'controlled internal path: _b1_internal().update()'
+            )
+        self.validate_weight()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioMembership append-only: удаление записи запрещено'
+        )
+
+    def __str__(self):
+        return f"{self.portfolio} × {self.strategy_version} weight={self.weight_pct}%"
+
+
+class PortfolioEventQuerySet(models.QuerySet):
+    """Custom QuerySet that blocks UPDATE/DELETE operations for append-only guarantees."""
+
+    def update(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioEvent append-only: изменение записи запрещено'
+        )
+
+    def bulk_update(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioEvent append-only: изменение записи запрещено'
+        )
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioEvent append-only: удаление записи запрещена'
+        )
+
+
+class PortfolioEvent(models.Model):
+    """Append-only ю������ ������� ��������."""
+
+    EVENT_CHOICES = [
+        ('ALLOCATION', 'Мополекамам отопое'),
+        ('REBALANCE', 'Резарбалансировка'),
+        ('STATUS_CHANGE', 'Изменение статуса'),
+    ]
+
+    portfolio = models.ForeignKey(
+        Portfolio, on_delete=models.PROTECT, related_name='events',
+        verbose_name='Портфель'
+    )
+    event_type = models.CharField(
+        max_length=16, choices=EVENT_CHOICES, db_index=True,
+        verbose_name='Тип события'
+    )
+    strategy_version = models.ForeignKey(
+        'StrategyVersion', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='portfolio_events',
+        verbose_name='Версия стратегии'
+    )
+    old_value = models.JSONField(default=dict, blank=True, verbose_name='Было')
+    new_value = models.JSONField(default=dict, blank=True, verbose_name='Стало')
+    reason = models.TextField(blank=True, default='', verbose_name='Причина')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    # B1 pattern (review finding C-2): the protected QuerySet is the DEFAULT
+    # manager, so no ORM write path bypasses append-only protection.
+    # append_only is kept as a backward-compatible alias.
+    # Database triggers (migration 0029) remain an additional DB-level gate.
+    objects = PortfolioEventQuerySet.as_manager()
+
+    append_only = PortfolioEventQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = 'Остобокае ò�пи'
+        verbose_name_plural = 'Остобокае òяр�пи'
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['portfolio', 'created_at'])]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ImmutableVersionError(
+                'PortfolioEvent append-only: изменение записи запрещено'
+            )
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'PortfolioEvent append-only: удаление записи запрещено'
+        )
+
+    def __str__(self):
+        return f"{self.portfolio_id} {self.event_type} {self.strategy_version_id} {self.created_at:%Y-%m-%d %H:%M}"

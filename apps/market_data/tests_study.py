@@ -18,12 +18,22 @@ from apps.market_data.services import CryptoCollector
 from apps.market_data.study import collect_study
 from apps.market_data.tasks import run_market_data_scheduler
 from apps.strategies.models import RadarSnapshot
+from scheduler_safety.tests.isolation_guard import (
+    reset_scheduler_env,
+    restore_scheduler_env,
+    snapshot_scheduler_env,
+)
 
 
 class StudyTests(TestCase):
     now = datetime(2026, 12, 22, 12, 7, tzinfo=timezone.utc)
 
     def setUp(self):
+        # Match pytest conftest env reset: run_market_data_scheduler is called
+        # directly in these tests and fails closed under the local .env lease.
+        self._scheduler_env = snapshot_scheduler_env()
+        reset_scheduler_env(allow_unguarded=True)
+        self.addCleanup(restore_scheduler_env, self._scheduler_env)
         self.account = ExchangeAccount.objects.create(pk=1, name='Study', exchange_id='bybit')
         self.pair = TradingPair.objects.create(exchange=self.account, symbol='BTC/USDT:USDT')
         self.settings = SystemGlobalSettings.get_settings()

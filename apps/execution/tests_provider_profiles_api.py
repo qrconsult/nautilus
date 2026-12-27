@@ -1111,3 +1111,21 @@ class AdvisorProfilesApiTests(TestCase):
         self.assertNotIn('id="advActiveProviderCard"', non_staff)
         self.assertNotIn('id="cfgProfileModelSelect"', non_staff)
         self.assertIn('id="advChatModelSelect"', non_staff)
+
+    def test_advisor_page_exposes_explicit_model_load_buttons(self):
+        resp = self.client.get('/advisor/')
+        html = resp.content.decode('utf-8')
+        self.assertIn('id="cfgProfileModels"', html)
+        self.assertIn('id="cfgModelRefresh"', html)
+        self.assertIn('Загрузить модели', html)
+
+    def test_advisor_template_does_not_auto_load_models_on_bootstrap(self):
+        self.client.force_login(User.objects.create_user('ui_boot', password='pass'))
+        html = self.client.get('/advisor/').content.decode('utf-8')
+        init_tail = html.split('applyConfigToForm(cfg);', 1)[1][:1200]
+        self.assertNotIn('loadProviderModels', init_tail)
+        self.assertNotIn('loadProfileModels', init_tail)
+        profiles_block = html.split('function loadProfiles(selectId)', 1)[1].split('function saveProfile', 1)[0]
+        self.assertNotIn('loadProfileModels', profiles_block)
+        refresh_block = html.split('function refreshAdvisorConfig()', 1)[1].split('function loadProfiles', 1)[0]
+        self.assertNotIn('loadProviderModels', refresh_block)

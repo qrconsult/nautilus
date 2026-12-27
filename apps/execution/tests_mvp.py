@@ -344,7 +344,14 @@ class MVPIntegrationTests(TestCase):
         self.assertIn('arbitrage_rss', st.json()['services'])
         self.assertIn('sync_history', st.json()['services'])
 
-        with patch('apps.core.runtime_manager.RuntimeServiceManager._run_scheduler_once', return_value='ok'):
+        from types import SimpleNamespace
+        fake_session = SimpleNamespace(
+            verify_cycle=lambda: True, release=lambda: None,
+            event_sink=None, handle=None,
+        )
+        with patch('apps.core.runtime_manager.RuntimeServiceManager._run_scheduler_once', return_value='ok'), \
+             patch('apps.core.runtime_manager._open_runtime_lease_session',
+                   return_value=fake_session):
             r1 = self.client.post(
                 '/api/system/services/',
                 data=json.dumps({'service': 'scheduler', 'action': 'start', 'interval_min': 5}),
@@ -606,9 +613,16 @@ class GlobalAdminEndpointPermissionTests(TestCase):
                 self.assertEqual(self.client.get(url).status_code, 200)
 
     def test_staff_can_control_background_services(self):
+        from types import SimpleNamespace
+        fake_session = SimpleNamespace(
+            verify_cycle=lambda: True, release=lambda: None,
+            event_sink=None, handle=None,
+        )
         self.user.is_staff = True
         self.user.save(update_fields=['is_staff'])
-        with patch('apps.core.runtime_manager.RuntimeServiceManager._run_scheduler_once', return_value='ok'):
+        with patch('apps.core.runtime_manager.RuntimeServiceManager._run_scheduler_once', return_value='ok'), \
+             patch('apps.core.runtime_manager._open_runtime_lease_session',
+                   return_value=fake_session):
             started = self._post_json(
                 '/api/system/services/', {'service': 'scheduler', 'action': 'start'},
             )
@@ -621,10 +635,19 @@ class GlobalAdminEndpointPermissionTests(TestCase):
 
 class SchedulerOnceJobTests(TestCase):
     def setUp(self):
+        from types import SimpleNamespace
         self.user = User.objects.create_user(username='sched_once_user', password='pw')
         self.account = ExchangeAccount.objects.create(
             user=self.user, name='Paper', exchange_id='bybit',
         )
+        fake_session = SimpleNamespace(
+            verify_cycle=lambda: True, release=lambda: None,
+            event_sink=None, handle=None,
+        )
+        patcher = patch('apps.strategies.lab_jobs._open_scheduler_once_lease_session',
+                        return_value=fake_session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _job(self):
         return LabJob.objects.create(
@@ -682,6 +705,11 @@ class SchedulerWorkerControlTests(TestCase):
     """Управление внешним процессом run_scheduler доступно только staff."""
 
     def setUp(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from scheduler_safety.guard import StopDecision
+        from scheduler_safety.types import ReasonCode
+
         self.user = User.objects.create_user(username='worker_admin', password='pw')
         self.user.is_staff = True
         self.user.save(update_fields=['is_staff'])
@@ -691,11 +719,32 @@ class SchedulerWorkerControlTests(TestCase):
         root = Path(tmp.name)
         self.launch_file = root / 'scheduler_worker.json'
         self.log_file = root / 'scheduler_web_launch.log'
+        self.launch_lock_file = root / 'scheduler_worker.lock'
         for target, value in (
             ('apps.core.scheduler_worker.LAUNCH_FILE', self.launch_file),
             ('apps.core.scheduler_worker.LOG_FILE', self.log_file),
+            ('apps.core.scheduler_worker.LAUNCH_LOCK_FILE', self.launch_lock_file),
         ):
             patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        reservation = SimpleNamespace(
+            instance_id='test-instance',
+            fencing_token=1,
+            expires_at=datetime.now(timezone.utc),
+            lease_domain_id='sqlite:test',
+        )
+        for target, kwargs in (
+            ('_prepare_managed_spawn', {'return_value': (reservation, None)}),
+            ('_authorize_managed_stop', {
+                'return_value': (
+                    StopDecision(True, ReasonCode.ALIVE_VERIFIED), None, None, None,
+                ),
+            }),
+        ):
+            patcher = patch.object(
+                __import__('apps.core.scheduler_worker', fromlist=['x']), target, **kwargs,
+            )
             patcher.start()
             self.addCleanup(patcher.stop)
 

@@ -172,6 +172,7 @@ class SignalArbiter:
         fundamental_snapshot: dict | None = None,
         account=None,
         account_id: int | None = None,
+        use_remote_embeddings: bool = True,
     ) -> dict:
         action = str((signal or {}).get('action') or 'HOLD').upper()
         symbol = str((signal or {}).get('pair') or '')
@@ -201,7 +202,14 @@ class SignalArbiter:
 
         rag_query = f"{base} ФРС ставка риск".strip()
         try:
-            rag = KnowledgeRAGService.search(rag_query, limit=rag_limit)
+            if use_remote_embeddings:
+                rag = KnowledgeRAGService.search(rag_query, limit=rag_limit)
+            else:
+                from apps.decision.vector_store import NoopEmbeddingProvider
+
+                rag = KnowledgeRAGService.search(
+                    rag_query, limit=rag_limit, embedding_provider=NoopEmbeddingProvider(),
+                )
             rag_hits = rag.get('results') or []
         except Exception:
             rag_hits = []

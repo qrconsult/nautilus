@@ -78,6 +78,10 @@ class Order(models.Model):
     ]
 
     position = models.ForeignKey(Position, on_delete=models.CASCADE, null=True, blank=True, related_name='orders')
+    account = models.ForeignKey(
+        ExchangeAccount, on_delete=models.CASCADE, null=True, blank=True, related_name='orders',
+    )
+    symbol = models.CharField(max_length=64, blank=True)
     client_order_id = models.CharField(
         max_length=64, unique=True, null=True, blank=True,
         help_text="Идемпотентный ID ордера (orderLinkId/newClientOrderId)",

@@ -4,6 +4,9 @@ from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
+from apps.accounts.services import update_account_deposit_and_risk
+from apps.exchanges.models import ExchangeAccount
+
 from .models import SystemGlobalSettings, UserTradingProfile
 
 
@@ -24,12 +27,30 @@ class TradingModeGateTests(TestCase):
 
     @override_settings(SINGLE_ADMIN_MODE=True)
     def test_single_admin_can_switch_with_explicit_opt_in(self):
+        settings = SystemGlobalSettings.get_settings()
+        settings.allow_live_trading = True
+        settings.save(update_fields=['allow_live_trading'])
         resp = self.client.post(reverse('user_settings'), {
             'action': 'switch_trading_mode', 'trading_mode': 'LIVE',
         })
         self.assertEqual(resp.status_code, 302)
         self.user.profile.refresh_from_db()
         self.assertEqual(self.user.profile.trading_mode, 'LIVE')
+
+
+class LiveBalanceSettingsTests(TestCase):
+    def test_live_exchange_balance_cannot_be_edited_manually(self):
+        user = User.objects.create_user(username='live-balance-user', password='x')
+        account = ExchangeAccount.objects.create(
+            user=user, name='Live account', exchange_id='bybit',
+            api_key='key', api_secret='secret', is_testnet=False,
+            balance_usdt=Decimal('500'),
+        )
+
+        with self.assertRaisesRegex(ValueError, 'баланс LIVE-аккаунта'):
+            update_account_deposit_and_risk(account, balance_raw='900')
+        account.refresh_from_db()
+        self.assertEqual(account.balance_usdt, Decimal('500'))
 
 
 class AllowLiveTradingDefaultTests(TestCase):

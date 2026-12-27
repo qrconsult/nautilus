@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -573,6 +574,87 @@ class CarryRadarTests(TestCase):
         self.assertTrue(any(r['display_status'] == 'CANDIDATE' for r in resp.context['rows']))
         self.assertEqual(CarrySnapshot.objects.count(), before)
         self.assertContains(resp, 'basis')
+
+    def _synthetic_carry_rows(self):
+        base = {
+            'funding_rate': 0.0001,
+            'funding_30d_apr_pct': 10.0,
+            'net_apr_pct': 8.0,
+            'basis_pct': 0.1,
+            'price_age_minutes': 1.0,
+            'capital_split_pct': 50.0,
+            'basis_limit_pct': 0.5,
+            'threshold_source': 'test-settings',
+            'trade_mode': 'PAPER',
+        }
+        return [
+            dict(base, pair='AAA/USDT:USDT', display_status='READY', reasons=[]),
+            dict(base, pair='BBB/USDT:USDT', display_status='CANDIDATE', reasons=['reason b']),
+            dict(base, pair='CCC/USDT:USDT', display_status='CANDIDATE', reasons=['reason c']),
+        ]
+
+    @patch('apps.execution.views.CARRY_PAGE_SIZE', new=2)
+    def test_carry_server_pagination_filters_and_params_preserved(self):
+        rows = self._synthetic_carry_rows()
+        with patch('apps.execution.views.CarryRadarService.rows', return_value=rows):
+            page1 = self.client.get(f'/carry/?account_id={self.account.id}')
+            self.assertEqual(page1.status_code, 200)
+            self.assertEqual(page1.context['rows_total'], 3)
+            self.assertEqual(page1.context['rows_filtered_total'], 3)
+            self.assertEqual(page1.context['carry_pages'], 2)
+            self.assertEqual(page1.context['carry_page'], 1)
+            self.assertEqual(len(page1.context['rows']), 2)
+            self.assertEqual(page1.context['actionable_count'], 1)
+            self.assertEqual(page1.context['candidate_count'], 2)
+            html1 = page1.content.decode('utf-8')
+            self.assertIn('Показано 1–2 из 3', html1)
+            self.assertIn('Страница 1 из 2', html1)
+            self.assertIn('carry_page=2', html1)
+
+            page2 = self.client.get(f'/carry/?account_id={self.account.id}&carry_page=2')
+            self.assertEqual(page2.status_code, 200)
+            self.assertEqual(page2.context['carry_page'], 2)
+            self.assertEqual(len(page2.context['rows']), 1)
+            pairs = [r['pair'] for r in page1.context['rows'] + page2.context['rows']]
+            self.assertEqual(sorted(pairs), ['AAA/USDT:USDT', 'BBB/USDT:USDT', 'CCC/USDT:USDT'])
+            self.assertEqual(len(pairs), len(set(pairs)))
+
+            clamped = self.client.get(f'/carry/?account_id={self.account.id}&carry_page=999')
+            self.assertEqual(clamped.context['carry_page'], 2)
+            invalid = self.client.get(f'/carry/?account_id={self.account.id}&carry_page=bad')
+            self.assertEqual(invalid.context['carry_page'], 1)
+
+            ready = self.client.get(
+                f'/carry/?account_id={self.account.id}&carry_status=READY&carry_page=1'
+            )
+            self.assertEqual(ready.context['carry_status'], 'READY')
+            self.assertEqual(ready.context['rows_filtered_total'], 1)
+            self.assertEqual(ready.context['rows_total'], 3)
+            self.assertEqual(ready.context['actionable_count'], 1)
+            self.assertEqual(ready.context['candidate_count'], 2)
+
+            candidate = self.client.get(
+                f'/carry/?account_id={self.account.id}&carry_status=CANDIDATE&carry_page=1'
+            )
+            self.assertEqual(candidate.context['rows_filtered_total'], 2)
+            self.assertIn('carry_status=CANDIDATE', candidate.content.decode('utf-8'))
+
+            found = self.client.get(
+                f'/carry/?account_id={self.account.id}&carry_status=CANDIDATE&carry_q=BBB'
+            )
+            self.assertEqual(found.context['rows_filtered_total'], 1)
+            self.assertEqual(found.context['rows'][0]['pair'], 'BBB/USDT:USDT')
+
+            empty = self.client.get(
+                f'/carry/?account_id={self.account.id}&carry_q=NO_SUCH_PAIR'
+            )
+            self.assertEqual(empty.status_code, 200)
+            self.assertEqual(empty.context['rows_filtered_total'], 0)
+            self.assertEqual(empty.context['rows'], [])
+            html_empty = empty.content.decode('utf-8')
+            self.assertIn('Нет пар под выбранный фильтр.', html_empty)
+            self.assertIn('id="carryFilters"', html_empty)
+            self.assertNotIn('id="carryPager"', html_empty)
 
     def test_radar_status_requires_engine_and_execution_preconditions(self):
         self.settings.carry_execution_enabled = True

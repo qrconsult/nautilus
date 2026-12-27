@@ -14,8 +14,12 @@ class McpSchemaTests(SimpleTestCase):
         tool = next(t for t in TOOLS if t['name'] == 'nautilus_open_trade')
         self.assertEqual(
             set(tool['inputSchema']['properties']['mode']['enum']),
-            {'MANUAL', 'PAPER', 'LIVE'},
+            {'MANUAL', 'PAPER'},
         )
+
+    def test_live_trade_is_not_exposed_by_mcp_schema(self):
+        tool = next(t for t in TOOLS if t['name'] == 'nautilus_open_trade')
+        self.assertNotIn('LIVE', tool['inputSchema']['properties']['mode']['enum'])
 
 
 class FundamentalMcpAndRuntimeTests(TestCase):

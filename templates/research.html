@@ -27,11 +27,26 @@
         </div>
     </div>
 
-    <div class="ds-alert ds-alert-info small mb-3" data-as-of="{{ data_as_of|default:'' }}">
-        Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span>
+    <div class="ds-alert {% if freshness_warning %}ds-alert-warning{% else %}ds-alert-info{% endif %} small mb-3 js-freshness-banner"
+         id="researchFreshness"
+         data-as-of="{{ data_as_of|default:'' }}"
+         data-freshness-state="{% if not data_as_of %}unknown{% elif freshness_warning %}stale{% else %}fresh{% endif %}">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            {% if not data_as_of %}
+            <span class="ds-badge ds-badge-muted" data-freshness-badge>UNKNOWN</span>
+            <span class="fw-semibold">дата среза недоступна</span>
+            {% elif freshness_warning %}
+            <span class="ds-badge ds-badge-warn" data-freshness-badge>STALE</span>
+            <span class="fw-semibold">устарело</span>
+            {% else %}
+            <span class="ds-badge ds-badge-long" data-freshness-badge>FRESH</span>
+            <span class="fw-semibold">данные актуальны</span>
+            {% endif %}
+            <span class="small">Данные: <span class="js-as-of-display" data-as-of-display="{{ data_as_of|default:'' }}">{{ data_as_of|default:"нет данных" }}</span><span class="js-as-of-tz" style="display:none;"> МСК</span></span>
+            <span class="small text-muted-ds" data-as-of-age>возраст: —</span>
+        </div>
         {% if freshness_warning %}
-        <span class="ds-badge ds-badge-warn ms-2">устарело</span>
-        <span class="ms-1">{{ freshness_warning }}</span>
+        <div class="mt-1">{{ freshness_warning }}</div>
         {% endif %}
     </div>
 
@@ -158,7 +173,14 @@
             <span>
                 Кросс-секционный рейтинг монет (Long Top-K / Short Bottom-K)
                 {% if cs_ranking.available %}
-                    <span class="small text-muted-ds ms-2">{{ cs_ranking.universe_size }} монет · 1d · на {{ cs_ranking.as_of|date:"d.m.Y" }}</span>
+                    <span class="ds-badge {% if not cs_ranking.as_of %}ds-badge-muted{% elif cs_ranking.stale %}ds-badge-warn{% else %}ds-badge-long{% endif %} ms-2"
+                          data-cs-freshness-badge
+                          data-cs-freshness-state="{% if not cs_ranking.as_of %}unknown{% elif cs_ranking.stale %}stale{% else %}fresh{% endif %}">
+                        {% if not cs_ranking.as_of %}UNKNOWN{% elif cs_ranking.stale %}STALE{% else %}FRESH{% endif %}
+                    </span>
+                    <span class="small text-muted-ds ms-2">{{ cs_ranking.universe_size }} монет · 1d · на {{ cs_ranking.as_of|date:"d.m.Y H:i" }}</span>
+                {% else %}
+                    <span class="ds-badge ds-badge-muted ms-2" data-cs-freshness-badge data-cs-freshness-state="unknown">UNKNOWN · нет данных</span>
                 {% endif %}
                 {% if cs_ranking.stale %}
                 <span class="small ds-badge ds-badge-warn d-block mt-1">Кросс-секционный рейтинг старше 1 суток — обновите свечи перед принятием решения.</span>
@@ -325,6 +347,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="/static/js/nautilus-freshness.js?v=20261225a"></script>
 <script>
 (function () {
     // Показываем локальное время, не меняя ISO-строку в данных страницы.

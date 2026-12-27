@@ -43,17 +43,17 @@
             </div>
             <div class="ds-kpi">
                 <div class="ds-kpi-label">Модель капитала (доля первой пары)</div>
-                <div class="ds-kpi-value">{{ rows.0.capital_split_pct|default:50|floatformat:1 }}%</div>
+                <div class="ds-kpi-value">{{ kpi_row.capital_split_pct|default:50|floatformat:1 }}%</div>
                 <div class="ds-kpi-meta">доля perp-ноги первой пары из CarryEngine; ребаланс 1 раз в месяц</div>
             </div>
             <div class="ds-kpi">
                 <div class="ds-kpi-label">Издержки и basis</div>
                 <div class="ds-kpi-value">0.14%</div>
-                <div class="ds-kpi-meta">basis perp/spot, лимит {{ rows.0.basis_limit_pct|floatformat:2 }}%</div>
+                <div class="ds-kpi-meta">basis perp/spot, лимит {{ kpi_row.basis_limit_pct|floatformat:2 }}%</div>
             </div>
         </div>
 
-        <div class="ds-card">
+        <div class="ds-card" id="carry-table">
             <div class="ds-card-header">
                 <span>Возможности по парам</span>
                 <form method="POST" class="m-0">
@@ -64,7 +64,20 @@
                 </form>
             </div>
             <div class="ds-alert ds-alert-info small mb-3">
-                Порог net APR: {{ min_net_apr|floatformat:2 }}%. Источник порога: {{ rows.0.threshold_source|default:"SystemGlobalSettings" }}.
+                Порог net APR: {{ min_net_apr|floatformat:2 }}%. Источник порога: {{ kpi_row.threshold_source|default:"SystemGlobalSettings" }}.
+            </div>
+            <div class="px-3 pb-2 d-flex flex-wrap align-items-center gap-2" id="carryFilters">
+                <a href="?account_id={{ account.id }}&carry_status=all&carry_page=1{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-pill {% if carry_status == 'all' %}active{% endif %}">Все ({{ rows_total }})</a>
+                <a href="?account_id={{ account.id }}&carry_status=READY&carry_page=1{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-pill {% if carry_status == 'READY' %}active{% endif %}">READY ({{ actionable_count }})</a>
+                <a href="?account_id={{ account.id }}&carry_status=CANDIDATE&carry_page=1{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-pill {% if carry_status == 'CANDIDATE' %}active{% endif %}">CANDIDATE ({{ candidate_count }})</a>
+                <form method="GET" action="/carry/" class="d-flex flex-wrap align-items-center gap-1 ms-auto">
+                    <input type="hidden" name="account_id" value="{{ account.id }}">
+                    {% if job_id %}<input type="hidden" name="job_id" value="{{ job_id|slice:':8' }}">{% endif %}
+                    {% if carry_status != 'all' %}<input type="hidden" name="carry_status" value="{{ carry_status }}">{% endif %}
+                    <input type="search" name="carry_q" value="{{ carry_q }}" class="form-control form-control-sm" style="width:180px;" placeholder="Поиск по паре" aria-label="Поиск по паре">
+                    <button type="submit" class="ds-btn ds-btn-sm">Найти</button>
+                    {% if carry_q %}<a href="?account_id={{ account.id }}&carry_status={{ carry_status }}&carry_page=1{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="small">Сбросить</a>{% endif %}
+                </form>
             </div>
             <div class="table-responsive">
                 <table class="ds-table">
@@ -109,11 +122,27 @@
                             </td>
                         </tr>
                         {% empty %}
-                        <tr><td colspan="9" class="text-center text-muted-ds py-4">Нет активных пар. Добавьте пары в Терминале.</td></tr>
+                        <tr><td colspan="9" class="text-center text-muted-ds py-4">{% if rows_total %}Нет пар под выбранный фильтр.{% else %}Нет активных пар. Добавьте пары в Терминале.{% endif %}</td></tr>
                         {% endfor %}
                     </tbody>
                 </table>
             </div>
+            {% if rows_filtered_total %}
+            <div class="px-3 py-2 border-top d-flex flex-wrap align-items-center gap-2" id="carryPager" style="border-color:var(--border) !important;">
+                <span class="small muted mono">Показано {{ carry_page_start }}–{{ carry_page_end }} из {{ rows_filtered_total }}{% if carry_status != 'all' or carry_q %} (всего кандидатов: {{ rows_total }}){% endif %}</span>
+                <span class="small muted mono">Страница {{ carry_page }} из {{ carry_pages }}</span>
+                <div class="d-flex flex-wrap gap-1 ms-auto">
+                    {% if carry_has_prev %}
+                    <a href="?account_id={{ account.id }}&carry_status={{ carry_status }}&carry_page=1{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-btn ds-btn-sm">« Первая</a>
+                    <a href="?account_id={{ account.id }}&carry_status={{ carry_status }}&carry_page={{ carry_prev_page }}{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-btn ds-btn-sm">← Назад</a>
+                    {% endif %}
+                    {% if carry_has_next %}
+                    <a href="?account_id={{ account.id }}&carry_status={{ carry_status }}&carry_page={{ carry_next_page }}{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-btn ds-btn-sm">Вперёд →</a>
+                    <a href="?account_id={{ account.id }}&carry_status={{ carry_status }}&carry_page={{ carry_pages }}{% if carry_q %}&carry_q={{ carry_q|urlencode }}{% endif %}{% if job_id %}&job_id={{ job_id|slice:':8' }}{% endif %}#carry-table" class="ds-btn ds-btn-sm">Последняя »</a>
+                    {% endif %}
+                </div>
+            </div>
+            {% endif %}
         </div>
     {% endif %}
 </div>
