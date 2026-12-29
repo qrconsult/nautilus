@@ -590,9 +590,10 @@
             safetySection.appendChild(safetyGrid);
         }
 
-        if (mode === "research") renderResearchExtras(data);
-        else if (mode === "portfolio") renderPortfolioExtras(data);
-        else if (mode === "system") renderSystemExtras(data);
+        var activeMode = data.mode || currentMode;
+        if (activeMode === "research") renderResearchExtras(data);
+        else if (activeMode === "portfolio") renderPortfolioExtras(data);
+        else if (activeMode === "system") renderSystemExtras(data);
 
         populateSymbols(data.pairs);
         syncDeskControls();

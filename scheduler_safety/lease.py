@@ -918,31 +918,104 @@ class PostgresAdvisoryLeaseBackend:
 
     def _load_psycopg(self):
         if self._psycopg is None:
-            import psycopg
-            from psycopg.rows import dict_row
-            self._psycopg = (psycopg, dict_row)
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+                self._psycopg_v2 = False
+                self._psycopg = (psycopg, dict_row)
+            except ImportError:
+                import psycopg2
+                import psycopg2.extras
+                self._psycopg_v2 = True
+                self._psycopg = (psycopg2, psycopg2.extras.RealDictCursor)
         return self._psycopg
 
     def _connect(self):
-        psycopg, _ = self._load_psycopg()
-        conn = psycopg.connect(
+        driver, dict_marker = self._load_psycopg()
+        if not getattr(self, '_psycopg_v2', False):
+            conn = driver.connect(
+                self.dsn,
+                autocommit=True,
+                connect_timeout=self.connect_timeout,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
+            )
+            try:
+                if self.statement_timeout_ms > 0:
+                    conn.execute(f'SET statement_timeout = {int(self.statement_timeout_ms)}')
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            return conn
+
+        raw_conn = driver.connect(
             self.dsn,
-            autocommit=True,
             connect_timeout=self.connect_timeout,
             keepalives_idle=30,
             keepalives_interval=10,
             keepalives_count=3,
         )
+        raw_conn.autocommit = True
+
+        class _Psycopg2ConnWrapper:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, params=None):
+                cur = self._inner.cursor()
+                cur.execute(sql, params)
+                return cur
+
+            def cursor(self, row_factory=None):
+                if row_factory is dict_marker:
+                    return self._inner.cursor(cursor_factory=dict_marker)
+                return self._inner.cursor()
+
+            def transaction(self):
+                inner = self._inner
+
+                class _TxCtx:
+                    def __enter__(self_tx):
+                        self_tx._prev = inner.autocommit
+                        inner.autocommit = False
+                        return self_tx
+
+                    def __exit__(self_tx, exc_type, exc, tb):
+                        try:
+                            if exc_type is not None:
+                                inner.rollback()
+                            else:
+                                inner.commit()
+                        finally:
+                            inner.autocommit = self_tx._prev
+                        return False
+
+                return _TxCtx()
+
+            def close(self):
+                return self._inner.close()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        wrapped = _Psycopg2ConnWrapper(raw_conn)
         try:
             if self.statement_timeout_ms > 0:
-                conn.execute(f'SET statement_timeout = {int(self.statement_timeout_ms)}')
+                wrapped.execute(f'SET statement_timeout = {int(self.statement_timeout_ms)}')
         except Exception:
             try:
-                conn.close()
+                wrapped.close()
             except Exception:
                 pass
             raise
-        return conn
+        return wrapped
 
     def _run_with_timeout(self, conn, callback):
         """Run a blocking PostgreSQL operation with a client-side deadline.

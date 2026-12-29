@@ -23,7 +23,10 @@ class DeploymentReason(str, Enum):
     CONFIG_INVALID = 'config_invalid'
     LEASE_MODE_UNKNOWN = 'lease_mode_unknown'
     LEASE_MODE_NOT_SQLITE = 'lease_mode_not_sqlite_single_host'
+    LEASE_MODE_NOT_POSTGRES = 'lease_mode_not_postgres_shared'
     DB_ENGINE_NOT_SQLITE = 'db_engine_not_sqlite'
+    DB_ENGINE_NOT_POSTGRES = 'db_engine_not_postgres'
+    PG_TARGET_MISSING = 'pg_target_missing'
     DOCKER_SCHEDULER_FORBIDDEN = 'docker_scheduler_forbidden'
     DOCKER_CONTAINER_FORBIDDEN = 'docker_container_forbidden'
     SOURCE_UNSUPPORTED = 'source_unsupported'
@@ -364,10 +367,155 @@ class SQLiteDeploymentGuard:
         )
 
 
+def build_postgres_domain_id(host_id: str, pg_target_key: str) -> str:
+    host = _normalise_host(host_id)
+    target = str(pg_target_key or '').strip()
+    if not host:
+        raise ValueError('host_id is required for postgres lease domain')
+    if not target:
+        raise ValueError('pg_target_key is required for postgres lease domain')
+    target_hash = hashlib.sha256(target.encode('utf-8')).hexdigest()[:32]
+    return f'postgres:{host}:{target_hash}'
+
+
+class PostgresDeploymentGuard:
+    """Fail-closed deployment guard for PostgreSQL shared/advisory lease."""
+
+    @staticmethod
+    def check(
+        config: SchedulerSafetyConfig | None,
+        *,
+        db_engine: str | None,
+        pg_target_key: str | None,
+        host_id: str | None,
+        current_host_id_value: str | None = None,
+        source: str | None = None,
+        in_container: bool = False,
+        expected_domain_id: str | None = None,
+    ) -> DeploymentCheckResult:
+        if config is None:
+            return DeploymentCheckResult(False, DeploymentReason.CONFIG_MISSING)
+        if config.lease_mode == LeaseMode.UNKNOWN:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.LEASE_MODE_UNKNOWN,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+            )
+        if config.lease_mode != LeaseMode.POSTGRES_SHARED:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.LEASE_MODE_NOT_POSTGRES,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                detail=f'unsupported lease mode: {config.lease_mode.value}',
+            )
+        errors = config.validation_errors_now()
+        if errors:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.CONFIG_INVALID,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                detail=','.join(errors),
+            )
+
+        engine = str(db_engine or '').strip().lower()
+        if engine not in (
+            'postgres', 'postgresql',
+            'django.db.backends.postgresql', 'django.db.backends.postgresql_psycopg2',
+        ):
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.DB_ENGINE_NOT_POSTGRES,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                detail=f'db_engine={db_engine!r}',
+            )
+
+        effective_source = source
+        if effective_source is None:
+            effective_source = os.environ.get('NAUTILUS_SCHEDULER_SOURCE', '')
+        effective_source = str(effective_source or '').strip().lower()
+        if effective_source == 'docker' or in_container:
+            reason = (
+                DeploymentReason.DOCKER_SCHEDULER_FORBIDDEN
+                if effective_source == 'docker'
+                else DeploymentReason.DOCKER_CONTAINER_FORBIDDEN
+            )
+            return DeploymentCheckResult(
+                False,
+                reason,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                detail=f'source={effective_source!r}, in_container={in_container}',
+            )
+
+        host = _normalise_host(host_id)
+        if not host:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.HOST_ID_MISSING,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+            )
+        current_host = _normalise_host(current_host_id_value)
+        if not current_host:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.HOST_ID_UNAVAILABLE,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                host_id=host,
+            )
+        if host != current_host:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.HOST_ID_MISMATCH,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                host_id=host,
+                detail=f'configured={host!r}, current={current_host!r}',
+            )
+
+        target_clean = str(pg_target_key or '').strip()
+        if not target_clean:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.PG_TARGET_MISSING,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                host_id=host,
+            )
+
+        domain_id = build_postgres_domain_id(host, target_clean)
+        if expected_domain_id and expected_domain_id != domain_id:
+            return DeploymentCheckResult(
+                False,
+                DeploymentReason.DOMAIN_MISMATCH,
+                domain_id=domain_id,
+                lease_mode=config.lease_mode,
+                enrollment_complete=config.enrollment_complete,
+                host_id=host,
+                detail=f'expected={expected_domain_id!r}',
+            )
+
+        return DeploymentCheckResult(
+            True,
+            DeploymentReason.OK,
+            domain_id=domain_id,
+            lease_mode=config.lease_mode,
+            enrollment_complete=config.enrollment_complete,
+            host_id=host,
+        )
+
+
 __all__ = [
     'DeploymentCheckResult',
     'DeploymentReason',
+    'PostgresDeploymentGuard',
     'SQLiteDeploymentGuard',
+    'build_postgres_domain_id',
     'build_sqlite_domain_id',
     'current_host_id',
 ]

@@ -17,12 +17,13 @@ from ..config import LeaseMode, SchedulerSafetyConfig, load_scheduler_safety_con
 from ..deployment import (
     DeploymentCheckResult,
     DeploymentReason,
+    PostgresDeploymentGuard,
     SQLiteDeploymentGuard,
     current_host_id as _deployment_current_host_id,
 )
 from ..guard import SchedulerGuard, StartRejected
 from ..keeper import KeeperConfig, LeaseKeeper
-from ..lease import SQLiteLeaseBackend
+from ..lease import PostgresAdvisoryLeaseBackend, SQLiteLeaseBackend
 from ..observability import (
     LoggingSafetyEventSink,
     SafetyEventSink,
@@ -154,9 +155,24 @@ def build_deployment(
     elif effective_source is None:
         effective_source = env_source
     in_container = Path('/.dockerenv').exists()
+    db_engine = get_db_engine()
+    if db_engine == 'postgres':
+        from django.conf import settings
+        db_cfg = settings.DATABASES['default']
+        pg_target_key = f"{db_cfg.get('HOST', '127.0.0.1')}:{db_cfg.get('PORT', '5432')}/{db_cfg.get('NAME', '')}"
+        return PostgresDeploymentGuard.check(
+            config,
+            db_engine=db_engine,
+            pg_target_key=pg_target_key,
+            host_id=host_id,
+            current_host_id_value=current,
+            source=effective_source,
+            in_container=in_container,
+            expected_domain_id=expected_domain_id if isinstance(expected_domain_id, str) else None,
+        )
     return SQLiteDeploymentGuard.check(
         config,
-        db_engine=get_db_engine(),
+        db_engine=db_engine,
         db_path=get_db_path(),
         lock_path=get_lock_path(),
         host_id=host_id,
@@ -167,12 +183,38 @@ def build_deployment(
     )
 
 
+def _postgres_dsn_from_settings() -> str:
+    from django.conf import settings
+
+    db_cfg = settings.DATABASES['default']
+    parts = [
+        f"dbname={db_cfg.get('NAME') or 'postgres'}",
+        f"user={db_cfg.get('USER') or 'postgres'}",
+        f"host={db_cfg.get('HOST') or '127.0.0.1'}",
+        f"port={db_cfg.get('PORT') or '5432'}",
+    ]
+    if db_cfg.get('PASSWORD'):
+        parts.append(f"password={db_cfg['PASSWORD']}")
+    return ' '.join(parts)
+
+
 def build_backend(
     deployment: DeploymentCheckResult | None = None,
     *,
     db_path: Path | str | None = None,
     lock_path: Path | str | None = None,
-) -> SQLiteLeaseBackend:
+):
+    if (
+        (deployment is not None and deployment.lease_mode == LeaseMode.POSTGRES_SHARED)
+        or get_db_engine() == 'postgres'
+    ):
+        cfg = get_config()
+        return PostgresAdvisoryLeaseBackend(
+            _postgres_dsn_from_settings(),
+            query_timeout_sec=cfg.keeper_query_timeout_sec,
+            max_blocking_threads=cfg.watchdog_max_blocking_threads,
+            create_schema=False,
+        )
     if deployment is not None and deployment.allowed:
         db_path = deployment.db_path or db_path
         lock_path = deployment.lock_path or lock_path

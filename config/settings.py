@@ -253,3 +253,15 @@ SINGLE_ADMIN_MODE = os.environ.get('NAUTILUS_SINGLE_ADMIN', '') == 'YES'
 # В тестовом процессе достаточно быстрого hasher'а — стойкость паролей там не проверяется.
 if 'test' in sys.argv or 'pytest' in sys.modules:
     PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
+    MDF_CANDLE_WRITER_INTEGRATION_ENABLED = False
+    MDF_FUNDING_WRITER_INTEGRATION_ENABLED = False
+    MDF_OI_WRITER_INTEGRATION_ENABLED = False
+    MDF_DERIV_WRITER_INTEGRATION_ENABLED = False
+else:
+    def _mdf_flag(name: str) -> bool:
+        return os.getenv(name, '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    MDF_CANDLE_WRITER_INTEGRATION_ENABLED = _mdf_flag('MDF_CANDLE_WRITER_INTEGRATION_ENABLED')
+    MDF_FUNDING_WRITER_INTEGRATION_ENABLED = _mdf_flag('MDF_FUNDING_WRITER_INTEGRATION_ENABLED')
+    MDF_OI_WRITER_INTEGRATION_ENABLED = _mdf_flag('MDF_OI_WRITER_INTEGRATION_ENABLED')
+    MDF_DERIV_WRITER_INTEGRATION_ENABLED = _mdf_flag('MDF_DERIV_WRITER_INTEGRATION_ENABLED')

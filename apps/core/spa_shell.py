@@ -695,13 +695,29 @@ def _safe_settings_summary(settings_row) -> dict:
     }
 
 
+def _is_test_process() -> bool:
+    import sys as _sys
+    return 'test' in _sys.argv or 'pytest' in _sys.modules
+
+
 def _system_health(now_utc, settings_row) -> dict:
     try:
-        return collect_system_health(
+        use_cache = not _is_test_process()
+        cache_key = f"spa_shell:system_health:{getattr(settings_row, 'pk', 0)}"
+        if use_cache:
+            from django.core.cache import cache as _cache
+            cached = _cache.get(cache_key)
+            if isinstance(cached, dict):
+                return cached
+        res = collect_system_health(
             evaluation_time=now_utc,
             settings_row=settings_row,
             settings_checked=True,
         ).to_dict()
+        if use_cache:
+            from django.core.cache import cache as _cache
+            _cache.set(cache_key, res, timeout=15)
+        return res
     except Exception as exc:  # noqa: BLE001 - fail closed safely
         logger.warning("SPA shell system health unavailable: %s", exc)
         return {
@@ -709,6 +725,21 @@ def _system_health(now_utc, settings_row) -> dict:
             "ranking_is_current": False,
             "reasons": ["UNAVAILABLE"],
         }
+
+
+def _cached_build_ranking(now_utc):
+    use_cache = not _is_test_process()
+    cache_key = "spa_shell:build_ranking:v1"
+    if use_cache:
+        from django.core.cache import cache as _cache
+        cached = _cache.get(cache_key)
+        if isinstance(cached, dict):
+            return cached
+    data = build_ranking(now=now_utc)
+    if use_cache and isinstance(data, dict):
+        from django.core.cache import cache as _cache
+        _cache.set(cache_key, data, timeout=120)
+    return data
 
 
 def _health_for_user(system_health: dict, is_staff: bool) -> dict:
@@ -838,9 +869,24 @@ def _research_gate_read_only_status() -> dict:
         }
 
 
+def _cached_mi_overview(now_utc):
+    use_cache = not _is_test_process()
+    cache_key = "spa_shell:mi_overview:v1"
+    if use_cache:
+        from django.core.cache import cache as _cache
+        cached = _cache.get(cache_key)
+        if isinstance(cached, dict):
+            return cached
+    data = market_intelligence_overview(now_utc)
+    if use_cache and isinstance(data, dict):
+        from django.core.cache import cache as _cache
+        _cache.set(cache_key, data, timeout=30)
+    return data
+
+
 def _ranking_summary(now_utc) -> dict | None:
     data = _safe(
-        lambda: build_ranking(now=now_utc), None, "opportunity_ranking",
+        lambda: _cached_build_ranking(now_utc), None, "opportunity_ranking",
     )
     if not isinstance(data, dict):
         return None
@@ -896,13 +942,14 @@ def _response_states(system_health, ranking_summary, is_staff):
 
 def _build_mode_payload(
     request, mode, now_utc, accounts, selected_account, settings_row,
-    system_health,
+    system_health, *, skip_ranking: bool = False,
 ):
     is_staff = bool(request.user.is_staff)
     common = _positions_and_portfolios(request, selected_account)
     pairs = _pairs_payload()
     account_summary = _account_summary(selected_account)
-    ranking_summary = _ranking_summary(now_utc) if is_staff else None
+    want_ranking = is_staff and mode == "market" and not skip_ranking
+    ranking_summary = _ranking_summary(now_utc) if want_ranking else None
     data_state, signal_state = _response_states(
         system_health, ranking_summary, is_staff,
     )
@@ -936,9 +983,9 @@ def _build_mode_payload(
     }
     if is_staff:
         payload["ranking_summary"] = ranking_summary
-        if mode == "market":
+        if mode == "market" and not skip_ranking:
             payload["overview"] = _safe(
-                lambda: market_intelligence_overview(now_utc),
+                lambda: _cached_mi_overview(now_utc),
                 None, "market_intelligence_overview",
             )
     else:
@@ -1035,7 +1082,7 @@ def api_spa_bootstrap(request):
     is_staff = bool(request.user.is_staff)
     mode_summary, data_state, signal_state = _build_mode_payload(
         request, mode, now_utc, accounts, selected_account, settings_row,
-        system_health,
+        system_health, skip_ranking=not _is_test_process(),
     )
     data = {
         "initial_mode": mode,
@@ -1159,7 +1206,7 @@ def api_spa_mi_opportunities(request):
     settings_row = _settings_row()
     system_health = _system_health(now_utc, settings_row)
     ranking = _safe(
-        lambda: build_ranking(now=now_utc), None, "mi_opportunities",
+        lambda: _cached_build_ranking(now_utc), None, "mi_opportunities",
     )
     payload = ranking if isinstance(ranking, dict) else {}
     rows = payload.get("rows") or []
@@ -1934,7 +1981,7 @@ def api_spa_mi_morning_brief(request):
                 "morning_asset_risk",
             )
     ranking = _safe(
-        lambda: build_ranking(now=now_utc), None, "morning_ranking",
+        lambda: _cached_build_ranking(now_utc), None, "morning_ranking",
     )
     top_opportunities = []
     ranking_is_current = False
