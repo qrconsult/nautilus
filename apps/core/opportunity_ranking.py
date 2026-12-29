@@ -15,7 +15,7 @@ import logging
 import math
 import re
 from collections import defaultdict
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from statistics import median
 
 from django.contrib.auth.decorators import login_required
@@ -26,6 +26,16 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET
 
 from apps.core import config_profiles
+from apps.core.asset_risk_v1 import (
+    RISK_CONFIRMED,
+    load_asset_risk_assessment,
+)
+from apps.core.regime_router import (
+    REGIME_MIXED,
+    REGIME_UNKNOWN,
+    load_regime_assessment,
+)
+from apps.core.system_health import collect_system_health
 from apps.exchanges.models import TradingPair
 from apps.market_data.asset_risk import asset_flags_by_symbol
 from apps.market_data.models import Candle, CarrySnapshot, MoveEvent
@@ -35,7 +45,32 @@ from apps.strategies.models import ArbScan
 logger = logging.getLogger(__name__)
 
 FORMULA_VERSION = "RANK_V0_DRAFT"
+RANKING_V1_CONTRACT = "RANK_V1"
 STALE_AFTER = timedelta(hours=24)
+
+SIGNAL_STATE_NO_SIGNAL = "NO_SIGNAL"
+SIGNAL_STATE_INCOMPLETE_DATA = "INCOMPLETE_DATA"
+SIGNAL_STATE_UNAVAILABLE = "UNAVAILABLE"
+SIGNAL_STATE_STALE = "STALE"
+SIGNAL_STATE_FILTERED_OUT = "FILTERED_OUT"
+SIGNAL_STATE_PRESENT = "SIGNAL_PRESENT"
+
+
+def classify_signal_data_state(*, has_signal: bool, data_state: str,
+                               filtered_out: bool = False) -> str:
+    """Distinguish the 5 signal/data states from 07a s2 (+ SIGNAL_PRESENT)."""
+    state_u = str(data_state or "").upper()
+    if state_u == "UNAVAILABLE":
+        return SIGNAL_STATE_UNAVAILABLE
+    if state_u == "STALE":
+        return SIGNAL_STATE_STALE
+    if state_u in ("INCOMPLETE", "PARTIAL", "MISSING", "ERROR", "LEGACY_UNTRUSTED"):
+        return SIGNAL_STATE_INCOMPLETE_DATA if has_signal else SIGNAL_STATE_UNAVAILABLE
+    if not has_signal:
+        return SIGNAL_STATE_NO_SIGNAL
+    if filtered_out:
+        return SIGNAL_STATE_FILTERED_OUT
+    return SIGNAL_STATE_PRESENT
 N_MIN = 5
 CS_TIMEFRAME = "1d"
 CS_LOOKBACK = 14
@@ -522,7 +557,54 @@ def build_ranking(now=None, weights=None, profile_info=None):
             else "GATED")
 
     event_flags = _safe(lambda: asset_flags_by_symbol(now), None, "asset-flags")
+    now_utc = (
+        now.astimezone(dt_timezone.utc)
+        if getattr(now, "tzinfo", None) is not None
+        else now.replace(tzinfo=dt_timezone.utc)
+    )
+    system_health_res = _safe(
+        lambda: collect_system_health(evaluation_time=now_utc),
+        None, "system-health",
+    )
     pair_cache, liq_cache, stats_cache = {}, {}, {}
+    regime_cache, risk_v1_cache = {}, {}
+
+    def _pair_for(sym):
+        k = sym.lower()
+        if k not in pair_cache:
+            pair_cache[k] = _safe(lambda: TradingPair.objects.filter(
+                symbol__iexact=sym).order_by("id").first(), None, "pair:" + sym)
+        return pair_cache[k]
+
+    def _regime_for(sym):
+        k = sym.lower()
+        if k not in regime_cache:
+            pair = _pair_for(sym)
+            if pair is None:
+                regime_cache[k] = None
+            else:
+                regime_cache[k] = _safe(
+                    lambda: load_regime_assessment(
+                        pair, timeframe="1h", evaluation_time=now_utc,
+                    ),
+                    None, "regime:" + sym,
+                )
+        return regime_cache[k]
+
+    def _risk_v1_for(sym):
+        k = sym.lower()
+        if k not in risk_v1_cache:
+            pair = _pair_for(sym)
+            if pair is None:
+                risk_v1_cache[k] = None
+            else:
+                risk_v1_cache[k] = _safe(
+                    lambda: load_asset_risk_assessment(
+                        pair, evaluation_time=now_utc,
+                    ),
+                    None, "risk_v1:" + sym,
+                )
+        return risk_v1_cache[k]
 
     # confirmation families (fresh sources only, same symbol + direction)
     families = defaultdict(set)
@@ -594,6 +676,34 @@ def build_ranking(now=None, weights=None, profile_info=None):
             confirm_raw = "k_src=%d (%s)" % (
                 k_src, ", ".join(sorted(fams)) if fams else "—")
 
+            reg_res = _regime_for(rec["symbol"])
+            if (
+                reg_res is not None
+                and reg_res.state != REGIME_UNKNOWN
+                and reg_res.confidence is not None
+            ):
+                regime_r = (
+                    round(0.5 * reg_res.confidence, 4)
+                    if reg_res.state == REGIME_MIXED
+                    else round(reg_res.confidence, 4)
+                )
+                regime_raw = "%s (conf=%.2f)" % (reg_res.state, reg_res.confidence)
+                regime_reason = ""
+            else:
+                regime_r = None
+                regime_raw = "—"
+                regime_reason = (
+                    "режим UNKNOWN (%s)" % ", ".join(reg_res.reasons)
+                    if reg_res is not None and reg_res.reasons
+                    else "regime-слой отсутствует (не подменяется)"
+                )
+
+            risk_v1 = _risk_v1_for(rec["symbol"])
+            risk_v1_dict = risk_v1.to_dict() if risk_v1 is not None else None
+            confirmed_risk_blocked = bool(
+                risk_v1 is not None and risk_v1.risk_level == RISK_CONFIRMED
+            )
+
             factors = {
                 "edge": _factor("edge", edge_map.get(rid),
                                 rec.get("edge_text", ""),
@@ -627,9 +737,8 @@ def build_ranking(now=None, weights=None, profile_info=None):
                      else "когорта < %d или нет 1h свечей" % N_MIN),
                     weights=weights),
                 "market_regime": _factor(
-                    "market_regime", None, "—",
-                    "regime-слой отсутствует (не подменяется)",
-                    weights=weights),
+                    "market_regime", regime_r, regime_raw,
+                    regime_reason, weights=weights),
                 "manipulation_risk": _factor(
                     "manipulation_risk", manip_r, manip_raw, manip_reason,
                     weights=weights),
@@ -640,14 +749,32 @@ def build_ranking(now=None, weights=None, profile_info=None):
             sc = score_factors({c: f["r"] for c, f in factors.items()},
                                weights=weights)
             s_val, c_val = sc["s"], sc["c"]
-            gate = rec["gate"]
+            gate = 0 if confirmed_risk_blocked else rec["gate"]
+            if confirmed_risk_blocked:
+                rec["gate"] = 0
+                rec["gate_reason"] = "CONFIRMED_ASSET_RISK"
             rank_score = 100.0 * s_val * gate
+            signal_data_state = classify_signal_data_state(
+                has_signal=True,
+                data_state=(
+                    "FRESH"
+                    if rec["freshness_status"] == "FRESH" and rec.get("complete")
+                    else ("INCOMPLETE" if rec["freshness_status"] == "FRESH"
+                          else rec["freshness_status"])
+                ),
+                filtered_out=(gate == 0),
+            )
             rec.update({
                 "factors": factors,
                 "factor_order": FACTOR_ORDER,
                 "s": round(s_val, 6), "s_text": "%.4f" % s_val,
                 "c": round(c_val, 6), "c_text": "%.4f" % c_val,
                 "rank_score": round(rank_score, 2),
+                "opportunity_score": round(rank_score, 2),
+                "execution_readiness": "NOT_EVALUATED_BY_RANKING",
+                "signal_data_state": signal_data_state,
+                "regime_assessment": reg_res.to_dict() if reg_res is not None else None,
+                "asset_risk_v1": risk_v1_dict,
                 "rank_score_text": "%.2f" % rank_score,
                 "contributions": sc["contributions"],
                 "confirmation_sources": sorted(fams),
@@ -684,6 +811,17 @@ def build_ranking(now=None, weights=None, profile_info=None):
     ]
     return {
         "formula_version": FORMULA_VERSION,
+        "v1_contract": RANKING_V1_CONTRACT,
+        "system_health": (
+            system_health_res.to_dict()
+            if system_health_res is not None
+            else {"state": "UNAVAILABLE", "ranking_is_current": False}
+        ),
+        "ranking_is_current": (
+            bool(system_health_res.ranking_is_current)
+            if system_health_res is not None
+            else False
+        ),
         "as_of": now, "as_of_text": _fmt_ts(now),
         "n_min": N_MIN,
         "weights": weights,

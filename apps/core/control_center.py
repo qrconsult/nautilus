@@ -9,7 +9,7 @@ code constants and the stored SystemGlobalSettings values. Legacy BacktestResult
 rows and validation_status='PASSED' are not evidence of ResearchGate approval.
 """
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
@@ -19,6 +19,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET
 
 from apps.accounts.models import SystemGlobalSettings
+from apps.core.system_health import collect_system_health
 from apps.decision.models import SignalVerdict
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import SignalIdea, TradeProposal
@@ -421,6 +422,15 @@ def control_center_view(request):
               if not m["metric"]["error"]}
     gs = _settings_row()
     now = timezone.now()
+    now_utc = (
+        now.astimezone(dt_timezone.utc)
+        if now.tzinfo is not None else now
+    )
+    health = collect_system_health(
+        evaluation_time=now_utc,
+        settings_row=gs,
+        settings_checked=True,
+    )
 
     context = {
         "nav_active": "control",
@@ -432,5 +442,7 @@ def control_center_view(request):
         "settings_available": gs is not None,
         "blockers": _result_blockers(gs, now),
         "blockers_checked_at": now,
+        "system_health": health.to_dict(),
+        "ranking_is_current": health.ranking_is_current,
     }
     return render(request, "control_center.html", context)

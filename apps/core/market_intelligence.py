@@ -19,6 +19,8 @@ from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.http import require_GET
 
+from apps.accounts.models import SystemGlobalSettings
+from apps.core.system_health import build_market_intelligence_health
 from apps.decision.models import SignalVerdict
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import SignalIdea
@@ -1560,6 +1562,10 @@ def market_intelligence_view(request):
         raise PermissionDenied("Market Intelligence доступен только staff.")
 
     now = timezone.now()
+    now_utc = (
+        now.astimezone(dt_timezone.utc)
+        if isinstance(now, datetime) and now.tzinfo is not None else now
+    )
     accounts = _safe(lambda: list(
         ExchangeAccount.objects.filter(user=request.user).order_by("id")), [], "accounts")
     account = accounts[0] if accounts else None
@@ -1569,6 +1575,15 @@ def market_intelligence_view(request):
     filters = _parse_filters(request, options)
 
     overview = _overview(now)
+    settings_row = _safe(
+        lambda: SystemGlobalSettings.objects.order_by("pk").first(),
+        None, "system_settings",
+    )
+    health = build_market_intelligence_health(
+        overview,
+        evaluation_time=now_utc,
+        settings_available=settings_row is not None,
+    )
     movers = _movers(filters, owned_ids, now)
     signals = _signals(filters, owned_ids)
     blocks, opportunities, historical = _opportunities(filters, now)
@@ -1587,6 +1602,8 @@ def market_intelligence_view(request):
         "funding_diagnostics": overview.get("funding_diagnostics"),
         "oi_diagnostics": overview.get("oi_diagnostics"),
         "derivatives_diagnostics": overview.get("derivatives_diagnostics"),
+        "system_health": health.to_dict(),
+        "ranking_is_current": health.ranking_is_current,
         "movers": movers,
         "movers_error": movers is None,
         "movers_truncated": movers is not None and len(movers) >= EVENT_LIMIT,
