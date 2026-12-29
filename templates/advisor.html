@@ -2750,7 +2750,12 @@
             sendMessage(this.value, e.ctrlKey || e.metaKey);
         }
     });
-    document.addEventListener('keydown', function (e) {
+    // PJAX: remove-old + add-new, иначе на повторных визитах копятся
+    // document-level слушатели с closure на detached-состояние.
+    if (window.__nautilusAdvDocKeydown) {
+        document.removeEventListener('keydown', window.__nautilusAdvDocKeydown);
+    }
+    window.__nautilusAdvDocKeydown = function (e) {
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
             var inp = document.getElementById('advInput');
             if (inp && document.activeElement !== inp) {
@@ -2758,7 +2763,8 @@
                 sendMessage(inp.value, true);
             }
         }
-    });
+    };
+    document.addEventListener('keydown', window.__nautilusAdvDocKeydown);
     document.querySelectorAll('[data-prompt]').forEach(function (b) {
         b.addEventListener('click', function () { sendMessage(b.getAttribute('data-prompt')); });
     });

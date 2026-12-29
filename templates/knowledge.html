@@ -1608,9 +1608,16 @@
     if (knModal) {
         document.getElementById('knModalClose').addEventListener('click', closeModal);
         knModal.addEventListener('click', function (e) { if (e.target === knModal) closeModal(); });
-        document.addEventListener('keydown', function (e) {
+        // PJAX: remove-old + add-new + isConnected guard, иначе на повторных
+        // визитах копятся document-level слушатели с detached knModal.
+        if (window.__nautilusKnDocKeydown) {
+            document.removeEventListener('keydown', window.__nautilusKnDocKeydown);
+        }
+        window.__nautilusKnDocKeydown = function (e) {
+            if (!knModal.isConnected) return;
             if (e.key === 'Escape' && knModal.classList.contains('open')) closeModal();
-        });
+        };
+        document.addEventListener('keydown', window.__nautilusKnDocKeydown);
         knModalBody.addEventListener('change', function (e) {
             if (knModalState.onChange) knModalState.onChange(e);
         });
