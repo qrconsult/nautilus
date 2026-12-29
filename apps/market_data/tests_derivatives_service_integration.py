@@ -57,6 +57,7 @@ from apps.market_data import derivatives_writer  # noqa: E402
 from apps.market_data.derivatives_contract import (  # noqa: E402
     APPROVED_DERIVATIVES_SCHEMA_VERSION,
     REASON_INVALID_SOURCE_EXCHANGE,
+    REASON_MISSING_EVENT_TIME,
 )
 from apps.market_data.derivatives_writer import (  # noqa: E402
     OUTCOME_ACCEPTED,
@@ -612,3 +613,119 @@ def test_flag_on_cross_exchange_source_mismatch_rejected_fail_closed():
     assert DerivativesMetric.objects.count() == 0
     pair = TradingPair.objects.get(symbol=symbol)
     assert pair.exchange.exchange_id == "binance"
+
+
+def test_flag_on_snapshot_event_timestamp_is_propagated_and_missing_time_fails_closed():
+    account = _make_account("bybit")
+    collector = _collector("bybit", account)
+    symbol = "F62EVENT/USDT:USDT"
+    snapshot_row = {
+        "price": "100",
+        "funding_rate": "0.0001",
+        "open_interest": "10",
+        "open_interest_usd": "1000",
+        "next_funding_time": None,
+        "timestamp": EVENT,
+    }
+    with override_settings(MDF_DERIV_WRITER_INTEGRATION_ENABLED=True), patch.object(
+        collector, "is_derivative", return_value=True,
+    ):
+        outcome = collector.fetch_and_save_derivatives(
+            symbol,
+            account=account,
+            snapshot_row=snapshot_row,
+            evaluation_time=EVAL,
+            collection_timestamp=COLLECTION,
+        )
+    assert outcome.outcome == OUTCOME_ACCEPTED, outcome.reasons
+    row = DerivativesMetric.objects.get(pk=outcome.metric_id)
+    assert row.event_timestamp == EVENT
+    assert row.timestamp == EVENT
+
+    missing_row = dict(snapshot_row)
+    missing_row.pop("timestamp")
+    event2 = EVENT + timedelta(hours=2)
+    collection2 = event2 + timedelta(minutes=5)
+    eval2 = event2 + timedelta(minutes=10)
+    with override_settings(MDF_DERIV_WRITER_INTEGRATION_ENABLED=True), patch.object(
+        collector, "is_derivative", return_value=True,
+    ):
+        rejected = collector.fetch_and_save_derivatives(
+            symbol,
+            account=account,
+            snapshot_row=missing_row,
+            evaluation_time=eval2,
+            collection_timestamp=collection2,
+        )
+    assert rejected.outcome == OUTCOME_REJECTED
+    assert REASON_MISSING_EVENT_TIME in rejected.reasons
+    assert rejected.metric_id is None
+    assert DerivativesMetric.objects.count() == 1
+
+
+def test_market_snapshot_carries_row_and_response_exchange_event_timestamps():
+    account = _make_account("bybit")
+    with patch("apps.market_data.services.ccxt") as ccxt_mock:
+        client = MagicMock()
+        client.markets = {
+            "BTC/USDT:USDT": {"id": "BTCUSDT", "swap": True},
+            "ETH/USDT:USDT": {"id": "ETHUSDT", "swap": True},
+            "XRP/USDT:USDT": {"id": "XRPUSDT", "swap": True},
+        }
+        client.load_markets.return_value = client.markets
+        ccxt_mock.bybit.return_value = client
+        collector = CryptoCollector("bybit", account)
+
+    response_event = EVENT + timedelta(minutes=1)
+    client.publicGetV5MarketTickers.return_value = {
+        "time": int(response_event.timestamp() * 1000),
+        "result": {
+            "list": [
+                {
+                    "symbol": "BTCUSDT",
+                    "lastPrice": "100",
+                    "timestamp": int(EVENT.timestamp() * 1000),
+                },
+                {"symbol": "ETHUSDT", "lastPrice": "200"},
+                {"symbol": "XRPUSDT", "lastPrice": "300", "timestamp": "not-a-time"},
+            ]
+        },
+    }
+
+    snapshot = collector.fetch_market_snapshot()
+    assert snapshot["BTC/USDT:USDT"]["event_timestamp"] == EVENT
+    assert snapshot["ETH/USDT:USDT"]["event_timestamp"] == response_event
+    assert snapshot["XRP/USDT:USDT"]["event_timestamp"] is None
+
+
+def test_flag_on_network_event_timestamp_uses_post_fetch_evaluation_provider():
+    account = _make_account("bybit")
+    collector = _collector("bybit", account)
+    symbol = "BTC/USDT:USDT"
+    client = MagicMock()
+    client.fetch_funding_rate.return_value = {
+        "fundingRate": "0.0001",
+        "markPrice": "100",
+        "timestamp": int(EVENT.timestamp() * 1000),
+    }
+    client.fetch_open_interest.return_value = {
+        "openInterestAmount": "100.5",
+        "openInterestValue": "10000",
+    }
+    with override_settings(MDF_DERIV_WRITER_INTEGRATION_ENABLED=True), patch.object(
+        collector, "is_derivative", return_value=True,
+    ), patch.object(
+        collector, "_public_exchange_for", return_value=(client, "bybit"),
+    ), patch.object(
+        collector, "fetch_spot_price", return_value=Decimal("99.5"),
+    ):
+        outcome = collector.fetch_and_save_derivatives(
+            symbol,
+            account=account,
+            collection_timestamp=COLLECTION,
+            evaluation_time_provider=lambda: EVAL,
+        )
+    assert outcome.outcome == OUTCOME_ACCEPTED, outcome.reasons
+    row = DerivativesMetric.objects.get(pk=outcome.metric_id)
+    assert row.event_timestamp == EVENT
+    assert row.timestamp == EVENT

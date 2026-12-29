@@ -17,6 +17,7 @@ from apps.core.models import SystemHeartbeat
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.management.commands import run_scheduler as run_scheduler_cmd
 from apps.market_data.models import DerivativesMetric
+from apps.market_data.derivatives_writer import DerivativesWriteOutcome, OUTCOME_ACCEPTED
 from apps.market_data.tasks import (
     _pairs_that_must_stay,
     run_market_data_scheduler,
@@ -474,6 +475,100 @@ class SchedulerBatchCollectionTests(_UnguardedSchedulerTestMixin, TestCase):
         collector.fetch_ohlcv_rows.return_value = []
         collector.save_candles.return_value = 0
         return collector
+
+    @patch('apps.market_data.tasks.rotate_stale_proposals', return_value=[])
+    @patch('apps.market_data.tasks.CarryEngine.manage_account', return_value={
+        'opened': 0, 'updated': 0, 'updates': [], 'errors': [],
+    })
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_contract_outcome_uses_saved_metric_for_scheduler_prices(
+        self, collector_cls, _eval, _eval_account, _trailing, _manage, rotate_mock,
+    ):
+        pair = TradingPair.objects.get(exchange=self.account, symbol=self.SYMBOLS[0])
+        snapshot = {
+            pair.symbol: {
+                'turnover_24h': Decimal('1'), 'price': Decimal('1'),
+                'funding_rate': Decimal('0'), 'open_interest': None,
+                'funding_known': True, 'open_interest_usd': None,
+            }
+        }
+        self._prepare(collector_cls, snapshot, 0)
+        saved = DerivativesMetric.objects.create(
+            pair=pair,
+            timestamp=timezone.now(),
+            mark_price=Decimal('123'),
+            spot_price=Decimal('120'),
+            funding_rate=Decimal('0.01'),
+        )
+        outcome = DerivativesWriteOutcome(
+            outcome=OUTCOME_ACCEPTED, metric_id=saved.pk, status='OK',
+        )
+        collector = collector_cls.return_value
+
+        def fetch_result(symbol, *args, **kwargs):
+            return outcome if symbol == pair.symbol else None
+
+        collector.fetch_and_save_derivatives.side_effect = fetch_result
+        with patch('apps.market_data.tasks._derivatives_writer_integration_enabled', return_value=True):
+            run_market_data_scheduler()
+
+        current_prices = rotate_mock.call_args.kwargs['current_prices']
+        self.assertEqual(current_prices.get(pair.symbol), Decimal('123'))
+
+    @patch('apps.market_data.tasks.rotate_stale_proposals', return_value=[])
+    @patch('apps.market_data.tasks.CarryEngine.manage_account', return_value={
+        'opened': 0, 'updated': 0, 'updates': [], 'errors': [],
+    })
+    @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
+    @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})
+    @patch('apps.market_data.tasks.evaluate_active_strategy', return_value={'action': 'HOLD'})
+    @patch('apps.market_data.tasks.CryptoCollector')
+    def test_contract_evaluation_time_follows_snapshot_collection(
+        self, collector_cls, _eval, _eval_account, _trailing, _manage, _rotate,
+    ):
+        pair = TradingPair.objects.get(exchange=self.account, symbol=self.SYMBOLS[0])
+        started = timezone.now()
+        event_time = started + timedelta(seconds=1)
+        snapshot_done = started + timedelta(seconds=2)
+        clock = {'now': started}
+        snapshot = {
+            pair.symbol: {
+                'turnover_24h': Decimal('1'), 'price': Decimal('1'),
+                'funding_rate': Decimal('0'), 'open_interest': None,
+                'funding_known': True, 'open_interest_usd': None,
+                'event_timestamp': event_time,
+            }
+        }
+        self._prepare(collector_cls, snapshot, 0)
+        collector = collector_cls.return_value
+        collector.fetch_and_save_derivatives.return_value = None
+
+        def fetch_snapshot():
+            clock['now'] = snapshot_done
+            return snapshot
+
+        collector.fetch_market_snapshot.side_effect = fetch_snapshot
+        with patch('apps.market_data.tasks.timezone.now', side_effect=lambda: clock['now']), patch(
+            'apps.market_data.tasks._derivatives_writer_integration_enabled', return_value=True,
+        ):
+            run_market_data_scheduler()
+
+        snapshot_call = next(
+            call for call in collector.fetch_and_save_derivatives.call_args_list
+            if call.args[0] == pair.symbol
+        )
+        kwargs = snapshot_call.kwargs
+        self.assertEqual(kwargs['collection_timestamp'], snapshot_done)
+        self.assertGreaterEqual(kwargs['evaluation_time'], event_time)
+        fallback_calls = [
+            call for call in collector.fetch_and_save_derivatives.call_args_list
+            if call.args[0] != pair.symbol
+        ]
+        self.assertTrue(fallback_calls)
+        self.assertTrue(all('evaluation_time_provider' in call.kwargs for call in fallback_calls))
 
     @patch('apps.market_data.tasks.ExecutionEngine.update_positions_trailing', return_value=[])
     @patch('apps.execution.outcome_evaluator.SignalOutcomeEvaluator.evaluate_account', return_value={'checked': 0, 'finalized': 0, 'statuses': {}})

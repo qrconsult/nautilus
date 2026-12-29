@@ -81,6 +81,52 @@ def _contract_timestamps(evaluation_time, collection_timestamp):
     return eval_time, coll_time
 
 
+def _parse_event_timestamp(value):
+    """Parse an exchange-provided event time without inventing provenance.
+
+    CCXT/raw exchange numeric timestamps are milliseconds. Naive datetimes and
+    unparseable values remain None so the derivatives writer fails closed for
+    trusted OK/PARTIAL snapshots instead of substituting the collection clock.
+    """
+    if value is None or isinstance(value, bool) or value == '':
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(dt_timezone.utc)
+    if isinstance(value, (int, float)) or str(value).strip().isdigit():
+        try:
+            stamp = float(value)
+            if stamp <= 0:
+                return None
+            return datetime.fromtimestamp(stamp / 1000, tz=dt_timezone.utc)
+        except (TypeError, ValueError, ArithmeticError, OSError, OverflowError):
+            return None
+    try:
+        from django.utils.dateparse import parse_datetime
+        parsed = parse_datetime(str(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed is None or parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(dt_timezone.utc)
+
+
+EVENT_TIMESTAMP_FIELDS = (
+    'event_timestamp', 'timestamp', 'datetime', 'eventTime', 'event_time', 'time', 'T',
+)
+
+
+def _event_timestamp_from_mapping(mapping):
+    """Read the first explicitly supplied event-time field, fail-closed."""
+    if not isinstance(mapping, dict):
+        return None
+    for key in EVENT_TIMESTAMP_FIELDS:
+        if key in mapping:
+            return _parse_event_timestamp(mapping.get(key))
+    return None
+
+
 def _read_error_code(exc: Exception) -> str:
     name = type(exc).__name__.lower()
     if isinstance(exc, TimeoutError) or "timeout" in name:
@@ -234,6 +280,7 @@ class CryptoCollector:
             if hasattr(ex, 'publicGetV5MarketTickers'):
                 response = ex.publicGetV5MarketTickers({'category': 'linear'})
                 rows = ((response or {}).get('result') or {}).get('list') or []
+                response_event_time = _parse_event_timestamp((response or {}).get('time'))
                 snapshot = {}
                 for row in rows:
                     symbol = id_to_symbol.get(str(row.get('symbol') or ''))
@@ -241,6 +288,11 @@ class CryptoCollector:
                         continue
                     funding_rate = to_decimal(row.get('fundingRate'))
                     next_funding_time = to_datetime_ms(row.get('nextFundingTime'))
+                    event_timestamp = _event_timestamp_from_mapping(row)
+                    if event_timestamp is None and not any(
+                        key in row for key in EVENT_TIMESTAMP_FIELDS
+                    ):
+                        event_timestamp = response_event_time
                     snapshot[symbol] = {
                         'price': to_decimal(row.get('lastPrice')),
                         'turnover_24h': to_decimal(row.get('turnover24h')),
@@ -248,6 +300,7 @@ class CryptoCollector:
                         'open_interest': to_decimal(row.get('openInterest')),
                         'open_interest_usd': to_decimal(row.get('openInterestValue')),
                         'next_funding_time': next_funding_time,
+                        'event_timestamp': event_timestamp,
                         # Признак считается по факту, а не ставится «на веру»:
                         # в линейных тикерах Bybit у части инструментов (USDC
                         # dated futures) этих полей нет, и безусловное True
@@ -273,6 +326,7 @@ class CryptoCollector:
                         'open_interest': None,
                         'open_interest_usd': None,
                         'next_funding_time': None,
+                        'event_timestamp': _event_timestamp_from_mapping(ticker),
                         'funding_known': False,
                     }
                     for symbol, ticker in tickers.items()
@@ -398,7 +452,7 @@ class CryptoCollector:
     def fetch_and_save_derivatives(self, symbol: str, account: ExchangeAccount = None,
                                    snapshot_row: dict = None, *,
                                    evaluation_time=None, collection_timestamp=None,
-                                   event_timestamp=None):
+                                   event_timestamp=None, evaluation_time_provider=None):
         """
         Универсальный сбор Funding Rate, Open Interest и текущей цены для любой биржи.
 
@@ -411,6 +465,7 @@ class CryptoCollector:
                 evaluation_time=evaluation_time,
                 collection_timestamp=collection_timestamp,
                 event_timestamp=event_timestamp,
+                evaluation_time_provider=evaluation_time_provider,
             )
         try:
             base = symbol.split('/')[0]
@@ -540,15 +595,30 @@ class CryptoCollector:
         self, symbol: str, account: ExchangeAccount = None,
         snapshot_row: dict = None, *, evaluation_time=None,
         collection_timestamp=None, event_timestamp=None,
+        evaluation_time_provider=None,
     ):
         from apps.market_data import derivatives_writer
         from apps.market_data.derivatives_contract import (
             APPROVED_DERIVATIVES_SCHEMA_VERSION,
         )
 
-        _require_explicit_derivatives_utc_times(
-            evaluation_time, collection_timestamp,
-        )
+        if evaluation_time_provider is None:
+            _require_explicit_derivatives_utc_times(
+                evaluation_time, collection_timestamp,
+            )
+        else:
+            if evaluation_time is not None or not callable(evaluation_time_provider):
+                raise ValueError(
+                    "evaluation_time_provider must be the only evaluation time source"
+                )
+            from apps.market_data.derivatives_contract import is_utc_aware
+            if collection_timestamp is None or not is_utc_aware(collection_timestamp):
+                raise ValueError(
+                    "explicit UTC collection_timestamp is required with "
+                    "evaluation_time_provider"
+                )
+        if event_timestamp is None and snapshot_row is not None:
+            event_timestamp = _event_timestamp_from_mapping(snapshot_row)
 
         def _parse_decimal(raw):
             if raw is None or isinstance(raw, bool):
@@ -674,6 +744,19 @@ class CryptoCollector:
                     else:
                         if not isinstance(funding_info, dict):
                             funding_info = {}
+                        if event_timestamp is None:
+                            event_timestamp = _event_timestamp_from_mapping(funding_info)
+                            if event_timestamp is None:
+                                event_timestamp = _event_timestamp_from_mapping(
+                                    funding_info.get('info') or {},
+                                )
+                            if event_timestamp is None:
+                                raw_info = funding_info.get('info') or {}
+                                event_timestamp = _parse_event_timestamp(
+                                    funding_info.get('fundingTimestamp')
+                                    or raw_info.get('fundingTime')
+                                    or raw_info.get('fundingRateTimestamp')
+                                )
                         raw_fr = funding_info.get('fundingRate')
                         if raw_fr is None:
                             funding_status = 'MISSING'
@@ -730,6 +813,8 @@ class CryptoCollector:
                             mark_status = 'ERROR'
                             mark_price = None
                         else:
+                            if event_timestamp is None:
+                                event_timestamp = _event_timestamp_from_mapping(ticker)
                             raw_last = None
                             if isinstance(ticker, dict):
                                 raw_last = ticker.get('last')
@@ -760,6 +845,8 @@ class CryptoCollector:
                     else:
                         if not isinstance(oi_info, dict):
                             oi_info = {}
+                        if event_timestamp is None:
+                            event_timestamp = _event_timestamp_from_mapping(oi_info)
                         raw_oi = oi_info.get('openInterestAmount')
                         if raw_oi is None:
                             oi_status = 'MISSING'
@@ -833,6 +920,8 @@ class CryptoCollector:
                         mark_status = 'ERROR'
                         mark_price = None
                     else:
+                        if event_timestamp is None:
+                            event_timestamp = _event_timestamp_from_mapping(ticker)
                         raw_last = None
                         if isinstance(ticker, dict):
                             raw_last = ticker.get('last')
@@ -897,6 +986,13 @@ class CryptoCollector:
         else:
             reason_code = 'NO_DATA'
 
+        if evaluation_time_provider is not None:
+            # Evaluate only after every exchange read has completed. The same
+            # fail-closed UTC validator still rejects missing/naive/future time.
+            evaluation_time = evaluation_time_provider()
+            _require_explicit_derivatives_utc_times(
+                evaluation_time, collection_timestamp,
+            )
         outcome = derivatives_writer.write_derivatives_snapshot(
             pair=pair,
             event_timestamp=event_timestamp,

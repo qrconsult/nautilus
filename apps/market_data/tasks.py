@@ -70,6 +70,10 @@ def _candle_writer_integration_enabled() -> bool:
     return bool(getattr(settings, "MDF_CANDLE_WRITER_INTEGRATION_ENABLED", False))
 
 
+def _derivatives_writer_integration_enabled() -> bool:
+    return bool(getattr(settings, "MDF_DERIV_WRITER_INTEGRATION_ENABLED", False))
+
+
 def _record_contract_candle_attempt(collector, pair, timeframe, attempt, *,
                                     evaluation_time, collection_timestamp):
     """Bounded scheduler helper for a structured Candle read attempt.
@@ -437,6 +441,7 @@ def run_market_data_scheduler(*, include_study=True):
 
     started = timezone.now()
     use_contract_writer = _candle_writer_integration_enabled()
+    use_deriv_contract_writer = _derivatives_writer_integration_enabled()
     contract_evaluation_time = started if use_contract_writer else None
     accounts = ExchangeAccount.objects.filter(is_active=True)
     profiles = UserTradingProfile.objects.all()
@@ -587,7 +592,8 @@ def run_market_data_scheduler(*, include_study=True):
         # нужно только самые сильные — иначе статистика размывается по рынку.
         signal_candidates = []
 
-        from apps.market_data.models import Candle
+        from apps.market_data.models import Candle, DerivativesMetric
+        from apps.market_data.derivatives_writer import DerivativesWriteOutcome
         from apps.market_data.quality import closed_candle_cutoff, evaluation_cache
 
         needed_tfs = list(required_candle_timeframes(strategy_mode, account=acc))
@@ -602,9 +608,28 @@ def run_market_data_scheduler(*, include_study=True):
         # Здесь же решаем, какие свечи надо догрузить.
         for pair in pairs:
             try:
+                snapshot_row = snapshot.get(pair.symbol)
+                deriv_kwargs = {'snapshot_row': snapshot_row}
+                if use_deriv_contract_writer:
+                    deriv_kwargs['collection_timestamp'] = timezone.now()
+                    if snapshot_row is None:
+                        # Per-pair network reads happen inside the collector;
+                        # evaluate only after they have completed.
+                        deriv_kwargs['evaluation_time_provider'] = lambda: timezone.now()
+                    else:
+                        # Snapshot collection has completed; evaluate at/after
+                        # the exchange event time instead of using cycle start.
+                        deriv_kwargs['evaluation_time'] = deriv_kwargs['collection_timestamp']
                 metric = collector.fetch_and_save_derivatives(
-                    pair.symbol, acc, snapshot_row=snapshot.get(pair.symbol),
+                    pair.symbol, acc, **deriv_kwargs,
                 )
+                if isinstance(metric, DerivativesWriteOutcome):
+                    # The contract outcome identifies the saved row; it is not
+                    # itself a DerivativesMetric and has no price fields.
+                    metric = (
+                        DerivativesMetric.objects.filter(pk=metric.metric_id).first()
+                        if metric.metric_id is not None else None
+                    )
                 if metric is not None:
                     metric_by_pair[pair.id] = metric
                 total_updated += 1
