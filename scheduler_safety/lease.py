@@ -996,6 +996,10 @@ class PostgresAdvisoryLeaseBackend:
 
                 return _TxCtx()
 
+            @property
+            def closed(self):
+                return bool(self._inner.closed)
+
             def close(self):
                 return self._inner.close()
 
