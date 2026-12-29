@@ -26,6 +26,7 @@ from apps.strategies.models import (
     StrategyReturnObservation,
     StrategyVersion,
 )
+from apps.strategies.oos_test_helpers import make_sealed_source
 from apps.strategies.portfolio_paper import portfolio_kpis
 
 
@@ -60,22 +61,10 @@ class PortfoliosUiTests(TestCase):
 
     def make_version(self, key, status='PASSED'):
         strategy = Strategy.objects.create(key=key, name=key)
-        version = StrategyVersion.objects.create(
+        return StrategyVersion.objects.create(
             strategy=strategy, version_number=1, config_snapshot={},
             status=status,
         )
-        BacktestResult.objects.create(
-            pair=self.pair, strategy=key, version=version,
-            engine_version=ResearchGate.ENGINE_VERSION, status='PASSED',
-            is_oos_positive=True, oos_trades=50,
-            oos_max_drawdown_pct=Decimal('5'),
-            oos_net_return_pct=Decimal('3'),
-            deflated_sharpe=Decimal('0.9682'),
-            deflated_sharpe_multiplicity=Decimal('0.9682'),
-            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
-            data_end=timezone.now(),
-        )
-        return version
 
     def make_versions(self, keys=('b_ui_a', 'b_ui_b', 'b_ui_c')):
         return [self.make_version(key) for key in keys]
@@ -100,16 +89,15 @@ class PortfoliosUiTests(TestCase):
               Decimal('-0.020'), Decimal('0.020')][i % 4]
              for i in range(40)],
         ]
+        timestamps = [self.base_ts - timedelta(hours=39 - i) for i in range(40)]
         for version, values in zip(versions, patterns):
-            backtest = version.backtest_results.first()
-            for i, value in enumerate(values):
-                StrategyReturnObservation.objects.create(
-                    strategy_version=version, backtest_result=backtest,
-                    pair=self.pair,
-                    timestamp=self.base_ts - timedelta(hours=39 - i),
-                    period='1h', net_return=value,
-                    equity_before=Decimal('100'), equity_after=Decimal('100'),
-                )
+            make_sealed_source(
+                pair=self.pair,
+                strategy_key=version.strategy.key,
+                returns=values,
+                timestamps=timestamps,
+                version=version,
+            )
 
     def allocate_payload(self, versions, method='M1', confirm=True):
         return {
@@ -175,6 +163,7 @@ class PortfoliosUiTests(TestCase):
     def test_allocate_m1_success(self):
         self.grant('add_portfolio')
         versions = self.make_versions()
+        self.add_observations(versions)
         self.client.force_login(self.user)
         response = self.post_allocate(self.allocate_payload(versions))
         self.assertEqual(response.status_code, 200)
@@ -207,6 +196,7 @@ class PortfoliosUiTests(TestCase):
     def test_allocate_repeat_blocked(self):
         self.grant('add_portfolio')
         versions = self.make_versions()
+        self.add_observations(versions)
         self.client.force_login(self.user)
         first = self.post_allocate(self.allocate_payload(versions))
         self.assertEqual(first.status_code, 200)
