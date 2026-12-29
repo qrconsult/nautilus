@@ -521,3 +521,298 @@ class SpaShellSpa2StaticTests(TestCase):
         for timeframe in ("5m", "15m", "1h", "4h", "1d"):
             self.assertIn('value="%s"' % timeframe, template)
 
+
+class SpaShellSpa3ModeTests(TestCase):
+    """SPA-3 enriched research/portfolio/system read-only payloads."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "spa3_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff,
+            name="SPA3 Account",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000"),
+            is_testnet=True,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            is_active=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+
+    def _get_mode(self, mode):
+        self.client.force_login(self.staff)
+        response = self.client.get("/api/spa/mode/%s/" % mode)
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        body = response.content.decode("utf-8")
+        for forbidden in (
+            "api_key", "api_secret", "api_password", "telegram_bot_token",
+        ):
+            self.assertNotIn(forbidden, body)
+        return payload["data"]
+
+    def test_research_mode_payload(self):
+        data = self._get_mode("research")
+        for key in (
+            "studio_strategies", "strategy_counts", "research_gate",
+            "carry_snapshots", "arb_scans", "lab_jobs",
+        ):
+            self.assertIn(key, data)
+        self.assertIsInstance(data["studio_strategies"], list)
+        self.assertIsInstance(data["carry_snapshots"], list)
+        self.assertIsInstance(data["strategy_counts"], dict)
+        for key in (
+            "strategies_total", "versions_total", "versions_active",
+            "versions_passed", "versions_draft",
+        ):
+            self.assertIn(key, data["strategy_counts"])
+        gate = data["research_gate"]
+        self.assertIn("engine_version", gate)
+        self.assertIn("strategies", gate)
+        self.assertIsInstance(gate["strategies"], list)
+        self.assertIn("total", data["arb_scans"])
+
+    def test_portfolio_mode_payload(self):
+        data = self._get_mode("portfolio")
+        for key in (
+            "portfolios", "open_positions_summary",
+            "closed_positions_summary", "risk_policy",
+        ):
+            self.assertIn(key, data)
+        self.assertIsInstance(data["portfolios"], list)
+        for summary_key in (
+            "open_positions_summary", "closed_positions_summary",
+        ):
+            summary = data[summary_key]
+            self.assertIn("count", summary)
+            self.assertIn("rows", summary)
+            self.assertIsInstance(summary["rows"], list)
+        policy = data["risk_policy"]
+        for key in (
+            "available", "max_risk_per_trade_pct", "max_position_pct",
+            "max_leverage", "max_open_positions",
+        ):
+            self.assertIn(key, policy)
+
+    def test_system_mode_payload(self):
+        data = self._get_mode("system")
+        for key in (
+            "knowledge_summary", "profiles_summary", "settings_summary",
+            "accounts", "system_health",
+        ):
+            self.assertIn(key, data)
+        knowledge = data["knowledge_summary"]
+        for key in ("chunks_total", "jobs_total", "jobs_running", "latest_job"):
+            self.assertIn(key, knowledge)
+        self.assertIn("total", data["profiles_summary"])
+        self.assertIn("active", data["profiles_summary"])
+        settings = data["settings_summary"]
+        for key in (
+            "strategy_mode", "execution_mode", "allow_live_trading",
+            "require_research_approval",
+        ):
+            self.assertIn(key, settings)
+        for account in data["accounts"]:
+            for forbidden in ("api_key", "api_secret", "api_password"):
+                self.assertNotIn(forbidden, account)
+
+    def test_enriched_mode_payloads_read_only_counts(self):
+        from apps.risk.models import RiskSettings
+
+        def counts():
+            return {
+                "SystemGlobalSettings": SystemGlobalSettings.objects.count(),
+                "UserTradingProfile": UserTradingProfile.objects.count(),
+                "TradingPair": TradingPair.objects.count(),
+                "ExchangeAccount": ExchangeAccount.objects.count(),
+                "RiskSettings": RiskSettings.objects.count(),
+            }
+
+        before = counts()
+        for mode in ("research", "portfolio", "system"):
+            self._get_mode(mode)
+        self.assertEqual(counts(), before)
+
+
+class SpaShellAgentContextTests(TestCase):
+    """SPA-3 read-only Chart-Agent range context endpoint."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "spa3_agent_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff,
+            name="SPA3 Agent Account",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000"),
+            is_testnet=True,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            is_active=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/desk/agent-context/"
+
+    def _assert_envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        meta = payload["meta"]
+        for key in (
+            "contract_version", "system_state", "ranking_is_current",
+            "data_state", "signal_state", "evaluation_time", "reasons",
+        ):
+            self.assertIn(key, meta)
+        self.assertEqual(meta["contract_version"], SPA_CONTRACT_VERSION)
+        body = response.content.decode("utf-8")
+        for forbidden in (
+            "api_key", "api_secret", "api_password", "telegram_bot_token",
+        ):
+            self.assertNotIn(forbidden, body)
+        return payload
+
+    def test_agent_context_anonymous_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_agent_context_validation_errors(self):
+        self.client.force_login(self.staff)
+        missing = self.client.get(self.url)
+        self.assertEqual(missing.status_code, 400)
+        self._assert_envelope(missing, expected_ok=False)
+
+        bad_tf = self.client.get(
+            self.url, {"symbol": self.pair.symbol, "timeframe": "7m"},
+        )
+        self.assertEqual(bad_tf.status_code, 400)
+        self._assert_envelope(bad_tf, expected_ok=False)
+
+        bad_range = self.client.get(
+            self.url,
+            {
+                "symbol": self.pair.symbol,
+                "from_ts": "2000000000",
+                "to_ts": "1000000000",
+            },
+        )
+        self.assertEqual(bad_range.status_code, 400)
+        self._assert_envelope(bad_range, expected_ok=False)
+
+        unknown = self.client.get(
+            self.url, {"symbol": "NOT/REAL:USDT"},
+        )
+        self.assertEqual(unknown.status_code, 404)
+        self._assert_envelope(unknown, expected_ok=False)
+
+    def test_agent_context_valid_pair_fail_closed_without_admitted_bars(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url,
+            {
+                "symbol": self.pair.symbol,
+                "timeframe": "1h",
+                "from_ts": "1700000000",
+                "to_ts": "1800000000",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = self._assert_envelope(response)
+        data = payload["data"]
+        self.assertEqual(data["symbol"], self.pair.symbol)
+        self.assertEqual(data["timeframe"], "1h")
+        self.assertEqual(data["bars_count"], 0)
+        self.assertEqual(data["proposed_levels"], [])
+        self.assertIs(data["unknown_is_not_safe"], True)
+        self.assertTrue(data["read_only"])
+        self.assertTrue(data["live_blocked"])
+        self.assertIsInstance(data["summary_text"], str)
+        self.assertEqual(payload["meta"]["data_state"], "UNAVAILABLE")
+        self.assertEqual(payload["meta"]["signal_state"], "UNAVAILABLE")
+
+    def test_agent_context_rejects_legacy_only_candles(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.market_data.models import Candle
+
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        for offset in (3, 2, 1):
+            Candle.objects.create(
+                pair=self.pair,
+                timeframe="1h",
+                timestamp=now - timedelta(hours=offset),
+                open=Decimal("100"),
+                high=Decimal("110"),
+                low=Decimal("90"),
+                close=Decimal("105"),
+                volume=Decimal("10"),
+                source_exchange="bybit",
+                status="OK",
+                schema_ingestion_version=None,
+            )
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url, {"symbol": self.pair.symbol, "timeframe": "1h"},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = self._assert_envelope(response)
+        data = payload["data"]
+        self.assertEqual(data["bars_count"], 0)
+        self.assertEqual(data["proposed_levels"], [])
+        self.assertEqual(payload["meta"]["data_state"], "UNAVAILABLE")
+
+
+class SpaShellSpa3StaticTests(TestCase):
+    def test_replay_and_agent_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        template = (root / "templates" / "spa_shell.html").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "deskAgentContextUrl", "spaReplayToggleBtn", "spaAgentAskBtn",
+            "Оставить", "Убрать", "Replay", "replayActive", "replayIndex",
+            "slice(0", "currentAgentToken", "reqSymbol", "reqTimeframe",
+            "createPriceLine", "applyReplayData", "AbortController",
+            "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        self.assertNotIn("innerHTML", js)
+        self.assertNotIn("insertAdjacentHTML", js)
+        self.assertNotIn("outerHTML", js)
+        self.assertNotIn("document.write", js)
+        self.assertNotIn("innerHTML", template)
+        for token in (
+            "spaReplayToggleBtn", "spaReplayBackBtn",
+            "spaReplayForwardBtn", "spaReplayResetBtn", "spaReplayStatus",
+            "spaAgentFromInput", "spaAgentToInput", "spaAgentAskBtn",
+            "spaAgentResultBox", "spaAgentProposalsList",
+            "spaSavedLevelsList", "REPLAY MODE (NO LOOK-AHEAD)",
+        ):
+            self.assertIn(token, template)

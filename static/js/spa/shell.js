@@ -21,9 +21,20 @@
         miOpportunitiesUrl: "/api/spa/mi/opportunities/",
         miAssetRiskUrl: "/api/spa/mi/asset-risk/",
         miRegimeUrl: "/api/spa/mi/regime/",
-        terminalChartUrl: "/api/terminal/chart/"
+        terminalChartUrl: "/api/terminal/chart/",
+        deskAgentContextUrl: "/api/spa/desk/agent-context/"
     };
     var elements = {};
+    var replayActive = false;
+    var replayIndex = 0;
+    var loadedBars = [];
+    var loadedBarsSymbol = null;
+    var loadedBarsTimeframe = null;
+    var agentController = null;
+    var currentAgentToken = 0;
+    var proposalLevels = [];
+    var keptLevels = {};
+    var levelLines = {};
 
     function parseConfig() {
         var node = document.getElementById("spaConfig");
@@ -39,6 +50,7 @@
                 if (typeof parsed.miAssetRiskUrl === "string") config.miAssetRiskUrl = parsed.miAssetRiskUrl;
                 if (typeof parsed.miRegimeUrl === "string") config.miRegimeUrl = parsed.miRegimeUrl;
                 if (typeof parsed.terminalChartUrl === "string") config.terminalChartUrl = parsed.terminalChartUrl;
+                if (typeof parsed.deskAgentContextUrl === "string") config.deskAgentContextUrl = parsed.deskAgentContextUrl;
             }
         } catch (exc) {
             config = config;
@@ -273,6 +285,135 @@
         section.appendChild(table);
     }
 
+    function renderResearchExtras(data) {
+        var counts = data.strategy_counts || {};
+        var section = addSection("Strategy Studio / Research");
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Strategies", counts.strategies_total);
+        addCell(grid, "Versions", counts.versions_total);
+        addCell(grid, "Versions active", counts.versions_active);
+        addCell(grid, "Versions passed", counts.versions_passed);
+        addCell(grid, "Versions draft", counts.versions_draft);
+        addCell(grid, "ResearchGate engine", data.research_gate && data.research_gate.engine_version);
+        section.appendChild(grid);
+        var studios = data.studio_strategies || [];
+        if (studios.length) {
+            var studioRows = [];
+            for (var i = 0; i < studios.length; i += 1) {
+                var studio = studios[i] || {};
+                studioRows.push((studio.id || "UNAVAILABLE") + " · v" + (studio.version === undefined || studio.version === null ? "UNAVAILABLE" : studio.version) + " · " + (studio.is_active ? "ACTIVE" : "INACTIVE") + " · " + (studio.config_hash ? String(studio.config_hash).slice(0, 12) : "UNAVAILABLE"));
+            }
+            addList(section, studioRows);
+        } else {
+            section.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        }
+        var gate = data.research_gate || {};
+        var gateSection = addSection("ResearchGate");
+        var gateGrid = createEl("div", "spa-grid");
+        addCell(gateGrid, "Engine", gate.engine_version);
+        addCell(gateGrid, "OOS engine", gate.oos_engine_version);
+        addCell(gateGrid, "Protocol", gate.oos_p2_protocol);
+        addCell(gateGrid, "Evidence schema", gate.evidence_schema_version);
+        addCell(gateGrid, "Available", gate.available ? "YES" : "UNAVAILABLE");
+        gateSection.appendChild(gateGrid);
+        if (gate.strategies && gate.strategies.length) {
+            addList(gateSection, ["Strategies: " + gate.strategies.join(", ")]);
+        }
+        var carry = data.carry_snapshots || [];
+        var carrySection = addSection("Carry Snapshots (recent)");
+        if (carry.length) {
+            var carryRows = [];
+            for (var c = 0; c < carry.length; c += 1) {
+                var snap = carry[c] || {};
+                carryRows.push((snap.pair || "UNAVAILABLE") + " · net APR " + (snap.net_apr_pct === undefined || snap.net_apr_pct === null ? "UNAVAILABLE" : snap.net_apr_pct) + "% · " + (snap.is_actionable ? "ACTIONABLE" : "RESEARCH") + " · " + (snap.timestamp || "UNAVAILABLE"));
+            }
+            addList(carrySection, carryRows);
+        } else {
+            carrySection.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        }
+        var arb = data.arb_scans || {};
+        var arbSection = addSection("Arbitrage scans");
+        var arbGrid = createEl("div", "spa-grid");
+        addCell(arbGrid, "Total scans", arb.total);
+        addCell(arbGrid, "Latest", arb.latest_created_at || "UNAVAILABLE");
+        addCell(arbGrid, "Latest quotes", arb.latest_quotes_count);
+        arbSection.appendChild(arbGrid);
+    }
+
+    function renderPositionSummary(title, summary) {
+        var section = addSection(title);
+        var payload = summary || {};
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Count", payload.count);
+        section.appendChild(grid);
+        var rows = payload.rows || [];
+        if (!rows.length) {
+            section.appendChild(badge("NOT_APPLICABLE", "ds-badge-muted"));
+            return;
+        }
+        for (var i = 0; i < rows.length; i += 1) {
+            var row = rows[i] || {};
+            var item = createEl("div", "spa-item");
+            item.appendChild(createEl("div", "", (row.symbol || "UNAVAILABLE") + " · " + (row.side || "UNAVAILABLE") + " · " + (row.mode || "UNAVAILABLE") + " · " + (row.status || "UNAVAILABLE")));
+            item.appendChild(createEl("div", "", "entry=" + (row.entry_price === undefined || row.entry_price === null ? "UNAVAILABLE" : row.entry_price) + " · stop=" + (row.stop_loss === undefined || row.stop_loss === null ? "UNAVAILABLE" : row.stop_loss) + " · size=" + (row.size === undefined || row.size === null ? "UNAVAILABLE" : row.size)));
+            item.appendChild(createEl("div", "", "fees=$" + (row.fees_usd === undefined || row.fees_usd === null ? "UNAVAILABLE" : row.fees_usd) + " · fees=" + (row.fees_pct === undefined || row.fees_pct === null ? "UNAVAILABLE" : row.fees_pct + "%")));
+            section.appendChild(item);
+        }
+    }
+
+    function renderPortfolioExtras(data) {
+        var portfolios = data.portfolios || [];
+        var section = addSection("Портфели");
+        if (portfolios.length) {
+            for (var i = 0; i < portfolios.length; i += 1) {
+                var item = portfolios[i] || {};
+                var row = createEl("div", "spa-item");
+                row.appendChild(createEl("div", "", (item.name || "UNAVAILABLE") + " · " + (item.status || "UNAVAILABLE")));
+                row.appendChild(createEl("div", "", "members=" + (item.membership_count === undefined || item.membership_count === null ? "UNAVAILABLE" : item.membership_count) + " · min=" + (item.min_strategies === undefined || item.min_strategies === null ? "UNAVAILABLE" : item.min_strategies) + " · allocated=" + (item.total_allocated_pct === undefined || item.total_allocated_pct === null ? "UNAVAILABLE" : item.total_allocated_pct + "%")));
+                section.appendChild(row);
+            }
+        } else {
+            section.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        }
+        renderPositionSummary("Открытые позиции", data.open_positions_summary);
+        renderPositionSummary("Закрытые позиции", data.closed_positions_summary);
+        var policy = data.risk_policy || {};
+        var policySection = addSection("Risk Policy (read-only)");
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Available", policy.available ? "YES" : "UNAVAILABLE");
+        addCell(grid, "Max risk/trade", policy.max_risk_per_trade_pct);
+        addCell(grid, "Max position", policy.max_position_pct);
+        addCell(grid, "Max leverage", policy.max_leverage);
+        addCell(grid, "Max open positions", policy.max_open_positions);
+        policySection.appendChild(grid);
+    }
+
+    function renderSystemExtras(data) {
+        var knowledge = data.knowledge_summary || {};
+        var knowledgeSection = addSection("Knowledge");
+        var knowledgeGrid = createEl("div", "spa-grid");
+        addCell(knowledgeGrid, "Chunks", knowledge.chunks_total);
+        addCell(knowledgeGrid, "Sync jobs", knowledge.jobs_total);
+        addCell(knowledgeGrid, "Running jobs", knowledge.jobs_running);
+        addCell(knowledgeGrid, "Latest job", knowledge.latest_job ? (knowledge.latest_job.kind || "UNAVAILABLE") : "UNAVAILABLE");
+        addCell(knowledgeGrid, "Latest status", knowledge.latest_job ? (knowledge.latest_job.status || "UNAVAILABLE") : "UNAVAILABLE");
+        knowledgeSection.appendChild(knowledgeGrid);
+        var profiles = data.profiles_summary || {};
+        var profilesSection = addSection("Research Profiles");
+        var profilesGrid = createEl("div", "spa-grid");
+        addCell(profilesGrid, "Total", profiles.total);
+        addCell(profilesGrid, "Active", profiles.active);
+        profilesSection.appendChild(profilesGrid);
+        var settings = data.settings_summary || data.settings || {};
+        var settingsSection = addSection("Settings (non-secret)");
+        var settingsGrid = createEl("div", "spa-grid");
+        addCell(settingsGrid, "Strategy mode", settings.strategy_mode);
+        addCell(settingsGrid, "Execution mode", settings.execution_mode);
+        addCell(settingsGrid, "Allow live trading", settings.allow_live_trading ? "YES" : "NO");
+        addCell(settingsGrid, "Require research approval", settings.require_research_approval ? "YES" : "NO");
+        settingsSection.appendChild(settingsGrid);
+    }
+
     function renderEnvelope(payload, fromCache, fetchedAt) {
         var meta = payload && payload.meta ? payload.meta : {};
         updateTopbar(meta);
@@ -360,6 +501,10 @@
             safetySection.appendChild(safetyGrid);
         }
 
+        if (mode === "research") renderResearchExtras(data);
+        else if (mode === "portfolio") renderPortfolioExtras(data);
+        else if (mode === "system") renderSystemExtras(data);
+
         populateSymbols(data.pairs);
         syncDeskControls();
     }
@@ -399,10 +544,13 @@
     function syncDeskControls() {
         var isDesk = currentMode === "desk";
         if (elements.deskBar) elements.deskBar.hidden = false;
+        if (elements.deskTools) elements.deskTools.hidden = !isDesk;
+        if (elements.agentPanel) elements.agentPanel.hidden = !isDesk;
         if (elements.chartContainer) {
             if (isDesk) elements.chartContainer.hidden = false;
             else elements.chartContainer.hidden = true;
         }
+        updateReplayStatus();
     }
 
     function requestJson(url, signal) {
@@ -442,6 +590,7 @@
         }
         chartHandle = null;
         chartSeries = null;
+        levelLines = {};
         if (elements.chartContainer) {
             var container = elements.chartContainer;
             clearNode(container);
@@ -492,10 +641,14 @@
         var candles = chartPayload && Array.isArray(chartPayload.candles) ? chartPayload.candles : [];
         disposeChart();
         if (!LC || typeof LC.createChart !== "function") {
+            loadedBars = [];
+            updateReplayStatus();
             showChartPlaceholder("График: UNAVAILABLE (библиотека графиков не загружена)");
             return;
         }
         if (!candles.length) {
+            loadedBars = [];
+            updateReplayStatus();
             showChartPlaceholder("График: UNAVAILABLE (нет подтверждённых баров)");
             return;
         }
@@ -512,6 +665,8 @@
             });
         }
         if (!rows.length) {
+            loadedBars = [];
+            updateReplayStatus();
             showChartPlaceholder("График: UNAVAILABLE (нет подтверждённых баров)");
             return;
         }
@@ -523,7 +678,17 @@
                 showChartPlaceholder("График: UNAVAILABLE (серия свечей не поддерживается)");
                 return;
             }
-            chartSeries.setData(rows);
+            var changed = loadedBarsSymbol !== currentSymbol || loadedBarsTimeframe !== currentTimeframe;
+            loadedBars = rows;
+            loadedBarsSymbol = currentSymbol;
+            loadedBarsTimeframe = currentTimeframe;
+            if (changed) {
+                replayActive = false;
+                replayIndex = 0;
+            }
+            if (replayIndex > loadedBars.length) replayIndex = loadedBars.length;
+            applyReplayData();
+            drawKeptLevels();
             if (chartHandle.timeScale && typeof chartHandle.timeScale === "function") {
                 chartHandle.timeScale().fitContent();
             }
@@ -531,6 +696,248 @@
             disposeChart();
             showChartPlaceholder("График: UNAVAILABLE (не удалось отрисовать бары)");
         }
+    }
+
+    function updateReplayStatus() {
+        if (!elements.replayStatus) return;
+        if (!replayActive) {
+            elements.replayStatus.textContent = "REPLAY OFF (NO LOOK-AHEAD)";
+            elements.replayStatus.className = "ds-badge ds-badge-muted";
+        } else {
+            elements.replayStatus.textContent = "REPLAY MODE (NO LOOK-AHEAD) " + replayIndex + "/" + loadedBars.length;
+            elements.replayStatus.className = "ds-badge ds-badge-warn";
+        }
+    }
+
+    function replaySlice() {
+        if (!replayActive) return loadedBars.slice();
+        var end = Math.max(0, Math.min(replayIndex, loadedBars.length));
+        return loadedBars.slice(0, end);
+    }
+
+    function applyReplayData() {
+        if (!chartSeries) return;
+        try {
+            chartSeries.setData(replaySlice());
+        } catch (exc) {
+            return;
+        }
+        updateReplayStatus();
+    }
+
+    function toggleReplay() {
+        if (!loadedBars.length) {
+            showStale("Replay недоступен: нет загруженных закрытых баров.");
+            updateReplayStatus();
+            return;
+        }
+        replayActive = !replayActive;
+        if (replayActive) {
+            replayIndex = Math.max(1, loadedBars.length - 1);
+        } else {
+            replayIndex = loadedBars.length;
+        }
+        applyReplayData();
+    }
+
+    function replayStep(delta) {
+        if (!replayActive || !loadedBars.length) return;
+        replayIndex = Math.max(0, Math.min(loadedBars.length, replayIndex + delta));
+        applyReplayData();
+    }
+
+    function resetReplay() {
+        replayActive = false;
+        replayIndex = 0;
+        applyReplayData();
+    }
+
+    function levelKey(symbol, timeframe) {
+        return String(symbol || "none") + "|" + String(timeframe || "none");
+    }
+
+    function keptForCurrent() {
+        var key = levelKey(currentSymbol, currentTimeframe);
+        if (!keptLevels[key]) keptLevels[key] = [];
+        return keptLevels[key];
+    }
+
+    function removeLevelLine(level) {
+        var lineKey = levelKey(level.symbol, level.timeframe) + "|" + level.id;
+        var line = levelLines[lineKey];
+        if (line && chartSeries && typeof chartSeries.removePriceLine === "function") {
+            try {
+                chartSeries.removePriceLine(line);
+            } catch (exc) {
+                line = null;
+            }
+        }
+        delete levelLines[lineKey];
+    }
+
+    function drawLevelLine(level) {
+        if (!chartSeries || typeof chartSeries.createPriceLine !== "function") return;
+        if (level.price === undefined || level.price === null || !isFinite(level.price)) return;
+        var lineKey = levelKey(level.symbol, level.timeframe) + "|" + level.id;
+        if (levelLines[lineKey]) return;
+        try {
+            levelLines[lineKey] = chartSeries.createPriceLine({
+                price: Number(level.price),
+                color: level.kind === "support" ? "#16a34a" : (level.kind === "resistance" ? "#dc2626" : "#2563eb"),
+                lineWidth: 1,
+                lineStyle: 2,
+                axisLabelVisible: true,
+                title: level.label || level.kind
+            });
+        } catch (exc) {
+            levelLines[lineKey] = null;
+        }
+    }
+
+    function drawKeptLevels() {
+        var kept = keptForCurrent();
+        for (var i = 0; i < kept.length; i += 1) drawLevelLine(kept[i]);
+    }
+
+    function renderKeptLevels() {
+        var box = elements.savedLevelsList;
+        if (!box) return;
+        clearNode(box);
+        var kept = keptForCurrent();
+        if (!kept.length) {
+            box.appendChild(badge("NOT_APPLICABLE", "ds-badge-muted"));
+            return;
+        }
+        for (var i = 0; i < kept.length; i += 1) {
+            (function (level) {
+                var item = createEl("div", "spa-item");
+                item.appendChild(createEl("div", "", (level.label || level.kind) + " · " + level.price));
+                item.appendChild(createEl("div", "", (level.symbol || "") + " · " + (level.timeframe || "")));
+                var actions = createEl("div", "spa-item-actions");
+                var removeBtn = createEl("button", "spa-mini-btn", "Убрать");
+                removeBtn.type = "button";
+                removeBtn.addEventListener("click", function () {
+                    var list = keptForCurrent();
+                    var index = list.indexOf(level);
+                    if (index !== -1) list.splice(index, 1);
+                    removeLevelLine(level);
+                    renderKeptLevels();
+                });
+                actions.appendChild(removeBtn);
+                item.appendChild(actions);
+                box.appendChild(item);
+            })(kept[i]);
+        }
+    }
+
+    function keepLevel(level) {
+        var list = keptForCurrent();
+        var exists = false;
+        for (var i = 0; i < list.length; i += 1) {
+            if (list[i].id === level.id) exists = true;
+        }
+        if (!exists) list.push(level);
+        drawLevelLine(level);
+        renderKeptLevels();
+    }
+
+    function renderAgentProposals(data) {
+        var box = elements.proposalsList;
+        if (!box) return;
+        clearNode(box);
+        proposalLevels = data && data.proposed_levels ? data.proposed_levels.slice() : [];
+        if (!proposalLevels.length) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        for (var i = 0; i < proposalLevels.length; i += 1) {
+            (function (level) {
+                var item = createEl("div", "spa-item");
+                item.appendChild(createEl("div", "", (level.label || level.kind) + " · " + level.price));
+                item.appendChild(createEl("div", "", (level.kind || "") + " · " + (level.symbol || "") + " · " + (level.timeframe || "")));
+                var actions = createEl("div", "spa-item-actions");
+                var keepBtn = createEl("button", "spa-mini-btn", "Оставить");
+                keepBtn.type = "button";
+                keepBtn.addEventListener("click", function () {
+                    keepLevel(level);
+                    item.parentNode && item.parentNode.removeChild(item);
+                });
+                var dismissBtn = createEl("button", "spa-mini-btn", "Убрать");
+                dismissBtn.type = "button";
+                dismissBtn.addEventListener("click", function () {
+                    removeLevelLine(level);
+                    item.parentNode && item.parentNode.removeChild(item);
+                });
+                actions.appendChild(keepBtn);
+                actions.appendChild(dismissBtn);
+                item.appendChild(actions);
+                box.appendChild(item);
+            })(proposalLevels[i]);
+        }
+    }
+
+    function renderAgentResult(data) {
+        var box = elements.agentResultBox;
+        if (!box) return;
+        clearNode(box);
+        if (!data) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Bars", data.bars_count);
+        addCell(grid, "Range high", data.range_high);
+        addCell(grid, "Range low", data.range_low);
+        addCell(grid, "Return %", data.range_return_pct);
+        addCell(grid, "Regime", data.regime_state || "UNKNOWN");
+        addCell(grid, "Risk", data.risk_level || "UNKNOWN");
+        addCell(grid, "UNKNOWN != SAFE", data.unknown_is_not_safe === false ? "NO" : "YES");
+        box.appendChild(grid);
+        box.appendChild(createEl("div", "", data.summary_text || "UNAVAILABLE"));
+    }
+
+    function askAgent() {
+        if (!config.deskAgentContextUrl) {
+            renderAgentResult(null);
+            return;
+        }
+        if (!currentSymbol) {
+            renderAgentResult({ bars_count: 0, summary_text: "UNAVAILABLE: выберите инструмент." });
+            renderAgentProposals(null);
+            return;
+        }
+        var reqSymbol = currentSymbol;
+        var reqTimeframe = currentTimeframe;
+        var reqToken = ++currentAgentToken;
+        if (agentController) {
+            try { agentController.abort(); } catch (exc) { agentController = null; }
+        }
+        agentController = new AbortController();
+        var url = withQuery(config.deskAgentContextUrl, {
+            symbol: reqSymbol,
+            timeframe: reqTimeframe,
+            from_ts: elements.agentFrom ? elements.agentFrom.value : "",
+            to_ts: elements.agentTo ? elements.agentTo.value : "",
+            account_id: currentAccountId
+        });
+        requestJson(url, agentController.signal).then(function (result) {
+            // Mandatory stale-drop: token, symbol and timeframe must all match.
+            if (reqToken !== currentAgentToken || reqSymbol !== currentSymbol || reqTimeframe !== currentTimeframe) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                var message = result && result.payload && result.payload.data && result.payload.data.error ? result.payload.data.error : "UNAVAILABLE: агент недоступен.";
+                renderAgentResult({ bars_count: 0, summary_text: message });
+                renderAgentProposals(null);
+                return;
+            }
+            var data = result.payload.data || {};
+            renderAgentResult(data);
+            renderAgentProposals(data);
+        }).catch(function (err) {
+            if (reqToken !== currentAgentToken || reqSymbol !== currentSymbol || reqTimeframe !== currentTimeframe) return;
+            if (err && err.name === "AbortError") return;
+            renderAgentResult({ bars_count: 0, summary_text: "UNAVAILABLE: " + (err && err.message ? err.message : "ошибка агента") });
+            renderAgentProposals(null);
+        });
     }
 
     function renderRegimeSection(regimeData) {
@@ -647,6 +1054,12 @@
     function loadDeskExtras(token, controller) {
         var signal = controller.signal;
         if (!currentSymbol) {
+            loadedBars = [];
+            loadedBarsSymbol = null;
+            loadedBarsTimeframe = null;
+            replayActive = false;
+            replayIndex = 0;
+            updateReplayStatus();
             if (elements.chartContainer) {
                 elements.chartContainer.hidden = false;
                 showChartPlaceholder("График: UNAVAILABLE (выберите инструмент)");
@@ -846,6 +1259,21 @@
                 if (currentMode === "desk") loadMode("desk");
             });
         }
+        if (elements.replayToggleBtn) {
+            elements.replayToggleBtn.addEventListener("click", toggleReplay);
+        }
+        if (elements.replayBackBtn) {
+            elements.replayBackBtn.addEventListener("click", function () { replayStep(-1); });
+        }
+        if (elements.replayForwardBtn) {
+            elements.replayForwardBtn.addEventListener("click", function () { replayStep(1); });
+        }
+        if (elements.replayResetBtn) {
+            elements.replayResetBtn.addEventListener("click", resetReplay);
+        }
+        if (elements.agentAskBtn) {
+            elements.agentAskBtn.addEventListener("click", askAgent);
+        }
         window.addEventListener("popstate", function () {
             navigate(modeFromLocation(), false);
         });
@@ -872,7 +1300,20 @@
             symbolSelect: document.getElementById("spaSymbolSelect"),
             timeframeSelect: document.getElementById("spaTimeframeSelect"),
             deskBar: document.getElementById("spaDeskBar"),
+            deskTools: document.getElementById("spaDeskTools"),
             chartContainer: document.getElementById("spaChartContainer"),
+            replayToggleBtn: document.getElementById("spaReplayToggleBtn"),
+            replayBackBtn: document.getElementById("spaReplayBackBtn"),
+            replayForwardBtn: document.getElementById("spaReplayForwardBtn"),
+            replayResetBtn: document.getElementById("spaReplayResetBtn"),
+            replayStatus: document.getElementById("spaReplayStatus"),
+            agentPanel: document.getElementById("spaAgentPanel"),
+            agentFrom: document.getElementById("spaAgentFromInput"),
+            agentTo: document.getElementById("spaAgentToInput"),
+            agentAskBtn: document.getElementById("spaAgentAskBtn"),
+            agentResultBox: document.getElementById("spaAgentResultBox"),
+            proposalsList: document.getElementById("spaAgentProposalsList"),
+            savedLevelsList: document.getElementById("spaSavedLevelsList"),
             loading: document.getElementById("spaLoadingBanner"),
             error: document.getElementById("spaErrorBanner"),
             stale: document.getElementById("spaStaleBanner"),
@@ -886,6 +1327,7 @@
         currentMode = modeFromLocation();
         updateTabs();
         syncDeskControls();
+        renderKeptLevels();
         bindEvents();
         loadBootstrap(currentMode).then(function (ok) {
             if (ok) loadMode(currentMode);
