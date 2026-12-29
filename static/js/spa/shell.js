@@ -35,7 +35,8 @@
         deskRiskCalcUrl: "/api/spa/desk/risk-calc/",
         miMorningBriefUrl: "/api/spa/mi/morning-brief/",
         researchRecipePreviewUrl: "/api/spa/research/recipe-preview/",
-        researchLabInspectorUrl: "/api/spa/research/lab-inspector/"
+        researchLabInspectorUrl: "/api/spa/research/lab-inspector/",
+        portfolioMonteCarloUrl: "/api/spa/portfolio/monte-carlo/"
     };
     var elements = {};
     var replayActive = false;
@@ -58,6 +59,8 @@
     var currentRecipeToken = 0;
     var labInspectorController = null;
     var currentLabToken = 0;
+    var mcController = null;
+    var currentMcToken = 0;
     var pollTimer = null;
 
     function parseConfig() {
@@ -80,6 +83,7 @@
                 if (typeof parsed.miMorningBriefUrl === "string") config.miMorningBriefUrl = parsed.miMorningBriefUrl;
                 if (typeof parsed.researchRecipePreviewUrl === "string") config.researchRecipePreviewUrl = parsed.researchRecipePreviewUrl;
                 if (typeof parsed.researchLabInspectorUrl === "string") config.researchLabInspectorUrl = parsed.researchLabInspectorUrl;
+                if (typeof parsed.portfolioMonteCarloUrl === "string") config.portfolioMonteCarloUrl = parsed.portfolioMonteCarloUrl;
             }
         } catch (exc) {
             config = config;
@@ -1563,6 +1567,107 @@
         });
     }
 
+    function renderMonteCarloResult(data, token) {
+        if (token !== currentMcToken || currentMode !== "portfolio") return;
+        var box = document.getElementById("spaMcResultBox");
+        if (!box) return;
+        clearNode(box);
+        if (!data) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        if (data.available === false) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            box.appendChild(badge(String(data.reason || "INSUFFICIENT_OBSERVATIONS"), "ds-badge-warn"));
+            var sampleGrid = createEl("div", "spa-grid");
+            addCell(sampleGrid, "Sample size", data.sample_size);
+            addCell(sampleGrid, "Min samples", data.min_samples);
+            box.appendChild(sampleGrid);
+            return;
+        }
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Simulations", data.simulations);
+        addCell(grid, "Horizon", data.horizon);
+        addCell(grid, "Sample size", data.sample_size);
+        addCell(grid, "Return p5 %", data.final_return_p5_pct);
+        addCell(grid, "Return p50 %", data.final_return_p50_pct);
+        addCell(grid, "Return p95 %", data.final_return_p95_pct);
+        addCell(grid, "Max DD p5 %", data.max_drawdown_p5_pct);
+        addCell(grid, "Max DD p50 %", data.max_drawdown_p50_pct);
+        addCell(grid, "Max DD p95 %", data.max_drawdown_p95_pct);
+        addCell(grid, "VaR 95 %", data.var_95_pct);
+        addCell(grid, "CVaR 95 %", data.cvar_95_pct);
+        addCell(grid, "Ruin probability %", data.ruin_probability_pct);
+        addCell(grid, "Source", data.source_kind || "UNAVAILABLE");
+        box.appendChild(grid);
+    }
+
+    function runMonteCarlo() {
+        var url = config.portfolioMonteCarloUrl || "/api/spa/portfolio/monte-carlo/";
+        var reqToken = ++currentMcToken;
+        var reqMode = currentMode;
+        var modeToken = requestToken;
+        if (mcController) {
+            try { mcController.abort(); } catch (exc) { mcController = null; }
+        }
+        mcController = new AbortController();
+        var simsInput = document.getElementById("spaMcSimsInput");
+        var horizonInput = document.getElementById("spaMcHorizonInput");
+        var fullUrl = withQuery(url, {
+            simulations: simsInput ? simsInput.value : "1000",
+            horizon: horizonInput ? horizonInput.value : "100"
+        });
+        requestJson(fullUrl, mcController.signal).then(function (result) {
+            if (reqToken !== currentMcToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderMonteCarloResult(null, reqToken);
+                return;
+            }
+            renderMonteCarloResult(result.payload.data || null, reqToken);
+        }).catch(function (err) {
+            if (reqToken !== currentMcToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (err && err.name === "AbortError") return;
+            renderMonteCarloResult(null, reqToken);
+        });
+    }
+
+    function renderMonteCarloPanel() {
+        if (!elements.content || currentMode !== "portfolio") return;
+        var existing = document.getElementById("spaMonteCarloPanel");
+        if (existing && existing.parentNode === elements.content) clearNode(existing);
+        var panel = existing || createEl("section", "spa-section");
+        panel.id = "spaMonteCarloPanel";
+        panel.appendChild(createEl("h2", "", "Монте-Карло портфеля (read-only)"));
+        var controls = createEl("div", "spa-desk-tools");
+        var simsLabel = createEl("label", "", "Симуляции");
+        var simsInput = document.createElement("input");
+        simsInput.id = "spaMcSimsInput";
+        simsInput.type = "text";
+        simsInput.className = "ds-input";
+        simsInput.value = "1000";
+        var horizonLabel = createEl("label", "", "Горизонт");
+        var horizonInput = document.createElement("input");
+        horizonInput.id = "spaMcHorizonInput";
+        horizonInput.type = "text";
+        horizonInput.className = "ds-input";
+        horizonInput.value = "100";
+        var runBtn = createEl("button", "spa-mini-btn", "Запустить Монте-Карло (1000+)");
+        runBtn.id = "spaMcRunBtn";
+        runBtn.type = "button";
+        runBtn.addEventListener("click", runMonteCarlo);
+        controls.appendChild(simsLabel);
+        controls.appendChild(simsInput);
+        controls.appendChild(horizonLabel);
+        controls.appendChild(horizonInput);
+        controls.appendChild(runBtn);
+        panel.appendChild(controls);
+        var result = createEl("div", "spa-item");
+        result.id = "spaMcResultBox";
+        result.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        panel.appendChild(result);
+        if (!existing) elements.content.appendChild(panel);
+    }
+
     function renderForbiddenNotice(title) {
         var section = addSection(title);
         var grid = createEl("div", "spa-grid");
@@ -1670,6 +1775,10 @@
         if (mode === "market") return loadMarketExtras(token, controller);
         if (mode === "desk") return loadDeskExtras(token, controller);
         if (mode === "research") return loadLabInspector();
+        if (mode === "portfolio") {
+            renderMonteCarloPanel();
+            return Promise.resolve();
+        }
         return Promise.resolve();
     }
 

@@ -1838,3 +1838,165 @@ class SpaShellStudioRunGateTests(TestCase):
             json.loads(second.content.decode("utf-8"))["code"],
             "DUPLICATE_IDEMPOTENCY_KEY",
         )
+
+
+class SpaShellMonteCarloTests(TestCase):
+    """S4-3 deterministic seeded server Monte Carlo simulation."""
+
+    def setUp(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.staff = User.objects.create_user(
+            "s43_mc_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff, name="S43 Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/portfolio/monte-carlo/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def _seed_observations(self, count=25):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.strategies.models import (
+            BacktestResult,
+            Strategy,
+            StrategyReturnObservation,
+            StrategyVersion,
+        )
+
+        strategy = Strategy.objects.create(key="trend_breakout", name="Trend")
+        version = StrategyVersion.objects.create(
+            strategy=strategy, version_number=1,
+            status=StrategyVersion.STATUS_ACTIVE, config_hash="c" * 64,
+        )
+        backtest = BacktestResult.objects.create(
+            pair=self.pair, strategy="trend_breakout",
+            version=version, timeframe="1h",
+        )
+        start = timezone.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=count)
+        for index in range(count):
+            net_return = Decimal("0.0100") if index % 2 == 0 else Decimal("-0.0050")
+            equity_before = Decimal("100") + Decimal(index)
+            equity_after = equity_before * (Decimal("1") + net_return)
+            StrategyReturnObservation.objects.create(
+                strategy_version=version,
+                backtest_result=backtest,
+                pair=self.pair,
+                timestamp=start + timedelta(hours=index),
+                period="1h",
+                net_return=net_return,
+                equity_before=equity_before,
+                equity_after=equity_after,
+            )
+        return count
+
+    def test_monte_carlo_auth_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_monte_carlo_validation(self):
+        self.client.force_login(self.staff)
+        cases = (
+            {"simulations": "500"},
+            {"simulations": "bad"},
+            {"simulations": "5001"},
+            {"horizon": "5"},
+            {"horizon": "501"},
+            {"ruin_drawdown_pct": "100"},
+            {"ruin_drawdown_pct": "0"},
+            {"ruin_drawdown_pct": "abc"},
+            {"seed": "not-int"},
+            {"portfolio_id": "bad"},
+        )
+        for params in cases:
+            with self.subTest(params=params):
+                response = self.client.get(self.url, params)
+                self.assertEqual(response.status_code, 400)
+                self._envelope(response, expected_ok=False)
+        missing = self.client.get(self.url, {"portfolio_id": "999999"})
+        self.assertEqual(missing.status_code, 404)
+
+    def test_monte_carlo_insufficient_observations_fail_closed(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        self.assertIs(data["available"], False)
+        self.assertEqual(data["reason"], "INSUFFICIENT_OBSERVATIONS")
+        self.assertEqual(data["simulations"], 0)
+        self.assertEqual(data["min_samples"], 20)
+        self.assertEqual(payload["meta"]["data_state"], "UNAVAILABLE")
+        self.assertEqual(payload["meta"]["signal_state"], "INCOMPLETE_DATA")
+
+    def test_monte_carlo_deterministic_with_seeded_observations(self):
+        sample_size = self._seed_observations(25)
+        self.client.force_login(self.staff)
+        params = {"simulations": "1000", "horizon": "100", "seed": "42"}
+        first = self.client.get(self.url, params)
+        self.assertEqual(first.status_code, 200)
+        payload = self._envelope(first)
+        self.assertEqual(payload["meta"]["data_state"], "TRUSTED")
+        self.assertEqual(payload["meta"]["signal_state"], "NO_SIGNAL")
+        data = payload["data"]
+        self.assertIs(data["available"], True)
+        self.assertEqual(data["simulations"], 1000)
+        self.assertEqual(data["horizon"], 100)
+        self.assertEqual(data["sample_size"], sample_size)
+        self.assertEqual(data["seed"], 42)
+        for key in (
+            "final_return_p5_pct", "final_return_p50_pct",
+            "final_return_p95_pct", "max_drawdown_p5_pct",
+            "max_drawdown_p50_pct", "max_drawdown_p95_pct",
+            "var_95_pct", "cvar_95_pct", "ruin_probability_pct",
+        ):
+            self.assertIn(key, data)
+        self.assertLessEqual(data["final_return_p5_pct"], data["final_return_p50_pct"])
+        self.assertLessEqual(data["final_return_p50_pct"], data["final_return_p95_pct"])
+        self.assertLessEqual(data["cvar_95_pct"], data["var_95_pct"])
+        self.assertGreaterEqual(data["ruin_probability_pct"], 0.0)
+        self.assertLessEqual(data["ruin_probability_pct"], 100.0)
+        second = self.client.get(self.url, params)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(
+            json.loads(second.content.decode("utf-8"))["data"],
+            data,
+        )
+
+    def test_monte_carlo_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "spaMonteCarloPanel", "/api/spa/portfolio/monte-carlo/",
+            "spaMcSimsInput", "spaMcHorizonInput", "spaMcRunBtn",
+            "spaMcResultBox", "INSUFFICIENT_OBSERVATIONS",
+            "AbortController", "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)

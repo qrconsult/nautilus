@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import logging
 import math
+import random
 import re
 import uuid
 
@@ -42,6 +43,7 @@ from apps.strategies.models import (
     LabJob,
     Portfolio,
     Strategy,
+    StrategyReturnObservation,
     StrategyVersion,
     StudioStrategy,
 )
@@ -58,6 +60,7 @@ SPA_MODE_LABELS = {
 }
 SPA_CONTRACT_VERSION = "spa-shell-v1"
 SPA_MI_REGIME_TIMEFRAMES = ("5m", "15m", "1h", "4h", "1d")
+MIN_MONTE_CARLO_SAMPLES = 20
 
 
 def _json_safe(value):
@@ -959,6 +962,7 @@ def spa_shell_view(request, mode="market"):
         "miMorningBriefUrl": "/api/spa/mi/morning-brief/",
         "researchRecipePreviewUrl": "/api/spa/research/recipe-preview/",
         "researchLabInspectorUrl": "/api/spa/research/lab-inspector/",
+        "portfolioMonteCarloUrl": "/api/spa/portfolio/monte-carlo/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -2301,6 +2305,256 @@ def api_spa_research_lab_inspector(request):
             system_health=system_health,
             data_state=data_state,
             signal_state="OBSERVED" if data_state == "TRUSTED" else "UNAVAILABLE",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
+        )
+    )
+
+
+def _mc_percentile(sorted_values, quantile):
+    """Linear-interpolated percentile on a pre-sorted list."""
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    position = (len(sorted_values) - 1) * (quantile / 100.0)
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return float(sorted_values[lower])
+    weight = position - lower
+    return float(
+        sorted_values[lower] * (1.0 - weight)
+        + sorted_values[upper] * weight
+    )
+
+
+def _monte_carlo_returns(request, portfolio):
+    """SELECT-only canonical observations with optional closed-position fallback."""
+    returns = []
+    source_kind = "STRATEGY_RETURN_OBSERVATION"
+    observation_error = False
+    if portfolio is not None:
+        version_ids = list(
+            portfolio.memberships.values_list("strategy_version_id", flat=True)
+        )
+        observations = _safe(
+            lambda: list(
+                StrategyReturnObservation.objects.filter(
+                    source_hash__gt="",
+                    strategy_version_id__in=version_ids,
+                ).order_by("timestamp")
+            ),
+            None, "mc_portfolio_observations",
+        )
+    else:
+        observations = _safe(
+            lambda: list(
+                StrategyReturnObservation.objects.filter(
+                    source_hash__gt="",
+                ).order_by("-timestamp")[:500]
+            ),
+            None, "mc_observations",
+        )
+    if observations is None:
+        observation_error = True
+    else:
+        for item in observations:
+            try:
+                value = float(item.net_return)
+            except (TypeError, ValueError, ArithmeticError):
+                continue
+            if math.isfinite(value) and value > -1.0:
+                returns.append(value)
+    if len(returns) < MIN_MONTE_CARLO_SAMPLES and portfolio is None:
+        positions = _safe(
+            lambda: list(
+                Position.objects.filter(
+                    account__user=request.user,
+                    status="CLOSED",
+                    entry_price__gt=0,
+                    size__gt=0,
+                ).order_by("-closed_at")[:500]
+            ),
+            None, "mc_closed_positions",
+        )
+        if positions is None:
+            observation_error = True
+        elif positions:
+            position_returns = []
+            for item in positions:
+                try:
+                    notional = float(item.entry_price) * float(item.size)
+                    value = float(item.realized_pnl) / notional
+                except (TypeError, ValueError, ArithmeticError):
+                    continue
+                if math.isfinite(value) and value > -1.0:
+                    position_returns.append(value)
+            if position_returns:
+                source_kind = (
+                    "MIXED" if returns else "CLOSED_POSITIONS_FALLBACK"
+                )
+                returns.extend(position_returns)
+    return returns, source_kind, observation_error
+
+
+def _run_monte_carlo(returns, simulations, horizon, ruin_drawdown_pct, seed):
+    rng = random.Random(seed)
+    count = len(returns)
+    final_returns = []
+    max_drawdowns = []
+    for _simulation in range(simulations):
+        equity = 1.0
+        peak = 1.0
+        max_dd = 0.0
+        for _step in range(horizon):
+            value = returns[rng.randrange(count)]
+            equity = max(0.0, equity * (1.0 + value))
+            if equity > peak:
+                peak = equity
+            if peak > 0.0:
+                drawdown = (peak - equity) / peak * 100.0
+                if drawdown > max_dd:
+                    max_dd = drawdown
+        final_returns.append((equity - 1.0) * 100.0)
+        max_drawdowns.append(max_dd)
+    final_sorted = sorted(final_returns)
+    drawdowns_sorted = sorted(max_drawdowns)
+    var_95 = _mc_percentile(final_sorted, 5.0)
+    tail_count = max(1, int(simulations * 0.05))
+    cvar_95 = sum(final_sorted[:tail_count]) / tail_count
+    ruin_probability = (
+        sum(1 for dd in max_drawdowns if dd >= ruin_drawdown_pct)
+        / float(simulations) * 100.0
+    )
+    return {
+        "final_return_p5_pct": _mc_percentile(final_sorted, 5.0),
+        "final_return_p50_pct": _mc_percentile(final_sorted, 50.0),
+        "final_return_p95_pct": _mc_percentile(final_sorted, 95.0),
+        "max_drawdown_p5_pct": _mc_percentile(drawdowns_sorted, 5.0),
+        "max_drawdown_p50_pct": _mc_percentile(drawdowns_sorted, 50.0),
+        "max_drawdown_p95_pct": _mc_percentile(drawdowns_sorted, 95.0),
+        "var_95_pct": var_95,
+        "cvar_95_pct": cvar_95,
+        "ruin_probability_pct": ruin_probability,
+    }
+
+
+@login_required
+@require_GET
+def api_spa_portfolio_monte_carlo(request):
+    now_utc = _now_utc()
+    raw_portfolio_id = request.GET.get("portfolio_id")
+    portfolio_id = None
+    if raw_portfolio_id not in (None, ""):
+        try:
+            portfolio_id = int(raw_portfolio_id)
+        except (TypeError, ValueError):
+            return _error_envelope_response(
+                now_utc, 400, "Некорректный portfolio_id.",
+                "INVALID_PORTFOLIO_ID",
+            )
+    portfolio = None
+    if portfolio_id is not None:
+        portfolio = _safe(
+            lambda: Portfolio.objects.filter(pk=portfolio_id).first(),
+            None, "mc_portfolio",
+        )
+        if portfolio is None:
+            return _error_envelope_response(
+                now_utc, 404, "Портфель не найден.", "PORTFOLIO_NOT_FOUND",
+            )
+    try:
+        simulations = int(request.GET.get("simulations") or 1000)
+    except (TypeError, ValueError):
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный simulations.", "INVALID_SIMULATIONS",
+        )
+    if simulations < 1000 or simulations > 5000:
+        return _error_envelope_response(
+            now_utc, 400, "simulations должно быть 1000..5000.",
+            "INVALID_SIMULATIONS",
+        )
+    try:
+        horizon = int(request.GET.get("horizon") or 100)
+    except (TypeError, ValueError):
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный horizon.", "INVALID_HORIZON",
+        )
+    if horizon < 10 or horizon > 500:
+        return _error_envelope_response(
+            now_utc, 400, "horizon должно быть 10..500.", "INVALID_HORIZON",
+        )
+    try:
+        ruin_drawdown_pct = float(request.GET.get("ruin_drawdown_pct") or 25.0)
+    except (TypeError, ValueError):
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный ruin_drawdown_pct.",
+            "INVALID_RUIN_DRAWDOWN",
+        )
+    if not math.isfinite(ruin_drawdown_pct) or not (
+        0.0 < ruin_drawdown_pct < 100.0
+    ):
+        return _error_envelope_response(
+            now_utc, 400, "ruin_drawdown_pct должно быть (0, 100).",
+            "INVALID_RUIN_DRAWDOWN",
+        )
+    try:
+        seed = int(request.GET.get("seed") or 42)
+    except (TypeError, ValueError):
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный seed.", "INVALID_SEED",
+        )
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    returns, source_kind, observation_error = _monte_carlo_returns(
+        request, portfolio,
+    )
+    base_data = {
+        "simulations": simulations,
+        "horizon": horizon,
+        "ruin_drawdown_pct": ruin_drawdown_pct,
+        "seed": seed,
+        "portfolio_id": portfolio_id,
+        "sample_size": len(returns),
+        "min_samples": MIN_MONTE_CARLO_SAMPLES,
+        "source_kind": source_kind,
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    if len(returns) < MIN_MONTE_CARLO_SAMPLES:
+        data = {
+            **base_data,
+            "available": False,
+            "reason": "INSUFFICIENT_OBSERVATIONS",
+            "simulations": 0,
+        }
+        reasons = ("INSUFFICIENT_OBSERVATIONS",)
+        if observation_error:
+            reasons = ("INSUFFICIENT_OBSERVATIONS", "UNAVAILABLE")
+        return JsonResponse(
+            _envelope(
+                True,
+                data,
+                system_health=system_health,
+                data_state="UNAVAILABLE",
+                signal_state="INCOMPLETE_DATA",
+                evaluation_time=now_utc,
+                reasons=reasons,
+            )
+        )
+    metrics = _run_monte_carlo(
+        returns, simulations, horizon, ruin_drawdown_pct, seed,
+    )
+    data = {**base_data, "available": True, "reason": None, **metrics}
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state="TRUSTED",
+            signal_state="NO_SIGNAL",
             evaluation_time=now_utc,
             reasons=system_health.get("reasons") or (),
         )
