@@ -487,9 +487,9 @@ class DataQualityUiAndPerformanceTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         html = resp.content.decode("utf-8")
         for title in (
-            "Overall Data Health", "Source Health", "Coverage Matrix",
-            "Gap & Duplicate Diagnostics", "Dependency Impact",
-            "Reliability Scores", "Remediation Priorities",
+            "Общее состояние данных", "Состояние источников", "Матрица покрытия",
+            "Диагностика разрывов и дубликатов", "Влияние на зависимости",
+            "Оценки надёжности", "Приоритеты восстановления",
         ):
             self.assertIn(title, html)
 

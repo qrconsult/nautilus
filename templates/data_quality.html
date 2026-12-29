@@ -1,41 +1,41 @@
 {% extends 'base_app.html' %}
-{% block title %}Data Quality — Market Data Reliability | Nautilus{% endblock %}
+{% block title %}Качество данных — надёжность рыночных данных | Nautilus{% endblock %}
 
 {% block content %}
 <div class="saas-page">
 
     <div class="saas-page-header">
         <div>
-            <h1 class="saas-page-title">Market Data Reliability Dashboard</h1>
+            <h1 class="saas-page-title">Мониторинг качества и надёжности рыночных данных</h1>
             <p class="saas-page-sub">Диагностика источников рыночных данных: свежесть, покрытие, разрывы, зависимости и приоритеты восстановления. Только чтение (GET), доступ только staff.</p>
         </div>
         <div class="d-flex flex-wrap align-items-center gap-2">
-            <span class="ds-badge ds-badge-info">READ-ONLY</span>
-            <span class="ds-badge ds-badge-muted">GET only</span>
+            <span class="ds-badge ds-badge-info">Только чтение (READ-ONLY)</span>
+            <span class="ds-badge ds-badge-muted">Только GET</span>
             <span class="ds-badge ds-badge-muted">порог свежести: {{ stale_after_hours }} ч</span>
         </div>
     </div>
 
     <nav class="ds-pills mb-3" aria-label="Разделы страницы">
-        <a class="ds-pill" href="#overall">1. Overall Data Health</a>
-        <a class="ds-pill" href="#source-health">2. Source Health</a>
-        <a class="ds-pill" href="#coverage-matrix">3. Coverage Matrix</a>
-        <a class="ds-pill" href="#diagnostics">4. Gap & Duplicate Diagnostics</a>
-        <a class="ds-pill" href="#dependencies">5. Dependency Impact</a>
-        <a class="ds-pill" href="#reliability-scores">6. Reliability Scores</a>
-        <a class="ds-pill" href="#priorities">7. Remediation Priorities</a>
+        <a class="ds-pill" href="#overall">1. Общее состояние данных</a>
+        <a class="ds-pill" href="#source-health">2. Состояние источников</a>
+        <a class="ds-pill" href="#coverage-matrix">3. Матрица покрытия</a>
+        <a class="ds-pill" href="#diagnostics">4. Диагностика разрывов и дубликатов</a>
+        <a class="ds-pill" href="#dependencies">5. Влияние на зависимости</a>
+        <a class="ds-pill" href="#reliability-scores">6. Оценки надёжности</a>
+        <a class="ds-pill" href="#priorities">7. Приоритеты восстановления</a>
     </nav>
 
     <!-- ======================== 1. OVERALL DATA HEALTH ======================== -->
     <section class="ds-card mb-3" id="overall" aria-labelledby="overallTitle">
         <div class="ds-card-header">
-            <span id="overallTitle"><i class="bi bi-clipboard-pulse me-1"></i>1. Overall Data Health</span>
+            <span id="overallTitle"><i class="bi bi-clipboard-pulse me-1"></i>1. Общее состояние данных</span>
             <span class="ds-badge {{ overall_health.badge }}">{{ overall_health.state }}</span>
         </div>
         <div class="ds-card-body">
             <div class="ds-kpi-grid">
                 <div class="ds-kpi">
-                    <div class="ds-kpi-label">Overall Data Health Score</div>
+                    <div class="ds-kpi-label">Индекс качества данных</div>
                     <div class="ds-kpi-value">
                         {% if overall_health.score is not None %}{{ overall_health.score_text }}{% else %}<span class="ds-badge ds-badge-muted">UNAVAILABLE</span>{% endif %}
                     </div>
@@ -81,14 +81,14 @@
                 <span class="ds-badge ds-badge-short">ERROR: {{ status_counts.ERROR|default:"0" }}</span>
             </div>
             <div class="small text-muted-ds mb-2">
-                Candle contract diagnostics: trusted Candle timeframes — 5m, 15m, 1h, 4h, 1d;
-                <strong>12h — EXCLUDED_FROM_TRUSTED</strong> (Candle-only; FundingHistory
-                <code>interval_hours=12</code> остаётся валидным и независимым).
-                Off-grid/future серии получают expected/missing/coverage = <strong>NOT_AVAILABLE</strong>,
+                Диагностика контракта свечей: доверенные таймфреймы Candle — 5m, 15m, 1h, 4h, 1d;
+                <strong>12h — EXCLUDED_FROM_TRUSTED</strong> (только для Candle; в FundingHistory
+                <code>interval_hours=12</code> остаётся допустимым и независимым).
+                Для серий вне сетки или из будущего значения expected/missing/coverage = <strong>NOT_AVAILABLE</strong>,
                 статус INCOMPLETE; future score=None/score_state=UNAVAILABLE; дубликаты считаются
-                отдельно по (pair, timeframe) и не увеличивают unique/expected/coverage; legacy-строки
+                отдельно по (pair, timeframe) и не увеличивают unique/expected/coverage; исторические записи
                 остаются <strong>LEGACY_UNTRUSTED</strong> и не изменяются; MISSING, ERROR и UNAVAILABLE
-                различаются. Автоисправление/запись не выполняются.
+                различаются. Автоисправление и запись не выполняются.
             </div>
 
             {% if overall_health.top_priorities %}
@@ -123,7 +123,7 @@
     <!-- ======================== 2. SOURCE HEALTH ======================== -->
     <section class="ds-card mb-3" id="source-health" aria-labelledby="sourceHealthTitle">
         <div class="ds-card-header">
-            <span id="sourceHealthTitle"><i class="bi bi-activity me-1"></i>2. Source Health</span>
+            <span id="sourceHealthTitle"><i class="bi bi-activity me-1"></i>2. Состояние источников</span>
             <span class="ds-badge ds-badge-muted">только существующие модели · всего источников: {{ sources_total }}</span>
         </div>
         <div class="ds-card-body">
@@ -205,8 +205,8 @@
     <!-- ======================== 3. COVERAGE MATRIX ======================== -->
     <section class="ds-card mb-3" id="coverage-matrix" aria-labelledby="coverageMatrixTitle">
         <div class="ds-card-header">
-            <span id="coverageMatrixTitle"><i class="bi bi-grid-3x3-gap me-1"></i>3. Coverage Matrix</span>
-            <span class="ds-badge ds-badge-muted">scope: {{ matrix_scope }} · Exchange × Symbol × Timeframe × Data Source · SQL-агрегаты</span>
+            <span id="coverageMatrixTitle"><i class="bi bi-grid-3x3-gap me-1"></i>3. Матрица покрытия</span>
+            <span class="ds-badge ds-badge-muted">охват: {{ matrix_scope }} · Биржа × Символ × ТФ × Источник · SQL-агрегаты</span>
         </div>
         <div class="ds-card-body">
             <form method="get" action="/data-quality/" class="d-flex flex-wrap gap-2 align-items-end mb-2">
@@ -385,8 +385,8 @@
     <!-- ======================== 4. GAP & DUPLICATE DIAGNOSTICS ======================== -->
     <section class="ds-card mb-3" id="diagnostics" aria-labelledby="diagnosticsTitle">
         <div class="ds-card-header">
-            <span id="diagnosticsTitle"><i class="bi bi-search me-1"></i>4. Gap & Duplicate Diagnostics</span>
-            <span class="ds-badge ds-badge-muted">последние N свечей; read-only</span>
+            <span id="diagnosticsTitle"><i class="bi bi-search me-1"></i>4. Диагностика разрывов и дубликатов</span>
+            <span class="ds-badge ds-badge-muted">последние N свечей · только чтение</span>
         </div>
         <div class="ds-card-body">
             <form method="get" action="/data-quality/" class="d-flex flex-wrap gap-2 align-items-end mb-2">
@@ -502,7 +502,7 @@
     <!-- ======================== 5. DEPENDENCY IMPACT ======================== -->
     <section class="ds-card mb-3" id="dependencies" aria-labelledby="dependenciesTitle">
         <div class="ds-card-header">
-            <span id="dependenciesTitle"><i class="bi bi-diagram-3 me-1"></i>5. Dependency Impact</span>
+            <span id="dependenciesTitle"><i class="bi bi-diagram-3 me-1"></i>5. Влияние на зависимости</span>
             <span class="d-flex flex-wrap gap-1 align-items-center">
                 <span class="ds-badge ds-badge-info">scope: {{ dependency_scope }}</span>
                 <span class="ds-badge ds-badge-long">READY: {{ dependency_counts.READY }}</span>
@@ -566,7 +566,7 @@
     <!-- ======================== 6. RELIABILITY SCORES ======================== -->
     <section class="ds-card mb-3" id="reliability-scores" aria-labelledby="scoresTitle">
         <div class="ds-card-header">
-            <span id="scoresTitle"><i class="bi bi-speedometer me-1"></i>6. Reliability Scores</span>
+            <span id="scoresTitle"><i class="bi bi-speedometer me-1"></i>6. Оценки надёжности</span>
             <span class="ds-badge ds-badge-muted">0–100 · качество данных, не прибыльность</span>
         </div>
         <div class="ds-card-body">
@@ -619,7 +619,7 @@
     <!-- ======================== 7. REMEDIATION PRIORITIES ======================== -->
     <section class="ds-card mb-3" id="priorities" aria-labelledby="prioritiesTitle">
         <div class="ds-card-header">
-            <span id="prioritiesTitle"><i class="bi bi-list-check me-1"></i>7. Remediation Priorities</span>
+            <span id="prioritiesTitle"><i class="bi bi-list-check me-1"></i>7. Приоритеты восстановления</span>
             <span class="d-flex flex-wrap gap-1 align-items-center">
                 <span class="ds-badge ds-badge-info">scope: {{ priorities_scope }}</span>
                 <span class="ds-badge ds-badge-muted">рекомендации оператору · не автоматические действия</span>
