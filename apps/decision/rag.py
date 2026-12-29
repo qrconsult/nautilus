@@ -155,6 +155,20 @@ class KnowledgeRAGService:
             cls._file_docs_cache.clear()
 
     @classmethod
+    def _should_isolate_for_user(cls, user) -> bool:
+        """Determine if per-user isolation should be enforced for this caller.
+
+        Fail-closed: only user=None is a trusted global caller. Any user object
+        (including AnonymousUser or unsaved users with id=None) that is not
+        staff must be isolated. Staff retain global access.
+        """
+        if user is None:
+            return False  # trusted system caller
+        if getattr(user, 'is_staff', False):
+            return False  # staff retains global access
+        return True  # any non-staff user object: always isolate (fail-closed)
+
+    @classmethod
     def _docs_signature(cls, root: Path, isolate_uid: int | None, as_of) -> tuple:
         file_cnt = 0
         max_mtime_ns = 0
@@ -228,7 +242,11 @@ class KnowledgeRAGService:
             return False
         if user is not None and not getattr(user, 'is_staff', False):
             owner_id = target.get('user_id')
-            if owner_id is not None and owner_id != getattr(user, 'id', None):
+            caller_id = getattr(user, 'id', None)
+            # Non-staff may delete ONLY their own notes. The caller must have
+            # a non-None id AND own the note. AnonymousUser/unsaved users
+            # (caller_id=None) cannot delete any note, including global ones.
+            if caller_id is None or owner_id != caller_id:
                 return False
         kept = [n for n in notes if str(n.get('id')) != str(note_id)]
         if len(kept) == len(notes):
@@ -372,31 +390,35 @@ class KnowledgeRAGService:
 
     @classmethod
     def list_documents(cls, user=None, as_of: datetime | date | None = None) -> list[dict]:
-        isolate = False
-        if user is not None and getattr(user, 'id', None):
-            from apps.accounts.models import SystemGlobalSettings
-
-            isolate = SystemGlobalSettings.get_settings().rag_per_user
-        isolate_uid = user.id if isolate else None
+        isolate = cls._should_isolate_for_user(user)
+        isolate_uid = getattr(user, 'id', None) if isolate else None
+        # Fail-closed: isolated callers with id=None (AnonymousUser, unsaved User)
+        # produce isolate_uid=None, which collides with the trusted global caller
+        # (user=None) who also uses isolate_uid=None in the cache key. Never share
+        # cache entries between them — bypass both caches entirely for id=None
+        # isolated callers.
+        bypass_cache = isolate and isolate_uid is None
         root = _memory_root()
         sig = cls._docs_signature(root, isolate_uid, as_of)
         file_sig = (sig[0], sig[1], sig[2], sig[4])
         now_mono = time.monotonic()
         cached_files: list[dict] | None = None
-        with cls._docs_cache_lock:
-            hit = cls._docs_cache.get(sig)
-            if hit is not None and (now_mono - hit[0]) < cls._DOCS_CACHE_TTL_SEC:
-                return list(hit[1])
-            f_hit = cls._file_docs_cache.get(file_sig)
-            if f_hit is not None and (now_mono - f_hit[0]) < cls._DOCS_CACHE_TTL_SEC:
-                cached_files = list(f_hit[1])
+        if not bypass_cache:
+            with cls._docs_cache_lock:
+                hit = cls._docs_cache.get(sig)
+                if hit is not None and (now_mono - hit[0]) < cls._DOCS_CACHE_TTL_SEC:
+                    return list(hit[1])
+                f_hit = cls._file_docs_cache.get(file_sig)
+                if f_hit is not None and (now_mono - f_hit[0]) < cls._DOCS_CACHE_TTL_SEC:
+                    cached_files = list(f_hit[1])
 
         if cached_files is None:
             cached_files = cls._load_file_documents(root, isolate, isolate_uid)
-            with cls._docs_cache_lock:
-                if len(cls._file_docs_cache) > 16:
-                    cls._file_docs_cache.clear()
-                cls._file_docs_cache[file_sig] = (time.monotonic(), list(cached_files))
+            if not bypass_cache:
+                with cls._docs_cache_lock:
+                    if len(cls._file_docs_cache) > 16:
+                        cls._file_docs_cache.clear()
+                    cls._file_docs_cache[file_sig] = (time.monotonic(), list(cached_files))
 
         docs: list[dict] = list(cached_files)
 
@@ -426,10 +448,11 @@ class KnowledgeRAGService:
         except Exception:
             pass
 
-        with cls._docs_cache_lock:
-            if len(cls._docs_cache) > 16:
-                cls._docs_cache.clear()
-            cls._docs_cache[sig] = (time.monotonic(), list(docs))
+        if not bypass_cache:
+            with cls._docs_cache_lock:
+                if len(cls._docs_cache) > 16:
+                    cls._docs_cache.clear()
+                cls._docs_cache[sig] = (time.monotonic(), list(docs))
         return docs
 
     @classmethod
@@ -602,15 +625,8 @@ class KnowledgeRAGService:
             except Exception:
                 query_vecs = None
             if query_vecs and len(query_vecs) > 0 and query_vecs[0]:
-                isolate = False
+                isolate = cls._should_isolate_for_user(user)
                 uid = getattr(user, 'id', None) if user is not None else None
-                if uid is not None:
-                    try:
-                        from apps.accounts.models import SystemGlobalSettings
-
-                        isolate = SystemGlobalSettings.get_settings().rag_per_user
-                    except Exception:
-                        isolate = False
                 store = vector_store if vector_store is not None else get_vector_store()
                 try:
                     vec_hits = store.search_similar(

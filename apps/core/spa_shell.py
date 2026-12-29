@@ -43,6 +43,7 @@ from apps.strategies.models import (
     ArbScan,
     LabJob,
     Portfolio,
+    PortfolioMembership,
     Strategy,
     StrategyReturnObservation,
     StrategyVersion,
@@ -463,9 +464,29 @@ def _risk_policy_read_only() -> dict:
     }
 
 
+def _accessible_portfolios_queryset(request):
+    """Owner-scoped Portfolio queryset for SPA read paths.
+
+    staff: all Portfolio rows, including legacy owner=NULL;
+    non-staff authenticated: only owner_id == request.user.id;
+    anonymous/unsaved: no access (fail closed).
+    """
+    user = getattr(request, "user", None)
+    if user is None or not user.is_authenticated:
+        return Portfolio.objects.none()
+    if getattr(user, "id", None) is None:
+        # Unsaved user instance (e.g. User(username=..., id=None)) — fail closed.
+        return Portfolio.objects.none()
+    if user.is_staff:
+        return Portfolio.objects.all()
+    return Portfolio.objects.filter(owner_id=user.id)
+
+
 def _portfolio_mode_extras(request, account) -> dict:
     portfolios = _safe(
-        lambda: list(Portfolio.objects.order_by("name")[:50]),
+        lambda: list(
+            _accessible_portfolios_queryset(request).order_by("name")[:50]
+        ),
         [], "portfolios",
     )
     portfolio_rows = []
@@ -748,7 +769,8 @@ def _positions_and_portfolios(request, account) -> dict:
         "proposals:pending",
     )
     portfolio_count = _safe(
-        lambda: Portfolio.objects.count(), 0, "portfolios:count",
+        lambda: _accessible_portfolios_queryset(request).count(), 0,
+        "portfolios:count",
     )
     jobs = _safe(
         lambda: list(
@@ -2353,14 +2375,46 @@ def _monte_carlo_returns(request, portfolio):
             None, "mc_portfolio_observations",
         )
     else:
-        observations = _safe(
-            lambda: list(
-                StrategyReturnObservation.objects.filter(
-                    source_hash__gt="",
-                ).order_by("-timestamp")[:500]
-            ),
-            None, "mc_observations",
+        _mc_user = getattr(request, "user", None)
+        _mc_global_staff = (
+            _mc_user is not None
+            and _mc_user.is_authenticated
+            and getattr(_mc_user, "id", None) is not None
+            and _mc_user.is_staff
         )
+        if _mc_global_staff:
+            observations = _safe(
+                lambda: list(
+                    StrategyReturnObservation.objects.filter(
+                        source_hash__gt="",
+                    ).order_by("-timestamp")[:500]
+                ),
+                None, "mc_observations",
+            )
+        else:
+            accessible = _accessible_portfolios_queryset(request)
+            version_ids = _safe(
+                lambda: list(
+                    PortfolioMembership.objects.filter(
+                        portfolio__in=accessible,
+                    ).values_list("strategy_version_id", flat=True)
+                ),
+                None, "mc_version_ids",
+            )
+            if version_ids is None:
+                observations = None
+            elif not version_ids:
+                observations = []
+            else:
+                observations = _safe(
+                    lambda: list(
+                        StrategyReturnObservation.objects.filter(
+                            source_hash__gt="",
+                            strategy_version_id__in=version_ids,
+                        ).order_by("-timestamp")[:500]
+                    ),
+                    None, "mc_observations",
+                )
     if observations is None:
         observation_error = True
     else:
@@ -2462,7 +2516,9 @@ def api_spa_portfolio_monte_carlo(request):
     portfolio = None
     if portfolio_id is not None:
         portfolio = _safe(
-            lambda: Portfolio.objects.filter(pk=portfolio_id).first(),
+            lambda: _accessible_portfolios_queryset(request).filter(
+                pk=portfolio_id,
+            ).first(),
             None, "mc_portfolio",
         )
         if portfolio is None:

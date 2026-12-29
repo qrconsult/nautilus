@@ -662,14 +662,13 @@ def index_rag_documents(
         | Q(doc_id__startswith='file:')
         | Q(doc_id__startswith='news:')
     )
-    if user is not None and getattr(user, 'id', None):
-        try:
-            from apps.accounts.models import SystemGlobalSettings
+    # Fail-closed: any non-staff user object (including id=None anonymous users)
+    # always gets isolation. Staff and trusted user=None callers retain global access.
+    from apps.decision.rag import KnowledgeRAGService
 
-            if SystemGlobalSettings.get_settings().rag_per_user:
-                prunable_qs = prunable_qs.filter(Q(user_id__isnull=True) | Q(user_id=user.id))
-        except Exception:
-            pass
+    if KnowledgeRAGService._should_isolate_for_user(user):
+        caller_id = getattr(user, 'id', None)
+        prunable_qs = prunable_qs.filter(Q(user_id__isnull=True) | Q(user_id=caller_id))
 
     existing_prunable_ids = set(prunable_qs.values_list('doc_id', flat=True).distinct())
     stale_doc_ids = sorted(existing_prunable_ids - active_doc_ids)

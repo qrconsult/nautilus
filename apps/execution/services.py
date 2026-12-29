@@ -308,52 +308,85 @@ class ExecutionEngine:
         leverage: int = 1,
         require_reduce_only_stop: bool = False,
     ) -> Position:
-        gateway = ExchangeGateway(account)
+        from apps.exchanges.models import ExchangeAccount
 
-        # На деривативах плечо должно быть выставлено ДО ордера: иначе ордер
-        # уйдёт с биржевым плечом по умолчанию и риск будет не тем, что расчитан.
-        if ':' in str(pair.symbol or '') and int(leverage or 1) > 1:
-            from apps.execution.leverage import LeverageService
+        # Short atomic critical section: lock the account row, re-validate risk,
+        # re-check unresolved_entry, prepare the gateway/amount, and persist the
+        # entry Order. The lock and the entry Order are committed BEFORE the
+        # gateway submit call so that on submit/timeout/unverified errors the
+        # unresolved Order survives in the DB and blocks retries (fail-closed
+        # invariant).
+        with transaction.atomic():
+            # Serialize LIVE entries per account: lock the account row so
+            # that concurrent requests cannot both pass the unresolved_entry
+            # check and submit two real entry orders.
+            locked_account = ExchangeAccount.objects.select_for_update().get(pk=account.pk)
 
-            if not LeverageService.apply_to_gateway(gateway, pair, leverage):
-                raise ValueError(
-                    f"Биржа не поддерживает установку плеча для {pair.symbol}: "
-                    f"запрошено {int(leverage)}x."
+            # Re-validate risk AFTER acquiring the lock: a waiting request
+            # must not use stale pre-lock risk state (balance, open
+            # positions, realized PnL, cooldown).
+            is_safe, reason = RiskManager.validate_new_position(
+                locked_account, pair, side, size_usd,
+                entry_price=entry_price, stop_price=stop_loss_price,
+                require_reduce_only_stop=require_reduce_only_stop,
+                mode='LIVE',
+            )
+            if not is_safe:
+                raise ValueError(f"Отказ Risk Manager (post-lock): {reason}")
+
+            # Re-check unresolved_entry AFTER lock acquisition so a
+            # concurrent entry that committed while we waited is seen.
+            unresolved_entry = Order.objects.filter(
+                account=locked_account,
+                symbol=pair.symbol,
+                position__isnull=True,
+                order_type='MARKET',
+                side=side,
+                status__in=('NEW', 'FILLED'),
+            ).order_by('-created_at').first()
+            if unresolved_entry:
+                raise ExchangeGatewayError(
+                    f"Для {pair.symbol} уже есть входной ордер {unresolved_entry.client_order_id} "
+                    "без локальной позиции. Повторный вход заблокирован до reconciliation."
                 )
 
-        amount = gateway.amount_to_precision(pair.symbol, size_usd / entry_price)
-        if amount <= 0:
-            raise ValueError(f"Объем позиции после округления равен нулю ({pair.symbol})")
-        if amount * entry_price < Decimal(str(pair.min_notional or 0)):
-            raise ValueError(
-                f"После округления notional ${amount * entry_price:.2f} меньше минимума "
-                f"${pair.min_notional} для {pair.symbol}. Увеличьте размер или выберите другой инструмент."
-            )
+            gateway = ExchangeGateway(locked_account)
 
-        unresolved_entry = Order.objects.filter(
-            account=account,
-            symbol=pair.symbol,
-            position__isnull=True,
-            order_type='MARKET',
-            side=side,
-            status__in=('NEW', 'FILLED'),
-        ).order_by('-created_at').first()
-        if unresolved_entry:
-            raise ExchangeGatewayError(
-                f"Для {pair.symbol} уже есть входной ордер {unresolved_entry.client_order_id} "
-                "без локальной позиции. Повторный вход заблокирован до reconciliation."
-            )
+            # На деривативах плечо должно быть выставлено ДО ордера: иначе ордер
+            # уйдёт с биржевым плечом по умолчанию и риск будет не тем, что расчитан.
+            if ':' in str(pair.symbol or '') and int(leverage or 1) > 1:
+                from apps.execution.leverage import LeverageService
 
-        entry_client_id = cls._new_client_order_id()
-        entry_order = Order.objects.create(
-            account=account,
-            symbol=pair.symbol,
-            client_order_id=entry_client_id,
-            order_type='MARKET',
-            side=side,
-            status='NEW',
-            amount=amount,
-        )
+                if not LeverageService.apply_to_gateway(gateway, pair, leverage):
+                    raise ValueError(
+                        f"Биржа не поддерживает установку плеча для {pair.symbol}: "
+                        f"запрошено {int(leverage)}x."
+                    )
+
+            amount = gateway.amount_to_precision(pair.symbol, size_usd / entry_price)
+            if amount <= 0:
+                raise ValueError(f"Объем позиции после округления равен нулю ({pair.symbol})")
+            if amount * entry_price < Decimal(str(pair.min_notional or 0)):
+                raise ValueError(
+                    f"После округления notional ${amount * entry_price:.2f} меньше минимума "
+                    f"${pair.min_notional} для {pair.symbol}. Увеличьте размер или выберите другой инструмент."
+                )
+
+            entry_client_id = cls._new_client_order_id()
+            entry_order = Order.objects.create(
+                account=locked_account,
+                symbol=pair.symbol,
+                client_order_id=entry_client_id,
+                order_type='MARKET',
+                side=side,
+                status='NEW',
+                amount=amount,
+            )
+        # --- transaction committed: entry Order (status NEW) is now persisted ---
+
+        # Gateway submit OUTSIDE any transaction: on failure the entry Order
+        # (status NEW, position__isnull=True) remains in the DB and the
+        # unresolved_entry check blocks retries until reconciliation.
         try:
             fill = gateway.open_market_order(
                 pair.symbol, side, amount, client_order_id=entry_client_id,
@@ -366,7 +399,7 @@ class ExecutionEngine:
                 'closed', 'filled', 'canceled', 'cancelled',
             ):
                 ReconciliationEvent.objects.create(
-                    account=account, kind='RECONCILIATION_UNVERIFIED', severity='CRITICAL',
+                    account=locked_account, kind='RECONCILIATION_UNVERIFIED', severity='CRITICAL',
                     symbol=pair.symbol,
                     message=(
                         f"Не удалось подтвердить результат LIVE-входа {entry_client_id}; "
@@ -387,7 +420,7 @@ class ExecutionEngine:
         filled_amount = Decimal(str(fill.get('filled') or 0))
         if filled_amount <= 0 or filled_amount > amount:
             ReconciliationEvent.objects.create(
-                account=account, kind='RECONCILIATION_UNVERIFIED', severity='CRITICAL',
+                account=locked_account, kind='RECONCILIATION_UNVERIFIED', severity='CRITICAL',
                 symbol=pair.symbol,
                 message=f"Некорректный fill входного ордера {entry_client_id}: {filled_amount} из {amount}.",
             )
@@ -426,7 +459,7 @@ class ExecutionEngine:
                     f"🚨 АВАРИЯ: позиция {side} {pair.symbol} не закрыта после '{reason}': {close_error}"
                 )
                 ReconciliationEvent.objects.create(
-                    account=account, kind='RECONCILIATION_ERROR', severity='CRITICAL',
+                    account=locked_account, kind='RECONCILIATION_ERROR', severity='CRITICAL',
                     symbol=pair.symbol,
                     message=(
                         f"Не удалось аварийно закрыть вход {entry_client_id} после '{reason}': "
@@ -470,7 +503,7 @@ class ExecutionEngine:
             logger.critical(f"🚨 Не удалось выставить стоп для {pair.symbol}, аварийное закрытие: {e}")
             emergency_close("не выставился защитный стоп")
             ReconciliationEvent.objects.create(
-                account=account, kind='STOP_FAILURE', severity='CRITICAL',
+                account=locked_account, kind='STOP_FAILURE', severity='CRITICAL',
                 symbol=pair.symbol, message=f"Защитный стоп не выставлен: {e}",
             )
             raise ValueError(f"Защитный стоп не выставлен, вход отменен: {e}")
@@ -480,7 +513,7 @@ class ExecutionEngine:
         try:
             with transaction.atomic():
                 position = Position.objects.create(
-                    account=account,
+                    account=locked_account,
                     pair=pair,
                     mode='LIVE',
                     side=side,
@@ -498,7 +531,7 @@ class ExecutionEngine:
                 entry_order.save(update_fields=['position', 'amount'])
                 Order.objects.create(
                     position=position,
-                    account=account,
+                    account=locked_account,
                     symbol=pair.symbol,
                     client_order_id=stop_client_id,
                     exchange_order_id=str(stop_order.get('id') or ''),
@@ -514,16 +547,20 @@ class ExecutionEngine:
             logger.critical(f"🚨 Ошибка записи LIVE-позиции {pair.symbol}: {db_error}. Аварийное закрытие.")
             emergency_close("ошибка записи в БД")
             ReconciliationEvent.objects.create(
-                account=account, kind='RECONCILIATION_ERROR', severity='CRITICAL',
+                account=locked_account, kind='RECONCILIATION_ERROR', severity='CRITICAL',
                 symbol=pair.symbol,
                 message=f"Ошибка записи позиции в БД, выполнено аварийное закрытие: {db_error}",
             )
             raise
 
         logger.warning(
-            f"✅ [LIVE {account.exchange_id.upper()}] Открыта позиция {side} {pair.symbol}: "
+            f"✅ [LIVE {locked_account.exchange_id.upper()}] Открыта позиция {side} {pair.symbol}: "
             f"Вход={actual_entry}, Стоп={stop_loss_price}, Объем={amount}"
         )
+        # Pass the caller's original `account` object (not `locked_account`)
+        # so that after sync the caller's in-memory object reflects the
+        # synchronized balance. The gateway only needs API credentials,
+        # which are identical on both objects.
         cls.sync_live_balance(account)
         return position
 

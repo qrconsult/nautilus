@@ -270,3 +270,139 @@ class Paper1ReproducibilityTests(Paper1TestBase):
         response = self.client.post('/portfolios/')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.db_counts(), before)
+
+
+class Paper1KpiOwnerScopingTests(Paper1TestBase):
+    """M-10 Phase B1b: portfolio_kpis user scoping regressions."""
+
+    def _make_owned_portfolio(self, name, owner, prefix):
+        """Create a portfolio with owner and fixed return fixture."""
+        portfolio = Portfolio.objects.create(
+            name=name, const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=3, owner=owner,
+        )
+        values_a = [Decimal('0') for _ in range(30)]
+        values_b = [Decimal('0') for _ in range(30)]
+        values_c = [Decimal('0') for _ in range(30)]
+        values_a[0] = Decimal('0.10')
+        values_a[28] = Decimal('-0.10')
+        values_b[28] = Decimal('0.10')
+        timestamps = [
+            self.base_ts + timedelta(hours=i) for i in range(30)
+        ]
+        versions = []
+        for suffix, values in zip(
+            ('a', 'b', 'c'), (values_a, values_b, values_c)
+        ):
+            version, _result = make_sealed_source(
+                pair=self.pair,
+                strategy_key=f'{prefix}_{suffix}',
+                returns=values,
+                timestamps=timestamps,
+            )
+            versions.append(version)
+        self.add_memberships(portfolio, versions, ('40.00', '30.00', '30.00'))
+        return portfolio
+
+    def test_kpis_user_none_returns_all_portfolios(self):
+        """user=None preserves trusted internal/global behavior."""
+        other_user = User.objects.create_user(username='other', password='x')
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        self._make_owned_portfolio('p_other', other_user, 'kpi_b')
+        Portfolio.objects.create(
+            name='p_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=3, owner=None,
+        )
+        kpis = portfolio_kpis(user=None)
+        self.assertEqual(kpis['portfolios_count'], 3)
+
+    def test_kpis_nonstaff_user_sees_only_own(self):
+        """Non-staff user sees only portfolios they own."""
+        other_user = User.objects.create_user(username='other', password='x')
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        self._make_owned_portfolio('p_other', other_user, 'kpi_b')
+        Portfolio.objects.create(
+            name='p_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=3, owner=None,
+        )
+        kpis = portfolio_kpis(user=self.user)
+        self.assertEqual(kpis['portfolios_count'], 1)
+        self.assertEqual(kpis['allocated_count'], 1)
+
+    def test_kpis_staff_user_sees_all(self):
+        """Staff user sees all portfolios including legacy owner=NULL."""
+        staff_user = User.objects.create_user(
+            username='staff', password='x', is_staff=True,
+        )
+        other_user = User.objects.create_user(username='other', password='x')
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        self._make_owned_portfolio('p_other', other_user, 'kpi_b')
+        Portfolio.objects.create(
+            name='p_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=3, owner=None,
+        )
+        kpis = portfolio_kpis(user=staff_user)
+        self.assertEqual(kpis['portfolios_count'], 3)
+
+    def test_kpis_anonymous_user_fails_closed(self):
+        """Anonymous/unauthenticated user gets zero KPI data."""
+        from django.contrib.auth.models import AnonymousUser
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        kpis = portfolio_kpis(user=AnonymousUser())
+        self.assertEqual(kpis['portfolios_count'], 0)
+        self.assertEqual(kpis['allocated_count'], 0)
+        self.assertEqual(kpis['paper_equity'], 0.0)
+        self.assertEqual(kpis['paper_errors'], 0)
+
+    def test_kpis_unsaved_user_fails_closed(self):
+        """Unsaved user (id=None) gets zero KPI data, even if is_staff=True."""
+        unsaved_user = User(username='unsaved', is_staff=True)
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        kpis = portfolio_kpis(user=unsaved_user)
+        self.assertEqual(kpis['portfolios_count'], 0)
+        self.assertEqual(kpis['allocated_count'], 0)
+
+    def test_kpis_invalid_user_fails_closed(self):
+        """Invalid user (non-model object) gets zero KPI data."""
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        kpis = portfolio_kpis(user='not-a-user')
+        self.assertEqual(kpis['portfolios_count'], 0)
+        self.assertEqual(kpis['allocated_count'], 0)
+
+    def test_kpis_spoofed_object_fails_closed(self):
+        """Spoofed non-model object with pk/is_staff attributes must fail closed.
+
+        A non-model object with pk=1, is_staff=True, is_authenticated=False
+        must NOT enter the staff/global branch. It must produce zero KPI
+        data and must never trigger a global (all-portfolios) query.
+        """
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        self._make_owned_portfolio('p_other', User.objects.create_user(
+            username='other_spoof', password='x'), 'kpi_b')
+
+        class SpoofedUser:
+            pk = 1
+            is_staff = True
+            is_authenticated = False
+
+        spoofed = SpoofedUser()
+        kpis = portfolio_kpis(user=spoofed)
+        self.assertEqual(kpis['portfolios_count'], 0)
+        self.assertEqual(kpis['allocated_count'], 0)
+        self.assertEqual(kpis['paper_equity'], 0.0)
+        self.assertEqual(kpis['paper_pnl'], 0.0)
+        self.assertEqual(kpis['paper_errors'], 0)
+
+    def test_kpis_spoofed_dict_fails_closed(self):
+        """A plain dict with spoofed attributes must fail closed.
+
+        A dict is not a User model instance; even with pk/is_staff keys
+        set, it must produce zero KPI data and never enter a global branch.
+        """
+        self._make_owned_portfolio('p_own', self.user, 'kpi_a')
+        spoofed_dict = {'pk': 1, 'is_staff': True, 'is_authenticated': False}
+        kpis = portfolio_kpis(user=spoofed_dict)
+        self.assertEqual(kpis['portfolios_count'], 0)
+        self.assertEqual(kpis['allocated_count'], 0)
+        self.assertEqual(kpis['paper_equity'], 0.0)
+        self.assertEqual(kpis['paper_errors'], 0)

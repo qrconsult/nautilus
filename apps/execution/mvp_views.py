@@ -207,7 +207,6 @@ def arbitrage_view(request):
         'default_exchanges': list(DEFAULT_ARB_EXCHANGES),
         'default_symbols': ', '.join(merged_syms),
         'cached_scan': cached_scan,
-        'cached_scan_json': json.dumps(cached_scan, ensure_ascii=False) if cached_scan else 'null',
         'exchange_errors': exchange_errors,
         'arb_scans': scan_history,
         'arb_job': LabJobManager.serialize(job) if job is not None else None,
@@ -245,6 +244,13 @@ def api_arbitrage_scan(request):
         raw_symbols = [str(x).strip() for x in raw_symbols if str(x).strip()]
     else:
         return _error("Поле symbols должно быть списком или строкой.", 400)
+
+    # Strict symbol validation: reject XSS payloads and malformed symbols (H-04).
+    from apps.strategies.arbitrage import validate_arb_symbols
+    try:
+        raw_symbols = validate_arb_symbols(raw_symbols)
+    except ValueError as exc:
+        return _error(str(exc), 400)
 
     try:
         notional = float(data.get('notional_usd') or 1000.0)
@@ -785,11 +791,14 @@ def api_knowledge_jobs(request):
     from apps.decision.pipeline import KnowledgeJobManager
 
     job_id = str(request.GET.get('job_id') or '').strip()
-    # Брошенные задачи (поток умер вместе с процессом) чистим и при опросе,
-    # иначе страница бесконечно показывает «выполняется 15%».
-    KnowledgeJobManager.reap_stale()
+    # GET не должен мутировать БД: reap_stale() убран из этого обработчика.
+    # Чистка брошенных задач происходит только при enqueue_or_reuse.
     if job_id:
-        job = KnowledgeSyncJob.objects.filter(id=job_id).first()
+        qs = KnowledgeSyncJob.objects.filter(id=job_id)
+        if not request.user.is_staff:
+            # Non-staff видит только свои задачи; NULL-owner невидим.
+            qs = qs.filter(created_by_id=request.user.id)
+        job = qs.first()
         if job is None:
             return _error("Задача не найдена.", 404)
         return JsonResponse({
@@ -797,9 +806,12 @@ def api_knowledge_jobs(request):
             'job': KnowledgeJobManager.serialize_job(job),
             'extractor': LLMExtractorClient.status_summary(),
         })
+    list_kwargs = {'limit': 5}
+    if not request.user.is_staff:
+        list_kwargs['user_id'] = request.user.id
     return JsonResponse({
         'ok': True,
-        'jobs': KnowledgeJobManager.list_recent(limit=5),
+        'jobs': KnowledgeJobManager.list_recent(**list_kwargs),
         'extractor': LLMExtractorClient.status_summary(),
     })
 
@@ -997,6 +1009,17 @@ def agents_view(request):
     })
 
 
+# Read-only tool allowlist for the browser MCP test endpoint. Non-staff users
+# may only invoke tools in this set through api_agents_mcp_test. Tools that
+# create state (watchlist/account creation), call LLM providers (advisor, RAG),
+# hit external networks (arbitrage/CCXT), or move funds (open_trade) are excluded.
+MCP_BROWSER_READONLY_ALLOWLIST = frozenset({
+    'nautilus_get_chart_indicators',
+    'nautilus_get_positions_signals',
+    'nautilus_get_geopolitical_events',
+})
+
+
 @login_required
 @require_POST
 def api_agents_mcp_test(request):
@@ -1008,15 +1031,57 @@ def api_agents_mcp_test(request):
         return _error(exc, 400)
 
     tool_name = str(data.get('tool') or '').strip()
-    args = data.get('arguments') or {}
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except Exception as exc:
-            return _error(f"Некорректный JSON аргументов: {exc}", 400)
+    # Strict JSON-object validation: explicit falsy non-object values ([], "", 0,
+    # False, null) must be rejected with 400, not silently coerced to {}.
+    # Only a missing 'arguments' key may default to {}.
+    if 'arguments' not in data:
+        args = {}
+    else:
+        args = data['arguments']
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception as exc:
+                return _error(f"Некорректный JSON аргументов: {exc}", 400)
+        if not isinstance(args, dict):
+            return _error("Аргументы должны быть JSON-объектом.", 400)
 
+    # nautilus_open_trade moves funds — blocked for every user including staff,
+    # because this browser endpoint is read-only.
     if tool_name == 'nautilus_open_trade':
         return _error("Тестовый вызов в браузере ограничен read-only инструментами.", 400)
+
+    # Non-staff can only invoke explicitly read-only tools. Unknown tool names
+    # fall through to this check and are rejected with 403 as well.
+    if not request.user.is_staff and tool_name not in MCP_BROWSER_READONLY_ALLOWLIST:
+        return _error("Инструмент недоступен в read-only браузерном режиме.", 403)
+
+    # Read-only guard: nautilus_get_chart_indicators and nautilus_get_positions_signals
+    # go through _resolve_user_account/_ensure_default_pairs inside call_tool, which
+    # auto-create ExchangeAccount/TradingPair rows when none exist. Verify the state
+    # already exists using read-only queries before invoking call_tool so that no
+    # writes occur through this browser endpoint.
+    if tool_name in ('nautilus_get_chart_indicators', 'nautilus_get_positions_signals'):
+        from apps.exchanges.models import TradingPair
+
+        user_accounts = ExchangeAccount.objects.filter(user=request.user).order_by('id')
+        if not user_accounts.exists():
+            return _error(
+                "Счёт не найден. Read-only браузерный режим не создаёт счета.",
+                404,
+            )
+        raw_account_id = args.get('account_id')
+        if raw_account_id is not None:
+            account = user_accounts.filter(id=raw_account_id).first()
+        else:
+            account = user_accounts.first()
+        if account is None:
+            return _error("Счёт не найден.", 404)
+        if not TradingPair.objects.filter(exchange=account).exists():
+            return _error(
+                "Торговые пары не настроены. Read-only браузерный режим не создаёт пары.",
+                404,
+            )
 
     try:
         result = call_tool(tool_name, args, username=request.user.username)
@@ -2023,15 +2088,18 @@ def api_advisor_ask(request):
         return JsonResponse({'ok': True, 'chat': chat, 'chats': chats})
 
     if action == 'status':
-        status = get_advisor_status(data.get('request_id'))
+        # Non-staff передают свой user.id как owner_id; staff может omit для global access.
+        owner_id = None if request.user.is_staff else request.user.id
+        status = get_advisor_status(data.get('request_id'), owner_id=owner_id)
         return JsonResponse({'ok': True, 'status': status, **status})
     if action == 'cancel':
         request_id = str(data.get('request_id') or '').strip()
-        cancelled = cancel_advisor_request(request_id)
+        owner_id = None if request.user.is_staff else request.user.id
+        cancelled = cancel_advisor_request(request_id, owner_id=owner_id)
         return JsonResponse({
             'ok': True,
             'cancelled': cancelled,
-            'status': get_advisor_status(request_id),
+            'status': get_advisor_status(request_id, owner_id=owner_id),
         })
     if action == 'feedback':
         msg_id = str(data.get('msg_id') or '').strip()
@@ -2101,6 +2169,27 @@ def api_advisor_ask(request):
     attachments = raw_attachments if isinstance(raw_attachments, list) else None
     raw_attach_context = data.get('attach_context')
     attach_context = None if raw_attach_context is None else bool(raw_attach_context)
+
+    # M-04: генерируем cryptographic UUID сервер-side, если клиент не прислал request_id.
+    # Клиентский request_id принадлежит другому пользователю — отклоняем до вызова провайдера.
+    import uuid as _uuid
+    request_id = str(data.get('request_id') or '').strip() or None
+    if request_id is None:
+        request_id = str(_uuid.uuid4())
+    owner_id = None if request.user.is_staff else request.user.id
+    # Проверяем владение до вызова NautilusAdvisorService.ask (который вызовет провайдер).
+    from apps.decision.advisor import _advisor_requests, _advisor_requests_lock
+    with _advisor_requests_lock:
+        existing = _advisor_requests.get(request_id)
+        if existing is not None:
+            existing_owner = existing.get('owner_id')
+            # Trusted caller (owner_id=None, e.g. staff) has global access.
+            if owner_id is not None:
+                # Legacy-запись без owner_id доступна только доверенным вызывающим.
+                if existing_owner is None:
+                    return _error("Запрос с таким request_id принадлежит другому пользователю.", 403)
+                if existing_owner != owner_id:
+                    return _error("Запрос с таким request_id принадлежит другому пользователю.", 403)
     try:
         entry = NautilusAdvisorService.ask(
             question=str(data.get('question') or ''),
@@ -2113,7 +2202,7 @@ def api_advisor_ask(request):
             reasoning_effort=str(data.get('effort') or data.get('reasoning_effort') or '').strip().lower() or None,
             show_reasoning=show_reasoning,
             attachments=attachments,
-            request_id=str(data.get('request_id') or '').strip() or None,
+            request_id=request_id,
             regenerate=bool(data.get('regenerate')),
             regenerate_msg_id=str(data.get('regenerate_msg_id') or '').strip() or None,
             model_override=str(data.get('model') or '').strip() or None,
@@ -2124,4 +2213,4 @@ def api_advisor_ask(request):
     except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
     chats = NautilusAdvisorService.list_chats(user=request.user)
-    return JsonResponse({'ok': True, 'entry': entry, 'chats': chats})
+    return JsonResponse({'ok': True, 'entry': entry, 'chats': chats, 'request_id': request_id})

@@ -175,7 +175,7 @@ class PortfolioServiceTestBase:
 class PortfolioServiceAllocationTests(PortfolioServiceTestBase, TestCase):
     def test_m1_allocate_creates_memberships_event_and_total(self):
         versions = self.make_versions_with_evidence()
-        portfolio = self.make_portfolio()
+        portfolio = self.make_portfolio(owner=self.user)
         result = PortfolioService.allocate(
             portfolio, versions, 'M1', actor=self.user
         )

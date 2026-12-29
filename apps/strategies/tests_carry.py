@@ -3,17 +3,22 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase
 from django.utils import timezone
 
-from apps.accounts.models import SystemGlobalSettings
+from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data import derivatives_writer, funding_writer
 from apps.market_data.models import CarrySnapshot, DerivativesMetric, FundingHistory
 from apps.strategies.carry_execution import CarryEngine, CarryError
 from apps.strategies.carry_radar import CarryRadarService
+from apps.strategies.gate import GateDecision
 from apps.strategies.lab_jobs import LabJobManager
-from apps.strategies.models import CarryFundingPayment, CarryPosition, LabJob, PathConfig
+from apps.strategies.models import (
+    BacktestResult, CarryFundingPayment, CarryPosition, LabJob, PathConfig,
+)
 
 
 def _utc_grid_anchor(ref_dt):
@@ -402,11 +407,14 @@ class _FakeLiveCarryGateway:
 
 class CarryLiveExecutionTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create_user(username='carry-live', password='x')
+        self.user = User.objects.create_user(
+            username='carry-live', password='x', is_staff=True,
+        )
         self.account = ExchangeAccount.objects.create(
             user=self.user, name='Carry Live Testnet', exchange_id='bybit',
             api_key='k', api_secret='s',
             balance_usdt=Decimal('1000'), is_testnet=True,
+            research_only=False, is_active=True,
         )
         self.pair = TradingPair.objects.create(
             symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC',
@@ -416,9 +424,23 @@ class CarryLiveExecutionTests(TestCase):
         self.settings = SystemGlobalSettings.get_settings()
         self.settings.carry_execution_enabled = True
         self.settings.carry_min_net_apr_pct = Decimal('5')
+        self.settings.allow_live_trading = True
+        self.settings.strategy_mode = 'CARRY_ONLY'
         self.settings.save()
         PathConfig.ensure_defaults()
         PathConfig.objects.filter(path='CARRY').update(live_ready=True)
+
+        # Owner profile in LIVE mode (required by the new fail-closed gate).
+        UserTradingProfile.objects.create(user=self.user, trading_mode='LIVE')
+
+        # ResearchGate allowed by default for positive LIVE tests. Denial
+        # tests override this with a nested patch.
+        gate_patcher = patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: ResearchGate allowed'),
+        )
+        gate_patcher.start()
+        self.addCleanup(gate_patcher.stop)
 
         self.now = _utc_grid_anchor(timezone.now())
         _seed_funding_series(self.pair, self.now, rate=Decimal('0.0002'), eval_time=self.now)
@@ -560,6 +582,307 @@ class CarryLiveExecutionTests(TestCase):
         pos.refresh_from_db()
         self.assertEqual(report['verified'], 0)
         self.assertEqual(len(report['skipped']), 1)
+        self.assertEqual(pos.status, 'OPEN')
+
+
+class CarryLiveAuthorizationGateTests(TestCase):
+    """Regression tests for the fail-closed LIVE authorization gate in CarryEngine.
+
+    Each test proves that a denied LIVE request is rejected BEFORE any gateway
+    construction, network call, or order placement. A fake gateway records calls
+    so we can assert zero exchange interaction on denial.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username='carry-gate', password='x', is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name='Carry Gate Testnet', exchange_id='bybit',
+            api_key='k', api_secret='s',
+            balance_usdt=Decimal('1000'), is_testnet=True,
+            research_only=False, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            symbol='BTC/USDT:USDT', exchange=self.account, base_asset='BTC',
+            quote_asset='USDT', min_notional=Decimal('5'),
+            max_leverage=10, is_active=True,
+        )
+        self.settings = SystemGlobalSettings.get_settings()
+        self.settings.carry_execution_enabled = True
+        self.settings.carry_min_net_apr_pct = Decimal('5')
+        self.settings.allow_live_trading = True
+        self.settings.strategy_mode = 'CARRY_ONLY'
+        self.settings.save()
+        PathConfig.ensure_defaults()
+        PathConfig.objects.filter(path='CARRY').update(live_ready=True)
+
+        # Owner profile in LIVE mode + staff (can_switch_trading_mode=True).
+        UserTradingProfile.objects.create(user=self.user, trading_mode='LIVE')
+
+        self.now = _utc_grid_anchor(timezone.now())
+        _seed_funding_series(self.pair, self.now, rate=Decimal('0.0002'), eval_time=self.now)
+        _seed_metric_snapshot(
+            self.pair, self.now,
+            funding_rate=Decimal('0.0002'),
+            mark_price=Decimal('100.2'),
+            spot_price=Decimal('100'),
+            eval_time=self.now,
+        )
+
+    def _fake_gw(self):
+        return _FakeLiveCarryGateway(spot_fee=Decimal('0.0005'), spot_fee_currency='BTC')
+
+    def _assert_rejected_before_gateway(self, gw, exc_ctx):
+        """Assert CarryError was raised and the fake gateway saw zero calls."""
+        self.assertIsNotNone(exc_ctx)
+        self.assertEqual(gw.calls, [], f"Gateway was called on denial: {gw.calls}")
+        self.assertEqual(CarryPosition.objects.count(), 0)
+
+    def test_open_live_rejected_when_allow_live_trading_false(self):
+        """LIVE is rejected when the global allow_live_trading flag is False,
+        even with carry flags/API keys/PathConfig all enabled."""
+        self.settings.allow_live_trading = False
+        self.settings.save()
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('allow_live_trading', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_mode_live_rejected_when_allow_live_trading_false(self):
+        """CarryEngine.open(mode='LIVE') dispatches to the same gate."""
+        self.settings.allow_live_trading = False
+        self.settings.save()
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    mode='LIVE', now=self.now, gateway=gw,
+                )
+        self.assertIn('allow_live_trading', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_owner_profile_missing(self):
+        """LIVE is rejected when the account owner has no trading profile."""
+        UserTradingProfile.objects.filter(user=self.user).delete()
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('профиль', str(ctx.exception).lower())
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_account_has_no_owner(self):
+        """LIVE is rejected when the account has user=NULL (legacy/shared)."""
+        self.account.user = None
+        self.account.save(update_fields=['user'])
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('владельца', str(ctx.exception).lower())
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_profile_is_paper(self):
+        """LIVE is rejected when the owner profile is in PAPER mode."""
+        profile = UserTradingProfile.objects.get(user=self.user)
+        profile.trading_mode = 'PAPER'
+        profile.save(update_fields=['trading_mode'])
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('LIVE', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_can_switch_trading_mode_fails(self):
+        """LIVE is rejected when can_switch_trading_mode(owner) is False.
+        A non-staff user in a non-SINGLE_ADMIN_MODE environment fails."""
+        self.user.is_staff = False
+        self.user.save(update_fields=['is_staff'])
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('can_switch_trading_mode', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_research_only(self):
+        """LIVE is rejected when the account is marked research_only."""
+        self.account.research_only = True
+        self.account.save(update_fields=['research_only'])
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('research_only', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_inactive_account(self):
+        """LIVE is rejected when the account is inactive."""
+        self.account.is_active = False
+        self.account.save(update_fields=['is_active'])
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('неактивен', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_research_gate_denies(self):
+        """LIVE is rejected when ResearchGate denies the request."""
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(False, 'test: ResearchGate denied'),
+        ):
+            with self.assertRaises(CarryError) as ctx:
+                CarryEngine.open_live(
+                    self.account, self.pair, capital_pct=Decimal('10'),
+                    now=self.now, gateway=gw,
+                )
+        self.assertIn('ResearchGate', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_research_gate_has_no_result(self):
+        """LIVE fails closed when no backtest result exists for the Carry
+        evidence key ('carry_radar'). Without a mock, ResearchGate.evaluate
+        runs for real and finds no BacktestResult."""
+        gw = self._fake_gw()
+        # No patch: ResearchGate.evaluate runs for real and finds no BacktestResult.
+        with self.assertRaises(CarryError) as ctx:
+            CarryEngine.open_live(
+                self.account, self.pair, capital_pct=Decimal('10'),
+                now=self.now, gateway=gw,
+            )
+        self.assertIn('ResearchGate', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_rejected_when_only_directional_backtest_exists(self):
+        """Regression: a 'funding_squeeze' (directional) BacktestResult must NOT
+        authorize Carry LIVE. CARRY_ONLY is non-directional; only a dedicated
+        'carry_radar' backtest key can authorize it. A positive directional
+        backtest is not a Carry approval."""
+        # Create a positive, passing funding_squeeze backtest result.
+        BacktestResult.objects.create(
+            pair=self.pair,
+            strategy='funding_squeeze',
+            status='PASSED',
+            oos_net_return_pct=Decimal('10.0'),
+            oos_max_drawdown_pct=Decimal('5.0'),
+            oos_trades=50,
+            data_end=self.now,
+            engine_version='wf-v1',
+            is_oos_positive=True,
+            approved_for_live=True,
+        )
+        gw = self._fake_gw()
+        # No patch: ResearchGate.evaluate runs for real. It looks for
+        # strategy='carry_radar' and finds nothing, so it fails closed.
+        with self.assertRaises(CarryError) as ctx:
+            CarryEngine.open_live(
+                self.account, self.pair, capital_pct=Decimal('10'),
+                now=self.now, gateway=gw,
+            )
+        self.assertIn('ResearchGate', str(ctx.exception))
+        self._assert_rejected_before_gateway(gw, ctx)
+
+    def test_open_live_allowed_when_all_gates_pass(self):
+        """Positive test: all gates explicitly configured, LIVE opens successfully.
+        Verifies ResearchGate is called with the dedicated 'carry_radar' key."""
+        gw = self._fake_gw()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: ResearchGate allowed'),
+        ) as mock_eval:
+            pos = CarryEngine.open_live(
+                self.account, self.pair, capital_pct=Decimal('10'),
+                now=self.now, gateway=gw,
+            )
+        self.assertEqual(pos.mode, 'LIVE')
+        self.assertEqual(pos.status, 'OPEN')
+        self.assertGreater(len(gw.calls), 0)
+        # Verify the dedicated Carry evidence key was used, not a directional mapping.
+        mock_eval.assert_called_once()
+        call_kwargs = mock_eval.call_args
+        self.assertEqual(call_kwargs.kwargs.get('strategy'), 'carry_radar')
+
+    def test_run_carry_cli_cannot_bypass_live_gate(self):
+        """The run_carry CLI path cannot open LIVE through the bypass.
+        Denied requests produce no orders/positions."""
+        self.settings.allow_live_trading = False
+        self.settings.save()
+        with patch(
+            'apps.strategies.gate.ResearchGate.evaluate',
+            return_value=GateDecision(True, 'test: allowed'),
+        ):
+            with self.assertRaises(CommandError):
+                call_command(
+                    'run_carry',
+                    '--account', str(self.account.id),
+                    '--action', 'open',
+                    '--mode', 'live',
+                    '--pair', 'BTC/USDT:USDT',
+                )
+        self.assertEqual(CarryPosition.objects.count(), 0)
+
+    def test_paper_mode_unchanged_by_gate(self):
+        """PAPER mode is unaffected by the LIVE authorization gate."""
+        self.settings.allow_live_trading = False
+        self.settings.save()
+        # PAPER should still work even with allow_live_trading=False.
+        pos = CarryEngine.open_paper(
+            self.account, self.pair, capital_pct=Decimal('10'), now=self.now,
+        )
+        self.assertEqual(pos.mode, 'PAPER')
         self.assertEqual(pos.status, 'OPEN')
 
 

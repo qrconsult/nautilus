@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import urllib.request
@@ -15,11 +13,17 @@ import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 
 from django.conf import settings
 
+from apps.decision.ssrf_guard import build_no_redirect_opener, is_safe_public_http_url
+
 logger = logging.getLogger(__name__)
+
+# Opener that refuses all HTTP redirects. A 3xx response raises HTTPError
+# instead of being followed, so a redirect to a private address is never
+# requested (SSRF fail-closed).
+_no_redirect_opener = build_no_redirect_opener()
 
 HTML_TAG_RE = re.compile(r'<[^>]+>')
 
@@ -136,29 +140,10 @@ def _news_dir() -> Path:
     return _memory_root() / 'news'
 
 
-def _is_safe_public_http_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return False
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-        return False
-    host = parsed.hostname.lower()
-    if host in ('localhost', '127.0.0.1', '0.0.0.0', '::1'):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False
-    except ValueError:
-        try:
-            resolved = socket.gethostbyname(host)
-            ip = ipaddress.ip_address(resolved)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                return False
-        except Exception:
-            pass
-    return True
+# Backwards-compatible alias: the old private helper is now provided by the
+# shared fail-closed SSRF guard. Keep the name so existing imports and tests
+# continue to work.
+_is_safe_public_http_url = is_safe_public_http_url
 
 
 def _strip_html(text: str) -> str:
@@ -302,7 +287,10 @@ class KnowledgeSourcesService:
             url,
             headers={'User-Agent': 'NautilusTerminal/1.0 (+https://localhost)'},
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        # Use the no-redirect opener: a 3xx response raises HTTPError instead
+        # of being followed, so a redirect to a private address is never
+        # requested (SSRF fail-closed).
+        with _no_redirect_opener.open(req, timeout=8) as resp:
             raw = resp.read(2_000_000)
         articles = parse_rss_or_atom(raw, source.get('name', 'RSS'), limit=limit)
         out_dir = _news_dir()

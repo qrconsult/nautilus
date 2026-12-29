@@ -69,6 +69,7 @@ STAFF_SETTING_KEYS = frozenset({
     'telegram_bot_token',
     'telegram_chat_id',
     'telegram_alerts_enabled',
+    'max_risk_per_trade_pct',
 })
 TRADE_MODES = ('MANUAL', 'PAPER', 'LIVE')
 
@@ -125,10 +126,15 @@ def _float_or_none(value) -> float | None:
     return None if value is None else float(value)
 
 
-def _resolve_user_account(user, account_id=None):
-    """Return (accounts queryset, selected account), creating a keyless one if needed."""
+def _resolve_user_account(user, account_id=None, create_if_missing=True):
+    """Return (accounts queryset, selected account).
+
+    When create_if_missing=True (default, for POST/mutation paths), creates a
+    keyless account if none exists. When False (for GET/read-only paths),
+    never writes — returns an empty queryset and None selected account.
+    """
     accounts = ExchangeAccount.objects.filter(user=user).order_by('id')
-    if not accounts.exists():
+    if not accounts.exists() and create_if_missing:
         ExchangeAccount.objects.create(
             user=user,
             name="Bybit Futures (Сигналы)",
@@ -147,10 +153,17 @@ def _resolve_user_account(user, account_id=None):
     return accounts, selected
 
 
-def _ensure_default_pairs(account) -> object:
-    """Seed default pairs ONLY on a brand-new account with zero pairs; never resurrect user-removed pairs."""
+def _ensure_default_pairs(account, create_if_missing=True):
+    """Return active pairs for the account.
+
+    When create_if_missing=True (default, for POST/mutation paths), seeds default
+    pairs ONLY on a brand-new account with zero pairs; never resurrects user-removed pairs.
+    When False (for GET/read-only paths), never writes.
+    """
+    if account is None:
+        return TradingPair.objects.none()
     all_pairs = TradingPair.objects.filter(exchange=account)
-    if not all_pairs.exists():
+    if not all_pairs.exists() and create_if_missing:
         for symbol in ('BTC/USDT:USDT', 'ETH/USDT:USDT'):
             TradingPair.objects.get_or_create(
                 exchange=account,
@@ -162,6 +175,73 @@ def _ensure_default_pairs(account) -> object:
                 },
             )
     return TradingPair.objects.filter(exchange=account, is_active=True).order_by('symbol')
+
+
+def _get_global_settings_readonly():
+    """Get global settings without creating a row (for GET/read-only paths).
+
+    Returns an unsaved instance with model defaults if no settings row exists,
+    so GET requests never trigger the get_or_create write in get_settings().
+    """
+    settings = SystemGlobalSettings.objects.order_by('pk').first()
+    if settings is not None:
+        return settings
+    return SystemGlobalSettings(pk=1)  # unsaved — defaults only, no DB write
+
+
+def _get_risk_policy_readonly():
+    """Get active RiskSettings without creating a row (for GET/read-only paths).
+
+    Returns an unsaved instance with model defaults if no active policy exists,
+    so GET requests never trigger the create write in RiskManager.get_active_policy().
+    """
+    from apps.risk.models import RiskSettings
+    policy = RiskSettings.objects.filter(is_active=True).first()
+    if policy is not None:
+        return policy
+    return RiskSettings(name='Default Auto Policy')  # unsaved — defaults only
+
+
+def _research_gate_status_readonly(pair, global_settings, strategy: str) -> dict:
+    """Read-only equivalent of ResearchGate.status_for_pair for GET paths.
+
+    Passes global_settings explicitly to ResearchGate.evaluate() so it never
+    calls SystemGlobalSettings.get_settings() (which auto-creates a row).
+    """
+    from apps.strategies.dsr import effective_dsr, quantize_dsr
+    decision = ResearchGate.evaluate(pair, settings=global_settings, strategy=strategy)
+    result = decision.result
+    dsr = effective_dsr(result)
+    min_dsr = quantize_dsr(global_settings.min_deflated_sharpe)
+    blocked = None
+    if not decision.allowed:
+        blocked = decision.reason
+        if result and dsr is not None and min_dsr is not None and dsr < min_dsr:
+            blocked = f"DSR {dsr:.4f} < {min_dsr:.4f}: {decision.reason}"
+    return {
+        "allowed": decision.allowed,
+        "reason": decision.reason,
+        "created_at": result.created_at.isoformat() if result else None,
+        "oos_net_return_pct": float(result.oos_net_return_pct) if result else None,
+        "oos_max_drawdown_pct": float(result.oos_max_drawdown_pct) if result else None,
+        "oos_trades": result.oos_trades if result else None,
+        "deflated_sharpe": float(dsr) if dsr is not None else None,
+        "live_blocked_reason": blocked,
+    }
+
+
+def _effective_strategy_mode_readonly(global_settings) -> str:
+    """Read-only equivalent of RadarSnapshotService.effective_strategy_mode.
+
+    Queries StudioStrategy directly to avoid _ensure_imported() writes.
+    """
+    from apps.strategies.models import StudioStrategy
+    for row in StudioStrategy.objects.all():
+        cfg = row.config or {}
+        if cfg.get('active') and not cfg.get('builtin', False):
+            return 'STUDIO_ACTIVE'
+    mode = str(getattr(global_settings, 'strategy_mode', None) or 'AUTO').strip().upper()
+    return mode or 'AUTO'
 
 
 def _select_pair(pairs, symbol=None):
@@ -336,9 +416,32 @@ def _serialize_proposal(prop) -> dict:
     }
 
 
+def _check_live_authorization(user, account) -> tuple[bool, str]:
+    """Check user-level authorization for LIVE trading. Returns (allowed, reason).
+
+    Checks: profile trading_mode=LIVE, can_switch_trading_mode, account.research_only.
+    These are authorization gates — failures return 403 for explicit LIVE requests.
+    """
+    if account is not None and account.research_only:
+        return False, "LIVE-торговля запрещена для исследовательского аккаунта (research_only)."
+    if user is not None:
+        from apps.accounts.views import can_switch_trading_mode
+        profile = getattr(user, 'profile', None)
+        if profile is None:
+            profile = UserTradingProfile.objects.filter(user=user).first()
+        if profile is None or profile.trading_mode != 'LIVE':
+            return False, "LIVE-торговля требует режима LIVE в профиле пользователя."
+        if not can_switch_trading_mode(user):
+            return False, "Смена режима торговли недоступна для этого пользователя."
+    return True, ''
+
+
 def _check_live_gates(pair, global_settings) -> tuple[bool, str]:
-    if not global_settings.allow_live_trading:
-        return False, "LIVE-торговля отключена в глобальных настройках."
+    """Check ResearchGate for LIVE trading. Returns (allowed, reason).
+
+    The global allow_live_trading flag and user authorization are checked
+    separately by callers before invoking this.
+    """
     gate = ResearchGate.evaluate(
         pair,
         global_settings,
@@ -472,9 +575,11 @@ def _build_chart_overlays(account, pair, candles: list[dict]) -> tuple[list[dict
 
 @login_required
 def terminal_view(request):
-    """Render the terminal shell. Intentionally performs NO network calls."""
-    accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
-    pairs = _ensure_default_pairs(account)
+    """Render the terminal shell. Read-only: performs NO database writes and NO network calls."""
+    accounts, account = _resolve_user_account(
+        request.user, request.GET.get('account_id'), create_if_missing=False,
+    )
+    pairs = _ensure_default_pairs(account, create_if_missing=False)
     pair = _select_pair(pairs, request.GET.get('symbol'))
     is_staff = bool(request.user.is_staff)
     context = {
@@ -485,7 +590,7 @@ def terminal_view(request):
         'strategy_modes': SystemGlobalSettings.STRATEGY_MODE_CHOICES,
         'execution_modes': SystemGlobalSettings.EXECUTION_MODE_CHOICES,
         'terminal_config': {
-            'account_id': account.id,
+            'account_id': account.id if account else None,
             'symbol': pair.symbol if pair else 'BTC/USDT:USDT',
             'is_staff': is_staff,
             'username': request.user.username,
@@ -550,14 +655,18 @@ def _admitted_metrics_by_pair(pair_list: list, evaluation_time: datetime) -> tup
 @login_required
 @require_GET
 def api_terminal_bootstrap(request):
-    accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
-    pairs = _ensure_default_pairs(account)
+    accounts, account = _resolve_user_account(
+        request.user, request.GET.get('account_id'), create_if_missing=False,
+    )
+    if account is None:
+        return _error("Нет аккаунта. Создайте аккаунт через POST или настройку профиля.", 404)
+    pairs = _ensure_default_pairs(account, create_if_missing=False)
     pair = _select_pair(pairs, request.GET.get('symbol'))
 
     now = timezone.now()
     now_utc = now.astimezone(dt_timezone.utc)
-    global_settings = SystemGlobalSettings.get_settings()
-    eff_mode = RadarSnapshotService.effective_strategy_mode(global_settings)
+    global_settings = _get_global_settings_readonly()
+    eff_mode = _effective_strategy_mode_readonly(global_settings)
     pair_list = list(pairs)
     metric_by_pair, deriv_state_by_pair = _admitted_metrics_by_pair(pair_list, now_utc)
     try:
@@ -628,12 +737,19 @@ def api_terminal_bootstrap(request):
             'deriv_data_state': deriv_state_by_pair.get(p.id, 'UNAVAILABLE'),
         })
 
-    profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
-    preferences = profile.get_terminal_preferences(account.id)
+    profile = UserTradingProfile.objects.filter(user=request.user).first()
+    if profile is not None:
+        preferences = profile.get_terminal_preferences(account.id)
+    else:
+        # No profile exists — use default preferences without creating a row (GET is read-only).
+        from apps.accounts.models import UserTradingProfile as _UTP
+        default_prefs = dict(_UTP.DEFAULT_TERMINAL_PREFERENCES)
+        default_prefs['favorite_symbols'] = []
+        preferences = default_prefs
     favorite_symbols = set(preferences['favorite_symbols'])
     for row in watchlist:
         row['is_favorite'] = row['symbol'] in favorite_symbols
-    policy = RiskManager.get_active_policy()
+    policy = _get_risk_policy_readonly()
 
     open_positions = (
         Position.objects.filter(account=account, status='OPEN')
@@ -664,8 +780,8 @@ def api_terminal_bootstrap(request):
         logger.warning("Terminal influencer context unavailable: %s", exc)
         influencer_ctx = {}
 
-    gate = ResearchGate.status_for_pair(
-        pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
+    gate = _research_gate_status_readonly(
+        pair, global_settings, ResearchGate.strategy_for_mode(global_settings.strategy_mode),
     ) if pair else {'allowed': False, 'reason': 'Нет выбранной пары.'}
 
     payload = {
@@ -721,8 +837,12 @@ def api_terminal_bootstrap(request):
 @login_required
 @require_GET
 def api_terminal_chart(request):
-    accounts, account = _resolve_user_account(request.user, request.GET.get('account_id'))
-    pairs = _ensure_default_pairs(account)
+    accounts, account = _resolve_user_account(
+        request.user, request.GET.get('account_id'), create_if_missing=False,
+    )
+    if account is None:
+        return _error("Нет аккаунта. Создайте аккаунт через POST или настройку профиля.", 404)
+    pairs = _ensure_default_pairs(account, create_if_missing=False)
     symbol = request.GET.get('symbol')
     if symbol:
         pair = (
@@ -741,14 +861,26 @@ def api_terminal_chart(request):
             400,
         )
 
-    profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
-    preferences = profile.get_terminal_preferences()
+    profile = UserTradingProfile.objects.filter(user=request.user).first()
+    if profile is not None:
+        preferences = profile.get_terminal_preferences()
+    else:
+        # No profile exists — use default preferences without creating a row (GET is read-only).
+        from apps.accounts.models import UserTradingProfile as _UTP
+        preferences = dict(_UTP.DEFAULT_TERMINAL_PREFERENCES)
+        preferences['favorite_symbols'] = []
     raw_indicators = request.GET.get('indicators')
     if raw_indicators is None:
         indicators = preferences['indicators']
     else:
         indicators = [k.strip() for k in raw_indicators.split(',') if k.strip() in ALLOWED_INDICATORS]
-    fetch = request.GET.get('fetch', '1') != '0'
+    # GET is strictly read-only: reject any fetch request. Fetching must go through POST/background.
+    fetch_param = request.GET.get('fetch')
+    if fetch_param not in (None, '', '0'):
+        return _error(
+            "Fetching data via GET is not allowed. Use POST/background paths to refresh market data.",
+            400,
+        )
     raw_limit = request.GET.get('limit')
     try:
         chart_limit = max(50, min(int(raw_limit), 5000)) if raw_limit is not None else 2000
@@ -757,7 +889,7 @@ def api_terminal_chart(request):
 
     try:
         payload = dict(compute_chart_payload(
-            pair, timeframe, indicators, limit=chart_limit, fetch_if_missing=fetch,
+            pair, timeframe, indicators, limit=chart_limit, fetch_if_missing=False,
         ))
     except ValueError as exc:
         return _error(exc, 400)
@@ -772,20 +904,22 @@ def api_terminal_chart(request):
     from apps.market_data.quality import evaluation_cache
     from apps.strategies.resolver import evaluate_active_strategy
 
-    global_settings = SystemGlobalSettings.get_settings()
+    global_settings = _get_global_settings_readonly()
     with evaluation_cache():
         try:
-            signal = _json_safe(evaluate_active_strategy(pair, account, global_settings))
+            signal = _json_safe(evaluate_active_strategy(
+                pair, account, global_settings, readonly=True,
+            ))
         except Exception as exc:
             logger.warning("Terminal strategy snapshot failed for %s: %s", pair.symbol, exc)
             signal = {'action': 'HOLD', 'reason': str(exc)}
 
-        gate = ResearchGate.status_for_pair(
-            pair, strategy=ResearchGate.strategy_for_mode(global_settings.strategy_mode),
+        gate = _research_gate_status_readonly(
+            pair, global_settings, ResearchGate.strategy_for_mode(global_settings.strategy_mode),
         )
         arbiter = SignalArbiter.evaluate(signal, account=account, use_remote_embeddings=False)
         snapshot = get_pair_market_snapshot(pair)
-        policy = RiskManager.get_active_policy()
+        policy = _get_risk_policy_readonly()
         trade_card = _json_safe(
             build_trade_decision_card(pair, account, policy, signal, arbiter, snapshot)
         )
@@ -1123,10 +1257,22 @@ def _take_signal(data: dict, user, global_settings) -> JsonResponse:
             return _error("Для SHORT стоп-лосс должен быть выше цены входа.", 400)
 
         target_mode = data.get('mode') if data.get('mode') in TRADE_MODES else proposal.mode
+        explicit_live_requested = data.get('mode') == 'LIVE'
         if target_mode == 'LIVE':
-            allowed, reason = _check_live_gates(proposal.pair, global_settings)
-            if not allowed:
-                return _error(reason, 400)
+            # Step 1: global allow_live_trading flag → 400 (global config gate)
+            if not global_settings.allow_live_trading:
+                return _error("LIVE-торговля отключена в глобальных настройках.", 400)
+            # Step 2: authorization check (profile, can_switch, research_only) → 403 for explicit requests
+            auth_ok, auth_reason = _check_live_authorization(user, proposal.account)
+            if not auth_ok:
+                if explicit_live_requested:
+                    return _error(auth_reason, 403)
+                target_mode = 'PAPER'
+            else:
+                # Step 3: ResearchGate → 400 on failure
+                allowed, reason = _check_live_gates(proposal.pair, global_settings)
+                if not allowed:
+                    return _error(reason, 400)
 
         if proposal.mode == 'MANUAL' and not manual_card_passes(proposal, global_settings, timezone.now()):
             return _error('Карточка не прошла проверку. Доступно только наблюдение.', 400)
@@ -1171,9 +1317,32 @@ def _open_trade(data: dict, account, profile, global_settings) -> JsonResponse:
         return _error("Укажите направление LONG или SHORT.", 400)
 
     default_mode = profile.get_terminal_preferences()['trade_mode']
-    mode = data.get('mode') if data.get('mode') in TRADE_MODES else default_mode
-    if mode not in TRADE_MODES:
-        mode = 'MANUAL'
+    requested_mode = data.get('mode') if data.get('mode') in TRADE_MODES else None
+    explicit_live_requested = requested_mode == 'LIVE'
+
+    if requested_mode:
+        mode = requested_mode
+    else:
+        mode = default_mode
+        if mode not in TRADE_MODES:
+            mode = 'MANUAL'
+
+    # Fail-closed: if mode resolves to LIVE, all gates must pass.
+    if mode == 'LIVE':
+        # Step 1: global allow_live_trading flag → 400 (global config gate)
+        if not global_settings.allow_live_trading:
+            return _error("LIVE-торговля отключена в глобальных настройках.", 400)
+        # Step 2: authorization check (profile, can_switch, research_only) → 403 for explicit requests
+        auth_ok, auth_reason = _check_live_authorization(account.user, account)
+        if not auth_ok:
+            if explicit_live_requested:
+                return _error(auth_reason, 403)
+            mode = 'PAPER'  # derived LIVE from profile but not authorized → fall back to PAPER
+        else:
+            # Step 3: ResearchGate → 400 on failure
+            allowed, reason = _check_live_gates(pair, global_settings)
+            if not allowed:
+                return _error(reason, 400)
 
     try:
         entry = _to_decimal(data.get('entry_price'), 'entry_price')
@@ -1216,11 +1385,6 @@ def _open_trade(data: dict, account, profile, global_settings) -> JsonResponse:
             "Авто-расчёт объёма дал 0 (проверьте депозит, риск и минимальный notional пары).",
             400,
         )
-
-    if mode == 'LIVE':
-        allowed, reason = _check_live_gates(pair, global_settings)
-        if not allowed:
-            return _error(reason, 400)
 
     try:
         pos = ExecutionEngine.open_position(
@@ -1332,11 +1496,13 @@ def _update_settings(data: dict, user, account) -> JsonResponse:
                 account,
                 balance_raw=data.get('balance_usdt') if 'balance_usdt' in data else None,
                 risk_pct_raw=data.get('max_risk_per_trade_pct') if 'max_risk_per_trade_pct' in data else None,
-                can_edit_global_risk=True,
+                can_edit_global_risk=user.is_staff,
             )
             updated.extend(risk_updated)
         except ValueError as exc:
             return _error(exc, 400)
+        except PermissionError as exc:
+            return _error(exc, 403)
 
     if user.is_staff:
         if 'execution_mode' in data:

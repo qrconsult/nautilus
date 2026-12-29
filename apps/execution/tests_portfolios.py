@@ -45,7 +45,7 @@ class PortfoliosUiTests(TestCase):
         )
         self.portfolio = Portfolio.objects.create(
             name='P1', const_weight_max=Decimal('0.40'),
-            min_strategies=2, max_strategies=6,
+            min_strategies=2, max_strategies=6, owner=self.user,
         )
 
     def grant(self, *codenames):
@@ -274,3 +274,328 @@ class PortfoliosUiTests(TestCase):
         response = self.client.get('/overview/')
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Портфели (B2)')
+
+    # --- M-10 Phase B1b: dashboard passes request.user to portfolio_kpis ---
+
+    def test_dashboard_passes_request_user_to_portfolio_kpis(self):
+        """Dashboard must call portfolio_kpis(user=request.user).
+
+        Deterministic: mocks portfolio_kpis to prove the call and the
+        resulting context, without depending on downstream PAPER fixtures.
+        """
+        from unittest.mock import patch
+        profile, _ = UserTradingProfile.objects.get_or_create(user=self.user)
+        profile.has_completed_onboarding = True
+        profile.save(update_fields=['has_completed_onboarding'])
+        self.client.force_login(self.user)
+        with patch(
+            'apps.strategies.portfolio_paper.portfolio_kpis'
+        ) as mock_kpis:
+            mock_kpis.return_value = {
+                'portfolios_count': 0,
+                'allocated_count': 0,
+                'total_allocated_pct': Decimal('0'),
+                'paper_equity': 0.0,
+                'paper_pnl': 0.0,
+                'paper_max_drawdown_pct': 0.0,
+                'paper_errors': 0,
+            }
+            response = self.client.get('/overview/')
+        self.assertEqual(response.status_code, 200)
+        mock_kpis.assert_called_once()
+        # Verify request.user was passed as the user argument
+        call_kwargs = mock_kpis.call_args
+        self.assertIn('user', call_kwargs[1])
+        self.assertEqual(call_kwargs[1]['user'], self.user)
+        # Verify the mocked KPIs made it into the context
+        self.assertEqual(
+            response.context['portfolio_kpis']['portfolios_count'], 0
+        )
+
+    # --- M-10 Phase A: owner-scoped access control ---
+
+    def test_non_staff_sees_only_own_portfolios_in_list(self):
+        """Non-staff user sees only portfolios they own in the list page."""
+        other_user = User.objects.create_user(username='u2', password='x')
+        other_portfolio = Portfolio.objects.create(
+            name='P_other', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=other_user,
+        )
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        self.client.force_login(self.user)
+        response = self.client.get('/portfolios/')
+        self.assertEqual(response.status_code, 200)
+        items = response.context['items']
+        portfolio_names = [item['portfolio'].name for item in items]
+        self.assertIn('P1', portfolio_names)
+        self.assertNotIn('P_other', portfolio_names)
+        self.assertNotIn('P_legacy', portfolio_names)
+
+    def test_staff_sees_all_portfolios_in_list(self):
+        """Staff user sees all portfolios including legacy owner=NULL rows."""
+        staff_user = User.objects.create_user(
+            username='staff', password='x', is_staff=True,
+        )
+        other_user = User.objects.create_user(username='u2', password='x')
+        Portfolio.objects.create(
+            name='P_other', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=other_user,
+        )
+        Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        self.client.force_login(staff_user)
+        response = self.client.get('/portfolios/')
+        self.assertEqual(response.status_code, 200)
+        items = response.context['items']
+        portfolio_names = [item['portfolio'].name for item in items]
+        self.assertIn('P1', portfolio_names)
+        self.assertIn('P_other', portfolio_names)
+        self.assertIn('P_legacy', portfolio_names)
+
+    def test_non_staff_cannot_access_other_users_paper(self):
+        """Non-staff gets 404 when accessing another user's portfolio PAPER."""
+        other_user = User.objects.create_user(username='u2', password='x')
+        other_portfolio = Portfolio.objects.create(
+            name='P_other', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=other_user,
+        )
+        self.client.force_login(self.user)
+        response = self.client.get(
+            f'/api/portfolios/{other_portfolio.pk}/paper/'
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_non_staff_cannot_access_legacy_null_paper(self):
+        """Non-staff gets 404 when accessing legacy owner=NULL portfolio PAPER."""
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        self.client.force_login(self.user)
+        response = self.client.get(
+            f'/api/portfolios/{legacy_portfolio.pk}/paper/'
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_staff_can_access_any_paper(self):
+        """Staff can access PAPER for any portfolio including legacy NULL.
+
+        Deterministic: mocks portfolio_paper_snapshot so the test proves
+        the owner gate allows staff, not downstream PAPER behavior.
+        """
+        from unittest.mock import patch
+        staff_user = User.objects.create_user(
+            username='staff', password='x', is_staff=True,
+        )
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        self.client.force_login(staff_user)
+        with patch(
+            'apps.execution.portfolio_views.portfolio_paper_snapshot'
+        ) as mock_snapshot:
+            mock_snapshot.return_value = {'positions': [], 'metrics': {}}
+            response = self.client.get(
+                f'/api/portfolios/{legacy_portfolio.pk}/paper/'
+            )
+        self.assertEqual(response.status_code, 200)
+        mock_snapshot.assert_called_once()
+
+    def test_non_staff_cannot_allocate_other_users_portfolio(self):
+        """Non-staff gets 404 when trying to allocate another user's portfolio."""
+        self.grant('add_portfolio')
+        other_user = User.objects.create_user(username='u2', password='x')
+        other_portfolio = Portfolio.objects.create(
+            name='P_other', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=other_user,
+        )
+        versions = self.make_versions()
+        self.client.force_login(self.user)
+        payload = {
+            'portfolio_id': other_portfolio.pk,
+            'version_ids': [str(v.pk) for v in versions],
+            'method': 'M1',
+            'confirm': True,
+        }
+        response = self.post_allocate(payload)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(PortfolioMembership.objects.count(), 0)
+
+    def test_non_staff_cannot_allocate_legacy_null_portfolio(self):
+        """Non-staff gets 404 when trying to allocate legacy owner=NULL portfolio."""
+        self.grant('add_portfolio')
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        versions = self.make_versions()
+        self.client.force_login(self.user)
+        payload = {
+            'portfolio_id': legacy_portfolio.pk,
+            'version_ids': [str(v.pk) for v in versions],
+            'method': 'M1',
+            'confirm': True,
+        }
+        response = self.post_allocate(payload)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(PortfolioMembership.objects.count(), 0)
+
+    def test_staff_can_allocate_any_portfolio(self):
+        """Staff with permission can allocate any portfolio including legacy NULL.
+
+        Deterministic: mocks PortfolioService.allocate so the test proves
+        the owner gate allows staff, not downstream B2 validation.
+        """
+        from unittest.mock import patch
+        staff_user = User.objects.create_user(
+            username='staff', password='x', is_staff=True,
+        )
+        staff_user.user_permissions.add(
+            Permission.objects.get(codename='add_portfolio')
+        )
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        versions = self.make_versions()
+        self.client.force_login(staff_user)
+        payload = {
+            'portfolio_id': legacy_portfolio.pk,
+            'version_ids': [str(v.pk) for v in versions],
+            'method': 'M1',
+            'confirm': True,
+        }
+        with patch(
+            'apps.execution.portfolio_views.PortfolioService'
+        ) as mock_service:
+            mock_event = type('obj', (object,), {'pk': 1})()
+            mock_service.allocate.return_value = {
+                'method': 'M1',
+                'weights_pct': [Decimal('50.00'), Decimal('50.00')],
+                'event': mock_event,
+            }
+            response = self.post_allocate(payload)
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data['ok'])
+        mock_service.allocate.assert_called_once()
+        # Verify actor was passed as the staff user
+        call_kwargs = mock_service.allocate.call_args
+        self.assertEqual(call_kwargs[1]['actor'], staff_user)
+
+    def test_service_allocate_rejects_actor_owner_mismatch(self):
+        """Direct PortfolioService.allocate rejects actor/owner mismatch."""
+        from apps.strategies.portfolio_service import PortfolioService
+        from apps.strategies.portfolio_alloc import ConstraintViolationError
+        other_user = User.objects.create_user(username='u2', password='x')
+        versions = self.make_versions()
+        with self.assertRaises(ConstraintViolationError):
+            PortfolioService.allocate(
+                self.portfolio, versions, 'M1', actor=other_user,
+            )
+        self.assertEqual(PortfolioMembership.objects.count(), 0)
+
+    def test_service_allocate_rejects_actor_none_for_owned(self):
+        """Direct PortfolioService.allocate rejects actor=None for owned portfolio."""
+        from apps.strategies.portfolio_service import PortfolioService
+        from apps.strategies.portfolio_alloc import ConstraintViolationError
+        versions = self.make_versions()
+        with self.assertRaises(ConstraintViolationError):
+            PortfolioService.allocate(
+                self.portfolio, versions, 'M1', actor=None,
+            )
+        self.assertEqual(PortfolioMembership.objects.count(), 0)
+
+    def test_service_allocate_rejects_non_staff_for_legacy_null(self):
+        """Direct PortfolioService.allocate rejects non-staff for legacy NULL portfolio."""
+        from apps.strategies.portfolio_service import PortfolioService
+        from apps.strategies.portfolio_alloc import ConstraintViolationError
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        versions = self.make_versions()
+        with self.assertRaises(ConstraintViolationError):
+            PortfolioService.allocate(
+                legacy_portfolio, versions, 'M1', actor=self.user,
+            )
+        self.assertEqual(PortfolioMembership.objects.count(), 0)
+
+    def test_service_allocate_allows_staff_for_legacy_null(self):
+        """Direct PortfolioService.allocate allows staff on legacy NULL portfolio.
+
+        Deterministic: mocks downstream B2 validation so the test proves
+        the owner gate allows staff, not downstream behavior.
+        """
+        from unittest.mock import patch
+        from apps.strategies.portfolio_service import PortfolioService
+        staff_user = User.objects.create_user(
+            username='staff', password='x', is_staff=True,
+        )
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        versions = self.make_versions()
+        with patch.object(
+            PortfolioService, '_validate_observations'
+        ), patch.object(
+            PortfolioService, '_compute_weights'
+        ) as mock_compute, patch.object(
+            PortfolioService, '_check_uniqueness'
+        ):
+            mock_compute.return_value = (
+                [Decimal('0.3334'), Decimal('0.3333'), Decimal('0.3333')],
+                {},
+            )
+            # Also mock the StrategyLifecycleService evidence check
+            with patch(
+                'apps.strategies.portfolio_service.StrategyLifecycleService'
+            ):
+                result = PortfolioService.allocate(
+                    legacy_portfolio, versions, 'M1', actor=staff_user,
+                )
+        self.assertEqual(result['method'], 'M1')
+        self.assertEqual(PortfolioMembership.objects.count(), 3)
+
+    def test_service_allocate_allows_actor_none_for_legacy_null(self):
+        """Trusted internal path: actor=None allowed on legacy NULL portfolio.
+
+        Deterministic: mocks downstream B2 validation so the test proves
+        the owner gate allows the trusted internal actor=None path.
+        """
+        from unittest.mock import patch
+        from apps.strategies.portfolio_service import PortfolioService
+        legacy_portfolio = Portfolio.objects.create(
+            name='P_legacy', const_weight_max=Decimal('0.40'),
+            min_strategies=2, max_strategies=6, owner=None,
+        )
+        versions = self.make_versions()
+        with patch.object(
+            PortfolioService, '_validate_observations'
+        ), patch.object(
+            PortfolioService, '_compute_weights'
+        ) as mock_compute, patch.object(
+            PortfolioService, '_check_uniqueness'
+        ):
+            mock_compute.return_value = (
+                [Decimal('0.3334'), Decimal('0.3333'), Decimal('0.3333')],
+                {},
+            )
+            with patch(
+                'apps.strategies.portfolio_service.StrategyLifecycleService'
+            ):
+                result = PortfolioService.allocate(
+                    legacy_portfolio, versions, 'M1', actor=None,
+                )
+        self.assertEqual(result['method'], 'M1')
+        self.assertEqual(PortfolioMembership.objects.count(), 3)
+        # Event should record empty actor for trusted internal path
+        event = PortfolioEvent.objects.get()
+        self.assertEqual(event.new_value['actor'], '')

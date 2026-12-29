@@ -9,13 +9,47 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Load .env
 load_dotenv(BASE_DIR / '.env')
 
-DEBUG = os.getenv('DEBUG', 'True').lower() == 'true'
+# ---------------------------------------------------------------------------
+# Local/test mode marker (H-05 secret configuration hardening).
+#
+# LOCAL_DEV_MODE is True only for explicit local development
+# (NAUTILUS_LOCAL_DEV=1) or test runs ('test' in sys.argv / pytest imported).
+# In this mode the legacy defaults are preserved: DEBUG defaults to True,
+# the known development SECRET_KEY fallback is allowed, and apps.core.crypto
+# may derive a Fernet key from SECRET_KEY. Outside local/test mode everything
+# fails closed (see SECRET_KEY / FIELD_ENCRYPTION_KEY below).
+# ---------------------------------------------------------------------------
+NAUTILUS_LOCAL_DEV = os.getenv('NAUTILUS_LOCAL_DEV', '').strip().lower() in ('1', 'true', 'yes')
+_IS_TEST_RUN = 'test' in sys.argv or 'pytest' in sys.modules
+LOCAL_DEV_MODE = NAUTILUS_LOCAL_DEV or _IS_TEST_RUN
+
+# Outside local/test mode DEBUG must default to False.
+DEBUG = os.getenv('DEBUG', 'True' if LOCAL_DEV_MODE else 'False').lower() == 'true'
+
+# Known development fallback — never accepted outside local/test mode.
+DEV_SECRET_KEY_FALLBACK = 'django-insecure-dev-key-crypto-combine-2026'
+# Concrete minimum strength check: Django's own startproject generates
+# 50-character SECRET_KEY values; shorter keys are rejected outside
+# local/test mode.
+MIN_SECRET_KEY_LENGTH = 50
+
 SECRET_KEY = os.getenv('SECRET_KEY')
 if not SECRET_KEY:
-    if DEBUG:
-        SECRET_KEY = 'django-insecure-dev-key-crypto-combine-2026'
+    if LOCAL_DEV_MODE:
+        SECRET_KEY = DEV_SECRET_KEY_FALLBACK
     else:
-        raise RuntimeError('SECRET_KEY must be configured when DEBUG=False.')
+        raise RuntimeError('SECRET_KEY must be configured outside local/test mode.')
+elif not LOCAL_DEV_MODE:
+    if SECRET_KEY == DEV_SECRET_KEY_FALLBACK:
+        raise RuntimeError(
+            'SECRET_KEY is the known development fallback; '
+            'set a strong secret outside local/test mode.'
+        )
+    if len(SECRET_KEY) < MIN_SECRET_KEY_LENGTH:
+        raise RuntimeError(
+            f'SECRET_KEY must be at least {MIN_SECRET_KEY_LENGTH} characters '
+            'outside local/test mode.'
+        )
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -161,6 +195,13 @@ LOGOUT_REDIRECT_URL = '/login/'
 # FERNET_KEY обязателен в продакшене (ключ шифрования API-секретов вне БД).
 # Сгенерировать: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 FIELD_ENCRYPTION_KEY = os.getenv('FERNET_KEY', '')
+# Fail fast at startup outside local/test mode: stored secrets must not be
+# encrypted with a key derived from SECRET_KEY (H-05).
+if not LOCAL_DEV_MODE and not FIELD_ENCRYPTION_KEY:
+    raise RuntimeError(
+        'FERNET_KEY must be configured outside local/test mode '
+        '(field encryption key for stored secrets).'
+    )
 
 # Logging configuration with live memory buffer for web console
 LOGGING = {

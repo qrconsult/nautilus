@@ -323,12 +323,19 @@ class LabJobManager:
             DEFAULT_ARB_EXCHANGES,
             DEFAULT_ARB_SYMBOLS,
             CrossExchangeArbitrageScanner,
+            validate_arb_symbol,
+            validate_arb_symbols,
         )
         from apps.strategies.models import ArbScan
 
         params = job.params_json if isinstance(job.params_json, dict) else {}
         exchanges = cls._arb_list_param(params.get('exchanges'), DEFAULT_ARB_EXCHANGES, 8)
         symbols = cls._arb_list_param(params.get('symbols'), DEFAULT_ARB_SYMBOLS, 15)
+        # Defense in depth: validate job params before scanner invocation (H-04).
+        try:
+            symbols = validate_arb_symbols(symbols)
+        except ValueError as exc:
+            raise ValueError(f"Invalid symbols in job params: {exc}")
         try:
             notional = float(params.get('notional_usd') or 1000.0)
         except (TypeError, ValueError):
@@ -345,6 +352,19 @@ class LabJobManager:
             raise ValueError("Сканер арбитража вернул некорректный результат.")
 
         payload = dict(result)
+        # Defense in depth: validate scanner result symbol fields before persisting (H-04).
+        try:
+            result_symbols = payload.get('symbols')
+            if isinstance(result_symbols, (list, tuple)):
+                validate_arb_symbols(result_symbols)
+            for opp in (payload.get('price_opportunities') or []):
+                if isinstance(opp, dict) and opp.get('symbol'):
+                    validate_arb_symbol(str(opp['symbol']))
+            for opp in (payload.get('funding_opportunities') or []):
+                if isinstance(opp, dict) and opp.get('symbol'):
+                    validate_arb_symbol(str(opp['symbol']))
+        except ValueError as exc:
+            raise ValueError(f"Invalid symbol in scanner result: {exc}")
         raw_errors = payload.get('exchange_errors')
         errors = dict(raw_errors) if isinstance(raw_errors, dict) else {}
         payload['exchange_errors'] = errors

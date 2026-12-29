@@ -156,18 +156,25 @@ class KnowledgeJobManager:
     STALE_AFTER_MINUTES = 30
 
     @classmethod
-    def reap_stale(cls) -> int:
+    def reap_stale(cls, user_id: int | None = None) -> int:
         """Пометить брошенные задачи как FAILED и вернуть их количество.
 
         Задача, чей поток умер вместе с процессом, остаётся в статусе RUNNING
         навсегда: страница продолжает опрашивать её каждые пару секунд и
-        показывает «выполняется». Поэтому чистим не только при постановке
-        новой задачи, но и при каждом опросе статуса.
+        показывает «выполняется». Поэтому чистим при постановке новой задачи.
+        GET-запросы статуса больше не вызывают reap_stale.
+
+        `user_id` ограничивает чистку задачами конкретного пользователя.
+        `None` означает доверенного вызывающего (глобальная чистка),
+        например фоновый воркер или staff.
         """
+        qs = KnowledgeSyncJob.objects.filter(status__in=('QUEUED', 'RUNNING'))
+        if user_id is not None:
+            qs = qs.filter(created_by_id=user_id)
         cutoff = timezone.now() - timedelta(minutes=cls.STALE_AFTER_MINUTES)
         stale_ids = [
             job.id
-            for job in KnowledgeSyncJob.objects.filter(status__in=('QUEUED', 'RUNNING'))
+            for job in qs
             if (job.updated_at or job.started_at or cutoff) < cutoff
         ]
         if not stale_ids:
@@ -199,10 +206,13 @@ class KnowledgeJobManager:
         }
 
     @classmethod
-    def list_recent(cls, limit: int = 5) -> list[dict]:
+    def list_recent(cls, limit: int = 5, user_id: int | None = None) -> list[dict]:
+        qs = KnowledgeSyncJob.objects.order_by('-started_at')
+        if user_id is not None:
+            qs = qs.filter(created_by_id=user_id)
         return [
             cls.serialize_job(j)
-            for j in KnowledgeSyncJob.objects.order_by('-started_at')[:limit]
+            for j in qs[:limit]
         ]
 
     @classmethod
@@ -219,12 +229,15 @@ class KnowledgeJobManager:
         event_keys: list[str] | None = None,
         video_ids: list[str] | None = None,
     ) -> tuple[KnowledgeSyncJob, bool]:
-        cls.reap_stale()
-        fresh_jobs = list(
-            KnowledgeSyncJob.objects.filter(
-                status__in=('QUEUED', 'RUNNING'),
-            ).order_by('-started_at')
+        cls.reap_stale(user_id=user_id)
+        active_qs = KnowledgeSyncJob.objects.filter(
+            status__in=('QUEUED', 'RUNNING'),
         )
+        if user_id is not None:
+            # Пользователь видит только свои активные задачи: не reap'ит
+            # и не переиспользует чужие активные jobs.
+            active_qs = active_qs.filter(created_by_id=user_id)
+        fresh_jobs = list(active_qs.order_by('-started_at'))
 
         for active in fresh_jobs:
             if _jobs_conflict(active, kind, source_id):

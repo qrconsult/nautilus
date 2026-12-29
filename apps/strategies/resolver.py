@@ -195,15 +195,31 @@ def evaluate_active_strategy(
     global_settings: SystemGlobalSettings | None = None,
     timeframe: str | None = None,
     strategy_mode: str | None = None,
-    *, manual: bool = False,
+    *,
+    manual: bool = False,
+    readonly: bool = False,
 ) -> dict:
-    """Evaluate active strategy cleanly across built-in modes and Strategy Studio."""
+    """Evaluate active strategy cleanly across built-in modes and Strategy Studio.
+
+    When readonly=True, never triggers StrategyStudioService._ensure_imported()
+    writes (safe for GET request paths).
+    """
     gs = global_settings or SystemGlobalSettings.get_settings()
     manual = manual or gs.execution_mode == 'SIGNALS'
     explicit_tf = timeframe if timeframe in VALID_RADAR_TIMEFRAMES else None
     mode = (strategy_mode or gs.strategy_mode or 'AUTO').upper()
 
-    active_studio = StrategyStudioService.get_active_strategy()
+    if readonly:
+        # Read-only: query StudioStrategy directly without triggering _ensure_imported() writes.
+        from apps.strategies.models import StudioStrategy
+        active_studio = None
+        for row in StudioStrategy.objects.all():
+            cfg = row.config or {}
+            if cfg.get('active'):
+                active_studio = cfg
+                break
+    else:
+        active_studio = StrategyStudioService.get_active_strategy()
     use_studio = mode != 'WATCHLIST' and (
         mode == 'STUDIO_ACTIVE'
         or (strategy_mode is None and active_studio and not active_studio.get('builtin', False))

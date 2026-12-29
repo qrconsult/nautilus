@@ -75,6 +75,34 @@ class PortfolioService:
         now = now_utc or timezone.now()
         with transaction.atomic():
             locked = Portfolio.objects.select_for_update().get(pk=portfolio.pk)
+            # Owner-scoped access control (M-10 Phase A correction):
+            # - Owned portfolio (owner_id set): actor must be the owner or staff.
+            #   actor=None can never authorize an owned portfolio (fail-closed).
+            # - Legacy owner=NULL portfolio: actor=None is allowed as the
+            #   explicitly trusted internal service path (existing B2 internal
+            #   callers omit actor). A staff actor is also allowed. Any
+            #   non-None non-staff actor is rejected (fail-closed).
+            #   No HTTP caller can supply actor=None: the view always passes
+            #   request.user and already rejects non-staff legacy rows.
+            if locked.owner_id is not None:
+                if actor is None:
+                    raise ConstraintViolationError(
+                        'Allocation rejected: actor=None cannot authorize an '
+                        'owned portfolio (fail-closed).'
+                    )
+                if locked.owner_id != actor.id and not actor.is_staff:
+                    raise ConstraintViolationError(
+                        'Allocation rejected: actor does not own this portfolio '
+                        'and is not staff (fail-closed).'
+                    )
+            else:
+                # Legacy owner=NULL row: trusted internal path (actor=None)
+                # or staff actor allowed; non-staff actor rejected.
+                if actor is not None and not actor.is_staff:
+                    raise ConstraintViolationError(
+                        'Allocation rejected: legacy owner=NULL portfolio '
+                        'rejects non-staff actor (fail-closed).'
+                    )
             if locked.status != 'DRAFT':
                 raise ImmutableVersionError(
                     'Allocation is allowed only for DRAFT portfolios.'

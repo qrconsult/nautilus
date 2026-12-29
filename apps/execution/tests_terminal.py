@@ -415,8 +415,23 @@ class TerminalApiTests(TestCase):
         self.assertIn('LIVE', response.json()['error'])
         self.assertEqual(Position.objects.count(), 0)
 
+        # Global gate passes, but user profile is PAPER (not LIVE) → 403 fail-closed
         gs.allow_live_trading = True
         gs.save(update_fields=['allow_live_trading'])
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id, 'symbol': 'BTC/USDT:USDT',
+            'side': 'LONG', 'mode': 'LIVE', 'entry_price': '100', 'stop_loss': '95',
+            'size_usd': '100',
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('профиле', response.json()['error'])
+        self.assertEqual(Position.objects.count(), 0)
+
+        # Now set profile to LIVE and make user staff so can_switch_trading_mode passes
+        self.profile.trading_mode = 'LIVE'
+        self.profile.save(update_fields=['trading_mode'])
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
         # No BacktestResult exists -> ResearchGate must refuse even on testnet.
         response = self._action({
             'action': 'open_trade', 'account_id': self.account.id, 'symbol': 'BTC/USDT:USDT',
@@ -439,14 +454,23 @@ class TerminalApiTests(TestCase):
     # ---------- 9. Staff-only global settings ----------
 
     def test_non_staff_cannot_update_global_settings(self):
+        # Non-staff balance-only update still works
         response = self._action({
             'action': 'update_settings', 'account_id': self.account.id,
-            'balance_usdt': '2500.00', 'max_risk_per_trade_pct': '1.5',
+            'balance_usdt': '2500.00',
         })
         self.assertEqual(response.status_code, 200, response.content)
         self.account.refresh_from_db()
         self.assertEqual(self.account.balance_usdt, Decimal('2500.00'))
-        self.assertEqual(RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, Decimal('1.50'))
+
+        # Non-staff with max_risk_per_trade_pct → 403 (now in STAFF_SETTING_KEYS)
+        response = self._action({
+            'action': 'update_settings', 'account_id': self.account.id,
+            'max_risk_per_trade_pct': '1.5',
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('staff', response.json()['error'])
+        self.assertEqual(RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, Decimal('1.00'))
 
         gs = SystemGlobalSettings.get_settings()
         original_mode, original_strategy = gs.execution_mode, gs.strategy_mode
@@ -465,11 +489,13 @@ class TerminalApiTests(TestCase):
         response = self._action({
             'action': 'update_settings', 'account_id': self.account.id,
             'execution_mode': 'SIGNALS', 'strategy_mode': 'TRIPLE_SUPERTREND',
+            'max_risk_per_trade_pct': '1.5',
         })
         self.assertEqual(response.status_code, 200, response.content)
         gs.refresh_from_db()
         self.assertEqual(gs.execution_mode, 'SIGNALS')
         self.assertEqual(gs.strategy_mode, 'TRIPLE_SUPERTREND')
+        self.assertEqual(RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, Decimal('1.50'))
 
         # Verify terminal page and bootstrap expose all strategy_modes from SystemGlobalSettings
         page = self.client.get(f'/?account_id={self.account.id}')
@@ -480,6 +506,130 @@ class TerminalApiTests(TestCase):
         self.assertEqual(boot.status_code, 200)
         boot_modes = [m['value'] for m in boot.json()['global_settings']['strategy_modes']]
         self.assertEqual(boot_modes, [c[0] for c in SystemGlobalSettings.STRATEGY_MODE_CHOICES])
+
+    # ---------- 9b. H-01/H-02 security regression tests ----------
+
+    @patch('apps.execution.services.ExecutionEngine.open_position')
+    def test_nonstaff_open_trade_mode_live_forbidden(self, mock_open_position):
+        """H-01a: non-staff with PAPER profile sending mode=LIVE must get 403."""
+        # Ensure global gates would pass (allow_live_trading=True)
+        gs = SystemGlobalSettings.get_settings()
+        gs.allow_live_trading = True
+        gs.save(update_fields=['allow_live_trading'])
+        # User profile is PAPER (set in setUp), account is not research_only
+        self.assertEqual(self.profile.trading_mode, 'PAPER')
+        self.assertFalse(self.account.research_only)
+
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id,
+            'symbol': 'BTC/USDT:USDT', 'side': 'LONG', 'mode': 'LIVE',
+            'entry_price': '100.00', 'stop_loss': '95.00', 'size_usd': '100.00',
+        })
+        self.assertEqual(response.status_code, 403)
+        mock_open_position.assert_not_called()
+        self.assertEqual(Position.objects.count(), 0)
+
+    @patch('apps.execution.services.ExecutionEngine.open_position')
+    def test_nonstaff_take_signal_mode_live_forbidden(self, mock_open_position):
+        """H-01b: non-staff take_signal with mode=LIVE must get 403, proposal stays PENDING."""
+        gs = SystemGlobalSettings.get_settings()
+        gs.allow_live_trading = True
+        gs.save(update_fields=['allow_live_trading'])
+        proposal = self._proposal(mode='PAPER')
+
+        response = self._action({
+            'action': 'take_signal', 'account_id': self.account.id,
+            'proposal_id': proposal.id, 'mode': 'LIVE',
+        })
+        self.assertEqual(response.status_code, 403)
+        mock_open_position.assert_not_called()
+        proposal.refresh_from_db()
+        self.assertEqual(proposal.status, 'PENDING')
+        self.assertEqual(Position.objects.count(), 0)
+
+    def test_nonstaff_update_settings_risk_forbidden_balance_only_works(self):
+        """H-02c: non-staff max_risk_per_trade_pct → 403; balance-only works; staff risk works."""
+        original_risk = RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct
+
+        # Non-staff with max_risk_per_trade_pct → 403
+        response = self._action({
+            'action': 'update_settings', 'account_id': self.account.id,
+            'max_risk_per_trade_pct': '2.0',
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, original_risk,
+        )
+
+        # Non-staff balance-only update still works
+        response = self._action({
+            'action': 'update_settings', 'account_id': self.account.id,
+            'balance_usdt': '3000.00',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance_usdt, Decimal('3000.00'))
+        self.assertEqual(
+            RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, original_risk,
+        )
+
+        # Staff risk update works
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        response = self._action({
+            'action': 'update_settings', 'account_id': self.account.id,
+            'max_risk_per_trade_pct': '2.0',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, Decimal('2.00'),
+        )
+
+    def test_second_nonstaff_user_cannot_change_global_risk(self):
+        """H-02d: second non-staff user cannot change global policy via own account."""
+        original_risk = RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct
+
+        # Create second non-staff user with own account
+        other = User.objects.create_user(username='other2', password='secret')
+        UserTradingProfile.objects.create(user=other, trading_mode='PAPER')
+        other_account = ExchangeAccount.objects.create(
+            user=other, name='Other2', exchange_id='binance',
+            balance_usdt=Decimal('1000.00'), is_testnet=True,
+        )
+        self.client.force_login(other)
+
+        response = self._action({
+            'action': 'update_settings', 'account_id': other_account.id,
+            'max_risk_per_trade_pct': '5.0',
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, original_risk,
+        )
+
+    @patch('apps.execution.services.ExecutionEngine.open_position')
+    def test_research_only_account_cannot_open_live(self, mock_open_position):
+        """H-01e: research_only account cannot open LIVE even with all other gates passing."""
+        # Set up: staff user, LIVE profile, allow_live_trading=True, but account is research_only
+        self.user.is_staff = True
+        self.user.save(update_fields=['is_staff'])
+        self.profile.trading_mode = 'LIVE'
+        self.profile.save(update_fields=['trading_mode'])
+        self.account.research_only = True
+        self.account.save(update_fields=['research_only'])
+        gs = SystemGlobalSettings.get_settings()
+        gs.allow_live_trading = True
+        gs.save(update_fields=['allow_live_trading'])
+
+        response = self._action({
+            'action': 'open_trade', 'account_id': self.account.id,
+            'symbol': 'BTC/USDT:USDT', 'side': 'LONG', 'mode': 'LIVE',
+            'entry_price': '100.00', 'stop_loss': '95.00', 'size_usd': '100.00',
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('research_only', response.json()['error'])
+        mock_open_position.assert_not_called()
+        self.assertEqual(Position.objects.count(), 0)
 
     # ---------- 10. Cross-user isolation ----------
 

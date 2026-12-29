@@ -40,6 +40,7 @@ import time
 import requests
 
 from apps.decision.provider_registry import CLI_PROVIDER_BINARIES, CLI_PROVIDER_KINDS
+from apps.decision.ssrf_guard import is_safe_public_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ _UNSUPPORTED_KIND_DETAIL = (
     'Тест подключения поддерживает только OpenAI-совместимые провайдеры.'
 )
 _MISSING_BASE_URL_DETAIL = 'Не задан base_url.'
+_UNSAFE_BASE_URL_DETAIL = 'Недопустимый base_url: адрес должен быть публичным http(s).'
 # Ключ короче этого порога не может быть настоящим секретом провайдера; замена
 # такого значения в тексте ответа только испортила бы его (см. `_scrub_key`).
 _SCRUB_MIN_KEY_LEN = 8
@@ -77,11 +79,17 @@ def _preflight_problem(spec: dict) -> str:
     """
     if _kind(spec) != _SUPPORTED_KIND:
         return _UNSUPPORTED_KIND_DETAIL
-    has_base_url = bool(str((spec or {}).get('base_url') or '').strip())
-    if not has_base_url and _api_key(spec):
+    raw_base_url = str((spec or {}).get('base_url') or '').strip()
+    if not raw_base_url and _api_key(spec):
         # Публичный адрес OpenAI здесь не подстановка по умолчанию, а утечка:
         # ключ другого провайдера ушёл бы на чужой хост.
         return _MISSING_BASE_URL_DETAIL
+    if raw_base_url and not is_safe_public_http_url(raw_base_url):
+        # SSRF fail-closed: staff-configurable base_url не должен указывать
+        # на loopback, private, link-local (включая cloud metadata
+        # 169.254.169.254), reserved или multicast адреса. DNS-ошибка также
+        # отклоняет URL (fail closed).
+        return _UNSAFE_BASE_URL_DETAIL
     return ''
 
 
@@ -289,6 +297,7 @@ def probe_quick(spec: dict) -> dict:
             f'{_base_url(spec)}/models',
             headers=_headers(spec),
             timeout=timeout,
+            allow_redirects=False,
         )
     except requests.Timeout:
         return {
@@ -401,6 +410,7 @@ def probe_full(spec: dict) -> dict:
             json=body,
             headers=headers,
             timeout=timeout,
+            allow_redirects=False,
         )
     except requests.Timeout:
         return {

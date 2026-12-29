@@ -1114,8 +1114,7 @@ class SignalCoPilotTests(TestCase):
         self.assertIn("Показано 0 из 0", html)
 
     def test_signals_desk_view_full_manual_workflow(self):
-        self.user.is_staff = True
-        self.user.save(update_fields=["is_staff"])
+        # Start as NON-STAFF to verify H-02: non-staff cannot change global risk
         self.client.force_login(self.user)
 
         # 1. GET /signals/
@@ -1123,7 +1122,41 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "Пульт Сигналов")
 
-        # 2. Включение режима SIGNALS сохраняет валидную MODERATE_TREND без затирания
+        # 2. Non-staff balance-only update succeeds
+        original_risk = RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct
+        resp = self.client.post("/signals/", {
+            "action": "update_manual_deposit",
+            "account_id": self.account.id,
+            "balance_usdt": "3000.00",
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance_usdt, Decimal("3000.00"))
+        self.assertEqual(
+            RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, original_risk,
+        )
+
+        # 2b. Non-staff combined balance+risk update → PermissionError, atomic rollback
+        resp = self.client.post("/signals/", {
+            "action": "update_manual_deposit",
+            "account_id": self.account.id,
+            "balance_usdt": "9999.99",
+            "max_risk_per_trade_pct": "5.0",
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.account.refresh_from_db()
+        # Balance must NOT change (atomic rollback on PermissionError)
+        self.assertEqual(self.account.balance_usdt, Decimal("3000.00"))
+        self.assertEqual(
+            RiskSettings.objects.get(is_active=True).max_risk_per_trade_pct, original_risk,
+        )
+
+        # Now become staff for the rest of the workflow
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+
+        # 3. Включение режима SIGNALS сохраняет валидную MODERATE_TREND без затирания
         resp = self.client.post("/signals/", {
             "action": "enable_signals_mode",
             "account_id": self.account.id,
@@ -1133,7 +1166,7 @@ class SignalCoPilotTests(TestCase):
         self.assertEqual(gs.execution_mode, "SIGNALS")
         self.assertEqual(gs.strategy_mode, "MODERATE_TREND")
 
-        # 2b. Явное переключение на TRIPLE_SUPERTREND через set_strategy_mode
+        # 3b. Явное переключение на TRIPLE_SUPERTREND через set_strategy_mode
         resp = self.client.post("/signals/", {
             "action": "set_strategy_mode",
             "account_id": self.account.id,
@@ -1143,7 +1176,7 @@ class SignalCoPilotTests(TestCase):
         gs.refresh_from_db()
         self.assertEqual(gs.strategy_mode, "TRIPLE_SUPERTREND")
 
-        # 3. Обновление ручного депозита и риска
+        # 4. Staff обновление ручного депозита и риска
         resp = self.client.post("/signals/", {
             "action": "update_manual_deposit",
             "account_id": self.account.id,

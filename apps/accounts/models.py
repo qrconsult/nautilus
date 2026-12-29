@@ -173,7 +173,7 @@ class SystemGlobalSettings(models.Model):
         help_text="Комиссия туда-обратно (%) при оценке арбитраж-возможностей",
     )
     rag_per_user = models.BooleanField(
-        default=False,
+        default=True,
         help_text="Разделять новые заметки базы знаний по пользователям; старые остаются общими.",
     )
     ai_verdict_enabled = models.BooleanField(

@@ -287,6 +287,19 @@ class ListModelsDraftTests(TestCase):
 
 
 class ProviderProbeTests(TestCase):
+    def setUp(self):
+        # SSRF fail-closed validation now runs before any outbound request.
+        # Tests use fake domains (x.example) that cannot resolve in a sandbox,
+        # so mock the validator to pass. Tests that verify refusal behavior
+        # (non-openai kind, missing base_url) fail before URL validation and
+        # are unaffected by this mock.
+        patcher = patch(
+            'apps.decision.provider_probe.is_safe_public_http_url',
+            return_value=True,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch('apps.decision.provider_probe.requests.get')
     def test_quick_reports_models_and_elapsed(self, mock_get):
         mock_get.return_value.status_code = 200

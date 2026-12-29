@@ -270,13 +270,20 @@ class InfluencerContextService:
         YouTube-каналы (@crypto_frontman, @Pifagortrade, пользовательские),
         RSS-СМИ (CoinDesk, Cointelegraph, ForkLog и др.) и заметки.
         """
-        from apps.accounts.models import SystemGlobalSettings
         from apps.decision.rag import KnowledgeRAGService, _memory_root
 
-        try:
-            rag_per_user = bool(SystemGlobalSettings.get_settings().rag_per_user)
-        except Exception:
-            rag_per_user = False
+        # Fail-closed cache isolation: non-staff users ALWAYS get per-user
+        # cache entries regardless of the legacy rag_per_user setting or
+        # whether a SystemGlobalSettings row exists. Only trusted global
+        # callers (user=None or staff) share global cache semantics (M-08).
+        isolate = KnowledgeRAGService._should_isolate_for_user(user)
+        cache_uid = getattr(user, 'id', None) if isolate else None
+        # Fail-closed: an isolated caller whose id is None (AnonymousUser or
+        # unsaved non-staff User) must NEVER share a cache key — None would
+        # collide with the trusted global cache. Bypass the context cache
+        # entirely for them (no read, no write) so no cross-user/global
+        # cached context can ever be returned (M-08).
+        cache_bypass = isolate and cache_uid is None
 
         mem_root = _memory_root()
         try:
@@ -303,11 +310,11 @@ class InfluencerContextService:
         cache_key = (
             str(mem_root),
             mem_mtime,
-            getattr(user, 'id', None) if rag_per_user else None,
+            cache_uid,
             int(limit or 25),
             tuple(bases),
         )
-        cached = _CONTEXT_CACHE.get(cache_key)
+        cached = None if cache_bypass else _CONTEXT_CACHE.get(cache_key)
         now_mono = time.monotonic()
         if cached and (now_mono - cached[0]) < _CONTEXT_CACHE_TTL_SEC:
             return copy.deepcopy(cached[1])
@@ -484,9 +491,10 @@ class InfluencerContextService:
             'videos': items_out,
             'summary_line': ' · '.join(parts),
         }
-        if len(_CONTEXT_CACHE) > 32:
-            _CONTEXT_CACHE.clear()
-        _CONTEXT_CACHE[cache_key] = (now_mono, result)
+        if not cache_bypass:
+            if len(_CONTEXT_CACHE) > 32:
+                _CONTEXT_CACHE.clear()
+            _CONTEXT_CACHE[cache_key] = (now_mono, result)
         return copy.deepcopy(result)
 
     @classmethod

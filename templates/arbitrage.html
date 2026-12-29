@@ -195,6 +195,7 @@
 
 {% block extra_js %}
 <script src="/static/js/nautilus-freshness.js?v=20261225a"></script>
+{{ cached_scan|json_script:"cached-scan-data" }}
 <script>
 (function () {
     function esc(v) {
@@ -208,7 +209,8 @@
     }
     var btn = document.getElementById('arbScanBtn');
     var statusEl = document.getElementById('arbStatus');
-    var cachedScan = {{ cached_scan_json|safe }};
+    var cachedScanElement = document.getElementById('cached-scan-data');
+    var cachedScan = cachedScanElement ? JSON.parse(cachedScanElement.textContent) : null;
 
     function renderScanData(data, fromCache) {
         var errs = Object.keys(data.exchange_errors || {});

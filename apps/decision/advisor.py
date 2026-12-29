@@ -69,29 +69,48 @@ def _locked_chats(method):
 ADVISOR_STAGES = ('context', 'rag', 'provider', 'postprocess', 'done')
 
 
-def start_advisor_request(request_id: str | None) -> None:
-    """Регистрирует запрос советника и выставляет начальную стадию."""
+def start_advisor_request(request_id: str | None, owner_id: int | None = None) -> bool:
+    """Регистрирует запрос советника и выставляет начальную стадию.
+
+    `owner_id` — владелец запроса. `None` означает доверенного вызывающего
+    (глобальный доступ, например staff или фоновый процесс).
+    Возвращает False, если запрос уже существует и принадлежит другому
+    владельцу (owner_id не совпадает).
+    """
     rid = str(request_id or '').strip()
     if not rid:
-        return
+        return True
     with _advisor_requests_lock:
         existing = _advisor_requests.get(rid)
-        if existing is not None and not existing.get('done'):
-            # Отмена могла поступить до начала обработки — сохраняем её.
-            existing['stage'] = 'context'
-            return
-        if existing is not None and existing.get('cancelled'):
-            # Отмена пришла раньше старта (пользователь нажал STOP сразу).
-            # Оживляем запись, но оставляем флаг отмены, чтобы запрос не выполнялся.
-            existing['stage'] = 'context'
-            existing['done'] = False
-            return
+        if existing is not None:
+            existing_owner = existing.get('owner_id')
+            # Trusted caller (owner_id=None) has global access.
+            if owner_id is not None:
+                # Legacy-запись без owner_id доступна только доверенным вызывающим.
+                if existing_owner is None:
+                    return False
+                if existing_owner != owner_id:
+                    return False
+            if not existing.get('done'):
+                # Отмена могла поступить до начала обработки — сохраняем её.
+                existing['stage'] = 'context'
+                return True
+            if existing.get('cancelled'):
+                # Отмена пришла раньше старта (пользователь нажал STOP сразу).
+                # Оживляем запись, но оставляем флаг отмены, чтобы запрос не выполнялся.
+                existing['stage'] = 'context'
+                existing['done'] = False
+                return True
         # Не даём словарю расти бесконечно: выбрасываем старые завершённые записи.
         if len(_advisor_requests) >= 200:
             stale = [k for k, v in _advisor_requests.items() if v.get('done')][:100]
             for key in stale:
                 _advisor_requests.pop(key, None)
-        _advisor_requests[rid] = {'stage': 'context', 'done': False, 'cancelled': False}
+        _advisor_requests[rid] = {
+            'stage': 'context', 'done': False, 'cancelled': False,
+            'owner_id': owner_id,
+        }
+        return True
 
 
 def set_advisor_stage(request_id: str | None, stage: str) -> None:
@@ -124,11 +143,15 @@ def _is_advisor_cancelled(request_id: str | None) -> bool:
         return bool(_advisor_requests.get(rid, {}).get('cancelled'))
 
 
-def cancel_advisor_request(request_id: str | None) -> bool:
+def cancel_advisor_request(request_id: str | None, owner_id: int | None = None) -> bool:
     """Запрашивает отмену выполнения; True, если запрос уже был зарегистрирован.
 
     Для незарегистрированного id всё равно ставится «надгробие» с флагом отмены:
     иначе STOP, нажатый за доли секунды до старта обработки, терялся бы.
+
+    `owner_id` — владелец, запрашивающий отмену. `None` означает доверенного
+    вызывающего (глобальный доступ). Если запрос принадлежит другому владельцу,
+    возвращает False без mutations.
     """
     rid = str(request_id or '').strip()
     if not rid:
@@ -140,22 +163,49 @@ def cancel_advisor_request(request_id: str | None) -> bool:
                 stale = [k for k, v in _advisor_requests.items() if v.get('done')][:100]
                 for key in stale:
                     _advisor_requests.pop(key, None)
-            _advisor_requests[rid] = {'stage': 'done', 'done': True, 'cancelled': True}
+            _advisor_requests[rid] = {
+                'stage': 'done', 'done': True, 'cancelled': True,
+                'owner_id': owner_id,
+            }
             return False
+        existing_owner = state.get('owner_id')
+        # Trusted caller (owner_id=None) has global access.
+        if owner_id is not None:
+            # Legacy-запись без owner_id доступна только доверенным вызывающим.
+            if existing_owner is None:
+                return False
+            if existing_owner != owner_id:
+                return False
         state['cancelled'] = True
         if state.get('done'):
             state['stage'] = 'done'
         return True
 
 
-def get_advisor_status(request_id: str | None) -> dict:
-    """Возвращает снимок стадии, флагов завершения и отмены запроса."""
+def get_advisor_status(request_id: str | None, owner_id: int | None = None) -> dict:
+    """Возвращает снимок стадии, флагов завершения и отмены запроса.
+
+    `owner_id` — владелец, запрашивающий статус. `None` означает доверенного
+    вызывающего (глобальный доступ). Если запрос принадлежит другому владельцу,
+    возвращает 'unknown' без раскрытия данных.
+    """
     rid = str(request_id or '').strip()
     if not rid:
         return {'stage': 'unknown', 'done': True, 'cancelled': False}
     with _advisor_requests_lock:
         state = _advisor_requests.get(rid)
-        return dict(state) if state else {'stage': 'unknown', 'done': True, 'cancelled': False}
+        if state is None:
+            return {'stage': 'unknown', 'done': True, 'cancelled': False}
+        existing_owner = state.get('owner_id')
+        # Trusted caller (owner_id=None) has global access.
+        if owner_id is not None:
+            # Legacy-запись без owner_id доступна только доверенным вызывающим.
+            if existing_owner is None:
+                return {'stage': 'unknown', 'done': True, 'cancelled': False}
+            if existing_owner != owner_id:
+                return {'stage': 'unknown', 'done': True, 'cancelled': False}
+        # owner_id — внутреннее состояние, не раскрываем в API-ответе.
+        return {k: v for k, v in state.items() if k != 'owner_id'}
 
 
 def get_advisor_queue_size() -> int:
@@ -2140,7 +2190,12 @@ class NautilusAdvisorService:
         attach_context: bool | None = None,
     ) -> dict:
         """Публичная точка входа: генерация с отслеживанием стадий и отмены запроса."""
-        start_advisor_request(request_id)
+        if user is not None and getattr(user, 'is_staff', False):
+            owner_id = None  # Staff: trusted global access
+        else:
+            owner_id = getattr(user, 'id', None) if user is not None else None
+        if not start_advisor_request(request_id, owner_id=owner_id):
+            raise ValueError("Запрос с таким request_id принадлежит другому пользователю.")
         try:
             set_advisor_stage(request_id, 'context')
             return cls._ask_impl(

@@ -550,6 +550,158 @@ class LiveExecutionSafetyTests(ExecutionTestCase):
         self.assertEqual(partial.status, 'FILLED')
         self.assertEqual(stop.exchange_order_id, 'stop-new')
 
+    def test_open_live_rechecks_unresolved_entry_after_lock(self):
+        """When an unresolved entry Order already exists, _open_live must
+        recheck after lock acquisition, raise ExchangeGatewayError, and
+        NOT call gateway.open_market_order."""
+        # Create an unresolved entry order (no position, status NEW/FILLED)
+        Order.objects.create(
+            account=self.account,
+            symbol=self.pair.symbol,
+            client_order_id='existing-entry-order',
+            order_type='MARKET',
+            side='LONG',
+            status='NEW',
+            amount=Decimal('1'),
+        )
+
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.amount_to_precision.return_value = Decimal('1')
+
+            with self.assertRaises(ExchangeGatewayError) as ctx:
+                ExecutionEngine._open_live(
+                    self.account, self.pair, 'LONG', Decimal('100'),
+                    Decimal('100'), Decimal('95'), None,
+                )
+
+            self.assertIn('уже есть входной ордер', str(ctx.exception))
+            # The gateway must NOT have been asked to submit any order.
+            gateway.open_market_order.assert_not_called()
+
+    def test_open_live_acquires_account_lock_before_rechecks(self):
+        """Verify select_for_update() on ExchangeAccount is acquired before
+        risk revalidation and the unresolved_entry recheck for LIVE entries.
+        On SQLite select_for_update is a no-op, so we assert call ordering."""
+        from django.db.models.query import QuerySet
+
+        call_order = []
+        original_sfu = QuerySet.select_for_update
+        original_validate = RiskManager.validate_new_position
+
+        def tracking_sfu(self, *args, **kwargs):
+            if self.model is ExchangeAccount:
+                call_order.append('select_for_update')
+            return original_sfu(self, *args, **kwargs)
+
+        def tracking_validate(*args, **kwargs):
+            call_order.append('validate_new_position')
+            return original_validate(*args, **kwargs)
+
+        # Create an unresolved entry so the recheck path is exercised.
+        Order.objects.create(
+            account=self.account,
+            symbol=self.pair.symbol,
+            client_order_id='existing-entry-for-lock-test',
+            order_type='MARKET',
+            side='LONG',
+            status='NEW',
+            amount=Decimal('1'),
+        )
+
+        with patch.object(QuerySet, 'select_for_update', tracking_sfu):
+            with patch.object(RiskManager, 'validate_new_position', tracking_validate):
+                with self.assertRaises(ExchangeGatewayError):
+                    ExecutionEngine._open_live(
+                        self.account, self.pair, 'LONG', Decimal('100'),
+                        Decimal('100'), Decimal('95'), None,
+                    )
+
+        self.assertIn('select_for_update', call_order)
+        self.assertIn('validate_new_position', call_order)
+        # The lock must be acquired BEFORE risk revalidation.
+        self.assertLess(
+            call_order.index('select_for_update'),
+            call_order.index('validate_new_position'),
+        )
+
+    def test_open_live_unverified_submit_persists_entry_order_and_blocks_retry(self):
+        """When gateway.open_market_order raises ExchangeGatewayError and
+        fetch_order_by_client_id returns no confirmed fill, the entry Order
+        must still exist with status NEW and position__isnull=True. A second
+        _open_live call must be blocked by unresolved_entry and must NOT call
+        open_market_order again. A ReconciliationEvent must be persisted."""
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.amount_to_precision.return_value = Decimal('1')
+            gateway.open_market_order.side_effect = ExchangeGatewayError('submit failed')
+            gateway.fetch_order_by_client_id.return_value = None
+
+            with self.assertRaises(ExchangeGatewayError):
+                ExecutionEngine._open_live(
+                    self.account, self.pair, 'LONG', Decimal('100'),
+                    Decimal('100'), Decimal('95'), None,
+                )
+
+            # The entry Order must still exist with status NEW and no position.
+            entry = Order.objects.filter(
+                account=self.account,
+                symbol=self.pair.symbol,
+                position__isnull=True,
+                order_type='MARKET',
+                status='NEW',
+            ).first()
+            self.assertIsNotNone(entry, 'Entry Order should persist after unverified submit')
+
+            # A ReconciliationEvent must be persisted.
+            self.assertTrue(
+                ReconciliationEvent.objects.filter(
+                    account=self.account,
+                    kind='RECONCILIATION_UNVERIFIED',
+                ).exists(),
+                'ReconciliationEvent should be persisted',
+            )
+
+            # A second _open_live call must be blocked by unresolved_entry
+            # and must NOT call open_market_order again.
+            gateway.open_market_order.reset_mock()
+            with self.assertRaises(ExchangeGatewayError) as ctx:
+                ExecutionEngine._open_live(
+                    self.account, self.pair, 'LONG', Decimal('100'),
+                    Decimal('100'), Decimal('95'), None,
+                )
+            self.assertIn('уже есть входной ордер', str(ctx.exception))
+            gateway.open_market_order.assert_not_called()
+
+    def test_open_live_syncs_balance_to_caller_original_account(self):
+        """After a successful _open_live, the caller's original `account`
+        object must reflect the balance synchronized from the exchange.
+        `sync_live_balance` must be called with the original `account`
+        object (not the `locked_account` from select_for_update), so the
+        caller's in-memory object is updated."""
+        synced_balance = Decimal('950.50')
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.amount_to_precision.return_value = Decimal('1')
+            gateway.fetch_balance_usdt.return_value = synced_balance
+            gateway.open_market_order.return_value = {
+                'id': 'entry-1', 'price': Decimal('100'),
+                'filled': Decimal('1'), 'fee': Decimal('0.1'),
+            }
+            gateway.price_to_precision.return_value = Decimal('95')
+            gateway.place_stop_order.return_value = {'id': 'stop-1', 'price': Decimal('95')}
+
+            position = ExecutionEngine._open_live(
+                self.account, self.pair, 'LONG', Decimal('100'),
+                Decimal('100'), Decimal('95'), None,
+            )
+
+        # The caller's original account object must have the synced balance.
+        self.assertEqual(self.account.balance_usdt, synced_balance)
+        # The DB must also reflect it.
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.balance_usdt, synced_balance)
+
 
 class ReconciliationTests(ExecutionTestCase):
     def _live_position(self):

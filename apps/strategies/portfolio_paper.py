@@ -195,11 +195,51 @@ def portfolio_paper_snapshot(portfolio, deposit=DEFAULT_DEPOSIT,
     }
 
 
-def portfolio_kpis():
+def portfolio_kpis(user=None):
     """Aggregate B2 portfolio KPIs for the overview page. Paper snapshots
     are best-effort: a portfolio with unusable paper data must never break
-    the overview (fail-closed per portfolio, counted in paper_errors)."""
-    portfolios = list(Portfolio.objects.all().order_by('id'))
+    the overview (fail-closed per portfolio, counted in paper_errors).
+
+    Owner-scoped (M-10 Phase B1b, corrected):
+    - user=None: trusted internal/global caller, returns all portfolios.
+    - saved authenticated staff user: all portfolios (including legacy
+      owner=NULL).
+    - saved authenticated non-staff user: only portfolios with
+      owner_id == user.id.
+    - anonymous, unsaved, unauthenticated, non-model/spoofed, or invalid
+      user: fail closed with zero KPI data (Portfolio.objects.none()).
+      Strict validation: the user must be an actual instance of the
+      configured user model with a non-None pk and is_authenticated=True
+      before any staff/global branch is considered.
+    """
+    if user is None:
+        # Trusted internal/global caller: explicit opt-in for all portfolios.
+        portfolios = list(Portfolio.objects.all().order_by('id'))
+    else:
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        # Strict fail-closed validation: the user must be an actual saved
+        # model instance of the configured user model, authenticated, with
+        # a non-None pk. Spoofed/non-model objects, anonymous users,
+        # unsaved instances, and unauthenticated users all fail closed.
+        is_valid_saved_user = (
+            isinstance(user, User)
+            and user.pk is not None
+            and getattr(user, 'is_authenticated', False) is True
+        )
+        if not is_valid_saved_user:
+            # Anonymous, unsaved, unauthenticated, non-model/spoofed,
+            # or invalid user: fail closed with zero KPI data.
+            portfolios = []
+        elif user.is_staff:
+            # Saved authenticated staff user: all portfolios including
+            # legacy owner=NULL.
+            portfolios = list(Portfolio.objects.all().order_by('id'))
+        else:
+            # Saved authenticated non-staff user: only their own portfolios.
+            portfolios = list(
+                Portfolio.objects.filter(owner_id=user.pk).order_by('id')
+            )
     allocated = 0
     total_allocated = Decimal(0)
     paper_equity = 0.0

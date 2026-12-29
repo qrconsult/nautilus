@@ -431,21 +431,110 @@ class CarryEngine:
             logger.warning("Carry LIVE: не удалось синхронизировать баланс %s: %s", account.name, exc)
 
     @classmethod
+    def _authorize_live(cls, account, pair, settings) -> None:
+        """Fail-closed LIVE authorization gate for Carry execution.
+
+        Enforces, before any gateway construction or exchange/network/order call:
+
+        1. ``SystemGlobalSettings.allow_live_trading=True`` — global LIVE switch.
+        2. Account is active and not ``research_only``.
+        3. Owner profile exists with ``trading_mode='LIVE'``; if the account has
+           no owner (user=NULL, legacy/shared), fail closed for LIVE.
+        4. ``can_switch_trading_mode(owner)`` passes.
+        5. ResearchGate allows the Carry LIVE request via a dedicated,
+           non-directional Carry evidence key.
+
+        ResearchGate semantics: CARRY_ONLY is documented as "Только Carry Radar
+        (без directional-входов)" — a delta-neutral spot+perp strategy with no
+        directional entries. It must NEVER be authorized by a directional
+        strategy approval (e.g. 'funding_squeeze'). We therefore evaluate
+        ResearchGate with a dedicated Carry evidence key `'carry_radar'` that
+        no directional backtest engine produces. Until an operator defines and
+        wires a Carry-specific backtest strategy into the backtest engine and
+        produces passing BacktestResult rows under this key, the gate fails
+        closed. Operator decision needed: define a Carry backtest strategy.
+
+        Raises CarryError on any failure. PAPER mode is unaffected.
+        """
+        # 1. Global LIVE switch.
+        if not settings.allow_live_trading:
+            raise CarryError(
+                "LIVE carry заблокирован: SystemGlobalSettings.allow_live_trading=False. "
+                "Включите глобальное разрешение на LIVE-торговлю."
+            )
+
+        # 2. Account state.
+        if not getattr(account, 'is_active', False):
+            raise CarryError(
+                f"LIVE carry заблокирован: аккаунт '{account.name}' неактивен (is_active=False)."
+            )
+        if getattr(account, 'research_only', False):
+            raise CarryError(
+                f"LIVE carry заблокирован: аккаунт '{account.name}' помечен research_only=True. "
+                "LIVE для исследовательских аккаунтов запрещён."
+            )
+
+        # 3. Owner profile must exist and be in LIVE mode. Fail closed if owner absent.
+        owner = getattr(account, 'user', None)
+        if owner is None:
+            raise CarryError(
+                "LIVE carry заблокирован: у аккаунта нет владельца (user=NULL). "
+                "LIVE требует привязанный профиль пользователя."
+            )
+        from apps.accounts.models import UserTradingProfile
+        profile = UserTradingProfile.objects.filter(user=owner).first()
+        if profile is None or profile.trading_mode != 'LIVE':
+            raise CarryError(
+                f"LIVE carry заблокирован: профиль владельца '{owner.username}' "
+                f"не в режиме LIVE (trading_mode={getattr(profile, 'trading_mode', None)})."
+            )
+
+        # 4. can_switch_trading_mode(owner) must pass.
+        from apps.accounts.views import can_switch_trading_mode
+        if not can_switch_trading_mode(owner):
+            raise CarryError(
+                f"LIVE carry заблокирован: can_switch_trading_mode('{owner.username}')=False. "
+                "Смена торгового режима недоступна для этого пользователя."
+            )
+
+        # 5. ResearchGate must allow the Carry LIVE request.
+        # CARRY_ONLY is non-directional ("Только Carry Radar, без
+        # directional-входов"). It must NOT be authorized by any directional
+        # strategy approval (e.g. 'funding_squeeze'). Use a dedicated Carry
+        # evidence key: no directional backtest engine produces results under
+        # this key, so the gate fails closed until a dedicated Carry backtest
+        # exists. Operator decision needed: define a Carry backtest strategy.
+        from apps.strategies.gate import ResearchGate
+        gate = ResearchGate.evaluate(
+            pair, settings,
+            strategy='carry_radar',
+        )
+        if not gate.allowed:
+            raise CarryError(f"LIVE carry заблокирован ResearchGate: {gate.reason}")
+
+    @classmethod
     def open_live(
         cls, account, pair, capital_pct=Decimal('10'), now=None, gateway=None,
     ) -> CarryPosition:
         """
         Боевое (Testnet / Real) парное открытие Carry:
-        1. Проверка PathConfig.CARRY.live_ready и ExchangeGateway (ключи + LIVE_TRADING_CONFIRM).
-        2. Запрос свежих биржевых котировок spot и perp + перепроверка basis/APR.
-        3. Установка плеча (<= 2x) и выравнивание объёма под шаг обеих ног.
-        4. Нога 1: BUY MARKET на споте.
-        5. Нога 2: SELL SHORT MARKET на перпе ровно на чистый заполненный объём спота.
-        6. Защита от leg-risk: при отказе перпа немедленно откатываем спот;
+        1. Fail-closed LIVE authorization gate (_authorize_live): глобальный
+           allow_live_trading, активный не-research аккаунт, владелец с
+           trading_mode=LIVE и can_switch_trading_mode, ResearchGate.
+        2. Проверка PathConfig.CARRY.live_ready и ExchangeGateway (ключи + LIVE_TRADING_CONFIRM).
+        3. Запрос свежих биржевых котировок spot и perp + перепроверка basis/APR.
+        4. Установка плеча (<= 2x) и выравнивание объёма под шаг обеих ног.
+        5. Нога 1: BUY MARKET на споте.
+        6. Нога 2: SELL SHORT MARKET на перпе ровно на чистый заполненный объём спота.
+        7. Защита от leg-risk: при отказе перпа немедленно откатываем спот;
            если откат тоже упал — фиксируем status='UNHEDGED' и пишем ReconciliationEvent.
         """
         now = now or timezone.now()
         settings = SystemGlobalSettings.get_settings()
+
+        # Fail-closed LIVE authorization gate. Must pass before any gateway
+        # construction or exchange/network/order call.
+        cls._authorize_live(account, pair, settings)
 
         if not settings.carry_execution_enabled:
             raise CarryError(

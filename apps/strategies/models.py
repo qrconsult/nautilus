@@ -2,6 +2,7 @@ import hashlib
 import json
 import uuid
 
+from django.contrib.auth.models import User
 from django.db import models
 from django.db.models import F
 
@@ -1104,6 +1105,11 @@ class Portfolio(models.Model):
     total_allocated_pct = models.DecimalField(
         max_digits=7, decimal_places=2, default=0,
         verbose_name='Общая allocated процент'
+    )
+    owner = models.ForeignKey(
+        User, on_delete=models.SET_NULL, related_name='portfolios',
+        null=True, blank=True, db_index=True,
+        verbose_name='Владелец'
     )
 
     objects = models.Manager()

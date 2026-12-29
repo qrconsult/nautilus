@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Iterable
@@ -10,6 +11,36 @@ from typing import Iterable
 import ccxt
 
 logger = logging.getLogger(__name__)
+
+# Strict CCXT-like symbol validation: letters/digits and . _ / - with optional :suffix.
+# Rejects < > & quotes backticks whitespace and all other characters.
+# Bounded length: base symbol max 63 chars, suffix max 32 chars, total max 96.
+_ARB_SYMBOL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}(:[A-Za-z0-9][A-Za-z0-9._/-]{0,31})?$')
+_ARB_SYMBOL_MAX_LEN = 96
+
+
+def validate_arb_symbol(symbol: str) -> str:
+    """Validate and normalize a single arbitrage symbol.
+
+    Accepts only normalized CCXT-like symbols: letters/digits and . _ / -
+    with optional :suffix. Rejects < > & quotes backticks whitespace and
+    all other characters. Raises ValueError on invalid input.
+    """
+    if not isinstance(symbol, str):
+        raise ValueError(f"Symbol must be a string, got {type(symbol).__name__}")
+    normalized = symbol.strip().upper()
+    if not normalized:
+        raise ValueError("Symbol must not be empty")
+    if len(normalized) > _ARB_SYMBOL_MAX_LEN:
+        raise ValueError(f"Symbol too long ({len(normalized)} chars, max {_ARB_SYMBOL_MAX_LEN})")
+    if not _ARB_SYMBOL_RE.match(normalized):
+        raise ValueError(f"Invalid symbol format: {symbol!r}")
+    return normalized
+
+
+def validate_arb_symbols(symbols: Iterable[str]) -> list[str]:
+    """Validate a list of arbitrage symbols. Raises ValueError on any invalid symbol."""
+    return [validate_arb_symbol(s) for s in symbols]
 
 DEFAULT_ARB_EXCHANGES = (
     # `gate` — актуальный идентификатор Gate в ccxt (прежний `gateio` удалён).
@@ -263,7 +294,8 @@ class CrossExchangeArbitrageScanner:
         never writes to the database so it can be used in read-only contexts.
         """
         ex_list = [str(e).strip().lower() for e in exchanges if str(e).strip()]
-        sym_list = [str(s).strip().upper() for s in symbols if str(s).strip()]
+        # Validate symbols before any network call (_fetch_exchange_snapshot).
+        sym_list = validate_arb_symbols(symbols)
         notional = max(10.0, float(notional_usd or 1000.0))
         min_spread_pct, min_profit_usd, fee_pct = cls._thresholds(settings, fee_round_trip_pct)
 

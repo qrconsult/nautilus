@@ -542,6 +542,9 @@ def dashboard_view(request):
 
         # 2.8 Запуск оптимизатора Optuna
         elif action == "run_optuna":
+            if not request.user.is_staff:
+                messages.error(request, "Запуск оптимизации Optuna доступен только администратору (staff).")
+                return redirect(f"/overview/?account_id={account.id}")
             symbol = request.POST.get("symbol", "").strip() or _pair_or_empty(pair)
             if not symbol:
                 messages.error(request, "Символ для оптимизации не определен.")
@@ -827,7 +830,7 @@ def dashboard_view(request):
         'exchange_health': [ExchangeHealth.summary(acc) for acc in accounts],
     }
     from apps.strategies.portfolio_paper import portfolio_kpis
-    context['portfolio_kpis'] = portfolio_kpis()
+    context['portfolio_kpis'] = portfolio_kpis(user=request.user)
     return render(request, 'dashboard.html', context)
 
 
@@ -1989,7 +1992,7 @@ def signals_desk_view(request):
                     account,
                     balance_raw=request.POST.get('balance_usdt', ''),
                     risk_pct_raw=request.POST.get('max_risk_per_trade_pct', ''),
-                    can_edit_global_risk=True,
+                    can_edit_global_risk=request.user.is_staff,
                 )
                 messages.success(
                     request,

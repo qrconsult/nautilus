@@ -1,19 +1,21 @@
 from django.http import JsonResponse
 from django.contrib.auth.decorators import login_required
+from django.views.decorators.http import require_GET
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.market_data.models import Candle
-from apps.market_data.services import CryptoCollector
 
 
 @login_required
+@require_GET
 def api_candles_view(request):
     """
-    API эндпоинт для графического движка:
+    API эндпоинт для графического движка (read-only):
     Отдает свечи OHLCV в формате TradingView Lightweight Charts / KLineChart:
     [{'time': 1670000000, 'open': 100, 'high': 105, 'low': 98, 'close': 102, 'volume': 1500}, ...]
 
     Логика предохранителя от "каши бирж": если передан account_id,
     свечи отдаются только для пары, привязанной к этой бирже.
+    GET is strictly read-only: only queries existing Candle rows, never fetches from exchange.
     """
     symbol = request.GET.get('symbol')
     timeframe = request.GET.get('timeframe', '1h')
@@ -29,15 +31,8 @@ def api_candles_view(request):
     if not pair:
         return JsonResponse({'ok': False, 'error': f'Пара {symbol} не найдена'}, status=404)
 
-    # Если свечей в базе мало, подтягиваем с биржи через CCXT
+    # Read-only: only query existing Candle rows. Never fetch from exchange on GET.
     candles_qs = Candle.objects.filter(pair=pair, timeframe=timeframe).order_by('timestamp')
-    if candles_qs.count() < 30 and pair.exchange:
-        try:
-            collector = CryptoCollector(pair.exchange.exchange_id, pair.exchange)
-            collector.fetch_and_save_candles(pair.symbol, timeframe=timeframe, limit=100, account=pair.exchange)
-            candles_qs = Candle.objects.filter(pair=pair, timeframe=timeframe).order_by('timestamp')
-        except Exception:
-            pass
 
     data = []
     for c in candles_qs:

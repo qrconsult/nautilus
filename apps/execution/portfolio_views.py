@@ -47,10 +47,20 @@ DOMAIN_ERRORS = (
 @login_required
 def portfolios_view(request):
     """Read-only portfolios page with operator allocation form and PAPER
-    snapshots (best-effort per portfolio; failures stay fail-closed)."""
-    portfolios = (
-        Portfolio.objects.all().order_by('id')
-        .prefetch_related('memberships__strategy_version__strategy', 'events')
+    snapshots (best-effort per portfolio; failures stay fail-closed).
+
+    Owner-scoped (M-10 Phase A): staff see all portfolios (including
+    legacy owner=NULL rows); non-staff see only portfolios they own.
+    Legacy owner=NULL rows are hidden from non-staff (fail-closed).
+    """
+    if request.user.is_staff:
+        portfolios = Portfolio.objects.all().order_by('id')
+    else:
+        portfolios = Portfolio.objects.filter(
+            owner_id=request.user.id
+        ).order_by('id')
+    portfolios = portfolios.prefetch_related(
+        'memberships__strategy_version__strategy', 'events'
     )
     items = []
     for portfolio in portfolios:
@@ -108,6 +118,15 @@ def api_portfolios_allocate(request):
     portfolio = Portfolio.objects.filter(pk=payload.get('portfolio_id')).first()
     if portfolio is None:
         return JsonResponse({'error': 'portfolio not found'}, status=404)
+    # Owner-scoped access control (M-10 Phase A): non-staff can only
+    # allocate portfolios they own; legacy owner=NULL rows are hidden
+    # from non-staff (fail-closed). Staff can allocate any portfolio.
+    if not request.user.is_staff:
+        if portfolio.owner_id is None or portfolio.owner_id != request.user.id:
+            return JsonResponse(
+                {'error': 'portfolio not found or access denied'},
+                status=404,
+            )
     versions = list(
         StrategyVersion.objects.filter(
             pk__in=payload.get('version_ids') or []
@@ -133,8 +152,19 @@ def api_portfolios_allocate(request):
 @require_GET
 def api_portfolios_paper(request, portfolio_id):
     """Portfolio-level PAPER snapshot (virtual positions, trades, P&L and
-    equity history). Compute-on-read: never writes to the database."""
+    equity history). Compute-on-read: never writes to the database.
+
+    Owner-scoped (M-10 Phase A): staff can access all portfolios;
+    non-staff can access only portfolios they own. Legacy owner=NULL
+    rows return 404 for non-staff (fail-closed).
+    """
     portfolio = get_object_or_404(Portfolio, pk=portfolio_id)
+    if not request.user.is_staff:
+        if portfolio.owner_id is None or portfolio.owner_id != request.user.id:
+            return JsonResponse(
+                {'error': 'portfolio not found or access denied'},
+                status=404,
+            )
     try:
         snapshot = portfolio_paper_snapshot(portfolio)
     except DOMAIN_ERRORS as exc:

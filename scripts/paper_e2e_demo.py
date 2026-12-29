@@ -220,7 +220,7 @@ def main():
     seeded = make_seeded_versions('e2e')
     method_portfolios = {}
     for method in AVAILABLE_METHODS:
-        portfolio = make_portfolio(f'PAPER E2E {method}')
+        portfolio = make_portfolio(f'PAPER E2E {method}', owner=user)
         result = PortfolioService.allocate(
             portfolio, list(seeded), method, actor=user,
         )
@@ -275,7 +275,7 @@ def main():
     iso_third = make_version('e2e_iso_c')
     make_observations(iso_third, [Decimal('0.005')] * 40)
     iso_portfolio = make_portfolio('PAPER E2E isolation', min_strategies=3,
-                                   max_strategies=3)
+                                   max_strategies=3, owner=user)
     PortfolioService.allocate(
         iso_portfolio, [seeded[0], seeded[1], iso_third], 'M1', actor=user,
     )
@@ -299,7 +299,7 @@ def main():
 
     # --- 8: missing / insufficient data ------------------------------------
     print('\n--- 8. Missing and insufficient data handling ---')
-    empty = make_portfolio('PAPER E2E empty')
+    empty = make_portfolio('PAPER E2E empty', owner=user)
     try:
         portfolio_paper_snapshot(empty)
         check('empty portfolio fails closed', False, 'no exception raised')
@@ -307,7 +307,7 @@ def main():
         check('empty portfolio fails closed', True, str(exc))
 
     no_data_versions = [make_version(f'e2e_nodata_{n}') for n in range(3)]
-    no_data_portfolio = make_portfolio('PAPER E2E no observations')
+    no_data_portfolio = make_portfolio('PAPER E2E no observations', owner=user)
     PortfolioService.allocate(no_data_portfolio, no_data_versions, 'M1',
                               actor=user)
     try:
@@ -322,7 +322,7 @@ def main():
         version = make_version(f'e2e_short_{n}')
         make_observations(version, [Decimal('0.001')] * 10)
         short_versions.append(version)
-    short_portfolio = make_portfolio('PAPER E2E insufficient overlap')
+    short_portfolio = make_portfolio('PAPER E2E insufficient overlap', owner=user)
     PortfolioService.allocate(short_portfolio, short_versions, 'M1',
                               actor=user)
     # Baseline after the legitimate allocations above: the failing snapshot
@@ -348,7 +348,7 @@ def main():
         make_version('e2e_dsr_b', score='0.90'),
         make_version('e2e_dsr_c'),
     ]
-    dsr_portfolio = make_portfolio('PAPER E2E low DSR')
+    dsr_portfolio = make_portfolio('PAPER E2E low DSR', owner=user)
     try:
         PortfolioService.allocate(dsr_portfolio, low_dsr, 'M1', actor=user)
         check('low DSR participant refused', False,
@@ -367,7 +367,7 @@ def main():
     draft_ok = False
     try:
         PortfolioService.allocate(
-            make_portfolio('PAPER E2E draft'),
+            make_portfolio('PAPER E2E draft', owner=user),
             [make_version('e2e_draft_x'),
              make_version('e2e_draft_y', status='DRAFT')],
             'M1', actor=user,

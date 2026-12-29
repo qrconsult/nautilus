@@ -2552,3 +2552,311 @@ class SpaShellMicrostructureTests(TestCase):
             self.assertIn(token, js)
         for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
             self.assertNotIn(sink, js)
+
+
+class SpaShellPortfolioOwnerScopeTests(TestCase):
+    """M-10 Phase B1a: SPA Portfolio owner scoping regressions."""
+
+    def setUp(self):
+        from apps.strategies.models import (
+            BacktestResult,
+            Portfolio,
+            PortfolioMembership,
+            Strategy,
+            StrategyReturnObservation,
+            StrategyVersion,
+        )
+        self.staff = User.objects.create_user(
+            "b1a_staff", password="x", is_staff=True,
+        )
+        self.user = User.objects.create_user("b1a_user", password="x")
+        self.other = User.objects.create_user("b1a_other", password="x")
+        self.account = ExchangeAccount.objects.create(
+            user=self.user, name="B1A Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        SystemGlobalSettings.objects.create()
+
+        # Portfolios: one owned by self.user, one by self.other, one legacy NULL
+        self.own_portfolio = Portfolio.objects.create(
+            name="B1A Own Portfolio", owner=self.user,
+            status="ACTIVE", const_weight_max=Decimal("0.40"),
+            min_strategies=1,
+        )
+        self.other_portfolio = Portfolio.objects.create(
+            name="B1A Other Portfolio", owner=self.other,
+            status="ACTIVE", const_weight_max=Decimal("0.40"),
+            min_strategies=1,
+        )
+        self.legacy_portfolio = Portfolio.objects.create(
+            name="B1A Legacy Portfolio", owner=None,
+            status="ACTIVE", const_weight_max=Decimal("0.40"),
+            min_strategies=1,
+        )
+
+        # Strategy + version + membership for own portfolio
+        self.strategy = Strategy.objects.create(
+            key="b1a_strategy", name="B1A Strategy",
+        )
+        self.version = StrategyVersion.objects.create(
+            strategy=self.strategy, version_number=1,
+            status=StrategyVersion.STATUS_ACTIVE, config_hash="a" * 64,
+        )
+        PortfolioMembership.objects.create(
+            portfolio=self.own_portfolio,
+            strategy_version=self.version,
+            weight_pct=Decimal("40.00"),
+        )
+        # Strategy + version + membership for other portfolio
+        self.other_strategy = Strategy.objects.create(
+            key="b1a_other_strategy", name="B1A Other Strategy",
+        )
+        self.other_version = StrategyVersion.objects.create(
+            strategy=self.other_strategy, version_number=1,
+            status=StrategyVersion.STATUS_ACTIVE, config_hash="b" * 64,
+        )
+        PortfolioMembership.objects.create(
+            portfolio=self.other_portfolio,
+            strategy_version=self.other_version,
+            weight_pct=Decimal("40.00"),
+        )
+        self.url_mode = "/api/spa/mode/portfolio/"
+        self.url_mc = "/api/spa/portfolio/monte-carlo/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def _seed_observations(self, version, count=25):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.strategies.models import (
+            BacktestResult,
+            StrategyReturnObservation,
+        )
+        backtest = BacktestResult.objects.create(
+            pair=self.pair, strategy=version.strategy.key,
+            version=version, timeframe="1h",
+        )
+        start = timezone.now().replace(
+            minute=0, second=0, microsecond=0,
+        ) - timedelta(hours=count)
+        for index in range(count):
+            net_return = (
+                Decimal("0.0100") if index % 2 == 0
+                else Decimal("-0.0050")
+            )
+            equity_before = Decimal("100") + Decimal(index)
+            equity_after = equity_before * (Decimal("1") + net_return)
+            StrategyReturnObservation.objects.create(
+                strategy_version=version,
+                backtest_result=backtest,
+                pair=self.pair,
+                timestamp=start + timedelta(hours=index),
+                period="1h",
+                net_return=net_return,
+                equity_before=equity_before,
+                equity_after=equity_after,
+            )
+        return count
+
+    def test_portfolio_list_count_owner_scoping(self):
+        # Non-staff: only own portfolio visible
+        self.client.force_login(self.user)
+        response = self.client.get(self.url_mode)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        portfolio_names = [p["name"] for p in data["portfolios"]]
+        self.assertIn("B1A Own Portfolio", portfolio_names)
+        self.assertNotIn("B1A Other Portfolio", portfolio_names)
+        self.assertNotIn("B1A Legacy Portfolio", portfolio_names)
+        # portfolio_count should be 1 (only own)
+        self.assertEqual(data["portfolio_count"], 1)
+
+        # Staff: all portfolios visible
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url_mode)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        portfolio_names = [p["name"] for p in data["portfolios"]]
+        self.assertIn("B1A Own Portfolio", portfolio_names)
+        self.assertIn("B1A Other Portfolio", portfolio_names)
+        self.assertIn("B1A Legacy Portfolio", portfolio_names)
+        self.assertEqual(data["portfolio_count"], 3)
+
+    def test_monte_carlo_portfolio_id_owner_scoping(self):
+        # Non-staff accessing another user's portfolio -> 404
+        self.client.force_login(self.user)
+        response = self.client.get(
+            self.url_mc, {"portfolio_id": str(self.other_portfolio.pk)},
+        )
+        self.assertEqual(response.status_code, 404)
+        payload = self._envelope(response, expected_ok=False)
+        self.assertEqual(payload["data"]["error"], "Портфель не найден.")
+
+        # Non-staff accessing legacy NULL portfolio -> 404
+        response = self.client.get(
+            self.url_mc, {"portfolio_id": str(self.legacy_portfolio.pk)},
+        )
+        self.assertEqual(response.status_code, 404)
+        payload = self._envelope(response, expected_ok=False)
+        self.assertEqual(payload["data"]["error"], "Портфель не найден.")
+
+        # Non-staff accessing own portfolio -> not 404 (may be 200 with insufficient data)
+        response = self.client.get(
+            self.url_mc, {"portfolio_id": str(self.own_portfolio.pk)},
+        )
+        self.assertEqual(response.status_code, 200)
+
+        # Staff accessing any portfolio -> not owner-rejected
+        self.client.force_login(self.staff)
+        for pid in (
+            self.own_portfolio.pk, self.other_portfolio.pk,
+            self.legacy_portfolio.pk,
+        ):
+            response = self.client.get(self.url_mc, {"portfolio_id": str(pid)})
+            self.assertEqual(response.status_code, 200)
+
+    def test_monte_carlo_no_portfolio_id_owner_scoping(self):
+        # Seed observations for own portfolio's version
+        self._seed_observations(self.version, count=25)
+        # Seed observations for other portfolio's version (should NOT be visible to self.user)
+        self._seed_observations(self.other_version, count=25)
+
+        # Non-staff without portfolio_id: only own observations visible
+        self.client.force_login(self.user)
+        response = self.client.get(self.url_mc)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        # Should have 25 samples (only own), not 50 (own + other)
+        self.assertEqual(data["sample_size"], 25)
+        self.assertIs(data["available"], True)
+
+        # Staff without portfolio_id: global observations visible (50 samples)
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url_mc)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        self.assertEqual(data["sample_size"], 50)
+        self.assertIs(data["available"], True)
+
+    def test_monte_carlo_nonstaff_no_accessible_portfolios_fail_closed(self):
+        # Create a user with no portfolios
+        self.no_portfolio_user = User.objects.create_user(
+            "b1a_no_portfolio", password="x",
+        )
+        # Seed observations for other users' portfolios
+        self._seed_observations(self.other_version, count=25)
+
+        self.client.force_login(self.no_portfolio_user)
+        response = self.client.get(self.url_mc)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        # Should be fail-closed: no accessible portfolios -> no observations
+        self.assertIs(data["available"], False)
+        self.assertEqual(data["reason"], "INSUFFICIENT_OBSERVATIONS")
+        self.assertEqual(data["sample_size"], 0)
+
+    def test_unsaved_user_fail_closed_no_exception(self):
+        """M-10 B1a correction: unsaved user (id=None) must fail closed."""
+        from django.test import RequestFactory
+        from apps.core.spa_shell import (
+            _accessible_portfolios_queryset,
+            _monte_carlo_returns,
+        )
+
+        factory = RequestFactory()
+
+        # Unsaved non-staff user
+        unsaved_user = User(username="unsaved", password="x")
+        self.assertIsNone(unsaved_user.id)
+        self.assertTrue(unsaved_user.is_authenticated)
+        self.assertFalse(unsaved_user.is_staff)
+
+        request = factory.get("/api/spa/portfolio/monte-carlo/")
+        request.user = unsaved_user
+
+        # _accessible_portfolios_queryset must return empty, not raise
+        qs = _accessible_portfolios_queryset(request)
+        self.assertEqual(list(qs), [])
+
+        # _monte_carlo_returns must not raise, must return empty/fail-closed
+        returns, source_kind, observation_error = _monte_carlo_returns(
+            request, None,
+        )
+        self.assertEqual(returns, [])
+        self.assertEqual(source_kind, "STRATEGY_RETURN_OBSERVATION")
+
+        # Unsaved staff user must also fail closed (no global access)
+        unsaved_staff = User(username="unsaved_staff", password="x", is_staff=True)
+        self.assertIsNone(unsaved_staff.id)
+        self.assertTrue(unsaved_staff.is_authenticated)
+        self.assertTrue(unsaved_staff.is_staff)
+
+        request.user = unsaved_staff
+        qs = _accessible_portfolios_queryset(request)
+        self.assertEqual(list(qs), [])
+
+        returns, source_kind, observation_error = _monte_carlo_returns(
+            request, None,
+        )
+        self.assertEqual(returns, [])
+
+    def test_anonymous_user_fail_closed(self):
+        """M-10 B1a correction: anonymous user must fail closed."""
+        from django.contrib.auth.models import AnonymousUser
+        from django.test import RequestFactory
+        from apps.core.spa_shell import (
+            _accessible_portfolios_queryset,
+            _monte_carlo_returns,
+        )
+
+        factory = RequestFactory()
+        request = factory.get("/api/spa/portfolio/monte-carlo/")
+        request.user = AnonymousUser()
+
+        qs = _accessible_portfolios_queryset(request)
+        self.assertEqual(list(qs), [])
+
+        returns, source_kind, observation_error = _monte_carlo_returns(
+            request, None,
+        )
+        self.assertEqual(returns, [])
+
+    def test_none_user_fail_closed(self):
+        """M-10 B1a correction: request with no user attribute must fail closed."""
+        from django.test import RequestFactory
+        from apps.core.spa_shell import (
+            _accessible_portfolios_queryset,
+            _monte_carlo_returns,
+        )
+
+        factory = RequestFactory()
+        request = factory.get("/api/spa/portfolio/monte-carlo/")
+        # Simulate a request with no user set at all
+        if hasattr(request, "user"):
+            del request.user
+
+        qs = _accessible_portfolios_queryset(request)
+        self.assertEqual(list(qs), [])
+
+        returns, source_kind, observation_error = _monte_carlo_returns(
+            request, None,
+        )
+        self.assertEqual(returns, [])
