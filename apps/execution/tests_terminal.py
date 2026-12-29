@@ -9,7 +9,7 @@ from unittest.mock import patch
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.http import HttpResponse
-from django.test import RequestFactory, TestCase, override_settings
+from django.test import RequestFactory, TestCase, TransactionTestCase, override_settings
 from django.urls import resolve
 from django.utils import timezone
 
@@ -860,4 +860,117 @@ class TerminalApiTests(TestCase):
         data = resp.json()
         self.assertGreaterEqual(len(data['candles']), 600)
         self.assertEqual(data['bars_count'], len(data['candles']))
+
+
+class H03PostgresConcurrencyTests(TransactionTestCase):
+    """Real 2-thread PostgreSQL proof for H-03 select_for_update serialization."""
+
+    def _fixture_teardown(self):
+        # PostgreSQL triggers on StrategyReturnObservation forbid TRUNCATE during flush.
+        pass
+
+    def test_concurrent_live_open_serialized_by_account_lock(self):
+        import threading
+        from unittest import SkipTest
+        from unittest.mock import MagicMock, patch
+        from django.db import connection
+        from apps.accounts.models import SystemGlobalSettings
+        from apps.execution.models import Order, Position
+        from apps.execution.services import ExecutionEngine
+        from apps.risk.models import RiskSettings
+
+        if connection.vendor != 'postgresql':
+            raise SkipTest('PostgreSQL row locking required for H-03 concurrency proof')
+
+        user = User.objects.create_user(username='h03_pg_user', password='x', is_staff=True)
+        account = ExchangeAccount.objects.create(
+            user=user,
+            name='H03 Testnet',
+            exchange_id='bybit',
+            api_key='test-key',
+            api_secret='test-secret',
+            balance_usdt=Decimal('1000'),
+            is_testnet=True,
+            is_active=True,
+            research_only=False,
+        )
+        pair = TradingPair.objects.create(
+            exchange=account,
+            symbol='BTC/USDT:USDT',
+            base_asset='BTC',
+            quote_asset='USDT',
+            is_active=True,
+        )
+        risk = RiskSettings.objects.create(
+            is_active=True,
+            max_risk_per_trade_pct=Decimal('2'),
+            max_open_positions=1,
+            max_position_pct=Decimal('50'),
+            max_gross_exposure_pct=Decimal('100'),
+        )
+        gs = SystemGlobalSettings.objects.create(
+            allow_live_trading=True,
+            execution_mode='MANUAL',
+        )
+
+        mock_gw = MagicMock()
+        mock_gw.amount_to_precision.return_value = Decimal('1.00')
+        mock_gw.price_to_precision.return_value = Decimal('95.00')
+        mock_gw.open_market_order.return_value = {
+            'order_id': 'ex-ord-1',
+            'price': Decimal('100.0'),
+            'filled': Decimal('1.0'),
+            'fee': Decimal('0.05'),
+            'raw': {'id': 'ex-ord-1', 'status': 'closed'},
+        }
+        mock_gw.place_stop_order.return_value = {'id': 'ex-sl-1', 'price': Decimal('95.00')}
+
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def worker():
+            connection.close()
+            try:
+                barrier.wait(timeout=10)
+                pos = ExecutionEngine._open_live(
+                    account=account,
+                    pair=pair,
+                    side='LONG',
+                    size_usd=Decimal('100'),
+                    entry_price=Decimal('100'),
+                    stop_loss_price=Decimal('95'),
+                    take_profit_price=None,
+                )
+                with lock:
+                    outcomes.append(('ok', pos.pk))
+            except Exception as exc:
+                with lock:
+                    outcomes.append(('err', type(exc).__name__, str(exc)))
+            finally:
+                connection.close()
+
+        try:
+            with patch('apps.execution.services.ExchangeGateway', return_value=mock_gw):
+                t1 = threading.Thread(target=worker)
+                t2 = threading.Thread(target=worker)
+                t1.start()
+                t2.start()
+                t1.join(timeout=20)
+                t2.join(timeout=20)
+
+            ok_runs = [o for o in outcomes if o[0] == 'ok']
+            err_runs = [o for o in outcomes if o[0] == 'err']
+            self.assertEqual(len(ok_runs), 1, f'Expected exactly 1 winner, got {outcomes}')
+            self.assertEqual(len(err_runs), 1, f'Expected exactly 1 blocked thread, got {outcomes}')
+            self.assertEqual(Position.objects.filter(account=account, status='OPEN').count(), 1)
+            self.assertEqual(Order.objects.filter(account=account, side='LONG').count(), 1)
+        finally:
+            Order.objects.filter(account=account).delete()
+            Position.objects.filter(account=account).delete()
+            pair.delete()
+            account.delete()
+            risk.delete()
+            gs.delete()
+            user.delete()
 
