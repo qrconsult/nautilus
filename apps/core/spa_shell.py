@@ -16,7 +16,7 @@ import uuid
 
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.http import HttpResponseNotFound, JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -61,6 +61,7 @@ SPA_MODE_LABELS = {
 SPA_CONTRACT_VERSION = "spa-shell-v1"
 SPA_MI_REGIME_TIMEFRAMES = ("5m", "15m", "1h", "4h", "1d")
 MIN_MONTE_CARLO_SAMPLES = 20
+SPA_ANALYTICS_MODES = ("ALL", "PAPER", "MANUAL", "LIVE")
 
 
 def _json_safe(value):
@@ -963,6 +964,7 @@ def spa_shell_view(request, mode="market"):
         "researchRecipePreviewUrl": "/api/spa/research/recipe-preview/",
         "researchLabInspectorUrl": "/api/spa/research/lab-inspector/",
         "portfolioMonteCarloUrl": "/api/spa/portfolio/monte-carlo/",
+        "portfolioAnalyticsUrl": "/api/spa/portfolio/analytics/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -2555,6 +2557,383 @@ def api_spa_portfolio_monte_carlo(request):
             system_health=system_health,
             data_state="TRUSTED",
             signal_state="NO_SIGNAL",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
+        )
+    )
+
+
+def _float_value(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _exposure_summary(open_rows, balance_usdt):
+    balance = _float_value(balance_usdt)
+    gross = 0.0
+    net = 0.0
+    unrealized = 0.0
+    by_symbol = {}
+    for position in open_rows:
+        pair = getattr(position, "pair", None)
+        symbol = getattr(pair, "symbol", None) or "UNAVAILABLE"
+        price = _float_value(getattr(position, "current_price", None))
+        if price is None or price <= 0:
+            price = _float_value(getattr(position, "entry_price", None))
+        size = _float_value(getattr(position, "size", None))
+        notional = (price * size) if (price is not None and size is not None) else 0.0
+        side = str(getattr(position, "side", "") or "").upper()
+        signed = notional if side == "LONG" else (-notional if side == "SHORT" else 0.0)
+        pnl = _float_value(getattr(position, "unrealized_pnl", 0)) or 0.0
+        gross += notional
+        net += signed
+        unrealized += pnl
+        bucket = by_symbol.setdefault(
+            symbol,
+            {
+                "symbol": symbol,
+                "open_count": 0,
+                "gross_notional_usd": 0.0,
+                "net_notional_usd": 0.0,
+                "unrealized_pnl_usd": 0.0,
+            },
+        )
+        bucket["open_count"] += 1
+        bucket["gross_notional_usd"] += notional
+        bucket["net_notional_usd"] += signed
+        bucket["unrealized_pnl_usd"] += pnl
+    for bucket in by_symbol.values():
+        for key in (
+            "gross_notional_usd", "net_notional_usd", "unrealized_pnl_usd",
+        ):
+            bucket[key] = round(bucket[key], 4)
+    return {
+        "open_count": len(open_rows),
+        "gross_notional_usd": round(gross, 4),
+        "net_notional_usd": round(net, 4),
+        "gross_exposure_pct": (
+            round(gross / balance * 100.0, 4)
+            if balance is not None and balance > 0 else None
+        ),
+        "net_exposure_pct": (
+            round(net / balance * 100.0, 4)
+            if balance is not None and balance > 0 else None
+        ),
+        "total_unrealized_pnl_usd": round(unrealized, 4),
+        "balance_usd": balance,
+        "by_symbol": list(by_symbol.values()),
+    }
+
+
+def _admitted_close_returns(pair, now_utc):
+    """Stage 1 admitted 1h closed-bar close-to-close returns keyed by UTC ts."""
+    result = _safe(
+        lambda: load_admitted_candles(
+            pair, "1h", lookback=72, evaluation_time=now_utc,
+        ),
+        None, "analytics_candles",
+    )
+    if result is None or not bool(getattr(result, "trusted", False)):
+        return None
+    bars = list(getattr(result, "bars", ()) or ())
+    closes = []
+    for bar in bars:
+        if not isinstance(bar, (tuple, list)) or len(bar) < 5:
+            continue
+        ts = bar[0]
+        close = _float_value(bar[4])
+        if not isinstance(ts, datetime) or close is None or close <= 0:
+            continue
+        ts_aware = (
+            ts if ts.tzinfo is not None
+            else ts.replace(tzinfo=dt_timezone.utc)
+        ).astimezone(dt_timezone.utc)
+        closes.append((int(ts_aware.timestamp()), close))
+    closes.sort(key=lambda item: item[0])
+    returns = {}
+    for index in range(1, len(closes)):
+        previous = closes[index - 1][1]
+        if previous:
+            returns[closes[index][0]] = (closes[index][1] - previous) / previous
+    return returns or None
+
+
+def _pearson_return_correlation(returns_a, returns_b):
+    timestamps = sorted(set(returns_a.keys()) & set(returns_b.keys()))
+    overlap = len(timestamps)
+    if overlap < 20:
+        return {"correlation": None, "status": "UNAVAILABLE", "overlap_bars": overlap}
+    values_a = [returns_a[ts] for ts in timestamps]
+    values_b = [returns_b[ts] for ts in timestamps]
+    mean_a = sum(values_a) / overlap
+    mean_b = sum(values_b) / overlap
+    var_a = sum((value - mean_a) ** 2 for value in values_a)
+    var_b = sum((value - mean_b) ** 2 for value in values_b)
+    if var_a <= 0 or var_b <= 0:
+        return {"correlation": None, "status": "UNAVAILABLE", "overlap_bars": overlap}
+    covariance = sum(
+        (a - mean_a) * (b - mean_b) for a, b in zip(values_a, values_b)
+    )
+    denominator = math.sqrt(var_a * var_b)
+    if denominator <= 0 or not math.isfinite(denominator):
+        return {"correlation": None, "status": "UNAVAILABLE", "overlap_bars": overlap}
+    correlation = covariance / denominator
+    correlation = max(-1.0, min(1.0, correlation))
+    return {
+        "correlation": round(correlation, 4),
+        "status": "TRUSTED",
+        "overlap_bars": overlap,
+    }
+
+
+def _correlation_matrix(open_rows, now_utc):
+    symbols = []
+    pairs_by_symbol = {}
+    active_pairs = _safe(
+        lambda: list(
+            TradingPair.objects.filter(is_active=True)
+            .select_related("exchange").order_by("id")
+        ),
+        None, "analytics_active_pairs",
+    )
+    active_error = active_pairs is None
+    for position in open_rows:
+        pair = getattr(position, "pair", None)
+        symbol = getattr(pair, "symbol", None)
+        if symbol and symbol not in pairs_by_symbol:
+            pairs_by_symbol[symbol] = pair
+            symbols.append(symbol)
+    for pair in active_pairs or []:
+        symbol = getattr(pair, "symbol", None)
+        if symbol and symbol not in pairs_by_symbol:
+            pairs_by_symbol[symbol] = pair
+            symbols.append(symbol)
+        if len(symbols) >= 8:
+            break
+    symbols = symbols[:8]
+    series = {
+        symbol: _admitted_close_returns(pairs_by_symbol[symbol], now_utc)
+        for symbol in symbols
+    }
+    matrix = {}
+    valid_pairs = 0
+    for sym_a in symbols:
+        row = {}
+        for sym_b in symbols:
+            returns_a = series.get(sym_a)
+            returns_b = series.get(sym_b)
+            if sym_a == sym_b:
+                cell = (
+                    {"correlation": 1.0, "status": "TRUSTED", "overlap_bars": len(returns_a or {})}
+                    if returns_a and len(returns_a) >= 20
+                    else {"correlation": None, "status": "UNAVAILABLE", "overlap_bars": len(returns_a or {})}
+                )
+            elif returns_a is None or returns_b is None:
+                cell = {"correlation": None, "status": "UNAVAILABLE", "overlap_bars": 0}
+            else:
+                cell = _pearson_return_correlation(returns_a, returns_b)
+            if sym_a != sym_b and cell["status"] == "TRUSTED":
+                valid_pairs += 1
+            row[sym_b] = cell
+        matrix[sym_a] = row
+    return {
+        "symbols": symbols,
+        "matrix": matrix,
+        "valid_pairs_count": valid_pairs // 2,
+        "read_error": active_error,
+    }
+
+
+def _position_fees_usd(position):
+    """SELECT-only fee sum from related Order rows (Position has no fee field)."""
+    direct = _float_value(getattr(position, "fee", None))
+    if direct is not None:
+        return direct
+    total = _safe(
+        lambda: position.orders.aggregate(total=Sum("fee"))["total"],
+        None, "analytics_position_fees",
+    )
+    return _float_value(total)
+
+
+def _postmortem_summary(closed_rows):
+    wins = 0
+    losses = 0
+    breakevens = 0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    total_pnl = 0.0
+    total_fees = 0.0
+    fees_pct_values = []
+    recent = []
+    chronological = list(reversed(closed_rows))
+    max_consecutive_losses = 0
+    current_streak = 0
+    for position in chronological:
+        pnl = _float_value(getattr(position, "realized_pnl", 0)) or 0.0
+        fee = _position_fees_usd(position) or 0.0
+        pair = getattr(position, "pair", None)
+        symbol = getattr(pair, "symbol", None)
+        entry = _float_value(getattr(position, "entry_price", None))
+        size = _float_value(getattr(position, "size", None))
+        notional = (entry * size) if (entry and size) else None
+        fees_pct = (
+            round(fee / notional * 100.0, 4)
+            if notional and notional > 0 else None
+        )
+        if fees_pct is not None:
+            fees_pct_values.append(fees_pct)
+        total_pnl += pnl
+        total_fees += fee
+        if pnl > 0:
+            wins += 1
+            gross_profit += pnl
+            current_streak = 0
+            outcome = "WIN"
+        elif pnl < 0:
+            losses += 1
+            gross_loss += abs(pnl)
+            current_streak += 1
+            if current_streak > max_consecutive_losses:
+                max_consecutive_losses = current_streak
+            outcome = "LOSS"
+        else:
+            breakevens += 1
+            current_streak = 0
+            outcome = "BREAKEVEN"
+        opened_at = getattr(position, "opened_at", None)
+        closed_at = getattr(position, "closed_at", None)
+        hold_minutes = None
+        if isinstance(opened_at, datetime) and isinstance(closed_at, datetime):
+            hold_minutes = round((closed_at - opened_at).total_seconds() / 60.0, 2)
+        recent.append({
+            "id": getattr(position, "pk", None),
+            "symbol": symbol,
+            "side": getattr(position, "side", None),
+            "mode": getattr(position, "mode", None),
+            "realized_pnl_usd": round(pnl, 4),
+            "fees_usd": round(fee, 4),
+            "fees_pct": fees_pct,
+            "hold_minutes": hold_minutes,
+            "outcome": outcome,
+            "closed_at": closed_at,
+        })
+    closed_count = len(closed_rows)
+    profit_factor = (
+        round(gross_profit / gross_loss, 4)
+        if gross_loss > 0 and wins > 0 else None
+    )
+    return {
+        "closed_count": closed_count,
+        "wins_count": wins,
+        "losses_count": losses,
+        "breakeven_count": breakevens,
+        "winrate_pct": (
+            round(wins / closed_count * 100.0, 4) if closed_count else None
+        ),
+        "profit_factor": profit_factor,
+        "expectancy_usd": (
+            round(total_pnl / closed_count, 4) if closed_count else None
+        ),
+        "total_realized_pnl_usd": round(total_pnl, 4),
+        "total_fees_usd": round(total_fees, 4),
+        "avg_fees_pct": (
+            round(sum(fees_pct_values) / len(fees_pct_values), 4)
+            if fees_pct_values else None
+        ),
+        "max_consecutive_losses": max_consecutive_losses,
+        "recent_postmortems": list(reversed(recent))[:10],
+    }
+
+
+@login_required
+@require_GET
+def api_spa_portfolio_analytics(request):
+    now_utc = _now_utc()
+    raw_account_id = request.GET.get("account_id")
+    if raw_account_id not in (None, ""):
+        try:
+            int(raw_account_id)
+        except (TypeError, ValueError):
+            return _error_envelope_response(
+                now_utc, 400, "Некорректный account_id.", "INVALID_ACCOUNT_ID",
+            )
+    mode = str(request.GET.get("mode") or "ALL").strip().upper()
+    if mode not in SPA_ANALYTICS_MODES:
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный mode.", "INVALID_ANALYTICS_MODE",
+        )
+    _owned_accounts, selected_account = _resolve_accounts(request)
+    if raw_account_id not in (None, ""):
+        positions_qs = (
+            Position.objects.filter(account=selected_account)
+            if selected_account is not None else Position.objects.none()
+        )
+    elif request.user.is_staff:
+        positions_qs = Position.objects.all()
+    else:
+        positions_qs = Position.objects.filter(account__user=request.user)
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    open_rows = _safe(
+        lambda: list(
+            positions_qs.filter(status="OPEN")
+            .select_related("pair", "account").order_by("-opened_at")[:500]
+        ),
+        None, "analytics_open_positions",
+    )
+    closed_qs = positions_qs.filter(status="CLOSED")
+    if mode != "ALL":
+        closed_qs = closed_qs.filter(mode=mode)
+    closed_rows = _safe(
+        lambda: list(
+            closed_qs.select_related("pair", "account")
+            .order_by("-closed_at")[:200]
+        ),
+        None, "analytics_closed_positions",
+    )
+    read_error = open_rows is None or closed_rows is None
+    open_rows = open_rows or []
+    closed_rows = closed_rows or []
+    balance = None
+    if selected_account is not None:
+        balance = getattr(selected_account, "balance_usdt", None)
+    elif not request.user.is_staff and _owned_accounts:
+        balance = getattr(_owned_accounts[0], "balance_usdt", None)
+    exposure = _exposure_summary(open_rows, balance)
+    correlation = _correlation_matrix(open_rows, now_utc)
+    if correlation["read_error"]:
+        read_error = True
+    postmortem = _postmortem_summary(closed_rows)
+    data = {
+        "mode": mode,
+        "account_id": getattr(selected_account, "pk", None),
+        "exposure": exposure,
+        "correlation_matrix": correlation,
+        "postmortem": postmortem,
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    has_signal = bool(
+        open_rows or closed_rows or correlation["valid_pairs_count"] > 0
+    )
+    if read_error:
+        data_state = "UNAVAILABLE"
+    elif has_signal:
+        data_state = "TRUSTED"
+    else:
+        data_state = "NO_SIGNAL"
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state=data_state,
+            signal_state="OBSERVED" if has_signal else "UNAVAILABLE",
             evaluation_time=now_utc,
             reasons=system_health.get("reasons") or (),
         )

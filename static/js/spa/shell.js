@@ -36,7 +36,8 @@
         miMorningBriefUrl: "/api/spa/mi/morning-brief/",
         researchRecipePreviewUrl: "/api/spa/research/recipe-preview/",
         researchLabInspectorUrl: "/api/spa/research/lab-inspector/",
-        portfolioMonteCarloUrl: "/api/spa/portfolio/monte-carlo/"
+        portfolioMonteCarloUrl: "/api/spa/portfolio/monte-carlo/",
+        portfolioAnalyticsUrl: "/api/spa/portfolio/analytics/"
     };
     var elements = {};
     var replayActive = false;
@@ -61,6 +62,8 @@
     var currentLabToken = 0;
     var mcController = null;
     var currentMcToken = 0;
+    var analyticsController = null;
+    var currentAnalyticsToken = 0;
     var pollTimer = null;
 
     function parseConfig() {
@@ -84,6 +87,7 @@
                 if (typeof parsed.researchRecipePreviewUrl === "string") config.researchRecipePreviewUrl = parsed.researchRecipePreviewUrl;
                 if (typeof parsed.researchLabInspectorUrl === "string") config.researchLabInspectorUrl = parsed.researchLabInspectorUrl;
                 if (typeof parsed.portfolioMonteCarloUrl === "string") config.portfolioMonteCarloUrl = parsed.portfolioMonteCarloUrl;
+                if (typeof parsed.portfolioAnalyticsUrl === "string") config.portfolioAnalyticsUrl = parsed.portfolioAnalyticsUrl;
             }
         } catch (exc) {
             config = config;
@@ -1631,6 +1635,112 @@
         });
     }
 
+    function renderAnalyticsResult(data, token) {
+        if (token !== currentAnalyticsToken || currentMode !== "portfolio") return;
+        var box = document.getElementById("spaPortfolioAnalyticsResult");
+        if (!box) return;
+        clearNode(box);
+        if (!data) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        var exposure = data.exposure || {};
+        var correlation = data.correlation_matrix || {};
+        var postmortem = data.postmortem || {};
+        var expSection = createEl("div", "spa-item");
+        expSection.appendChild(createEl("div", "", "Exposure"));
+        var expGrid = createEl("div", "spa-grid");
+        addCell(expGrid, "Open count", exposure.open_count);
+        addCell(expGrid, "Gross exposure %", exposure.gross_exposure_pct);
+        addCell(expGrid, "Net exposure %", exposure.net_exposure_pct);
+        addCell(expGrid, "Unrealized PnL $", exposure.total_unrealized_pnl_usd);
+        expSection.appendChild(expGrid);
+        box.appendChild(expSection);
+
+        var corrSection = createEl("div", "spa-item");
+        corrSection.appendChild(createEl("div", "", "Correlation matrix (admitted 1h)"));
+        var symbols = correlation.symbols || [];
+        if (!symbols.length) {
+            corrSection.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        } else {
+            var matrix = correlation.matrix || {};
+            var corrRows = [];
+            for (var a = 0; a < symbols.length; a += 1) {
+                for (var b = a + 1; b < symbols.length; b += 1) {
+                    var symA = symbols[a];
+                    var symB = symbols[b];
+                    var cell = (matrix[symA] && matrix[symA][symB]) || {};
+                    corrRows.push(symA + " / " + symB + ": " + (cell.correlation === undefined || cell.correlation === null ? "UNAVAILABLE" : cell.correlation) + " (" + (cell.status || "UNAVAILABLE") + ", " + (cell.overlap_bars === undefined || cell.overlap_bars === null ? "UNAVAILABLE" : cell.overlap_bars) + " bars)");
+                }
+            }
+            addList(corrSection, corrRows);
+        }
+        box.appendChild(corrSection);
+
+        var pmSection = createEl("div", "spa-item");
+        pmSection.appendChild(createEl("div", "", "PAPER / Closed Trades Postmortem"));
+        var pmGrid = createEl("div", "spa-grid");
+        addCell(pmGrid, "Closed count", postmortem.closed_count);
+        addCell(pmGrid, "Winrate %", postmortem.winrate_pct);
+        addCell(pmGrid, "Profit factor", postmortem.profit_factor);
+        addCell(pmGrid, "Expectancy $", postmortem.expectancy_usd);
+        addCell(pmGrid, "Fees $", postmortem.total_fees_usd);
+        addCell(pmGrid, "Avg fees %", postmortem.avg_fees_pct);
+        addCell(pmGrid, "Max consec. losses", postmortem.max_consecutive_losses);
+        pmSection.appendChild(pmGrid);
+        var recent = postmortem.recent_postmortems || [];
+        if (recent.length) {
+            var pmRows = [];
+            for (var i = 0; i < recent.length; i += 1) {
+                var row = recent[i] || {};
+                pmRows.push((row.symbol || "UNAVAILABLE") + " · " + (row.mode || "UNAVAILABLE") + " · " + (row.outcome || "UNAVAILABLE") + " · pnl=$" + (row.realized_pnl_usd === undefined || row.realized_pnl_usd === null ? "UNAVAILABLE" : row.realized_pnl_usd) + " · fees=$" + (row.fees_usd === undefined || row.fees_usd === null ? "UNAVAILABLE" : row.fees_usd) + " · fees=" + (row.fees_pct === undefined || row.fees_pct === null ? "UNAVAILABLE" : row.fees_pct + "%") + " · hold=" + (row.hold_minutes === undefined || row.hold_minutes === null ? "UNAVAILABLE" : row.hold_minutes + "m"));
+            }
+            addList(pmSection, pmRows);
+        } else {
+            pmSection.appendChild(badge("NO_SIGNAL", "ds-badge-muted"));
+        }
+        box.appendChild(pmSection);
+    }
+
+    function loadPortfolioAnalytics() {
+        var url = config.portfolioAnalyticsUrl || "/api/spa/portfolio/analytics/";
+        var reqToken = ++currentAnalyticsToken;
+        var reqMode = currentMode;
+        var modeToken = requestToken;
+        if (analyticsController) {
+            try { analyticsController.abort(); } catch (exc) { analyticsController = null; }
+        }
+        analyticsController = new AbortController();
+        var fullUrl = withQuery(url, { account_id: currentAccountId });
+        requestJson(fullUrl, analyticsController.signal).then(function (result) {
+            if (reqToken !== currentAnalyticsToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderAnalyticsResult(null, reqToken);
+                return;
+            }
+            renderAnalyticsResult(result.payload.data || null, reqToken);
+        }).catch(function (err) {
+            if (reqToken !== currentAnalyticsToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (err && err.name === "AbortError") return;
+            renderAnalyticsResult(null, reqToken);
+        });
+    }
+
+    function renderPortfolioAnalyticsPanel() {
+        if (!elements.content || currentMode !== "portfolio") return;
+        var existing = document.getElementById("spaPortfolioAnalyticsPanel");
+        if (existing && existing.parentNode === elements.content) clearNode(existing);
+        var panel = existing || createEl("section", "spa-section");
+        panel.id = "spaPortfolioAnalyticsPanel";
+        panel.appendChild(createEl("h2", "", "Exposure / Корреляции / PAPER Postmortem"));
+        var output = createEl("div", "spa-item");
+        output.id = "spaPortfolioAnalyticsResult";
+        output.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        panel.appendChild(output);
+        if (!existing) elements.content.appendChild(panel);
+        loadPortfolioAnalytics();
+    }
+
     function renderMonteCarloPanel() {
         if (!elements.content || currentMode !== "portfolio") return;
         var existing = document.getElementById("spaMonteCarloPanel");
@@ -1777,6 +1887,7 @@
         if (mode === "research") return loadLabInspector();
         if (mode === "portfolio") {
             renderMonteCarloPanel();
+            renderPortfolioAnalyticsPanel();
             return Promise.resolve();
         }
         return Promise.resolve();

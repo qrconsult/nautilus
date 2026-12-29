@@ -2000,3 +2000,214 @@ class SpaShellMonteCarloTests(TestCase):
             self.assertIn(token, js)
         for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
             self.assertNotIn(sink, js)
+
+
+class SpaShellPortfolioAnalyticsTests(TestCase):
+    """S5-1 exposure, admitted-candle correlations & PAPER postmortem."""
+
+    def setUp(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.staff = User.objects.create_user(
+            "s51_analytics_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff, name="S51 Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair_a = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        self.pair_b = TradingPair.objects.create(
+            exchange=self.account, symbol="ETH/USDT:USDT",
+            base_asset="ETH", quote_asset="USDT", is_active=True,
+        )
+        SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/portfolio/analytics/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def _seed_candles(self, canonical=True, count=30):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.market_data.models import Candle
+
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        exchange = "bybit"
+        for pair, multiplier in ((self.pair_a, Decimal("1")), (self.pair_b, Decimal("2"))):
+            for index in range(count):
+                ts = now - timedelta(hours=count + 10 - index)
+                close = Decimal(100 + index) * multiplier
+                Candle.objects.create(
+                    pair=pair,
+                    timeframe="1h",
+                    timestamp=ts,
+                    event_timestamp=ts,
+                    collection_timestamp=ts,
+                    open=close,
+                    high=close * Decimal("1.01"),
+                    low=close * Decimal("0.99"),
+                    close=close,
+                    volume=Decimal("10"),
+                    source_exchange=exchange,
+                    status="OK",
+                    schema_ingestion_version=(
+                        "candle-contract-v1" if canonical else None
+                    ),
+                )
+
+    def test_analytics_auth_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_analytics_validation(self):
+        self.client.force_login(self.staff)
+        for params in ({"account_id": "bad"}, {"mode": "INVALID"}):
+            with self.subTest(params=params):
+                response = self.client.get(self.url, params)
+                self.assertEqual(response.status_code, 400)
+                self._envelope(response, expected_ok=False)
+
+    def test_analytics_empty_db_is_no_signal(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "NO_SIGNAL")
+        data = payload["data"]
+        self.assertEqual(data["exposure"]["open_count"], 0)
+        self.assertEqual(data["postmortem"]["closed_count"], 0)
+        self.assertEqual(data["correlation_matrix"]["valid_pairs_count"], 0)
+
+    def test_analytics_populated_exposure_correlation_postmortem(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.execution.models import Order, Position
+
+        self._seed_candles(canonical=True, count=30)
+        now = timezone.now()
+        Position.objects.create(
+            account=self.account, pair=self.pair_a, mode="PAPER", side="LONG",
+            status="OPEN", entry_price=Decimal("100"), current_price=Decimal("110"),
+            size=Decimal("2"), unrealized_pnl=Decimal("20"),
+        )
+        Position.objects.create(
+            account=self.account, pair=self.pair_b, mode="MANUAL", side="SHORT",
+            status="OPEN", entry_price=Decimal("200"), current_price=Decimal("200"),
+            size=Decimal("1"), unrealized_pnl=Decimal("0"),
+        )
+        closed_specs = (
+            (Decimal("20"), now - timedelta(days=4)),
+            (Decimal("-10"), now - timedelta(days=3)),
+            (Decimal("-5"), now - timedelta(days=2)),
+            (Decimal("0"), now - timedelta(days=1)),
+        )
+        for pnl, closed_at in closed_specs:
+            position = Position.objects.create(
+                account=self.account, pair=self.pair_a, mode="PAPER",
+                side="LONG", status="CLOSED", entry_price=Decimal("100"),
+                size=Decimal("10"), realized_pnl=pnl,
+                closed_at=closed_at,
+            )
+            Order.objects.create(
+                position=position, account=self.account,
+                symbol=self.pair_a.symbol, side="LONG", status="FILLED",
+                price=Decimal("100"), amount=Decimal("10"),
+                fee=Decimal("1"),
+            )
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "TRUSTED")
+        data = payload["data"]
+        exposure = data["exposure"]
+        self.assertEqual(exposure["open_count"], 2)
+        self.assertAlmostEqual(exposure["gross_notional_usd"], 420.0, places=4)
+        self.assertAlmostEqual(exposure["net_notional_usd"], 20.0, places=4)
+        self.assertAlmostEqual(exposure["gross_exposure_pct"], 42.0, places=4)
+        self.assertAlmostEqual(exposure["net_exposure_pct"], 2.0, places=4)
+        self.assertEqual(len(exposure["by_symbol"]), 2)
+
+        correlation = data["correlation_matrix"]
+        self.assertEqual(
+            set(correlation["symbols"]),
+            {self.pair_a.symbol, self.pair_b.symbol},
+        )
+        self.assertEqual(correlation["valid_pairs_count"], 1)
+        cell = correlation["matrix"][self.pair_a.symbol][self.pair_b.symbol]
+        self.assertEqual(cell["status"], "TRUSTED")
+        self.assertIsNotNone(cell["correlation"])
+        self.assertGreaterEqual(cell["correlation"], 0.99)
+        self.assertGreaterEqual(cell["overlap_bars"], 20)
+
+        postmortem = data["postmortem"]
+        self.assertEqual(postmortem["closed_count"], 4)
+        self.assertEqual(postmortem["wins_count"], 1)
+        self.assertEqual(postmortem["losses_count"], 2)
+        self.assertEqual(postmortem["breakeven_count"], 1)
+        self.assertAlmostEqual(postmortem["winrate_pct"], 25.0, places=4)
+        self.assertAlmostEqual(postmortem["profit_factor"], 1.3333, places=3)
+        self.assertAlmostEqual(postmortem["expectancy_usd"], 1.25, places=4)
+        self.assertEqual(postmortem["total_realized_pnl_usd"], 5.0)
+        self.assertEqual(postmortem["total_fees_usd"], 4.0)
+        self.assertAlmostEqual(postmortem["avg_fees_pct"], 0.1, places=4)
+        self.assertEqual(postmortem["max_consecutive_losses"], 2)
+        self.assertEqual(len(postmortem["recent_postmortems"]), 4)
+        recent = postmortem["recent_postmortems"][0]
+        for key in (
+            "id", "symbol", "side", "mode", "realized_pnl_usd",
+            "fees_usd", "fees_pct", "hold_minutes", "outcome", "closed_at",
+        ):
+            self.assertIn(key, recent)
+
+        filtered = self.client.get(self.url, {"mode": "MANUAL"})
+        self.assertEqual(filtered.status_code, 200)
+        self.assertEqual(
+            self._envelope(filtered)["data"]["postmortem"]["closed_count"], 0,
+        )
+
+    def test_analytics_legacy_only_candles_fail_closed(self):
+        self._seed_candles(canonical=False, count=30)
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        correlation = payload["data"]["correlation_matrix"]
+        self.assertEqual(correlation["valid_pairs_count"], 0)
+        for sym_a in correlation["symbols"]:
+            for sym_b in correlation["symbols"]:
+                cell = correlation["matrix"][sym_a][sym_b]
+                self.assertIsNone(cell["correlation"])
+                self.assertEqual(cell["status"], "UNAVAILABLE")
+
+    def test_analytics_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "spaPortfolioAnalyticsPanel", "portfolioAnalyticsUrl",
+            "/api/spa/portfolio/analytics/", "correlation_matrix",
+            "recent_postmortems", "UNAVAILABLE", "AbortController",
+            "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)
