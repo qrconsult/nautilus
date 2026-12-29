@@ -1393,6 +1393,10 @@ def api_studio_run(request):
         data = _parse_json_body(request)
     except (ValueError, RuntimeError) as exc:
         return _error(exc, 400)
+    from apps.core.spa_shell import check_mutation_gate
+    gate_resp = check_mutation_gate(request, "studio_run", payload=data)
+    if gate_resp is not None:
+        return gate_resp
 
     _, account = _resolve_user_account(request.user, data.get('account_id'))
     pairs = _ensure_default_pairs(account)

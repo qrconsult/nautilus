@@ -1609,3 +1609,232 @@ class SpaShellRecipePreviewTests(TestCase):
             "spaRecipeResultBox", "spaRecipeJsonPreview",
         ):
             self.assertIn(token, template)
+
+
+class SpaShellLabInspectorTests(TestCase):
+    """S4-2 read-only LabJob / OOS / DSR / ResearchGate inspector."""
+
+    def setUp(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.staff = User.objects.create_user(
+            "s42_lab_staff", password="x", is_staff=True,
+        )
+        self.other = User.objects.create_user("s42_lab_other", password="x")
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff, name="S42 Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/research/lab-inspector/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def test_lab_inspector_auth_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_lab_inspector_job_id_validation(self):
+        self.client.force_login(self.staff)
+        invalid = self.client.get(self.url, {"job_id": "not-a-uuid"})
+        self.assertEqual(invalid.status_code, 400)
+        self._envelope(invalid, expected_ok=False)
+
+        missing = self.client.get(
+            self.url, {"job_id": "11111111-1111-4111-8111-111111111111"},
+        )
+        self.assertEqual(missing.status_code, 404)
+        self._envelope(missing, expected_ok=False)
+
+    def test_lab_inspector_empty_db_is_no_signal(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "NO_SIGNAL")
+        self.assertEqual(payload["data"]["jobs"], [])
+        self.assertEqual(payload["data"]["strategy_versions"], [])
+        self.assertIsNone(payload["data"]["selected_job"])
+        self.assertIn("engine_version", payload["data"]["research_gate_constants"])
+
+    def test_lab_inspector_populated_and_isolation(self):
+        from apps.strategies.models import LabJob, Strategy, StrategyVersion
+
+        result_json = {
+            "oos_sharpe": 1.42,
+            "oos_return_pct": 12.5,
+            "dsr": 1.15,
+            "pbo": 0.12,
+            "folds_count": 6,
+            "research_gate_passed": True,
+            "gate_reasons": ["PASS"],
+            "evidence_schema_version": "wf-oos-v2-evidence",
+        }
+        job = LabJob.objects.create(
+            kind="research_wf",
+            account=self.account,
+            pair=self.pair,
+            params_hash="a" * 64,
+            status="DONE",
+            stage="finished",
+            progress_pct=100,
+            result_json=result_json,
+            error_text="x" * 300,
+        )
+        strategy = Strategy.objects.create(key="trend_breakout", name="Trend")
+        StrategyVersion.objects.create(
+            strategy=strategy,
+            version_number=1,
+            status=StrategyVersion.STATUS_ACTIVE,
+            config_hash="b" * 64,
+            dsr_score=Decimal("1.1500"),
+        )
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "TRUSTED")
+        data = payload["data"]
+        self.assertEqual(len(data["jobs"]), 1)
+        row = data["jobs"][0]
+        self.assertEqual(row["id"], str(job.pk))
+        self.assertEqual(row["pair_symbol"], self.pair.symbol)
+        self.assertEqual(len(row["error_text"]), 240)
+        summary = row["oos_dsr_summary"]
+        for key, expected in result_json.items():
+            self.assertEqual(summary[key], expected)
+        self.assertEqual(len(data["strategy_versions"]), 1)
+        version_row = data["strategy_versions"][0]
+        self.assertEqual(version_row["strategy_key"], "trend_breakout")
+        self.assertEqual(version_row["status"], "ACTIVE")
+        self.assertEqual(version_row["dsr"], 1.15)
+
+        detail = self.client.get(self.url, {"job_id": str(job.pk)})
+        self.assertEqual(detail.status_code, 200)
+        detail_payload = self._envelope(detail)
+        self.assertEqual(detail_payload["data"]["selected_job"]["id"], str(job.pk))
+        self.assertEqual(
+            detail_payload["data"]["selected_job"]["oos_dsr_summary"],
+            summary,
+        )
+
+        self.client.force_login(self.other)
+        isolated = self.client.get(self.url, {"job_id": str(job.pk)})
+        self.assertEqual(isolated.status_code, 404)
+        other_list = self.client.get(self.url)
+        self.assertEqual(other_list.status_code, 200)
+        other_data = json.loads(other_list.content.decode("utf-8"))["data"]
+        self.assertEqual(other_data["jobs"], [])
+        self.assertIsNone(other_data["selected_job"])
+
+    def test_lab_inspector_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "spaLabInspectorPanel", "/api/spa/research/lab-inspector/",
+            "oos_dsr_summary", "researchLabInspectorUrl", "loadLabInspector",
+            "AbortController", "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)
+
+
+class SpaShellStudioRunGateTests(TestCase):
+    """S4-2 api_studio_run mutation gate."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        from apps.accounts.models import SystemGlobalSettings
+
+        cache.clear()
+        self.staff = User.objects.create_user(
+            "s42_studio_staff", password="x", is_staff=True,
+        )
+        SystemGlobalSettings.objects.create()
+        self.url = "/api/studio/run/"
+
+    def tearDown(self):
+        from django.core.cache import cache
+
+        cache.clear()
+
+    def _post(self, payload, **headers):
+        return self.client.post(
+            self.url, data=json.dumps(payload),
+            content_type="application/json", **headers,
+        )
+
+    def test_studio_run_halted_returns_423(self):
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HALTED"),
+        ):
+            response = self._post({})
+        self.assertEqual(response.status_code, 423)
+        self.assertEqual(
+            json.loads(response.content.decode("utf-8"))["code"],
+            "SYSTEM_HALTED",
+        )
+
+    def test_studio_run_read_only_gate_returns_423(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        SystemGlobalSettings.objects.update(execution_mode="READ_ONLY")
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("READ_ONLY"),
+        ):
+            header_response = self._post({}, HTTP_X_SPA_GATE="1")
+            mode_response = self._post({})
+        self.assertEqual(header_response.status_code, 423)
+        self.assertEqual(mode_response.status_code, 423)
+        self.assertEqual(
+            json.loads(header_response.content.decode("utf-8"))["code"],
+            "SYSTEM_READ_ONLY",
+        )
+
+    def test_studio_run_duplicate_idempotency_key_returns_409(self):
+        self.client.force_login(self.staff)
+        payload = {"idempotency_key": "studio-idem-1"}
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HEALTHY"),
+        ), patch(
+            "apps.execution.mvp_views._resolve_user_account",
+            return_value=(None, None),
+        ), patch(
+            "apps.execution.mvp_views._ensure_default_pairs",
+            return_value=TradingPair.objects.none(),
+        ):
+            first = self._post(payload)
+            second = self._post(payload)
+        self.assertEqual(first.status_code, 400)
+        self.assertEqual(second.status_code, 409)
+        self.assertEqual(
+            json.loads(second.content.decode("utf-8"))["code"],
+            "DUPLICATE_IDEMPOTENCY_KEY",
+        )

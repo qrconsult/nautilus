@@ -34,7 +34,8 @@
         deskEventsUrl: "/api/spa/desk/events/",
         deskRiskCalcUrl: "/api/spa/desk/risk-calc/",
         miMorningBriefUrl: "/api/spa/mi/morning-brief/",
-        researchRecipePreviewUrl: "/api/spa/research/recipe-preview/"
+        researchRecipePreviewUrl: "/api/spa/research/recipe-preview/",
+        researchLabInspectorUrl: "/api/spa/research/lab-inspector/"
     };
     var elements = {};
     var replayActive = false;
@@ -55,6 +56,8 @@
     var currentRiskToken = 0;
     var recipeController = null;
     var currentRecipeToken = 0;
+    var labInspectorController = null;
+    var currentLabToken = 0;
     var pollTimer = null;
 
     function parseConfig() {
@@ -76,6 +79,7 @@
                 if (typeof parsed.deskRiskCalcUrl === "string") config.deskRiskCalcUrl = parsed.deskRiskCalcUrl;
                 if (typeof parsed.miMorningBriefUrl === "string") config.miMorningBriefUrl = parsed.miMorningBriefUrl;
                 if (typeof parsed.researchRecipePreviewUrl === "string") config.researchRecipePreviewUrl = parsed.researchRecipePreviewUrl;
+                if (typeof parsed.researchLabInspectorUrl === "string") config.researchLabInspectorUrl = parsed.researchLabInspectorUrl;
             }
         } catch (exc) {
             config = config;
@@ -1442,6 +1446,123 @@
         });
     }
 
+    function labMetricBadge(label, value) {
+        if (value === undefined || value === null) {
+            return badge(label + ": UNAVAILABLE", "ds-badge-warn");
+        }
+        return badge(label + ": " + value, "ds-badge-muted");
+    }
+
+    function renderLabInspectorPanel(payload, token) {
+        if (token !== currentLabToken || currentMode !== "research") return;
+        if (!elements.content) return;
+        var panel = document.getElementById("spaLabInspectorPanel");
+        if (!panel || panel.parentNode !== elements.content) {
+            panel = createEl("section", "spa-section");
+            panel.id = "spaLabInspectorPanel";
+            elements.content.appendChild(panel);
+        }
+        clearNode(panel);
+        panel.appendChild(createEl("h2", "", "LabJob / OOS / DSR / ResearchGate Inspector"));
+        var data = payload && payload.data ? payload.data : {};
+        var selected = data.selected_job;
+        var summary = selected && selected.oos_dsr_summary ? selected.oos_dsr_summary : null;
+        if (selected) {
+            var detail = createEl("div", "spa-panel");
+            detail.appendChild(createEl("h3", "", "LabJob " + (selected.id || "UNAVAILABLE")));
+            var detailGrid = createEl("div", "spa-grid");
+            addCell(detailGrid, "Kind", selected.kind);
+            addCell(detailGrid, "Status", selected.status);
+            addCell(detailGrid, "Stage", selected.stage);
+            addCell(detailGrid, "Progress %", selected.progress_pct);
+            addCell(detailGrid, "OOS Sharpe", summary ? summary.oos_sharpe : null);
+            addCell(detailGrid, "OOS Return %", summary ? summary.oos_return_pct : null);
+            addCell(detailGrid, "DSR", summary ? summary.dsr : null);
+            addCell(detailGrid, "PBO", summary ? summary.pbo : null);
+            addCell(detailGrid, "Folds", summary ? summary.folds_count : null);
+            addCell(detailGrid, "ResearchGate", summary && summary.research_gate_passed === true ? "PASSED" : "NOT_PASSED");
+            addCell(detailGrid, "Evidence schema", summary ? summary.evidence_schema_version : null);
+            detail.appendChild(detailGrid);
+            var badges = createEl("div", "spa-desk-tools");
+            badges.appendChild(labMetricBadge("OOS", summary ? summary.oos_sharpe : null));
+            badges.appendChild(labMetricBadge("DSR", summary ? summary.dsr : null));
+            badges.appendChild(badge("ResearchGate: " + (summary && summary.research_gate_passed === true ? "PASSED" : "FAILED"), "ds-badge-warn"));
+            detail.appendChild(badges);
+            if (summary && Array.isArray(summary.gate_reasons) && summary.gate_reasons.length) {
+                addList(detail, ["Gate reasons: " + summary.gate_reasons.join(", ")]);
+            }
+            if (selected.error_text) {
+                addList(detail, ["Error: " + selected.error_text]);
+            }
+            panel.appendChild(detail);
+        }
+        var jobsSection = createEl("div", "spa-panel");
+        jobsSection.appendChild(createEl("h3", "", "LabJob (нажмите для деталей)"));
+        var jobs = data.jobs || [];
+        if (!jobs.length) {
+            jobsSection.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        } else {
+            for (var j = 0; j < jobs.length; j += 1) {
+                (function (job) {
+                    var item = createEl("div", "spa-item");
+                    var jobSummary = job.oos_dsr_summary || {};
+                    item.appendChild(createEl("div", "", (job.id || "UNAVAILABLE") + " · " + (job.kind || "UNAVAILABLE") + " · " + (job.status || "UNAVAILABLE") + " · " + (job.progress_pct === undefined || job.progress_pct === null ? "UNAVAILABLE" : job.progress_pct + "%")));
+                    var statusRow = createEl("div", "spa-desk-tools");
+                    statusRow.appendChild(labMetricBadge("OOS", jobSummary.oos_sharpe));
+                    statusRow.appendChild(labMetricBadge("DSR", jobSummary.dsr));
+                    statusRow.appendChild(badge("ResearchGate: " + (jobSummary.research_gate_passed === true ? "PASSED" : "FAILED"), "ds-badge-warn"));
+                    item.appendChild(statusRow);
+                    var btn = createEl("button", "spa-mini-btn", "Детали");
+                    btn.type = "button";
+                    btn.addEventListener("click", function () {
+                        loadLabInspector(job.id);
+                    });
+                    item.appendChild(btn);
+                    jobsSection.appendChild(item);
+                })(jobs[j]);
+            }
+        }
+        panel.appendChild(jobsSection);
+        var versionsSection = createEl("div", "spa-panel");
+        versionsSection.appendChild(createEl("h3", "", "StrategyVersion lifecycle"));
+        var versions = data.strategy_versions || [];
+        if (!versions.length) {
+            versionsSection.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        } else {
+            var rows = [];
+            for (var v = 0; v < versions.length; v += 1) {
+                var ver = versions[v] || {};
+                rows.push((ver.strategy_key || "UNAVAILABLE") + " v" + (ver.version_number === undefined || ver.version_number === null ? "UNAVAILABLE" : ver.version_number) + " · " + (ver.status || "UNAVAILABLE") + " · DSR " + (ver.dsr === undefined || ver.dsr === null ? "UNAVAILABLE" : ver.dsr));
+            }
+            addList(versionsSection, rows);
+        }
+        panel.appendChild(versionsSection);
+    }
+
+    function loadLabInspector(jobId) {
+        var url = (config.researchLabInspectorUrl || "/api/spa/research/lab-inspector/");
+        var reqToken = ++currentLabToken;
+        var reqMode = currentMode;
+        var modeToken = requestToken;
+        if (labInspectorController) {
+            try { labInspectorController.abort(); } catch (exc) { labInspectorController = null; }
+        }
+        labInspectorController = new AbortController();
+        var fullUrl = jobId ? withQuery(url, { job_id: jobId }) : url;
+        return requestJson(fullUrl, labInspectorController.signal).then(function (result) {
+            if (reqToken !== currentLabToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderLabInspectorPanel(null, reqToken);
+                return;
+            }
+            renderLabInspectorPanel(result.payload, reqToken);
+        }).catch(function (err) {
+            if (reqToken !== currentLabToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (err && err.name === "AbortError") return;
+            renderLabInspectorPanel(null, reqToken);
+        });
+    }
+
     function renderForbiddenNotice(title) {
         var section = addSection(title);
         var grid = createEl("div", "spa-grid");
@@ -1548,6 +1669,7 @@
     function loadExtras(mode, token, controller) {
         if (mode === "market") return loadMarketExtras(token, controller);
         if (mode === "desk") return loadDeskExtras(token, controller);
+        if (mode === "research") return loadLabInspector();
         return Promise.resolve();
     }
 

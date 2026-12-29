@@ -73,6 +73,7 @@ from apps.core.spa_shell import (
     api_spa_desk_risk_calc,
     api_spa_mi_morning_brief,
     api_spa_research_recipe_preview,
+    api_spa_research_lab_inspector,
 )
 from apps.core.strategy_management import strategy_management_view
 from apps.market_data.reliability import data_quality_view
@@ -166,5 +167,6 @@ urlpatterns = [
     path('api/spa/desk/risk-calc/', api_spa_desk_risk_calc, name='api_spa_desk_risk_calc'),
     path('api/spa/mi/morning-brief/', api_spa_mi_morning_brief, name='api_spa_mi_morning_brief'),
     path('api/spa/research/recipe-preview/', api_spa_research_recipe_preview, name='api_spa_research_recipe_preview'),
+    path('api/spa/research/lab-inspector/', api_spa_research_lab_inspector, name='api_spa_research_lab_inspector'),
     path('', root_view, name='home'),
 ]

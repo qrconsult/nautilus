@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+import uuid
 
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
@@ -957,6 +958,7 @@ def spa_shell_view(request, mode="market"):
         "deskRiskCalcUrl": "/api/spa/desk/risk-calc/",
         "miMorningBriefUrl": "/api/spa/mi/morning-brief/",
         "researchRecipePreviewUrl": "/api/spa/research/recipe-preview/",
+        "researchLabInspectorUrl": "/api/spa/research/lab-inspector/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -2157,5 +2159,149 @@ def api_spa_research_recipe_preview(request):
                 if payload["valid"]
                 else (payload["reason"],)
             ),
+        )
+    )
+
+
+_OOS_DSR_KEYS = (
+    "oos_sharpe",
+    "oos_return_pct",
+    "dsr",
+    "pbo",
+    "folds_count",
+    "research_gate_passed",
+    "gate_reasons",
+    "evidence_schema_version",
+)
+
+
+def _extract_oos_dsr_summary(result_json):
+    source = result_json if isinstance(result_json, dict) else {}
+    nested = source.get("metrics") if isinstance(source.get("metrics"), dict) else {}
+    summary = {}
+    for key in _OOS_DSR_KEYS:
+        value = source.get(key)
+        if value is None:
+            value = nested.get(key)
+        summary[key] = _json_safe(value)
+    return summary
+
+
+def _lab_job_row(job):
+    pair = getattr(job, "pair", None)
+    error_text = (getattr(job, "error_text", "") or "")[:240]
+    return {
+        "id": str(getattr(job, "pk", "")),
+        "kind": getattr(job, "kind", None),
+        "status": getattr(job, "status", None),
+        "stage": getattr(job, "stage", None),
+        "progress_pct": getattr(job, "progress_pct", None),
+        "pair_symbol": getattr(pair, "symbol", None),
+        "params_hash": getattr(job, "params_hash", None),
+        "started_at": getattr(job, "started_at", None),
+        "finished_at": getattr(job, "finished_at", None),
+        "error_text": error_text,
+        "oos_dsr_summary": _extract_oos_dsr_summary(
+            getattr(job, "result_json", None),
+        ),
+    }
+
+
+def _strategy_version_row(version):
+    strategy = getattr(version, "strategy", None)
+    metrics_json = getattr(version, "metrics_json", None)
+    summary = _extract_oos_dsr_summary(metrics_json)
+    gate_passed = getattr(version, "research_gate_passed", None)
+    if gate_passed is None:
+        gate_passed = summary.get("research_gate_passed")
+    dsr = summary.get("dsr")
+    if dsr is None:
+        dsr = getattr(version, "dsr_score", None)
+    return {
+        "id": str(getattr(version, "pk", "")),
+        "strategy_key": getattr(strategy, "key", None),
+        "version_number": getattr(version, "version_number", None),
+        "status": getattr(version, "status", None),
+        "config_hash": getattr(version, "config_hash", None),
+        "created_at": getattr(version, "created_at", None),
+        "research_gate_passed": gate_passed,
+        "dsr": dsr,
+        "oos_sharpe": summary.get("oos_sharpe"),
+        "evidence_schema_version": summary.get("evidence_schema_version"),
+    }
+
+
+@login_required
+@require_GET
+def api_spa_research_lab_inspector(request):
+    now_utc = _now_utc()
+    raw_job_id = request.GET.get("job_id")
+    job_uuid = None
+    if raw_job_id not in (None, ""):
+        try:
+            job_uuid = uuid.UUID(str(raw_job_id))
+        except (TypeError, ValueError, AttributeError):
+            return _error_envelope_response(
+                now_utc, 400, "Некорректный job_id.", "INVALID_JOB_ID",
+            )
+    raw_limit = request.GET.get("limit")
+    try:
+        limit = int(raw_limit) if raw_limit is not None else 20
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(limit, 50))
+    queryset = LabJob.objects.select_related("pair", "account")
+    if not request.user.is_staff:
+        queryset = queryset.filter(account__user=request.user)
+    selected = None
+    if job_uuid is not None:
+        selected = _safe(
+            lambda: queryset.filter(pk=job_uuid).first(),
+            None, "lab_job_selected",
+        )
+        if selected is None:
+            return _error_envelope_response(
+                now_utc, 404, "LabJob не найден.", "JOB_NOT_FOUND",
+            )
+    jobs = _safe(
+        lambda: list(queryset.order_by("-started_at")[:limit]),
+        None, "lab_jobs_list",
+    )
+    versions = _safe(
+        lambda: list(
+            StrategyVersion.objects.select_related("strategy")
+            .order_by("-created_at")[:30]
+        ),
+        None, "strategy_versions_list",
+    )
+    read_error = jobs is None or versions is None
+    job_rows = [_lab_job_row(item) for item in (jobs or [])]
+    version_rows = [_strategy_version_row(item) for item in (versions or [])]
+    data = {
+        "limit": limit,
+        "selected_job": _lab_job_row(selected) if selected is not None else None,
+        "jobs": job_rows,
+        "strategy_versions": version_rows,
+        "research_gate_constants": _research_gate_constants(),
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    if read_error:
+        data_state = "UNAVAILABLE"
+    elif job_rows or version_rows or data["selected_job"]:
+        data_state = "TRUSTED"
+    else:
+        data_state = "NO_SIGNAL"
+    system_health = _system_health(now_utc, _settings_row())
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state=data_state,
+            signal_state="OBSERVED" if data_state == "TRUSTED" else "UNAVAILABLE",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
         )
     )
