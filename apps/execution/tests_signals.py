@@ -114,6 +114,11 @@ class SignalCoPilotTests(TestCase):
                 pair=self.pair,
                 timeframe="4h",
                 timestamp=ts,
+                event_timestamp=ts,
+                collection_timestamp=ts,
+                source_exchange="bybit",
+                status="OK",
+                schema_ingestion_version="candle-contract-v1",
                 open=Decimal(f"{price - 50:.2f}"),
                 high=Decimal(f"{hi:.2f}"),
                 low=Decimal(f"{lo:.2f}"),
@@ -121,13 +126,24 @@ class SignalCoPilotTests(TestCase):
                 volume=Decimal("1000.0"),
             ))
         Candle.objects.bulk_create(candles)
+        now_dm = timezone.now()
         DerivativesMetric.objects.create(
             pair=self.pair,
-            timestamp=timezone.now(),
+            timestamp=now_dm,
+            event_timestamp=now_dm,
+            collection_timestamp=now_dm,
+            source_exchange="bybit",
+            status="OK",
+            schema_ingestion_version="deriv-snapshot-contract-v1",
+            spot_status="OK",
+            mark_status="OK",
+            funding_status="OK",
+            oi_status="OK",
             funding_rate=Decimal("0.0001"),
             open_interest=Decimal("5000.0"),
             open_interest_usd=Decimal("500000000"),
             mark_price=Decimal("84500.00"),
+            spot_price=Decimal("84500.00"),
         )
 
     def test_triple_supertrend_insufficient_data_returns_hold(self):
@@ -1287,6 +1303,11 @@ class SignalCoPilotTests(TestCase):
                 pair=self.pair,
                 timeframe="4h",
                 timestamp=ts,
+                event_timestamp=ts,
+                collection_timestamp=ts,
+                source_exchange="bybit",
+                status="OK",
+                schema_ingestion_version="candle-contract-v1",
                 open=Decimal(f"{price - 80:.2f}"),
                 high=Decimal(f"{hi:.2f}"),
                 low=Decimal(f"{lo:.2f}"),
@@ -1294,14 +1315,25 @@ class SignalCoPilotTests(TestCase):
                 volume=Decimal("1200.0"),
             ))
         Candle.objects.bulk_create(candles)
+        now_dm = timezone.now()
         DerivativesMetric.objects.update_or_create(
             pair=self.pair,
-            timestamp=timezone.now(),
+            timestamp=now_dm,
             defaults={
+                "event_timestamp": now_dm,
+                "collection_timestamp": now_dm,
+                "source_exchange": "bybit",
+                "status": "OK",
+                "schema_ingestion_version": "deriv-snapshot-contract-v1",
+                "spot_status": "OK",
+                "mark_status": "OK",
+                "funding_status": "OK",
+                "oi_status": "OK",
                 "funding_rate": Decimal("0.0001"),
                 "open_interest": Decimal("5000.0"),
                 "open_interest_usd": Decimal("500000000"),
                 "mark_price": Decimal("66800.00"),
+                "spot_price": Decimal("66800.00"),
             },
         )
 
@@ -1332,13 +1364,22 @@ class SignalCoPilotTests(TestCase):
                 o, h, l, c, v = 100.2, 105.0, 100.0, 104.5, 300.0
             sq_candles.append(Candle(
                 pair=sq_pair, timeframe="4h", timestamp=ts,
+                event_timestamp=ts, collection_timestamp=ts,
+                source_exchange="bybit", status="OK",
+                schema_ingestion_version="candle-contract-v1",
                 open=Decimal(f"{o:.2f}"), high=Decimal(f"{h:.2f}"),
                 low=Decimal(f"{l:.2f}"), close=Decimal(f"{c:.2f}"), volume=Decimal(f"{v:.2f}"),
             ))
         Candle.objects.bulk_create(sq_candles)
+        now_sq = timezone.now()
         DerivativesMetric.objects.create(
-            pair=sq_pair, timestamp=timezone.now(), funding_rate=Decimal("0.0001"),
-            open_interest=Decimal("1000"), open_interest_usd=Decimal("100000"), mark_price=Decimal("104.50"),
+            pair=sq_pair, timestamp=now_sq,
+            event_timestamp=now_sq, collection_timestamp=now_sq,
+            source_exchange="bybit", status="OK",
+            schema_ingestion_version="deriv-snapshot-contract-v1",
+            spot_status="OK", mark_status="OK", funding_status="OK", oi_status="OK",
+            funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("1000"), open_interest_usd=Decimal("100000"), mark_price=Decimal("104.50"), spot_price=Decimal("104.50"),
         )
         sq_sig = VolatilitySqueezeStrategy("4h").analyze(sq_pair.symbol, account=self.account)
         self.assertEqual(sq_sig["action"], "LONG", msg=f"VolatilitySqueeze returned: {sq_sig}")
@@ -1360,13 +1401,22 @@ class SignalCoPilotTests(TestCase):
                 c, l, h = base, base - 1.0, base + 1.0
             mr_candles.append(Candle(
                 pair=mr_pair, timeframe="4h", timestamp=ts,
+                event_timestamp=ts, collection_timestamp=ts,
+                source_exchange="bybit", status="OK",
+                schema_ingestion_version="candle-contract-v1",
                 open=Decimal(f"{base:.2f}"), high=Decimal(f"{h:.2f}"),
                 low=Decimal(f"{l:.2f}"), close=Decimal(f"{c:.2f}"), volume=Decimal("100.0"),
             ))
         Candle.objects.bulk_create(mr_candles)
+        now_mr = timezone.now()
         DerivativesMetric.objects.create(
-            pair=mr_pair, timestamp=timezone.now(), funding_rate=Decimal("0.0001"),
-            open_interest=Decimal("1000"), open_interest_usd=Decimal("100000"), mark_price=Decimal("92.50"),
+            pair=mr_pair, timestamp=now_mr,
+            event_timestamp=now_mr, collection_timestamp=now_mr,
+            source_exchange="bybit", status="OK",
+            schema_ingestion_version="deriv-snapshot-contract-v1",
+            spot_status="OK", mark_status="OK", funding_status="OK", oi_status="OK",
+            funding_rate=Decimal("0.0001"),
+            open_interest=Decimal("1000"), open_interest_usd=Decimal("100000"), mark_price=Decimal("92.50"), spot_price=Decimal("92.50"),
         )
         mr_sig = MeanReversionStrategy("4h").analyze(mr_pair.symbol, account=self.account)
         self.assertEqual(mr_sig["action"], "LONG", msg=f"MeanReversion returned: {mr_sig}")
