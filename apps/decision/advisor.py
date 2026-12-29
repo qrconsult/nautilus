@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timezone as dt_timezone
 from pathlib import Path
 
 import requests
@@ -1669,7 +1669,7 @@ class NautilusAdvisorService:
 
             from apps.decision.trade_card import build_trade_decision_card
             from apps.market_data.bootstrap_pool import get_pair_market_snapshot
-            from apps.market_data.models import DerivativesMetric
+            from apps.market_data.derivatives_admission import load_admitted_derivatives
             from apps.risk.services import RiskManager
             from apps.strategies.resolver import evaluate_active_strategy
 
@@ -1690,8 +1690,24 @@ class NautilusAdvisorService:
                 account=account,
                 use_remote_embeddings=False,
             )
-            latest_metric = DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
-            fr_pct = float(latest_metric.funding_rate * 100) if (latest_metric and latest_metric.funding_rate is not None) else None
+            now_utc = timezone.now().astimezone(dt_timezone.utc)
+            try:
+                d_res = load_admitted_derivatives(
+                    pair, evaluation_time=now_utc, required_fields=('funding',),
+                )
+            except Exception:
+                d_res = None
+            fr_pct = (
+                float(d_res.latest_point.funding_rate * 100)
+                if (
+                    d_res is not None
+                    and d_res.trusted
+                    and d_res.latest_point is not None
+                    and d_res.latest_point.funding_trusted
+                    and d_res.latest_point.funding_rate is not None
+                )
+                else None
+            )
             if fr_pct is not None:
                 tech_lines.append(f"Funding Rate ({pair.symbol}): {fr_pct:+.4f}%")
             try:
@@ -1730,10 +1746,7 @@ class NautilusAdvisorService:
 
             try:
                 from apps.decision.historical_stats import HistoricalStatsService
-                from apps.market_data.models import DerivativesMetric
 
-                latest_metric = DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
-                fr_pct = float(latest_metric.funding_rate * 100) if latest_metric else None
                 probe_action = sig_action if sig_action in ('LONG', 'SHORT') else (
                     'LONG' if lv >= sv else 'SHORT'
                 )
@@ -1808,8 +1821,8 @@ class NautilusAdvisorService:
                     tech_lines.extend(extra_lines)
         elif explicit_all and pairs.exists():
             from apps.market_data.bootstrap_pool import LIQUID_PRIORITY_SYMBOLS
+            from apps.market_data.derivatives_admission import load_admitted_derivatives
             from apps.strategies.resolver import evaluate_active_strategy
-            from apps.market_data.models import DerivativesMetric
 
             gs = SystemGlobalSettings.get_settings()
             strategies = StrategyStudioService.list_strategies()
@@ -1862,10 +1875,17 @@ class NautilusAdvisorService:
                 )
 
             prio_map = {sym: idx for idx, sym in enumerate(LIQUID_PRIORITY_SYMBOLS)}
-            latest_metrics: dict[int, DerivativesMetric] = {}
-            for m in DerivativesMetric.objects.filter(pair__in=pairs).order_by('-timestamp'):
-                if m.pair_id not in latest_metrics:
-                    latest_metrics[m.pair_id] = m
+            now_utc = timezone.now().astimezone(dt_timezone.utc)
+            latest_metrics = {}
+            for p_obj in pairs:
+                try:
+                    d_res = load_admitted_derivatives(
+                        p_obj, evaluation_time=now_utc, lookback=5, max_age_minutes=8 * 60.0,
+                    )
+                except Exception:
+                    continue
+                if d_res.trusted and d_res.latest_point is not None:
+                    latest_metrics[p_obj.id] = d_res.latest_point
             raw_pair_list = sorted(pairs, key=lambda p_obj: (prio_map.get(p_obj.symbol, 999), p_obj.symbol))
             # Deduplicate spot/futures duplicates by base asset, preferring perpetual ':USDT' feeds
             pair_by_base: dict[str, TradingPair] = {}
@@ -1896,8 +1916,8 @@ class NautilusAdvisorService:
             for p_item in pair_list[:40]:
                 base_sym = (p_item.base_asset or p_item.symbol.split('/')[0]).upper()
                 m = latest_metrics.get(p_item.id)
-                fr_fresh = bool(m and m.timestamp and (now_utc - m.timestamp).total_seconds() <= 8 * 3600)
-                fr_pct = float(m.funding_rate * 100) if (m and m.funding_rate is not None and fr_fresh) else None
+                fr_fresh = bool(m and m.event_timestamp and (now_utc - m.event_timestamp).total_seconds() <= 8 * 3600)
+                fr_pct = float(m.funding_rate * 100) if (m and m.funding_trusted and m.funding_rate is not None and fr_fresh) else None
 
                 ind_payload = compute_chart_payload(
                     p_item,

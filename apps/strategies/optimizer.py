@@ -1,10 +1,12 @@
 import bisect
+from datetime import timezone as dt_timezone
 import logging
 
 import optuna
+from django.utils import timezone as django_timezone
 
-from apps.market_data.models import Candle, DerivativesMetric
-from apps.market_data.quality import closed_candle_cutoff
+from apps.market_data.funding_admission import load_admitted_funding
+from apps.market_data.quality import load_admitted_candles
 from apps.exchanges.models import TradingPair
 from apps.strategies.models import StrategyParams
 
@@ -43,38 +45,49 @@ class StrategyOptimizer:
         if not pair:
             return {"error": f"Пара {symbol} не найдена."}
 
-        candles = list(
-            Candle.objects.filter(
-                pair=pair, timeframe='1h',
-                timestamp__lte=closed_candle_cutoff('1h'),
-            ).order_by('-timestamp')[:500]
+        now_utc = django_timezone.now().astimezone(dt_timezone.utc)
+        c_res = load_admitted_candles(
+            pair, timeframe='1h', lookback=500, evaluation_time=now_utc,
         )
-        candles.reverse()
-        metrics = list(DerivativesMetric.objects.filter(pair=pair).order_by('timestamp'))
-        if len(candles) < cls.MIN_CANDLES:
-            return {"error": f"Недостаточно свечей для оптимизации: {len(candles)} (нужно минимум {cls.MIN_CANDLES})."}
-        if len(metrics) < cls.MIN_METRICS:
-            return {"error": f"Недостаточно истории Funding: {len(metrics)} замеров (нужно минимум {cls.MIN_METRICS})."}
+        if not c_res.trusted or len(c_res.bars) < cls.MIN_CANDLES:
+            return {
+                "error": (
+                    f"Недостаточно доверенных свечей для оптимизации: "
+                    f"{len(c_res.bars)} (нужно минимум {cls.MIN_CANDLES}, "
+                    f"state={c_res.derived_state or 'UNTRUSTED'})."
+                )
+            }
+        f_res = load_admitted_funding(
+            pair, lookback=500, evaluation_time=now_utc, max_age_hours=24.0 * 30.0,
+        )
+        if not f_res.trusted or len(f_res.points) < cls.MIN_METRICS:
+            return {
+                "error": (
+                    f"Недостаточно доверенной истории Funding: "
+                    f"{len(f_res.points)} замеров (нужно минимум {cls.MIN_METRICS}, "
+                    f"state={f_res.derived_state})."
+                )
+            }
 
         # Снимки фандинга, привязанные к таймстемпам свечей (последний известный до свечи)
-        metric_ts = [m.timestamp for m in metrics]
-        metrics_funding = [float(m.funding_rate) for m in metrics]
-        candle_ts = [c.timestamp for c in candles]
+        metric_ts = [pt.event_timestamp for pt in f_res.points]
+        metrics_funding = [float(pt.rate) for pt in f_res.points]
+        candle_ts = [bar[0] for bar in c_res.bars]
 
         def funding_at(candle_index: int):
             pos = bisect.bisect_right(metric_ts, candle_ts[candle_index]) - 1
             return metrics_funding[pos] if pos >= 0 else None
 
-        funding_by_candle = [funding_at(i) for i in range(len(candles))]
-        closes = [float(c.close) for c in candles]
-        highs = [float(c.high) for c in candles]
-        lows = [float(c.low) for c in candles]
+        funding_by_candle = [funding_at(i) for i in range(len(c_res.bars))]
+        closes = [float(bar[4]) for bar in c_res.bars]
+        highs = [float(bar[2]) for bar in c_res.bars]
+        lows = [float(bar[3]) for bar in c_res.bars]
 
         def simulate(high_threshold: float, low_threshold: float, sl_pct: float, tp_pct: float) -> tuple[float, int]:
             equity = 0.0
             trades = 0
             i = 1
-            while i < len(candles):
+            while i < len(c_res.bars):
                 fr = funding_by_candle[i]
                 if fr is None:
                     i += 1

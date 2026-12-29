@@ -1,10 +1,10 @@
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 
 from django.utils import timezone
 
 from apps.execution.models import Position
-from apps.market_data.models import DerivativesMetric
+from apps.market_data.derivatives_admission import load_admitted_derivatives
 
 logger = logging.getLogger(__name__)
 
@@ -15,16 +15,24 @@ class ExchangeHealth:
     @classmethod
     def summary(cls, account) -> dict:
         now = timezone.now()
+        now_utc = now.astimezone(dt_timezone.utc)
         pairs = account.pairs.all()
         active_pairs = pairs.filter(is_active=True).count()
         open_positions = Position.objects.filter(account=account, status='OPEN').count()
-        last_metric = (
-            DerivativesMetric.objects.filter(pair__exchange=account)
-            .order_by('-timestamp').first()
-        )
+        last_event_ts = None
+        for p in pairs[:50]:
+            try:
+                d_res = load_admitted_derivatives(
+                    p, evaluation_time=now_utc, lookback=5, max_age_minutes=120.0,
+                )
+            except Exception:
+                continue
+            if d_res.trusted and d_res.last_event_timestamp is not None:
+                if last_event_ts is None or d_res.last_event_timestamp > last_event_ts:
+                    last_event_ts = d_res.last_event_timestamp
         data_age_minutes = None
-        if last_metric:
-            data_age_minutes = max(0.0, (now - last_metric.timestamp).total_seconds() / 60.0)
+        if last_event_ts is not None:
+            data_age_minutes = max(0.0, (now_utc - last_event_ts).total_seconds() / 60.0)
 
         checks = []
         if account.api_key and account.api_secret:
@@ -63,7 +71,7 @@ class ExchangeHealth:
             'total_pairs': pairs.count(),
             'open_positions': open_positions,
             'data_age_minutes': round(data_age_minutes, 1) if data_age_minutes is not None else None,
-            'last_metric_at': last_metric.timestamp if last_metric else None,
+            'last_metric_at': last_event_ts,
         }
 
     @classmethod

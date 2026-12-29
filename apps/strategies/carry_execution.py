@@ -23,7 +23,7 @@ Leg-risk safety:
 """
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError
@@ -34,7 +34,8 @@ from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import TradingPair
 from apps.execution.exchange_gateway import ExchangeGateway, ExchangeGatewayError
 from apps.execution.models import Position, ReconciliationEvent
-from apps.market_data.models import DerivativesMetric, FundingHistory
+from apps.market_data.derivatives_admission import load_admitted_derivatives
+from apps.market_data.funding_admission import load_admitted_funding
 from apps.risk.services import RiskManager
 from apps.strategies.carry import CarryAnalyzer
 from apps.strategies.models import (
@@ -96,17 +97,30 @@ class CarryEngine:
         return f"{parts[0]}/{parts[1].split(':')[0]}"
 
     @classmethod
-    def _latest_metric(cls, pair) -> DerivativesMetric | None:
-        return DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
+    def _latest_metric(cls, pair, now=None):
+        ref = now or timezone.now()
+        now_utc = ref.astimezone(dt_timezone.utc) if getattr(ref, 'tzinfo', None) else ref.replace(tzinfo=dt_timezone.utc)
+        try:
+            d_res = load_admitted_derivatives(
+                pair,
+                evaluation_time=now_utc,
+                lookback=5,
+                max_age_minutes=24 * 60.0,
+            )
+        except Exception:
+            return None
+        if not d_res.trusted or d_res.latest_point is None:
+            return None
+        return d_res.latest_point
 
     @classmethod
     def _prices(cls, pair, now, spot_price=None, perp_price=None):
-        metric = cls._latest_metric(pair)
+        metric = cls._latest_metric(pair, now=now)
         if metric is None:
-            raise CarryError(f"Нет DerivativesMetric для {pair.symbol}.")
+            raise CarryError(f"Нет доверенного DerivativesMetric для {pair.symbol}.")
         settings = SystemGlobalSettings.get_settings()
         max_age = int(settings.carry_max_price_age_minutes or 30)
-        age_minutes = (now - metric.timestamp).total_seconds() / 60.0
+        age_minutes = (now - metric.event_timestamp).total_seconds() / 60.0
         if age_minutes > max_age:
             raise CarryError(
                 f"Котировки {pair.symbol} устарели: {age_minutes:.1f} мин "
@@ -725,14 +739,23 @@ class CarryEngine:
     def accrue_funding(cls, pos: CarryPosition, now=None) -> Decimal:
         """Accrue settled funding once per settlement timestamp."""
         now = now or timezone.now()
+        now_utc = now.astimezone(dt_timezone.utc) if getattr(now, 'tzinfo', None) else now.replace(tzinfo=dt_timezone.utc)
         last = pos.last_funding_at or pos.opened_at
-        rows = list(
-            FundingHistory.objects.filter(
-                pair=pos.pair,
-                timestamp__gt=last,
-                timestamp__lte=now,
-            ).order_by('timestamp')
-        )
+        try:
+            f_res = load_admitted_funding(
+                pos.pair,
+                lookback=500,
+                evaluation_time=now_utc,
+                max_age_hours=24.0 * 30.0,
+            )
+        except Exception:
+            return ZERO
+        if not f_res.trusted or not f_res.points:
+            return ZERO
+        rows = [
+            pt for pt in f_res.points
+            if pt.event_timestamp > last and pt.event_timestamp <= now_utc
+        ]
         if not rows:
             return ZERO
 
@@ -741,7 +764,7 @@ class CarryEngine:
             try:
                 CarryFundingPayment.objects.get_or_create(
                     carry_position=pos,
-                    timestamp=row.timestamp,
+                    timestamp=row.event_timestamp,
                     defaults={
                         'rate': row.rate,
                         'notional_usd': notional,
@@ -760,7 +783,7 @@ class CarryEngine:
             or ZERO
         )
         pos.funding_received = total
-        pos.last_funding_at = rows[-1].timestamp
+        pos.last_funding_at = rows[-1].event_timestamp
         pos.save(update_fields=['funding_received', 'last_funding_at'])
         return total
 
@@ -1145,11 +1168,11 @@ class CarryEngine:
                 if len(price_info) >= 3:
                     funding_rate = price_info[2]
             else:
-                metric = cls._latest_metric(pair)
+                metric = cls._latest_metric(pair, now=now)
                 if metric is None or not metric.spot_price or not metric.mark_price:
                     continue
                 max_age = int(settings.carry_max_price_age_minutes or 30)
-                age_minutes = (now - metric.timestamp).total_seconds() / 60.0
+                age_minutes = (now - metric.event_timestamp).total_seconds() / 60.0
                 if age_minutes > max_age:
                     updates.append(
                         f"{pair.symbol}: пропуск mark — котировки устарели "

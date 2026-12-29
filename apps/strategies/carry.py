@@ -1,12 +1,14 @@
 import logging
 import statistics
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from decimal import Decimal
 
 from django.utils import timezone
 
 from apps.exchanges.models import TradingPair
-from apps.market_data.models import CarrySnapshot, DerivativesMetric, FundingHistory
+from apps.market_data.derivatives_admission import load_admitted_derivatives
+from apps.market_data.funding_admission import load_admitted_funding
+from apps.market_data.models import CarrySnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -34,48 +36,28 @@ class CarryAnalyzer:
     @classmethod
     def _series(cls, pair: TradingPair, days: int = 30, now=None) -> list[dict]:
         now = now or timezone.now()
-        since = now - timedelta(days=days)
-        history = list(
-            FundingHistory.objects.filter(pair=pair, timestamp__gte=since)
-            .order_by('timestamp')
-            .values('timestamp', 'rate', 'interval_hours')
-        )
-        if history:
-            return [
-                {
-                    'timestamp': row['timestamp'],
-                    'rate': float(row['rate']),
-                    'interval_hours': int(row['interval_hours'] or 8),
-                }
-                for row in history
-            ]
-
-        # Fallback: 5-минутные снимки. Дедуплицируем по расчётной границе,
-        # иначе один и тот же funding учитывается сотни раз.
-        metrics = list(
-            DerivativesMetric.objects.filter(pair=pair, timestamp__gte=since)
-            .order_by('timestamp')
-            .values('timestamp', 'funding_rate', 'next_funding_time')
-        )
-        deduped = {}
-        for row in metrics:
-            key = row['next_funding_time'] or row['timestamp'].replace(minute=0, second=0, microsecond=0)
-            deduped[key] = row
-        result = []
-        previous_ts = None
-        for key, row in sorted(deduped.items()):
-            interval = 8
-            if previous_ts is not None:
-                delta_hours = (key - previous_ts).total_seconds() / 3600.0
-                if 1 <= delta_hours <= 24:
-                    interval = int(round(delta_hours))
-            result.append({
-                'timestamp': key,
-                'rate': float(row['funding_rate'] or 0),
-                'interval_hours': interval,
-            })
-            previous_ts = key
-        return result
+        now_utc = now.astimezone(dt_timezone.utc) if getattr(now, 'tzinfo', None) else now.replace(tzinfo=dt_timezone.utc)
+        since = now_utc - timedelta(days=days)
+        try:
+            f_res = load_admitted_funding(
+                pair,
+                lookback=500,
+                evaluation_time=now_utc,
+                max_age_hours=max(24.0, float(days) * 24.0),
+            )
+        except Exception:
+            return []
+        if not f_res.trusted or not f_res.points:
+            return []
+        return [
+            {
+                'timestamp': pt.event_timestamp,
+                'rate': float(pt.rate),
+                'interval_hours': int(pt.interval_hours or 8),
+            }
+            for pt in f_res.points
+            if pt.event_timestamp >= since
+        ]
 
     @classmethod
     def analyze_pair(
@@ -87,8 +69,17 @@ class CarryAnalyzer:
         days: int = 30,
     ) -> dict:
         now = now or timezone.now()
-        series = cls._series(pair, days=days, now=now)
-        latest_metric = DerivativesMetric.objects.filter(pair=pair).order_by('-timestamp').first()
+        now_utc = now.astimezone(dt_timezone.utc) if getattr(now, 'tzinfo', None) else now.replace(tzinfo=dt_timezone.utc)
+        series = cls._series(pair, days=days, now=now_utc)
+        latest_metric = None
+        try:
+            d_res = load_admitted_derivatives(
+                pair, evaluation_time=now_utc, required_fields=('funding',),
+            )
+            if d_res.trusted and d_res.latest_point is not None and d_res.latest_point.funding_trusted:
+                latest_metric = d_res.latest_point
+        except Exception:
+            latest_metric = None
 
         if series:
             latest = series[-1]

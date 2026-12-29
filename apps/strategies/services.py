@@ -1,14 +1,12 @@
 import logging
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from decimal import Decimal
 
-from apps.market_data.models import DerivativesMetric, Candle, OpenInterestHistory
-from apps.market_data.quality import (
-    DataQualityChecker,
-    closed_candle_cutoff,
-    fetch_closed_candles_tuples,
-    fetch_latest_metric,
-)
+from django.utils import timezone
+
+from apps.market_data.derivatives_admission import load_admitted_derivatives
+from apps.market_data.oi_admission import load_admitted_oi
+from apps.market_data.quality import DataQualityChecker, load_admitted_candles
 from apps.exchanges.models import TradingPair
 
 logger = logging.getLogger(__name__)
@@ -84,33 +82,39 @@ class FundingOISqueezeStrategy:
 
     @staticmethod
     def _compute_oi_change_24h_pct(pair: TradingPair, current_ts, current_oi_usd: Decimal) -> float | None:
-        """Вычисляет изменение Open Interest (%) за последние ~24 часа без заглядывания в будущее."""
+        """Вычисляет изменение Open Interest (%) за последние ~24 часа через admitted OI API."""
         if not current_oi_usd or current_oi_usd <= 0 or current_ts is None:
             return None
-        target_ts = current_ts - timedelta(hours=24)
-        window_start = current_ts - timedelta(hours=30)
-        window_end = current_ts - timedelta(hours=18)
-
-        # Сначала ищем в OpenInterestHistory, затем fallback на DerivativesMetric
-        prev_oi = None
-        hist_candidates = list(
-            OpenInterestHistory.objects.filter(
-                pair=pair, timestamp__gte=window_start, timestamp__lte=window_end
-            ).order_by('timestamp')
+        ref_utc = (
+            current_ts.astimezone(dt_timezone.utc)
+            if getattr(current_ts, 'tzinfo', None) is not None
+            else current_ts.replace(tzinfo=dt_timezone.utc)
         )
-        if hist_candidates:
-            best = min(hist_candidates, key=lambda r: abs((r.timestamp - target_ts).total_seconds()))
-            prev_oi = best.open_interest_usd or best.open_interest
-        else:
-            metric_candidates = list(
-                DerivativesMetric.objects.filter(
-                    pair=pair, timestamp__gte=window_start, timestamp__lte=window_end
-                ).order_by('timestamp')
-            )
-            if metric_candidates:
-                best = min(metric_candidates, key=lambda r: abs((r.timestamp - target_ts).total_seconds()))
-                prev_oi = best.open_interest_usd or best.open_interest
+        target_ts = ref_utc - timedelta(hours=24)
+        window_start = ref_utc - timedelta(hours=30)
+        window_end = ref_utc - timedelta(hours=18)
 
+        try:
+            o_res = load_admitted_oi(
+                pair,
+                evaluation_time=ref_utc,
+                lookback=200,
+                max_age_hours=36.0,
+            )
+        except Exception:
+            return None
+        if not o_res.trusted or not o_res.points:
+            return None
+
+        hist_candidates = [
+            pt for pt in o_res.points
+            if window_start <= pt.event_timestamp <= window_end
+            and (pt.open_interest_usd or pt.open_interest)
+        ]
+        if not hist_candidates:
+            return None
+        best = min(hist_candidates, key=lambda r: abs((r.event_timestamp - target_ts).total_seconds()))
+        prev_oi = best.open_interest_usd or best.open_interest
         if not prev_oi or prev_oi <= 0:
             return None
         return float((Decimal(str(current_oi_usd)) - Decimal(str(prev_oi))) / Decimal(str(prev_oi)) * Decimal('100'))
@@ -140,19 +144,29 @@ class FundingOISqueezeStrategy:
                 "quality": quality,
             }
 
-        # Последняя метрика деривативов
-        metric = fetch_latest_metric(pair)
-        if not metric:
-            return {"action": "HOLD", "reason": "Нет данных Funding/OI"}
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        try:
+            d_res = load_admitted_derivatives(pair, evaluation_time=now_utc, lookback=5)
+        except Exception:
+            d_res = None
+        if not (
+            d_res is not None
+            and d_res.trusted
+            and d_res.latest_point is not None
+            and d_res.latest_point.funding_trusted
+            and d_res.latest_point.funding_rate is not None
+        ):
+            return {"action": "HOLD", "reason": "Нет доверенных данных Funding/OI"}
+        metric = d_res.latest_point
 
-        # Только закрытая свеча: текущая формирующаяся не должна влиять на решение.
-        closed_1h = fetch_closed_candles_tuples(pair, '1h', lookback=1, cutoff=closed_candle_cutoff('1h'))
+        c_res = load_admitted_candles(pair, '1h', lookback=1, evaluation_time=now_utc)
+        closed_1h = c_res.bars if c_res.trusted else ()
         last_close = Decimal(str(closed_1h[-1][4])) if closed_1h else Decimal('0.0')
         current_price = metric.mark_price or last_close
 
         funding = metric.funding_rate
         oi_usd = metric.open_interest_usd or Decimal('0.0')
-        oi_change_24h_pct = self._compute_oi_change_24h_pct(pair, metric.timestamp, oi_usd)
+        oi_change_24h_pct = self._compute_oi_change_24h_pct(pair, metric.event_timestamp, oi_usd)
 
         base_metrics = {
             "funding_rate_pct": float(funding * 100),
@@ -310,11 +324,13 @@ class ModerateTrendStrategy:
                 "quality": quality,
             }
 
-        candles = fetch_closed_candles_tuples(pair, '1h', lookback=260, cutoff=closed_candle_cutoff('1h'))
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        c_res = load_admitted_candles(pair, '1h', lookback=260, evaluation_time=now_utc)
+        candles = c_res.bars if c_res.trusted else ()
         if len(candles) < 220:
             return {
                 "action": "HOLD", "strategy": "moderate_trend", "pair": symbol,
-                "reason": f"Недостаточно свечей для тренда: {len(candles)} < 220. Запустите sync_history.",
+                "reason": f"Недостаточно доверенных свечей для тренда: {len(candles)} < 220.",
             }
 
         bars = [Bar(ts, o, h, l, c, v) for ts, o, h, l, c, v in candles]
@@ -332,10 +348,14 @@ class ModerateTrendStrategy:
                 "reason": "Индикаторы ещё не прогрелись.",
             }
 
-        metric = fetch_latest_metric(pair)
-        price = float(metric.mark_price) if metric and metric.mark_price else closes[i]
-        funding = Decimal(str(metric.funding_rate if metric else 0))
-        oi_usd = float(metric.open_interest_usd or 0) if metric else 0.0
+        try:
+            d_res = load_admitted_derivatives(pair, evaluation_time=now_utc, lookback=5)
+        except Exception:
+            d_res = None
+        metric = d_res.latest_point if (d_res is not None and d_res.trusted) else None
+        price = float(metric.mark_price) if (metric and metric.mark_trusted and metric.mark_price) else closes[i]
+        funding = Decimal(str(metric.funding_rate if (metric and metric.funding_trusted and metric.funding_rate is not None) else 0))
+        oi_usd = float(metric.open_interest_usd or 0) if (metric and metric.oi_trusted) else 0.0
         atr_pct = atr[i] / price if price > 0 else 0.0
 
         if atr_pct < self.DEFAULT_MIN_ATR_PCT or atr_pct > self.DEFAULT_MAX_ATR_PCT:
@@ -525,12 +545,14 @@ class TripleSuperTrendStrategy:
                 "quality": quality,
             }
 
-        candles = fetch_closed_candles_tuples(pair, tf, lookback=260, cutoff=closed_candle_cutoff(tf))
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        c_res = load_admitted_candles(pair, tf, lookback=260, evaluation_time=now_utc)
+        candles = c_res.bars if c_res.trusted else ()
         if len(candles) < 220:
             return {
                 "action": "HOLD", "strategy": "triple_supertrend",
                 "timeframe": tf, "pair": symbol,
-                "reason": f"Недостаточно {tf} свечей: {len(candles)} < 220. Запустите sync_history --timeframe {tf}.",
+                "reason": f"Недостаточно доверенных {tf} свечей: {len(candles)} < 220.",
             }
 
         bars = [Bar(ts, o, h, l, c, v) for ts, o, h, l, c, v in candles]
@@ -551,10 +573,14 @@ class TripleSuperTrendStrategy:
                 "reason": f"Индикаторы Triple SuperTrend ({tf}) ещё не прогрелись.",
             }
 
-        metric = fetch_latest_metric(pair)
-        price = float(metric.mark_price) if metric and metric.mark_price else closes[i]
-        funding = Decimal(str(metric.funding_rate if metric else 0))
-        oi_usd = float(metric.open_interest_usd or 0) if metric else 0.0
+        try:
+            d_res = load_admitted_derivatives(pair, evaluation_time=now_utc, lookback=5)
+        except Exception:
+            d_res = None
+        metric = d_res.latest_point if (d_res is not None and d_res.trusted) else None
+        price = float(metric.mark_price) if (metric and metric.mark_trusted and metric.mark_price) else closes[i]
+        funding = Decimal(str(metric.funding_rate if (metric and metric.funding_trusted and metric.funding_rate is not None) else 0))
+        oi_usd = float(metric.open_interest_usd or 0) if (metric and metric.oi_trusted) else 0.0
         close = closes[i]
 
         bull_now = sum(1 for d in dirs_now if d == 1)
@@ -682,18 +708,28 @@ class _BacktestParityLiveStrategy:
                 ),
             }
 
-        candles = fetch_closed_candles_tuples(pair, tf, lookback=260, cutoff=closed_candle_cutoff(tf))
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        c_res = load_admitted_candles(pair, tf, lookback=260, evaluation_time=now_utc)
+        candles = c_res.bars if c_res.trusted else ()
         min_need = 220 if self.STRATEGY_KEY == 'trend_breakout' else 60
         if len(candles) < min_need:
             return {
                 "action": "HOLD", "strategy": self.STRATEGY_KEY, "timeframe": tf, "pair": symbol,
-                "reason": f"Недостаточно {tf} свечей ({len(candles)} < {min_need}).",
+                "reason": f"Недостаточно доверенных {tf} свечей ({len(candles)} < {min_need}).",
             }
 
         bars = [Bar(ts, o, h, l, c, v) for ts, o, h, l, c, v in candles]
-        metric = fetch_latest_metric(pair)
-        funding_rate = float(metric.funding_rate) if metric and metric.funding_rate is not None else 0.0
-        oi_usd = float(metric.open_interest_usd or 0) if metric else 0.0
+        try:
+            d_res = load_admitted_derivatives(pair, evaluation_time=now_utc, lookback=5)
+        except Exception:
+            d_res = None
+        metric = d_res.latest_point if (d_res is not None and d_res.trusted) else None
+        funding_rate = (
+            float(metric.funding_rate)
+            if (metric and metric.funding_trusted and metric.funding_rate is not None)
+            else 0.0
+        )
+        oi_usd = float(metric.open_interest_usd or 0) if (metric and metric.oi_trusted) else 0.0
         funding = [FundingPoint(bars[-1].ts, funding_rate, 8)]
         funding_ts = [bars[-1].ts]
         indicators = BacktestEngine._build_indicators(bars, self.STRATEGY_KEY, self.params)

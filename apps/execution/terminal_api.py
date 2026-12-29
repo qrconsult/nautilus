@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth.decorators import login_required
@@ -27,6 +27,7 @@ from apps.accounts.services import (
     update_account_deposit_and_risk,
     update_telegram_settings,
 )
+from apps.core.system_health import collect_system_health
 from apps.decision.arbiter import SignalArbiter
 from apps.decision.influencer_context import InfluencerContextService
 from apps.decision.telegram import TelegramNotifier
@@ -35,13 +36,13 @@ from apps.execution.services import ExecutionEngine
 from apps.execution.signal_review import manual_card_passes
 from apps.execution.views import _annotate_manual_position, _annotate_proposal
 from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.market_data.derivatives_admission import load_admitted_derivatives
 from apps.market_data.indicators import (
     ALLOWED_INDICATORS,
     ALLOWED_TIMEFRAMES,
     compute_chart_payload,
 )
-from apps.market_data.models import DerivativesMetric
-from apps.market_data.quality import fetch_latest_metrics_for_pairs
+from apps.market_data.quality import load_admitted_candles
 from apps.market_data.services import CryptoCollector
 from apps.market_data.tasks import _create_manual_signal_proposal
 from apps.risk.services import RiskManager
@@ -199,7 +200,6 @@ class _HoldStrategy:
 
 def _resolve_auto_strategies(symbol: str, account, timeframe: str = '4h') -> list:
     """Подбирает упорядоченный список стратегий под текущий режим рынка (Funding / ADX)."""
-    from apps.market_data.quality import fetch_closed_candles_tuples, fetch_latest_metric
     from apps.strategies.backtest import Bar, _adx
 
     tf = timeframe or '4h'
@@ -208,17 +208,35 @@ def _resolve_auto_strategies(symbol: str, account, timeframe: str = '4h') -> lis
     if pair is None:
         return [TrendBreakoutStrategy(timeframe=tf), TripleSuperTrendStrategy(timeframe=tf)]
 
-    metric = fetch_latest_metric(pair)
-    if metric and metric.funding_rate is not None:
-        fr = float(metric.funding_rate)
+    now_utc = timezone.now().astimezone(dt_timezone.utc)
+    try:
+        d_res = load_admitted_derivatives(
+            pair, evaluation_time=now_utc, required_fields=('funding',),
+        )
+    except Exception:
+        d_res = None
+    if (
+        d_res is not None
+        and d_res.trusted
+        and d_res.latest_point is not None
+        and d_res.latest_point.funding_trusted
+        and d_res.latest_point.funding_rate is not None
+    ):
+        fr = float(d_res.latest_point.funding_rate)
         if fr >= 0.0003 or fr <= -0.0002:
             return [FundingOISqueezeStrategy.from_db(symbol, account)]
 
-    candles = fetch_closed_candles_tuples(pair, tf, lookback=60, cutoff=None)
-    if len(candles) < 30 and tf != '4h':
-        candles = fetch_closed_candles_tuples(pair, '4h', lookback=60, cutoff=None)
-    if len(candles) >= 30:
-        bars = [Bar(ts, o, h, l, c, v) for ts, o, h, l, c, v in candles]
+    try:
+        c_res = load_admitted_candles(pair, tf, lookback=60, evaluation_time=now_utc)
+    except Exception:
+        c_res = None
+    if (c_res is None or not c_res.trusted or len(c_res.bars) < 30) and tf != '4h':
+        try:
+            c_res = load_admitted_candles(pair, '4h', lookback=60, evaluation_time=now_utc)
+        except Exception:
+            c_res = None
+    if c_res is not None and c_res.trusted and len(c_res.bars) >= 30:
+        bars = [Bar(ts, o, h, l, c, v) for ts, o, h, l, c, v in c_res.bars]
         adx = _adx(bars, 14)
         if adx and adx[-1] is not None and adx[-1] >= 24.0:
             return [
@@ -511,6 +529,24 @@ def _tv_symbol_for(pair, account, fallback_symbol: str = '') -> str | None:
     return f"{exchange}:{base}{quote}"
 
 
+def _admitted_metrics_by_pair(pair_list: list, evaluation_time: datetime) -> tuple[dict, dict]:
+    """Read-only admitted DerivativesMetric points & states per pair (DC-1)."""
+    metric_by_pair = {}
+    state_by_pair = {}
+    for p in pair_list:
+        try:
+            d_res = load_admitted_derivatives(
+                p, evaluation_time=evaluation_time, lookback=5,
+            )
+        except Exception:
+            state_by_pair[p.id] = 'UNAVAILABLE'
+            continue
+        state_by_pair[p.id] = d_res.derived_state
+        if d_res.trusted and d_res.latest_point is not None:
+            metric_by_pair[p.id] = d_res.latest_point
+    return metric_by_pair, state_by_pair
+
+
 @login_required
 @require_GET
 def api_terminal_bootstrap(request):
@@ -519,10 +555,19 @@ def api_terminal_bootstrap(request):
     pair = _select_pair(pairs, request.GET.get('symbol'))
 
     now = timezone.now()
+    now_utc = now.astimezone(dt_timezone.utc)
     global_settings = SystemGlobalSettings.get_settings()
     eff_mode = RadarSnapshotService.effective_strategy_mode(global_settings)
     pair_list = list(pairs)
-    metric_by_pair = fetch_latest_metrics_for_pairs(pair_list)
+    metric_by_pair, deriv_state_by_pair = _admitted_metrics_by_pair(pair_list, now_utc)
+    try:
+        system_health = collect_system_health(
+            evaluation_time=now_utc,
+            settings_row=global_settings,
+            settings_checked=True,
+        ).to_dict()
+    except Exception:
+        system_health = {'state': 'UNAVAILABLE', 'ranking_is_current': False}
     snap_by_pair, snap_meta = RadarSnapshotService.get_or_compute_for_account(
         account,
         pair_list,
@@ -580,6 +625,7 @@ def api_terminal_bootstrap(request):
             'bull_supertrends': bull,
             'bear_supertrends': bear,
             'has_open_position': p.id in open_pos_pair_ids,
+            'deriv_data_state': deriv_state_by_pair.get(p.id, 'UNAVAILABLE'),
         })
 
     profile, _ = UserTradingProfile.objects.get_or_create(user=request.user)
@@ -666,6 +712,8 @@ def api_terminal_bootstrap(request):
         'research_gate': _json_safe(gate),
         'snapshots_stale': bool(snap_meta['is_stale']),
         'snapshots_age_minutes': snap_meta['age_minutes'],
+        'system_health': system_health,
+        'ranking_is_current': bool(system_health.get('ranking_is_current')),
     }
     return JsonResponse(payload)
 
@@ -1221,9 +1269,28 @@ def _close_position(data: dict, user) -> JsonResponse:
             if explicit_exit is not None:
                 exit_price = explicit_exit
             else:
-                metric = DerivativesMetric.objects.filter(pair=pos.pair).order_by('-timestamp').first()
+                now_utc = timezone.now().astimezone(dt_timezone.utc)
+                try:
+                    d_res = load_admitted_derivatives(
+                        pos.pair,
+                        evaluation_time=now_utc,
+                        required_fields=('mark',),
+                    )
+                except Exception:
+                    d_res = None
+                admitted_mark = (
+                    d_res.latest_point.mark_price
+                    if (
+                        d_res is not None
+                        and d_res.trusted
+                        and d_res.latest_point is not None
+                        and d_res.latest_point.mark_trusted
+                    )
+                    else None
+                )
                 exit_price = (
-                    metric.mark_price if metric and metric.mark_price
+                    admitted_mark
+                    if admitted_mark is not None and admitted_mark > 0
                     else (pos.current_price or pos.entry_price)
                 )
             # Single slippage is applied inside finalize_close — never pre-slip here.

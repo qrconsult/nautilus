@@ -1,7 +1,7 @@
 """Integration tests for the unified terminal REST API (Task 2)."""
 
 import json
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -368,11 +368,24 @@ class TerminalApiTests(TestCase):
         pos = Position.objects.get(pk=response.json()['position']['id'])
         self.assertEqual(pos.mode, 'PAPER')
 
-        DerivativesMetric.objects.create(
-            pair=self.pair, timestamp=timezone.now(),
-            funding_rate=Decimal('0.0001'), open_interest=Decimal('1'),
+        from apps.market_data import derivatives_writer
+        now_utc = timezone.now().astimezone(dt_timezone.utc) if timezone.is_aware(timezone.now()) else timezone.now()
+        out = derivatives_writer.write_derivatives_snapshot(
+            pair=self.pair,
+            event_timestamp=now_utc - timedelta(seconds=5),
+            collection_timestamp=now_utc,
+            evaluation_time=now_utc,
+            funding_status='OK',
+            oi_status='OK',
+            mark_status='OK',
+            spot_status='NOT_APPLICABLE',
+            funding_rate=Decimal('0.0001'),
+            open_interest=Decimal('1'),
             mark_price=Decimal('100.00'),
+            source_exchange=self.account.exchange_id,
+            schema_ingestion_version='deriv-snapshot-contract-v1',
         )
+        self.assertTrue(out.accepted)
         response = self._action({
             'action': 'close_position', 'account_id': self.account.id, 'position_id': pos.id,
         })

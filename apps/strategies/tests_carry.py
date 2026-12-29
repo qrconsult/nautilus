@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -8,11 +8,60 @@ from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
 from apps.exchanges.models import ExchangeAccount, TradingPair
+from apps.market_data import derivatives_writer, funding_writer
 from apps.market_data.models import CarrySnapshot, DerivativesMetric, FundingHistory
 from apps.strategies.carry_execution import CarryEngine, CarryError
 from apps.strategies.carry_radar import CarryRadarService
 from apps.strategies.lab_jobs import LabJobManager
 from apps.strategies.models import CarryFundingPayment, CarryPosition, LabJob, PathConfig
+
+
+def _utc_grid_anchor(ref_dt):
+    utc = ref_dt.astimezone(dt_timezone.utc) if getattr(ref_dt, 'tzinfo', None) else ref_dt.replace(tzinfo=dt_timezone.utc)
+    return utc.replace(hour=(utc.hour // 8) * 8, minute=0, second=0, microsecond=0)
+
+
+def _seed_funding_series(pair, anchor_utc, days=10, rate=Decimal('0.0002'), interval_hours=8, eval_time=None):
+    ev = eval_time or anchor_utc
+    for i in range(31):
+        ts = anchor_utc - timedelta(days=days) + timedelta(hours=interval_hours * i)
+        out = funding_writer.write_funding_rate(
+            pair=pair,
+            event_timestamp=ts,
+            collection_timestamp=ev,
+            rate=rate,
+            interval_hours=interval_hours,
+            source_exchange=pair.exchange.exchange_id,
+            schema_ingestion_version='funding-contract-v1',
+            evaluation_time=ev,
+        )
+        assert out.accepted, out
+
+
+def _seed_metric_snapshot(pair, ts_utc, *, funding_rate=Decimal('0.0002'),
+                          mark_price=Decimal('100.2'), spot_price=Decimal('100'),
+                          eval_time=None):
+    ev = eval_time or ts_utc
+    out = derivatives_writer.write_derivatives_snapshot(
+        pair=pair,
+        event_timestamp=ts_utc,
+        collection_timestamp=ev,
+        evaluation_time=ev,
+        funding_status='OK',
+        oi_status='OK',
+        mark_status='OK',
+        spot_status='OK',
+        funding_rate=funding_rate,
+        open_interest=Decimal('1000'),
+        open_interest_usd=Decimal('100000'),
+        mark_price=mark_price,
+        spot_price=spot_price,
+        next_funding_time=ts_utc + timedelta(hours=8),
+        source_exchange=pair.exchange.exchange_id,
+        schema_ingestion_version='deriv-snapshot-contract-v1',
+    )
+    assert out.accepted, out
+    return DerivativesMetric.objects.get(pk=out.metric_id)
 
 
 class CarryExecutionTests(TestCase):
@@ -35,24 +84,14 @@ class CarryExecutionTests(TestCase):
         self.settings.save()
         PathConfig.ensure_defaults()
 
-        self.now = timezone.now().replace(second=0, microsecond=0)
-        for i in range(30):
-            FundingHistory.objects.create(
-                pair=self.pair,
-                timestamp=self.now - timedelta(days=10) + timedelta(hours=8 * i),
-                rate=Decimal('0.0002'),
-                interval_hours=8,
-                source='test',
-            )
-        self.metric = DerivativesMetric.objects.create(
-            pair=self.pair,
-            timestamp=self.now,
+        self.now = _utc_grid_anchor(timezone.now())
+        _seed_funding_series(self.pair, self.now, rate=Decimal('0.0002'), eval_time=self.now)
+        self.metric = _seed_metric_snapshot(
+            self.pair, self.now,
             funding_rate=Decimal('0.0002'),
-            open_interest=Decimal('1000'),
-            open_interest_usd=Decimal('100000'),
             mark_price=Decimal('100.2'),
             spot_price=Decimal('100'),
-            next_funding_time=self.now + timedelta(hours=8),
+            eval_time=self.now,
         )
 
     def _open(self, **kwargs):
@@ -77,7 +116,9 @@ class CarryExecutionTests(TestCase):
 
     def test_open_rejects_missing_spot_price(self):
         self.metric.spot_price = None
-        self.metric.save(update_fields=['spot_price'])
+        self.metric.spot_status = 'MISSING'
+        self.metric.status = 'PARTIAL'
+        self.metric.save(update_fields=['spot_price', 'spot_status', 'status'])
 
         with self.assertRaises(CarryError):
             self._open()
@@ -157,10 +198,18 @@ class CarryExecutionTests(TestCase):
     def test_funding_payment_is_accrued_once(self):
         pos = self._open()
         settlement = self.now + timedelta(hours=8)
-        FundingHistory.objects.create(
-            pair=self.pair, timestamp=settlement, rate=Decimal('0.0002'),
-            interval_hours=8, source='test',
+        ev_time = settlement + timedelta(minutes=5)
+        out = funding_writer.write_funding_rate(
+            pair=self.pair,
+            event_timestamp=settlement,
+            collection_timestamp=ev_time,
+            rate=Decimal('0.0002'),
+            interval_hours=8,
+            source_exchange=self.account.exchange_id,
+            schema_ingestion_version='funding-contract-v1',
+            evaluation_time=ev_time,
         )
+        self.assertTrue(out.accepted, out)
 
         CarryEngine.update_pair(
             self.account, self.pair,
@@ -200,18 +249,14 @@ class CarryExecutionTests(TestCase):
             quote_asset='USDT', min_notional=Decimal('5'), max_leverage=10,
             is_active=True,
         )
-        DerivativesMetric.objects.create(
-            pair=other, timestamp=self.now, funding_rate=Decimal('0.0002'),
-            open_interest=Decimal('1000'), open_interest_usd=Decimal('100000'),
-            mark_price=Decimal('200'), spot_price=Decimal('200'),
-            next_funding_time=self.now + timedelta(hours=8),
+        _seed_metric_snapshot(
+            other, self.now,
+            funding_rate=Decimal('0.0002'),
+            mark_price=Decimal('200'),
+            spot_price=Decimal('200'),
+            eval_time=self.now,
         )
-        for i in range(30):
-            FundingHistory.objects.create(
-                pair=other,
-                timestamp=self.now - timedelta(days=10) + timedelta(hours=8 * i),
-                rate=Decimal('0.0002'), interval_hours=8, source='test',
-            )
+        _seed_funding_series(other, self.now, rate=Decimal('0.0002'), eval_time=self.now)
 
         report = CarryEngine.manage_account(
             self.account, allow_open=True, capital_pct=Decimal('10'),
@@ -227,18 +272,14 @@ class CarryExecutionTests(TestCase):
             quote_asset='USDT', min_notional=Decimal('5'), max_leverage=10,
             is_active=True,
         )
-        DerivativesMetric.objects.create(
-            pair=other, timestamp=self.now, funding_rate=Decimal('0.0001'),
-            open_interest=Decimal('1000'), open_interest_usd=Decimal('100000'),
-            mark_price=Decimal('200'), spot_price=Decimal('200'),
-            next_funding_time=self.now + timedelta(hours=8),
+        _seed_metric_snapshot(
+            other, self.now,
+            funding_rate=Decimal('0.0001'),
+            mark_price=Decimal('200'),
+            spot_price=Decimal('200'),
+            eval_time=self.now,
         )
-        for i in range(30):
-            FundingHistory.objects.create(
-                pair=other,
-                timestamp=self.now - timedelta(days=10) + timedelta(hours=8 * i),
-                rate=Decimal('0.0001'), interval_hours=8, source='test',
-            )
+        _seed_funding_series(other, self.now, rate=Decimal('0.0001'), eval_time=self.now)
 
         report = CarryEngine.manage_account(
             self.account, allow_open=True, capital_pct=Decimal('20'),
@@ -379,22 +420,14 @@ class CarryLiveExecutionTests(TestCase):
         PathConfig.ensure_defaults()
         PathConfig.objects.filter(path='CARRY').update(live_ready=True)
 
-        self.now = timezone.now().replace(second=0, microsecond=0)
-        for i in range(30):
-            FundingHistory.objects.create(
-                pair=self.pair,
-                timestamp=self.now - timedelta(days=10) + timedelta(hours=8 * i),
-                rate=Decimal('0.0002'), interval_hours=8, source='test',
-            )
-        DerivativesMetric.objects.create(
-            pair=self.pair,
-            timestamp=self.now,
+        self.now = _utc_grid_anchor(timezone.now())
+        _seed_funding_series(self.pair, self.now, rate=Decimal('0.0002'), eval_time=self.now)
+        _seed_metric_snapshot(
+            self.pair, self.now,
             funding_rate=Decimal('0.0002'),
-            open_interest=Decimal('1000'),
-            open_interest_usd=Decimal('100000'),
             mark_price=Decimal('100.2'),
             spot_price=Decimal('100'),
-            next_funding_time=self.now + timedelta(hours=8),
+            eval_time=self.now,
         )
 
     def test_open_live_executes_both_legs_and_aligns_base_fee(self):
@@ -552,18 +585,15 @@ class CarryRadarTests(TestCase):
         self.settings.save()
         PathConfig.ensure_defaults()
 
-        self.now = timezone.now().replace(second=0, microsecond=0)
-        for i in range(30):
-            FundingHistory.objects.create(
-                pair=self.pair,
-                timestamp=self.now - timedelta(days=10) + timedelta(hours=8 * i),
-                rate=Decimal('0.0002'), interval_hours=8, source='test',
-            )
-        self.metric = DerivativesMetric.objects.create(
-            pair=self.pair, timestamp=self.now, funding_rate=Decimal('0.0002'),
-            open_interest=Decimal('1000'), open_interest_usd=Decimal('100000'),
-            mark_price=Decimal('100.2'), spot_price=Decimal('100'),
-            next_funding_time=self.now + timedelta(hours=8),
+        now_live = timezone.now().astimezone(dt_timezone.utc).replace(second=0, microsecond=0)
+        self.now = _utc_grid_anchor(now_live)
+        _seed_funding_series(self.pair, self.now, rate=Decimal('0.0002'), eval_time=now_live)
+        self.metric = _seed_metric_snapshot(
+            self.pair, now_live,
+            funding_rate=Decimal('0.0002'),
+            mark_price=Decimal('100.2'),
+            spot_price=Decimal('100'),
+            eval_time=now_live,
         )
 
     def test_carry_page_does_not_write_snapshots_on_get_and_status_matches_engine(self):

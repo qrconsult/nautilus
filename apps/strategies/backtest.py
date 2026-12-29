@@ -6,14 +6,16 @@ import math
 import statistics
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings
-from apps.market_data.models import Candle, DerivativesMetric, FundingHistory, OpenInterestHistory
-from apps.market_data.quality import closed_candle_cutoff
+from apps.market_data.funding_admission import load_admitted_funding
+from apps.market_data.models import Candle
+from apps.market_data.oi_admission import load_admitted_oi
+from apps.market_data.quality import closed_candle_cutoff, load_admitted_candles
 from apps.strategies.dsr import (
     TRIALS_MULTIPLICITY,
     _deflated_sharpe,
@@ -509,70 +511,68 @@ class BacktestEngine:
     MANUAL_PLAN = False
 
     @classmethod
-    def load_data(cls, pair, timeframe='1h', start=None, end=None):
-        qs = Candle.objects.filter(pair=pair, timeframe=timeframe).order_by('timestamp')
-        # Бэктест не должен использовать текущую незакрытую свечу.
-        qs = qs.filter(timestamp__lte=closed_candle_cutoff(timeframe))
-        if start:
-            qs = qs.filter(timestamp__gte=start)
-        if end:
-            qs = qs.filter(timestamp__lte=end)
-        bars = [
-            Bar(c.timestamp, float(c.open), float(c.high), float(c.low), float(c.close), float(c.volume))
-            for c in qs
-        ]
-        funding_qs = FundingHistory.objects.filter(pair=pair).order_by('timestamp')
-        if start:
-            funding_qs = funding_qs.filter(timestamp__gte=start - timedelta(days=1))
-        if end:
-            funding_qs = funding_qs.filter(timestamp__lte=end)
-        funding = [
-            FundingPoint(f.timestamp, float(f.rate), int(f.interval_hours or 8))
-            for f in funding_qs
-        ]
-        if not funding:
-            # Fallback на снимки DerivativesMetric (менее точно, но лучше, чем ничего).
-            # Дедуп по расчётной границе, чтобы 5-минутные снимки не раздували funding.
-            raw = DerivativesMetric.objects.filter(pair=pair).order_by('timestamp')
+    def load_data(cls, pair, timeframe='1h', start=None, end=None, *,
+                  require_admitted_candles: bool = False):
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        if require_admitted_candles:
+            c_res = load_admitted_candles(
+                pair, timeframe=timeframe, lookback=5000, evaluation_time=now_utc,
+            )
+            bars = [
+                Bar(ts, float(o), float(h), float(l), float(c), float(v))
+                for ts, o, h, l, c, v in (c_res.bars if c_res.trusted else ())
+                if (start is None or ts >= start) and (end is None or ts <= end)
+            ]
+        else:
+            qs = Candle.objects.filter(pair=pair, timeframe=timeframe).order_by('timestamp')
+            # Бэктест не должен использовать текущую незакрытую свечу.
+            qs = qs.filter(timestamp__lte=closed_candle_cutoff(timeframe))
             if start:
-                raw = raw.filter(timestamp__gte=start)
+                qs = qs.filter(timestamp__gte=start)
             if end:
-                raw = raw.filter(timestamp__lte=end)
-            dedup = {}
-            for m in raw:
-                key = m.next_funding_time or m.timestamp.replace(minute=0, second=0, microsecond=0)
-                dedup[key] = m
+                qs = qs.filter(timestamp__lte=end)
+            bars = [
+                Bar(c.timestamp, float(c.open), float(c.high), float(c.low), float(c.close), float(c.volume))
+                for c in qs
+            ]
+
+        funding = []
+        try:
+            f_res = load_admitted_funding(
+                pair, lookback=5000, evaluation_time=now_utc, max_age_hours=24.0 * 3650.0,
+            )
+        except Exception:
+            f_res = None
+        if f_res is not None and f_res.trusted and f_res.points:
+            f_start = (start - timedelta(days=1)) if start else None
             funding = [
-                FundingPoint(key, float(m.funding_rate or 0), 8)
-                for key, m in sorted(dedup.items())
+                FundingPoint(pt.event_timestamp, float(pt.rate), int(pt.interval_hours or 8))
+                for pt in f_res.points
+                if (f_start is None or pt.event_timestamp >= f_start)
+                and (end is None or pt.event_timestamp <= end)
             ]
         return bars, funding
 
     @classmethod
     def load_oi(cls, pair, start=None, end=None) -> list[OIPoint]:
-        """Загружает историю Open Interest (OpenInterestHistory с fallback на DerivativesMetric)."""
-        oi_qs = OpenInterestHistory.objects.filter(pair=pair).order_by('timestamp')
-        if start:
-            oi_qs = oi_qs.filter(timestamp__gte=start - timedelta(days=2))
-        if end:
-            oi_qs = oi_qs.filter(timestamp__lte=end)
-        points = [
-            OIPoint(r.timestamp, float(r.open_interest_usd or r.open_interest or 0))
-            for r in oi_qs
-            if (r.open_interest_usd or r.open_interest or 0) > 0
+        """Загружает историю Open Interest строго через admitted OI API (без fallback на DerivativesMetric)."""
+        now_utc = timezone.now().astimezone(dt_timezone.utc)
+        try:
+            o_res = load_admitted_oi(
+                pair, evaluation_time=now_utc, lookback=5000, max_age_hours=24.0 * 3650.0,
+            )
+        except Exception:
+            return []
+        if not o_res.trusted or not o_res.points:
+            return []
+        oi_start = (start - timedelta(days=2)) if start else None
+        return [
+            OIPoint(pt.event_timestamp, float(pt.open_interest_usd or pt.open_interest))
+            for pt in o_res.points
+            if (pt.open_interest_usd or pt.open_interest or 0) > 0
+            and (oi_start is None or pt.event_timestamp >= oi_start)
+            and (end is None or pt.event_timestamp <= end)
         ]
-        if not points:
-            raw = DerivativesMetric.objects.filter(pair=pair).order_by('timestamp')
-            if start:
-                raw = raw.filter(timestamp__gte=start - timedelta(days=2))
-            if end:
-                raw = raw.filter(timestamp__lte=end)
-            points = [
-                OIPoint(m.timestamp, float(m.open_interest_usd or m.open_interest or 0))
-                for m in raw
-                if (m.open_interest_usd or m.open_interest or 0) > 0
-            ]
-        return points
 
     @classmethod
     def _oi_change_24h_pct(
