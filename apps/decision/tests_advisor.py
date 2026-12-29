@@ -863,7 +863,7 @@ class AdvisorExpandedContractTests(TestCase):
                 self.assertEqual(status.json()['status']['stage'], 'done')
                 self.assertTrue(status.json()['done'])
 
-                start_advisor_request('req-api-cancel')
+                start_advisor_request('req-api-cancel', owner_id=self.user.id)
                 cancelled = self._post({'action': 'cancel', 'request_id': 'req-api-cancel'})
                 self.assertTrue(cancelled.json()['cancelled'])
                 self.assertTrue(cancelled.json()['status']['cancelled'])

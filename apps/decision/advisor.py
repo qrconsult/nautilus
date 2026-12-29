@@ -1740,7 +1740,7 @@ class NautilusAdvisorService:
                 account=account,
                 use_remote_embeddings=False,
             )
-            now_utc = timezone.now().astimezone(dt_timezone.utc)
+            now_utc = datetime.now(dt_timezone.utc)
             try:
                 d_res = load_admitted_derivatives(
                     pair, evaluation_time=now_utc, required_fields=('funding',),
@@ -1925,7 +1925,7 @@ class NautilusAdvisorService:
                 )
 
             prio_map = {sym: idx for idx, sym in enumerate(LIQUID_PRIORITY_SYMBOLS)}
-            now_utc = timezone.now().astimezone(dt_timezone.utc)
+            now_utc = datetime.now(dt_timezone.utc)
             latest_metrics = {}
             for p_obj in pairs:
                 try:
