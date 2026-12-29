@@ -965,6 +965,7 @@ def spa_shell_view(request, mode="market"):
         "researchLabInspectorUrl": "/api/spa/research/lab-inspector/",
         "portfolioMonteCarloUrl": "/api/spa/portfolio/monte-carlo/",
         "portfolioAnalyticsUrl": "/api/spa/portfolio/analytics/",
+        "researchLearningUrl": "/api/spa/research/learning/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -2921,6 +2922,346 @@ def api_spa_portfolio_analytics(request):
     has_signal = bool(
         open_rows or closed_rows or correlation["valid_pairs_count"] > 0
     )
+    if read_error:
+        data_state = "UNAVAILABLE"
+    elif has_signal:
+        data_state = "TRUSTED"
+    else:
+        data_state = "NO_SIGNAL"
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state=data_state,
+            signal_state="OBSERVED" if has_signal else "UNAVAILABLE",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
+        )
+    )
+
+
+def _learning_version_row(version):
+    strategy = getattr(version, "strategy", None)
+    metrics = _extract_oos_dsr_summary(getattr(version, "metrics_json", None))
+    dsr = metrics.get("dsr")
+    if dsr is None:
+        dsr = getattr(version, "dsr_score", None)
+    gate_passed = getattr(version, "research_gate_passed", None)
+    if gate_passed is None:
+        gate_passed = metrics.get("research_gate_passed")
+    return {
+        "strategy_key": getattr(strategy, "key", None),
+        "version_number": getattr(version, "version_number", None),
+        "status": getattr(version, "status", None),
+        "config_hash": getattr(version, "config_hash", None),
+        "oos_sharpe": metrics.get("oos_sharpe"),
+        "dsr": dsr,
+        "research_gate_passed": gate_passed,
+        "created_at": getattr(version, "created_at", None),
+    }
+
+
+def _hypothesis_ledger(versions, wf_jobs):
+    version_counts = {
+        "total": len(versions),
+        "active": sum(1 for v in versions if getattr(v, "status", None) == "ACTIVE"),
+        "passed": sum(1 for v in versions if getattr(v, "status", None) == "PASSED"),
+        "draft": sum(1 for v in versions if getattr(v, "status", None) == "DRAFT"),
+        "rejected_or_archived": sum(
+            1 for v in versions
+            if getattr(v, "status", None) in ("ARCHIVED", "REJECTED", "FAILED")
+        ),
+    }
+    job_counts = {
+        "total": len(wf_jobs),
+        "done": sum(1 for j in wf_jobs if getattr(j, "status", None) == "DONE"),
+        "failed": sum(1 for j in wf_jobs if getattr(j, "status", None) == "FAILED"),
+        "running": sum(1 for j in wf_jobs if getattr(j, "status", None) == "RUNNING"),
+    }
+    recent = []
+    for job in wf_jobs[:15]:
+        summary = _extract_oos_dsr_summary(getattr(job, "result_json", None))
+        recent.append({
+            "id": str(getattr(job, "pk", "")),
+            "kind": getattr(job, "kind", None),
+            "status": getattr(job, "status", None),
+            "params_hash": getattr(job, "params_hash", None),
+            "research_gate_passed": summary.get("research_gate_passed"),
+            "gate_reasons": summary.get("gate_reasons"),
+            "error_text": (getattr(job, "error_text", "") or "")[:240],
+        })
+    return {
+        "versions": version_counts,
+        "lab_jobs": job_counts,
+        "recent_hypotheses": recent,
+    }
+
+
+def _error_memory(failed_jobs, losing_positions):
+    counter = {}
+
+    def add(reason, source):
+        text = str(reason or "").strip()[:240]
+        if not text:
+            return
+        bucket = counter.setdefault(
+            text, {"reason": text, "count": 0, "sources": []},
+        )
+        bucket["count"] += 1
+        if source not in bucket["sources"]:
+            bucket["sources"].append(source)
+
+    for job in failed_jobs:
+        add((getattr(job, "error_text", "") or ""), "LAB_JOB_ERROR")
+        summary = _extract_oos_dsr_summary(getattr(job, "result_json", None))
+        reasons = summary.get("gate_reasons")
+        if isinstance(reasons, (list, tuple)):
+            for reason in reasons:
+                add(reason, "RESEARCH_GATE")
+        elif reasons is not None:
+            add(reasons, "RESEARCH_GATE")
+    by_symbol_side = {}
+    for position in losing_positions:
+        pair = getattr(position, "pair", None)
+        symbol = getattr(pair, "symbol", None) or "UNAVAILABLE"
+        side = getattr(position, "side", None) or "UNKNOWN"
+        key = "%s|%s" % (symbol, side)
+        bucket = by_symbol_side.setdefault(
+            key,
+            {
+                "symbol": symbol,
+                "side": side,
+                "losses_count": 0,
+                "total_loss_usd": 0.0,
+            },
+        )
+        bucket["losses_count"] += 1
+        bucket["total_loss_usd"] += _float_value(
+            getattr(position, "realized_pnl", 0),
+        ) or 0.0
+        add("LOSS %s %s" % (symbol, side), "CLOSED_POSITION")
+    for bucket in by_symbol_side.values():
+        bucket["total_loss_usd"] = round(bucket["total_loss_usd"], 4)
+    top_reasons = sorted(
+        counter.values(),
+        key=lambda item: (-item["count"], item["reason"]),
+    )[:10]
+    return {
+        "top_reasons": top_reasons,
+        "losing_positions_by_symbol_side": sorted(
+            by_symbol_side.values(),
+            key=lambda item: (-item["losses_count"], item["symbol"]),
+        )[:10],
+    }
+
+
+def _version_comparison(versions):
+    by_key = {}
+    for version in versions:
+        key = (
+            getattr(getattr(version, "strategy", None), "key", None)
+            or "UNAVAILABLE"
+        )
+        by_key.setdefault(key, []).append(version)
+    rows = []
+    for key in sorted(by_key.keys()):
+        group = by_key[key]
+        active = None
+        candidates = []
+        for version in group:
+            status = getattr(version, "status", None)
+            if status == "ACTIVE":
+                if active is None:
+                    active = version
+            elif status in ("PASSED", "CANDIDATE", "DRAFT"):
+                candidates.append(version)
+        if active is None and not candidates:
+            continue
+        active_row = _learning_version_row(active) if active else None
+        candidate = None
+        if candidates:
+            candidate = max(
+                candidates,
+                key=lambda item: (
+                    getattr(item, "created_at", None)
+                    or datetime.min.replace(tzinfo=dt_timezone.utc),
+                    getattr(item, "version_number", 0) or 0,
+                ),
+            )
+        candidate_row = (
+            _learning_version_row(candidate) if candidate else None
+        )
+        delta_dsr = None
+        delta_oos_sharpe = None
+        if active_row and candidate_row:
+            if active_row["dsr"] is not None and candidate_row["dsr"] is not None:
+                delta_dsr = round(
+                    float(candidate_row["dsr"]) - float(active_row["dsr"]), 4,
+                )
+            if (
+                active_row["oos_sharpe"] is not None
+                and candidate_row["oos_sharpe"] is not None
+            ):
+                delta_oos_sharpe = round(
+                    float(candidate_row["oos_sharpe"])
+                    - float(active_row["oos_sharpe"]), 4,
+                )
+        rows.append({
+            "strategy_key": key,
+            "active": active_row,
+            "candidate": candidate_row,
+            "delta_dsr": delta_dsr,
+            "delta_oos_sharpe": delta_oos_sharpe,
+        })
+    return {"rows": rows}
+
+
+def _decay_killer(closed_rows, min_decay_sample):
+    pnls = []
+    wins = 0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    for position in closed_rows:
+        value = _float_value(getattr(position, "realized_pnl", 0))
+        if value is None:
+            continue
+        pnls.append(value)
+        if value > 0:
+            wins += 1
+            gross_profit += value
+        elif value < 0:
+            gross_loss += abs(value)
+    sample_size = len(pnls)
+    result = {
+        "MIN_DECAY_SAMPLE": min_decay_sample,
+        "sample_size": sample_size,
+        "status": "INSUFFICIENT_SAMPLE",
+        "reaction_level": "NONE",
+        "z_score": None,
+        "t_stat": None,
+        "mean_pnl": None,
+        "std_pnl": None,
+        "winrate_pct": None,
+        "profit_factor": None,
+        "auto_disabled": False,
+        "code_self_modification_allowed": False,
+        "requires_operator_decision": True,
+    }
+    if sample_size < min_decay_sample:
+        return result
+    mean_pnl = sum(pnls) / sample_size
+    variance = sum((value - mean_pnl) ** 2 for value in pnls) / sample_size
+    std_pnl = math.sqrt(variance) if variance > 0 else 0.0
+    t_stat = (
+        mean_pnl / (std_pnl / math.sqrt(sample_size))
+        if std_pnl > 0 else 0.0
+    )
+    winrate_pct = wins / sample_size * 100.0
+    profit_factor = (
+        gross_profit / gross_loss
+        if gross_loss > 0 and wins > 0 else None
+    )
+    if t_stat <= -2.58 or (
+        sample_size >= 30 and profit_factor is not None
+        and profit_factor < 0.7 and mean_pnl < 0
+    ):
+        reaction_level = "PROPOSE_DISABLE"
+    elif t_stat <= -1.96:
+        reaction_level = "REDUCE_CONFIDENCE"
+    elif t_stat <= -1.28:
+        reaction_level = "WARNING"
+    else:
+        reaction_level = "HEALTHY"
+    result.update({
+        "status": "EVALUATED",
+        "reaction_level": reaction_level,
+        "z_score": round(t_stat, 4),
+        "t_stat": round(t_stat, 4),
+        "mean_pnl": round(mean_pnl, 4),
+        "std_pnl": round(std_pnl, 4),
+        "winrate_pct": round(winrate_pct, 4),
+        "profit_factor": (
+            round(profit_factor, 4) if profit_factor is not None else None
+        ),
+    })
+    return result
+
+
+@login_required
+@require_GET
+def api_spa_research_learning(request):
+    now_utc = _now_utc()
+    raw_min = request.GET.get("min_decay_sample")
+    try:
+        min_decay_sample = int(raw_min) if raw_min not in (None, "") else 20
+    except (TypeError, ValueError):
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный min_decay_sample.",
+            "INVALID_MIN_DECAY_SAMPLE",
+        )
+    if min_decay_sample < 10 or min_decay_sample > 100:
+        return _error_envelope_response(
+            now_utc, 400, "min_decay_sample должно быть 10..100.",
+            "INVALID_MIN_DECAY_SAMPLE",
+        )
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    versions = _safe(
+        lambda: list(
+            StrategyVersion.objects.select_related("strategy")
+            .order_by("-created_at")[:100]
+        ),
+        None, "learning_versions",
+    )
+    wf_jobs = _safe(
+        lambda: list(
+            LabJob.objects.filter(kind="research_wf")
+            .order_by("-started_at")[:100]
+        ),
+        None, "learning_wf_jobs",
+    )
+    failed_jobs = _safe(
+        lambda: list(
+            LabJob.objects.filter(status="FAILED")
+            .order_by("-started_at")[:100]
+        ),
+        None, "learning_failed_jobs",
+    )
+    closed_positions_qs = (
+        Position.objects.all() if request.user.is_staff
+        else Position.objects.filter(account__user=request.user)
+    )
+    closed_rows = _safe(
+        lambda: list(
+            closed_positions_qs.filter(status="CLOSED")
+            .select_related("pair").order_by("closed_at")[:500]
+        ),
+        None, "learning_closed_positions",
+    )
+    read_error = any(
+        item is None for item in (versions, wf_jobs, failed_jobs, closed_rows)
+    )
+    versions = versions or []
+    wf_jobs = wf_jobs or []
+    failed_jobs = failed_jobs or []
+    closed_rows = closed_rows or []
+    losing_positions = [
+        item for item in closed_rows
+        if (_float_value(getattr(item, "realized_pnl", 0)) or 0.0) < 0
+    ]
+    data = {
+        "hypothesis_ledger": _hypothesis_ledger(versions, wf_jobs),
+        "error_memory": _error_memory(failed_jobs, losing_positions),
+        "version_comparison": _version_comparison(versions),
+        "decay_killer": _decay_killer(closed_rows, min_decay_sample),
+        "read_only": True,
+        "auto_disabled": False,
+        "code_self_modification_allowed": False,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    has_signal = bool(versions or wf_jobs or closed_rows)
     if read_error:
         data_state = "UNAVAILABLE"
     elif has_signal:

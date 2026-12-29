@@ -2211,3 +2211,184 @@ class SpaShellPortfolioAnalyticsTests(TestCase):
             self.assertIn(token, js)
         for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
             self.assertNotIn(sink, js)
+
+
+class SpaShellLearningTests(TestCase):
+    """S6-1 recursive learning ledger / error memory / decay killer."""
+
+    def setUp(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.staff = User.objects.create_user(
+            "s61_learn_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff, name="S61 Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/research/learning/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def _closed_positions(self, pnls):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.execution.models import Position
+
+        now = timezone.now()
+        for index, pnl in enumerate(pnls):
+            Position.objects.create(
+                account=self.account, pair=self.pair, mode="PAPER",
+                side="LONG", status="CLOSED", entry_price=Decimal("100"),
+                size=Decimal("1"), realized_pnl=Decimal(pnl),
+                closed_at=now - timedelta(hours=len(pnls) - index),
+            )
+
+    def test_learning_auth_method_and_validation(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+        for value in ("abc", "9", "101"):
+            with self.subTest(value=value):
+                response = self.client.get(
+                    self.url, {"min_decay_sample": value},
+                )
+                self.assertEqual(response.status_code, 400)
+                self._envelope(response, expected_ok=False)
+
+    def test_learning_empty_db_no_signal(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "NO_SIGNAL")
+        data = payload["data"]
+        decay = data["decay_killer"]
+        self.assertEqual(decay["status"], "INSUFFICIENT_SAMPLE")
+        self.assertEqual(decay["reaction_level"], "NONE")
+        self.assertIsNone(decay["t_stat"])
+        self.assertIs(decay["auto_disabled"], False)
+        self.assertIs(decay["code_self_modification_allowed"], False)
+        self.assertIs(data["auto_disabled"], False)
+        self.assertIs(data["code_self_modification_allowed"], False)
+
+    def test_learning_short_losing_streak_does_not_overreact(self):
+        self._closed_positions(["-100"] * 5)
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "TRUSTED")
+        decay = payload["data"]["decay_killer"]
+        self.assertEqual(decay["status"], "INSUFFICIENT_SAMPLE")
+        self.assertEqual(decay["reaction_level"], "NONE")
+        self.assertEqual(decay["sample_size"], 5)
+        self.assertIsNone(decay["t_stat"])
+        self.assertIsNone(decay["mean_pnl"])
+        self.assertIsNone(decay["std_pnl"])
+
+    def test_learning_statistical_decay_detection(self):
+        pnls = ["-100"] * 20 + ["-50"] * 5
+        self._closed_positions(pnls)
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        decay = payload["data"]["decay_killer"]
+        self.assertEqual(decay["status"], "EVALUATED")
+        self.assertIn(decay["reaction_level"], ("REDUCE_CONFIDENCE", "PROPOSE_DISABLE"))
+        self.assertLess(decay["t_stat"], -1.96)
+        self.assertEqual(decay["sample_size"], 25)
+        self.assertIs(decay["auto_disabled"], False)
+        self.assertIs(decay["code_self_modification_allowed"], False)
+        self.assertIs(decay["requires_operator_decision"], True)
+
+    def test_learning_ledger_error_memory_version_comparison(self):
+        from apps.strategies.models import LabJob, Strategy, StrategyVersion
+
+        StrategyVersion.objects.create(
+            strategy=Strategy.objects.create(key="trend_breakout", name="Trend"),
+            version_number=1,
+            status=StrategyVersion.STATUS_ACTIVE,
+            config_hash="a" * 64,
+            dsr_score=Decimal("1.2000"),
+        )
+        StrategyVersion.objects.create(
+            strategy=Strategy.objects.get(key="trend_breakout"),
+            version_number=2,
+            status=StrategyVersion.STATUS_PASSED,
+            config_hash="b" * 64,
+            dsr_score=Decimal("0.8000"),
+        )
+        LabJob.objects.create(
+            kind="research_wf", account=self.account, pair=self.pair,
+            params_hash="c" * 64, status="FAILED",
+            error_text="OOS fold failed",
+            result_json={"gate_reasons": ["DSR_BELOW_MIN"]},
+        )
+        LabJob.objects.create(
+            kind="research_wf", account=self.account, pair=self.pair,
+            params_hash="d" * 64, status="DONE",
+            result_json={"research_gate_passed": True},
+        )
+        self._closed_positions(["-25", "-25"])
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url, {"min_decay_sample": "10"})
+        self.assertEqual(response.status_code, 200)
+        data = self._envelope(response)["data"]
+        ledger = data["hypothesis_ledger"]
+        self.assertEqual(ledger["versions"]["total"], 2)
+        self.assertEqual(ledger["versions"]["active"], 1)
+        self.assertEqual(ledger["versions"]["passed"], 1)
+        self.assertEqual(ledger["lab_jobs"]["total"], 2)
+        self.assertEqual(ledger["lab_jobs"]["failed"], 1)
+        self.assertEqual(ledger["lab_jobs"]["done"], 1)
+        self.assertTrue(
+            any(item["status"] == "FAILED" for item in ledger["recent_hypotheses"])
+        )
+        reasons = [
+            item["reason"] for item in data["error_memory"]["top_reasons"]
+        ]
+        self.assertIn("OOS fold failed", reasons)
+        self.assertIn("DSR_BELOW_MIN", reasons)
+        self.assertTrue(data["error_memory"]["losing_positions_by_symbol_side"])
+        comparison = data["version_comparison"]["rows"]
+        self.assertEqual(len(comparison), 1)
+        self.assertEqual(comparison[0]["strategy_key"], "trend_breakout")
+        self.assertEqual(comparison[0]["active"]["version_number"], 1)
+        self.assertEqual(comparison[0]["candidate"]["version_number"], 2)
+        self.assertEqual(comparison[0]["delta_dsr"], -0.4)
+
+    def test_learning_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "spaLearningPanel", "researchLearningUrl",
+            "/api/spa/research/learning/", "decay_killer",
+            "hypothesis_ledger", "error_memory", "version_comparison",
+            "AbortController", "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)

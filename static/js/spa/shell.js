@@ -37,7 +37,8 @@
         researchRecipePreviewUrl: "/api/spa/research/recipe-preview/",
         researchLabInspectorUrl: "/api/spa/research/lab-inspector/",
         portfolioMonteCarloUrl: "/api/spa/portfolio/monte-carlo/",
-        portfolioAnalyticsUrl: "/api/spa/portfolio/analytics/"
+        portfolioAnalyticsUrl: "/api/spa/portfolio/analytics/",
+        researchLearningUrl: "/api/spa/research/learning/"
     };
     var elements = {};
     var replayActive = false;
@@ -64,6 +65,8 @@
     var currentMcToken = 0;
     var analyticsController = null;
     var currentAnalyticsToken = 0;
+    var learningController = null;
+    var currentLearningToken = 0;
     var pollTimer = null;
 
     function parseConfig() {
@@ -88,6 +91,7 @@
                 if (typeof parsed.researchLabInspectorUrl === "string") config.researchLabInspectorUrl = parsed.researchLabInspectorUrl;
                 if (typeof parsed.portfolioMonteCarloUrl === "string") config.portfolioMonteCarloUrl = parsed.portfolioMonteCarloUrl;
                 if (typeof parsed.portfolioAnalyticsUrl === "string") config.portfolioAnalyticsUrl = parsed.portfolioAnalyticsUrl;
+                if (typeof parsed.researchLearningUrl === "string") config.researchLearningUrl = parsed.researchLearningUrl;
             }
         } catch (exc) {
             config = config;
@@ -1454,6 +1458,124 @@
         });
     }
 
+    function renderLearningResult(data, token) {
+        if (token !== currentLearningToken || currentMode !== "research") return;
+        var box = document.getElementById("spaLearningResult");
+        if (!box) return;
+        clearNode(box);
+        if (!data) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        var decay = data.decay_killer || {};
+        var decaySection = createEl("div", "spa-item");
+        decaySection.appendChild(createEl("div", "", "Decay Killer"));
+        var decayGrid = createEl("div", "spa-grid");
+        addCell(decayGrid, "Status", decay.status || "UNAVAILABLE");
+        addCell(decayGrid, "Reaction", decay.reaction_level || "UNAVAILABLE");
+        addCell(decayGrid, "Sample", decay.sample_size);
+        addCell(decayGrid, "T-stat", decay.t_stat);
+        addCell(decayGrid, "Mean PnL $", decay.mean_pnl);
+        addCell(decayGrid, "Std PnL $", decay.std_pnl);
+        addCell(decayGrid, "Winrate %", decay.winrate_pct);
+        addCell(decayGrid, "Profit factor", decay.profit_factor);
+        addCell(decayGrid, "Auto disabled", decay.auto_disabled ? "YES" : "false");
+        addCell(decayGrid, "Code self-mod", decay.code_self_modification_allowed ? "YES" : "false");
+        decaySection.appendChild(decayGrid);
+        box.appendChild(decaySection);
+
+        var ledger = data.hypothesis_ledger || {};
+        var ledgerSection = createEl("div", "spa-item");
+        ledgerSection.appendChild(createEl("div", "", "Hypothesis Ledger"));
+        var ledgerGrid = createEl("div", "spa-grid");
+        addCell(ledgerGrid, "Versions total", ledger.versions && ledger.versions.total);
+        addCell(ledgerGrid, "Active", ledger.versions && ledger.versions.active);
+        addCell(ledgerGrid, "Passed", ledger.versions && ledger.versions.passed);
+        addCell(ledgerGrid, "Draft", ledger.versions && ledger.versions.draft);
+        addCell(ledgerGrid, "Rejected/archived", ledger.versions && ledger.versions.rejected_or_archived);
+        addCell(ledgerGrid, "WF jobs", ledger.lab_jobs && ledger.lab_jobs.total);
+        addCell(ledgerGrid, "WF failed", ledger.lab_jobs && ledger.lab_jobs.failed);
+        ledgerSection.appendChild(ledgerGrid);
+        var recent = ledger.recent_hypotheses || [];
+        if (recent.length) {
+            var recentRows = [];
+            for (var i = 0; i < recent.length; i += 1) {
+                var row = recent[i] || {};
+                recentRows.push((row.id || "UNAVAILABLE") + " · " + (row.status || "UNAVAILABLE") + " · gate=" + (row.research_gate_passed === true ? "PASSED" : "FAILED") + " · " + (row.error_text ? String(row.error_text).slice(0, 80) : "NO_ERROR"));
+            }
+            addList(ledgerSection, recentRows);
+        } else {
+            ledgerSection.appendChild(badge("NO_SIGNAL", "ds-badge-muted"));
+        }
+        box.appendChild(ledgerSection);
+
+        var errorMemory = data.error_memory || {};
+        var errorSection = createEl("div", "spa-item");
+        errorSection.appendChild(createEl("div", "", "Error Memory"));
+        var topReasons = errorMemory.top_reasons || [];
+        if (topReasons.length) {
+            addList(errorSection, topReasons.map(function (item) {
+                return (item.count || 0) + "x " + (item.reason || "UNAVAILABLE") + " [" + ((item.sources || []).join(",") || "UNAVAILABLE") + "]";
+            }));
+        } else {
+            errorSection.appendChild(badge("NO_SIGNAL", "ds-badge-muted"));
+        }
+        box.appendChild(errorSection);
+
+        var comparison = data.version_comparison || {};
+        var comparisonSection = createEl("div", "spa-item");
+        comparisonSection.appendChild(createEl("div", "", "Version Comparison"));
+        var compRows = comparison.rows || [];
+        if (compRows.length) {
+            addList(comparisonSection, compRows.map(function (item) {
+                var active = item.active ? ("v" + item.active.version_number + " " + item.active.status) : "UNAVAILABLE";
+                var candidate = item.candidate ? ("v" + item.candidate.version_number + " " + item.candidate.status) : "UNAVAILABLE";
+                return (item.strategy_key || "UNAVAILABLE") + ": active " + active + " vs candidate " + candidate + " · delta_dsr=" + (item.delta_dsr === undefined || item.delta_dsr === null ? "UNAVAILABLE" : item.delta_dsr);
+            }));
+        } else {
+            comparisonSection.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        }
+        box.appendChild(comparisonSection);
+    }
+
+    function loadLearningData() {
+        var url = config.researchLearningUrl || "/api/spa/research/learning/";
+        var reqToken = ++currentLearningToken;
+        var reqMode = currentMode;
+        var modeToken = requestToken;
+        if (learningController) {
+            try { learningController.abort(); } catch (exc) { learningController = null; }
+        }
+        learningController = new AbortController();
+        return requestJson(url, learningController.signal).then(function (result) {
+            if (reqToken !== currentLearningToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderLearningResult(null, reqToken);
+                return;
+            }
+            renderLearningResult(result.payload.data || null, reqToken);
+        }).catch(function (err) {
+            if (reqToken !== currentLearningToken || reqMode !== currentMode || modeToken !== requestToken) return;
+            if (err && err.name === "AbortError") return;
+            renderLearningResult(null, reqToken);
+        });
+    }
+
+    function renderLearningPanel() {
+        if (!elements.content || currentMode !== "research") return;
+        var existing = document.getElementById("spaLearningPanel");
+        if (existing && existing.parentNode === elements.content) clearNode(existing);
+        var panel = existing || createEl("section", "spa-section");
+        panel.id = "spaLearningPanel";
+        panel.appendChild(createEl("h2", "", "Recursive Learning Ledger (config evolution only)"));
+        var output = createEl("div", "spa-item");
+        output.id = "spaLearningResult";
+        output.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        panel.appendChild(output);
+        if (!existing) elements.content.appendChild(panel);
+        loadLearningData();
+    }
+
     function labMetricBadge(label, value) {
         if (value === undefined || value === null) {
             return badge(label + ": UNAVAILABLE", "ds-badge-warn");
@@ -1884,7 +2006,10 @@
     function loadExtras(mode, token, controller) {
         if (mode === "market") return loadMarketExtras(token, controller);
         if (mode === "desk") return loadDeskExtras(token, controller);
-        if (mode === "research") return loadLabInspector();
+        if (mode === "research") {
+            renderLearningPanel();
+            return loadLabInspector();
+        }
         if (mode === "portfolio") {
             renderMonteCarloPanel();
             renderPortfolioAnalyticsPanel();
