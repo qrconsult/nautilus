@@ -39,6 +39,7 @@ from apps.strategies.models import (
     StrategyReturnObservation,
     StrategyVersion,
 )
+from apps.strategies.oos_test_helpers import make_sealed_source
 from apps.strategies.portfolio_alloc import ConstraintViolationError
 from apps.strategies.portfolio_service import PortfolioService
 
@@ -86,31 +87,60 @@ class PortfolioServiceTestBase:
         kwargs.setdefault('max_strategies', 6)
         return Portfolio.objects.create(name=name, **kwargs)
 
+    def grid_timestamps(self, count=40):
+        return [
+            self.base_ts - timedelta(hours=count - 1 - i)
+            for i in range(count)
+        ]
+
+    def _default_values(self):
+        return [
+            Decimal('0.020') if i % 2 == 0 else Decimal('-0.020')
+            for i in range(40)
+        ]
+
     def make_observations(self, version, values):
-        backtest = version.backtest_results.first()
-        for i, value in enumerate(values):
-            StrategyReturnObservation.objects.create(
-                strategy_version=version, backtest_result=backtest,
-                pair=self.pair,
-                timestamp=self.base_ts - timedelta(hours=39 - i),
-                period='1h', net_return=value,
-                equity_before=Decimal('100'), equity_after=Decimal('100'),
-            )
+        make_sealed_source(
+            pair=self.pair,
+            strategy_key=version.strategy.key,
+            returns=values,
+            timestamps=self.grid_timestamps(len(values)),
+            version=version,
+        )
 
     def make_versions_with_evidence(self, keys=('b26_a', 'b26_b', 'b26_c'),
-                                    specs=None, status='PASSED'):
+                                    specs=None, status='PASSED',
+                                    with_observations=True):
         specs = specs or [('0.9682', TRIALS_MULTIPLICITY)] * len(keys)
         versions = []
         for key, (score, trials) in zip(keys, specs):
             version = self.make_version(key, status=status)
-            self.make_backtest(version, score=score, trials=trials)
+            sealable = (
+                status in ('PASSED', 'ACTIVE')
+                and trials == TRIALS_MULTIPLICITY
+                and Decimal(str(score)) >= Decimal('0.9500')
+            )
+            if sealable:
+                make_sealed_source(
+                    pair=self.pair,
+                    strategy_key=key,
+                    returns=self._default_values(),
+                    timestamps=self.grid_timestamps(40),
+                    version=version,
+                    score=score,
+                    trials=trials,
+                    write_observations=with_observations,
+                )
+            else:
+                # Legacy / gate-failing evidence stays unsealed so the
+                # linked-evidence gate rejects it before observation checks.
+                self.make_backtest(version, score=score, trials=trials)
             versions.append(version)
         return versions
 
     def seed_zero_corr_portfolio(self):
         """Three versions with passing P13 evidence and aligned 1h
         observations with equal volatility and zero pairwise correlation."""
-        versions = self.make_versions_with_evidence()
         pattern_a = [
             Decimal('0.020') if i % 2 == 0 else Decimal('-0.020')
             for i in range(40)
@@ -125,8 +155,20 @@ class PortfolioServiceTestBase:
              Decimal('-0.020'), Decimal('0.020')][i % 4]
             for i in range(40)
         ]
-        for version, values in zip(versions, (pattern_a, pattern_b, pattern_c)):
-            self.make_observations(version, values)
+        versions = []
+        for key, values in zip(
+            ('b26_a', 'b26_b', 'b26_c'),
+            (pattern_a, pattern_b, pattern_c),
+        ):
+            version = self.make_version(key, status='PASSED')
+            make_sealed_source(
+                pair=self.pair,
+                strategy_key=key,
+                returns=values,
+                timestamps=self.grid_timestamps(40),
+                version=version,
+            )
+            versions.append(version)
         return versions
 
 
@@ -190,7 +232,7 @@ class PortfolioServiceAllocationTests(PortfolioServiceTestBase, TestCase):
         # M5 is integrated in B2-7; with versions that have no observations
         # it fails closed with InsufficientOverlapError (not ConstraintViolationError
         # for 'unavailable').
-        versions = self.make_versions_with_evidence()
+        versions = self.make_versions_with_evidence(with_observations=False)
         portfolio = self.make_portfolio()
         from apps.strategies.portfolio_alloc import InsufficientOverlapError
         with self.assertRaises(InsufficientOverlapError):

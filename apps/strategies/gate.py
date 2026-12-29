@@ -29,6 +29,24 @@ class ResearchGate:
     - версия движка совпадает с текущей.
     """
     ENGINE_VERSION = 'wf-v1'
+    LEGACY_ENGINE_VERSION = 'wf-v1'
+    OOS_V2_P2_ENGINE_VERSION = 'wf-oos-v2-p2'
+    OOS_ENGINE_VERSION = OOS_V2_P2_ENGINE_VERSION
+    OOS_P2_PROTOCOL = 'P2_FROZEN_TRAIN_CONTIGUOUS_V2'
+    OOS_EVIDENCE_SCHEMA_VERSION = 'wf-oos-v2-evidence'
+    ENGINE_IDENTITY_MAP = {
+        (LEGACY_ENGINE_VERSION, '', ''): 'LEGACY_UNSEALED_WF_V1',
+        (
+            OOS_V2_P2_ENGINE_VERSION,
+            OOS_P2_PROTOCOL,
+            OOS_EVIDENCE_SCHEMA_VERSION,
+        ): 'OOS_V2_P2_CANONICAL',
+        (
+            LEGACY_ENGINE_VERSION,
+            OOS_P2_PROTOCOL,
+            OOS_EVIDENCE_SCHEMA_VERSION,
+        ): 'OOS_V2_P2_LEGACY_STAMP_COMPAT',
+    }
 
     # Все стратегии режима ALL: LIVE разрешён, только если каждая из них
     # прошла свежий walk-forward. Набор соответствует шести стратегиям
@@ -61,12 +79,51 @@ class ResearchGate:
         return cls.STRATEGY_BY_MODE.get(mode or '', 'moderate_trend')
 
     @classmethod
+    def engine_identity_error(cls, result) -> str | None:
+        sealed = getattr(result, "sealed_at", None) is not None
+        key = (
+            getattr(result, "engine_version", None) or "",
+            getattr(result, "protocol_version", None) or "",
+            getattr(result, "evidence_schema_version", None) or "",
+        )
+        label = cls.ENGINE_IDENTITY_MAP.get(key)
+        if not sealed:
+            if label == 'LEGACY_UNSEALED_WF_V1':
+                return None
+            if key[0] == cls.OOS_V2_P2_ENGINE_VERSION:
+                return (
+                    "Engine identity mismatch: canonical OOS engine "
+                    f"{cls.OOS_V2_P2_ENGINE_VERSION!r} requires sealed P2 "
+                    f"evidence ({cls.OOS_P2_PROTOCOL!r} + "
+                    f"{cls.OOS_EVIDENCE_SCHEMA_VERSION!r})."
+                )
+            return (
+                "Engine identity mismatch: unsupported unsealed combination "
+                f"engine={key[0]!r}, protocol={key[1]!r}, "
+                f"evidence_schema={key[2]!r}."
+            )
+        if label in (
+            'OOS_V2_P2_CANONICAL',
+            'OOS_V2_P2_LEGACY_STAMP_COMPAT',
+        ):
+            return None
+        return (
+            "Engine identity mismatch: sealed evidence combination is not "
+            f"approved engine={key[0]!r}, protocol={key[1]!r}, "
+            f"evidence_schema={key[2]!r}."
+        )
+
+    @classmethod
     def evaluate(cls, pair, settings: SystemGlobalSettings | None = None,
                  now=None, strategy: str = 'funding_squeeze',
                  timeframe: str | None = None) -> GateDecision:
         settings = settings or SystemGlobalSettings.get_settings()
         if not settings.require_research_approval:
-            return GateDecision(True, "Research gate отключён администратором.")
+            return GateDecision(
+                False,
+                "Research gate отключён администратором: fail-closed, "
+                "trusted/LIVE approval запрещён.",
+            )
 
         if strategy == 'all':
             return cls._evaluate_all(pair, settings=settings, now=now)
@@ -120,20 +177,88 @@ class ResearchGate:
                         now=None) -> GateDecision:
         settings = settings or SystemGlobalSettings.get_settings()
         if not settings.require_research_approval:
-            return GateDecision(True, "Research gate отключён администратором.", result)
+            return GateDecision(
+                False,
+                "Research gate отключён администратором: fail-closed, "
+                "trusted/LIVE approval запрещён.",
+                result,
+            )
 
         return cls.evaluate_evidence(result, settings, now)
+
 
     @classmethod
     def evaluate_evidence(cls, result: BacktestResult | SignalValidation, settings: SystemGlobalSettings,
                           now=None, *, active_studio=None) -> GateDecision:
         """Проверка статистики независимо от административного разрешения LIVE."""
-        if result.engine_version != cls.ENGINE_VERSION:
-            return GateDecision(
-                False,
-                f"Бэктест сделан устаревшим движком {result.engine_version}; нужен {cls.ENGINE_VERSION}.",
-                result,
-            )
+        # Sealed canonical evidence (wf-oos-v2): verify provenance/hashes and
+        # protocol/numeric approvals before the unchanged statistical checks.
+        if (getattr(result, "sealed_at", None) is not None
+                or getattr(result, "evidence_schema_version", "")):
+            from apps.strategies.oos_provenance import verify_sealed_result
+            ok, errors = verify_sealed_result(result)
+            if not ok:
+                return GateDecision(
+                    False,
+                    "Sealed evidence invalid: %s." % ", ".join(errors[:5]),
+                    result,
+                )
+            mc = result.multiplicity_contract if isinstance(
+                result.multiplicity_contract, dict) else {}
+            if result.protocol_version == "P1_ROLLING_ADAPTIVE":
+                if mc.get("p1_protocol_approval") not in (
+                        "PROTOCOL_APPROVAL_P1", "APPROVED"):
+                    return GateDecision(
+                        False,
+                        "Protocol P1_ROLLING_ADAPTIVE is fail-closed for gate/B2/PAPER "
+                        "without explicit protocol approval.",
+                        result,
+                    )
+            if mc.get("protocol_eligibility_status") != "APPROVED_FOR_B2":
+                return GateDecision(
+                    False,
+                    "Protocol eligibility is not APPROVED_FOR_B2 for sealed evidence.",
+                    result,
+                )
+            if mc.get("multiplicity_approval_status") not in (
+                    "APPROVED_WITH_776", "APPROVED_NEW_CONTRACT"):
+                return GateDecision(
+                    False,
+                    "Multiplicity approval is missing for sealed evidence.",
+                    result,
+                )
+            if not (
+                result.numeric_contract == "decimal_engine_v2"
+                or (result.numeric_contract == "float_sim+canonical_decimal_boundary_v2"
+                    and mc.get("numeric_contract_approval_status") == "APPROVED")
+            ):
+                return GateDecision(
+                    False,
+                    "Numeric contract approval is missing for sealed evidence.",
+                    result,
+                )
+            # Current protected settings must match the sealed snapshot; any
+            # threshold/config drift invalidates old evidence (no threshold change).
+            from apps.strategies.oos_contract import build_gate_settings_snapshot
+            current_snapshot = build_gate_settings_snapshot(settings)
+            sealed_snapshot = result.gate_settings_snapshot if isinstance(
+                result.gate_settings_snapshot, dict) else {}
+            for key in (
+                "min_deflated_sharpe", "min_oos_trades",
+                "max_oos_drawdown_pct", "research_max_age_days",
+                "require_research_approval", "trials_multiplicity",
+                "dsr_contract_version", "gate_engine_version",
+                "dsr_impl_hash",
+            ):
+                if sealed_snapshot.get(key) != current_snapshot.get(key):
+                    return GateDecision(
+                        False,
+                        "Protected settings snapshot mismatch: %s." % key,
+                        result,
+                    )
+        identity_error = cls.engine_identity_error(result)
+        if identity_error:
+            return GateDecision(False, identity_error, result)
         if result.strategy == 'studio_rules':
             # Рецепт мог измениться после бэктеста: LIVE разрешён только для
             # того же самого набора правил, который проходил walk-forward.
@@ -183,6 +308,30 @@ class ResearchGate:
             return GateDecision(False, "В бэктесте не зафиксирована дата окончания данных.", result)
 
         now = now or timezone.now()
+        if result.data_end > now:
+            return GateDecision(
+                False,
+                "Данные бэктеста находятся в будущем (data_end > now_utc): fail-closed.",
+                result,
+            )
+        is_sealed = (getattr(result, "sealed_at", None) is not None
+                     or bool(getattr(result, "evidence_schema_version", "")))
+        if is_sealed:
+            from apps.strategies.oos_contract import (
+                validate_evidence_timestamps_v2, validate_freshness_v2,
+            )
+            ev_data = result.validation_evidence if isinstance(
+                result.validation_evidence, dict) else {}
+            ts_ok, ts_code, _detail = validate_evidence_timestamps_v2(
+                result.sealed_at, ev_data.get("evaluated_at"), now)
+            if not ts_ok:
+                return GateDecision(
+                    False, "Sealed evidence timestamp invalid: %s." % ts_code, result)
+            fresh_ok, fresh_code = validate_freshness_v2(
+                result.data_end, now, settings.research_max_age_days)
+            if not fresh_ok:
+                return GateDecision(
+                    False, "Freshness check failed: %s." % fresh_code, result)
         max_age = timedelta(days=int(settings.research_max_age_days))
         if result.data_end < now - max_age:
             return GateDecision(

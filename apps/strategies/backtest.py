@@ -7,6 +7,7 @@ import statistics
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from django.utils import timezone
 
@@ -499,6 +500,7 @@ class BacktestEngine:
     - параметры подбираются на train, метрики считаются только на OOS.
     """
     ENGINE_VERSION = 'wf-v1'
+    OOS_ENGINE_VERSION = 'wf-oos-v2-p2'
     TAKER_FEE = 0.0005
     SLIPPAGE = 0.0002
     MAX_HOLD_BARS = 48
@@ -1730,5 +1732,177 @@ class BacktestEngine:
             f"Walk-forward {pair.symbol} [{strategy}]: folds={len(folds)}, "
             f"OOS net={oos_net:.2f}%, DD={metrics.get('max_drawdown_pct', 0):.2f}%, "
             f"trades={oos_trades}, gate={'PASS' if decision.allowed else 'BLOCK: ' + decision.reason}"
+        )
+        return result
+
+    @classmethod
+    def run_walk_forward_v2(
+        cls,
+        pair,
+        strategy: str = "funding_squeeze",
+        timeframe: str = "1h",
+        train_days: int = 90,
+        initial_equity: float = 10000.0,
+        risk_pct: float = 1.0,
+        max_leverage: float = 3.0,
+        max_position_pct: float = 100.0,
+        grid: list[dict] | None = None,
+        min_test_bars: int = 10,
+        persist: bool = True,
+    ) -> BacktestResult:
+        """OOS-01/02/05 canonical P2 frozen-train contiguous OOS experiment.
+
+        Params are optimized once on the initial pre-OOS train block and then
+        tested on the contiguous OOS timeline with causal indicator warmup.
+        Only strict 1h calendar-complete OOS curves are accepted; result is
+        returned unsealed (caller links version via B1 and seals via
+        oos_provenance.seal_backtest_result with full gate evidence).
+        """
+        if timeframe != "1h":
+            raise ValueError("Canonical walk-forward v2 supports only timeframe='1h'")
+        bars, funding = cls.load_data(pair, timeframe)
+        oi = cls.load_oi(pair)
+        if not bars:
+            raise ValueError("Нет свечей для walk-forward v2")
+        if not funding and ":" in str(pair.symbol or ""):
+            raise ValueError("Нет истории funding для walk-forward v2")
+        # Entire loaded 1h timeline must be a contiguous calendar grid: no
+        # leading/trailing/internal gaps or duplicates anywhere (train+OOS).
+        delta = timedelta(hours=1)
+        all_expected = int((bars[-1].ts - bars[0].ts) / delta) + 1
+        if all_expected <= 0 or [b.ts for b in bars] != [
+                bars[0].ts + delta * i for i in range(all_expected)]:
+            raise ValueError("OOS calendar coverage incomplete: gaps/duplicates in 1h bars")
+        train_end = bars[0].ts + timedelta(days=train_days)
+        train_bars = [b for b in bars if b.ts < train_end]
+        oos_indices = [i for i, b in enumerate(bars) if b.ts >= train_end]
+        if len(train_bars) < 50 or len(oos_indices) < min_test_bars:
+            raise ValueError("Недостаточно данных для walk-forward v2")
+        first_idx, last_idx = oos_indices[0], oos_indices[-1]
+        first_ts = bars[first_idx].ts
+        last_ts = bars[last_idx].ts
+        expected_count = int((last_ts - first_ts) / delta) + 1
+        expected_ts = [first_ts + delta * i for i in range(expected_count)]
+        actual_ts = [bars[i].ts for i in oos_indices]
+        if actual_ts != expected_ts:
+            raise ValueError(
+                "OOS calendar coverage incomplete: gaps/duplicates in 1h bars")
+        grid = grid or cls._default_grid(strategy, has_oi=bool(oi))
+        best_params, evaluated = cls._optimize(
+            train_bars, funding, strategy, timeframe, grid,
+            initial_equity=initial_equity, risk_pct=risk_pct,
+            max_leverage=max_leverage, max_position_pct=max_position_pct,
+            oi=oi,
+        )
+        warmup = cls._warmup_bars(strategy, best_params)
+        context_start = max(0, first_idx - warmup)
+        context_bars = bars[context_start:last_idx + 1]
+        trade_start_index = first_idx - context_start
+        sim = cls.simulate(
+            context_bars, funding,
+            {**best_params, "_trials": max(1, evaluated)},
+            strategy=strategy, timeframe=timeframe,
+            initial_equity=initial_equity, risk_pct=risk_pct,
+            max_leverage=max_leverage, max_position_pct=max_position_pct,
+            trade_start_index=trade_start_index, oi=oi,
+        )
+        curve = list(sim["curve"])
+        if len(curve) != expected_count or [ts for ts, _ in curve] != expected_ts:
+            raise ValueError("Simulated OOS curve does not match calendar grid")
+        from apps.strategies.oos_contract import (
+            CURVE_NORMALIZED_INDEX, build_canonical_oos,
+        )
+        fold_desc = {
+            "test_start": first_ts, "test_end": last_ts + delta,
+            "equity_start": initial_equity,
+            "points": [(ts, eq) for ts, eq in curve],
+        }
+        canonical = build_canonical_oos(
+            [fold_desc], initial_equity=initial_equity,
+            curve_semantics=CURVE_NORMALIZED_INDEX, period="1h",
+        )
+        if canonical.coverage_status != "COMPLETE" or not canonical.gate_eligible:
+            raise ValueError("Canonical OOS curve incomplete")
+        trades = list(sim["trades"])
+        metrics_curve = [(ts, float(eq)) for ts, eq in canonical.canonical_curve]
+        metrics = _metrics(
+            metrics_curve, trades, initial_equity, timeframe,
+            trials=max(1, evaluated),
+        )
+        net = metrics.get("net_return_pct", 0)
+        oos_trades = metrics.get("trades", 0)
+        status = "PASSED" if net > 0 and oos_trades > 0 else "FAILED"
+        # deterministic data manifest (candles/funding/OI hashes)
+        from apps.strategies.oos_contract import (
+            canonical_decimal_str, canonical_hash_v2,
+        )
+        def _bar_payload(b):
+            return {
+                "ts": b.ts, "o": canonical_decimal_str(Decimal(str(b.open))),
+                "h": canonical_decimal_str(Decimal(str(b.high))),
+                "l": canonical_decimal_str(Decimal(str(b.low))),
+                "c": canonical_decimal_str(Decimal(str(b.close))),
+                "v": canonical_decimal_str(Decimal(str(b.volume))),
+            }
+        candles_hash = canonical_hash_v2(
+            "wf.candles.v2",
+            {"pair_id": pair.pk, "timeframe": timeframe,
+             "bars": [_bar_payload(b) for b in bars]},
+        )
+        data_manifest = {
+            "schema_version": "df-v2",
+            "pair_id": pair.pk, "timeframe": timeframe,
+            "bars_count": len(bars),
+            "data_start": bars[0].ts.isoformat(),
+            "data_end": (bars[-1].ts + delta).isoformat(),
+            "candles_hash": candles_hash,
+            "funding_count": len(funding),
+            "oi_count": len(oi),
+        }
+        fold = {
+            "train_start": bars[0].ts.isoformat(),
+            "train_end": train_end.isoformat(),
+            "test_start": first_ts.isoformat(),
+            "test_end": (last_ts + delta).isoformat(),
+            "warmup_policy": "CAUSAL_HISTORY_WARMUP",
+            "warmup_start": bars[context_start].ts.isoformat(),
+            "warmup_bar_count": trade_start_index,
+            "purge_embargo_bars": 0,
+            "oos_curve": [[ts.isoformat(), value] for ts, value in curve],
+            "params": {k: v for k, v in best_params.items() if k != "_trials"},
+            "trials": evaluated,
+            "oos_net_return_pct": metrics.get("net_return_pct", 0),
+            "oos_max_drawdown_pct": metrics.get("max_drawdown_pct", 0),
+            "oos_sharpe": metrics.get("sharpe", 0),
+            "oos_trades": oos_trades,
+            "oos_deflated_sharpe": metrics.get("deflated_sharpe", 0),
+            "confidence": "OOS",
+            "oos_curve_hash": canonical.canonical_oos_hash,
+            "oos_trade_list": [_trade_json(t) for t in trades],
+        }
+        if not persist:
+            return {
+                "fold": fold, "metrics": metrics, "canonical": canonical,
+                "data_manifest": data_manifest, "status": status,
+                "pair_symbol": pair.symbol,
+            }
+        result = BacktestResult.objects.create(
+            pair=pair, strategy=strategy,
+            engine_version=cls.OOS_ENGINE_VERSION,
+            timeframe=timeframe, data_start=bars[0].ts, data_end=last_ts + delta,
+            folds=1, params=fold["params"], metrics=metrics,
+            fold_results=[fold], data_fingerprint=candles_hash[:32],
+            status=status,
+            failure_reason="" if status == "PASSED" else "OOS net return не положительный.",
+            oos_net_return_pct=metrics.get("net_return_pct", 0),
+            oos_max_drawdown_pct=metrics.get("max_drawdown_pct", 0),
+            oos_sharpe=metrics.get("sharpe", 0),
+            oos_trades=oos_trades,
+            deflated_sharpe=quantize_dsr(metrics.get("deflated_sharpe", 0)),
+            deflated_sharpe_multiplicity=quantize_dsr(
+                metrics.get("deflated_sharpe_multiplicity", 0)),
+            deflated_sharpe_trials=metrics.get("deflated_sharpe_trials", TRIALS_MULTIPLICITY),
+            is_oos_positive=net > 0,
+            data_manifest=data_manifest,
         )
         return result

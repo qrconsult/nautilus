@@ -314,6 +314,10 @@ class StrategyLifecycleService:
         Не изменяет ``approved_for_live``, DSR-поля и решения ResearchGate.
         """
         cls._require_permission(actor, 'link_backtest_strategyversion')
+        if getattr(result, 'sealed_at', None) is not None:
+            raise QuantitativeGateError(
+                'BacktestResult already sealed: immutable evidence cannot be relinked.'
+            )
         locked_version = StrategyVersion.objects.get(pk=version.pk)
         if result.strategy != locked_version.strategy.key:
             raise QuantitativeGateError(

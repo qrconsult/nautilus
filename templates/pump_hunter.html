@@ -1,0 +1,175 @@
+{% extends 'base_app.html' %}
+{% block title %}Pump Hunter | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Pump Hunter — исследовательский контур</h1>
+            <p class="saas-page-sub">Обнаруженные движения (MoveEvent), потенциальные ранние сигналы и их исходы. Только чтение (GET), доступ только staff; торговых действий нет.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-muted">порог свежести: {{ stale_after_hours }} ч</span>
+        </div>
+    </div>
+
+    <!-- Components -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-lightning-charge me-1"></i>Компоненты обнаружения (фактическая интеграция)</span>
+            <span class="ds-badge ds-badge-muted">только существующие данные</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Компонент</th><th>Статус</th><th>Примечание</th></tr></thead>
+                    <tbody>
+                    {% for c in components %}
+                    <tr>
+                        <td><strong>{{ c.name }}</strong></td>
+                        <td><span class="ds-badge {{ c.badge }}">{{ c.status }}</span></td>
+                        <td class="small text-muted-ds">{{ c.note }}{% if c.scan_at %} · скан: {{ c.scan_at }}{% endif %}{% if c.last_event_at %} · последнее событие: {{ c.last_event_at }}{% endif %}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Компоненты, не подключённые к сбору (Pre-pump, Order-flow/CVD, TradeFlow/LocalOrderBook, LiquidityHunter),
+                помечены UNAVAILABLE/MISSING — соответствующие сигналы не создаются и не показываются.
+            </div>
+        </div>
+    </div>
+
+    <!-- Summary -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-bar-chart me-1"></i>Итоги наблюдений MoveEvent</span>
+            <span class="ds-badge ds-badge-muted">PRICE_MOMENTUM_V1 · окно 30 мин · цель +5% от entry</span>
+        </div>
+        <div class="ds-card-body">
+            {% if stats.error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: не удалось прочитать MoveEvent.</div>
+            {% else %}
+            <div class="ds-kpi-grid">
+                <div class="ds-kpi"><div class="ds-kpi-label">Всего событий</div><div class="ds-kpi-value">{{ stats.total }}</div><div class="ds-kpi-meta">завершено: {{ stats.finished }}</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Потенциальный ранний сигнал (early)</div><div class="ds-kpi-value">{{ stats.by_stage.early }}</div><div class="ds-kpi-meta">stage = early</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Обнаруженное движение (impulse)</div><div class="ds-kpi-value">{{ stats.by_stage.impulse }}</div><div class="ds-kpi-meta">stage = impulse</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Подтверждённое движение (hit)</div><div class="ds-kpi-value">{{ stats.by_outcome.hit }}</div><div class="ds-kpi-meta">+5% в окне наблюдения</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Не подтверждено (miss)</div><div class="ds-kpi-value">{{ stats.by_outcome.miss }}</div><div class="ds-kpi-meta">окно завершено без цели</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Ликвидность ушла (thin)</div><div class="ds-kpi-value">{{ stats.by_outcome.thin }}</div><div class="ds-kpi-meta">исход по ликвидности</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Пропуск данных (missing)</div><div class="ds-kpi-value">{{ stats.by_outcome.missing }}</div><div class="ds-kpi-meta">пробелы котировок</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Без исхода (none)</div><div class="ds-kpi-value">{{ stats.by_outcome.none }}</div><div class="ds-kpi-meta">в наблюдении / не завершено</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Парные наблюдения (цель vs контроль)</div><div class="ds-kpi-value">{{ stats.paired }}</div><div class="ds-kpi-meta">hit цель: {{ stats.obs_hits }} · hit контроль: {{ stats.control_hits }}</div></div>
+                <div class="ds-kpi"><div class="ds-kpi-label">Hit-seconds (среднее / max)</div><div class="ds-kpi-value" style="font-size:16px;">{{ stats.hit_seconds_avg|default_if_none:"—" }} / {{ stats.hit_seconds_max|default_if_none:"—" }}</div><div class="ds-kpi-meta">время до касания +5%</div></div>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0" style="max-width:900px;">
+                    <thead>
+                    <tr><th>Стадия</th>{% for o in outcome_order %}<th>{{ o }}</th>{% endfor %}<th>Итого</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for mr in matrix_rows %}
+                    <tr>
+                        <td><strong>{{ mr.stage }} — {{ mr.label }}</strong></td>
+                        {% for cell in mr.cells %}<td class="num small">{{ cell }}</td>{% endfor %}
+                        <td class="num small">{{ mr.total }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Recent events -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-list me-1"></i>События и исторический результат</span>
+            <span class="ds-badge ds-badge-muted">показано {{ events_shown }} из {{ events_matched }} (лимит {{ event_limit }})</span>
+        </div>
+        <div class="ds-card-body">
+            <form method="get" action="/pump-hunter/" class="d-flex flex-wrap gap-2 align-items-end mb-3">
+                <div>
+                    <label class="form-label small" for="phExchange">Биржа</label>
+                    <select id="phExchange" name="exchange" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        {% for ex in exchange_options %}
+                        <option value="{{ ex }}" {% if filters.exchange == ex %}selected{% endif %}>{{ ex }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="phSymbol">Инструмент</label>
+                    <input id="phSymbol" name="symbol" value="{{ filters.symbol }}" class="form-control form-control-sm" placeholder="напр. MAGIC/USDT">
+                </div>
+                <div>
+                    <label class="form-label small" for="phStage">Стадия</label>
+                    <select id="phStage" name="stage" class="form-select form-select-sm">
+                        {% for val, label in stage_filter_options %}
+                        <option value="{{ val }}" {% if filters.stage == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="phOutcome">Исход</label>
+                    <select id="phOutcome" name="outcome" class="form-select form-select-sm">
+                        {% for val, label in outcome_filter_options %}
+                        <option value="{{ val }}" {% if filters.outcome == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Применить</button>
+                <a href="/pump-hunter/" class="ds-btn ds-btn-sm">Сбросить</a>
+            </form>
+            {% if events_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: источник MoveEvent недоступен.</div>
+            {% elif events %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Время</th><th>Инструмент</th><th>Биржа</th><th>Стадия</th>
+                        <th>Исход наблюдения</th><th>Hit, с</th><th>Peak, %</th><th>Drawdown, %</th>
+                        <th>Завершено</th><th>Подробнее</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for e in events %}
+                    <tr>
+                        <td class="num small">{{ e.alerted_at|date:"d.m H:i:s" }}</td>
+                        <td><strong>{{ e.symbol }}</strong></td>
+                        <td class="small">{{ e.exchange|default:"—" }}</td>
+                        <td><span class="ds-badge {{ e.stage_badge }}">{{ e.stage }}: {{ e.stage_label }}</span></td>
+                        <td><span class="ds-badge {{ e.outcome_badge }}">{{ e.outcome }}: {{ e.outcome_label }}</span></td>
+                        <td class="num small">{{ e.hit_seconds|default_if_none:"—" }}</td>
+                        <td class="num small">{{ e.peak|default_if_none:"—" }}</td>
+                        <td class="num small">{{ e.drawdown|default_if_none:"—" }}</td>
+                        <td class="small">{% if e.finished %}да{% else %}нет{% endif %}</td>
+                        <td><a class="small" href="{{ e.details_url }}">открыть</a></td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if events_truncated %}
+            <div class="text-muted-ds small mt-1">Показаны последние {{ event_limit }} из {{ events_matched }} событий после фильтра (есть более ранние).</div>
+            {% endif %}
+            {% else %}
+            <div class="ds-alert ds-alert-info mb-0">Нет событий по текущему фильтру.</div>
+            {% endif %}
+            <div class="text-muted-ds small mt-2">
+                <strong>Разделение понятий:</strong> early — потенциальный ранний сигнал (не подтверждение);
+                impulse — обнаруженное движение; hit — подтверждённое движение (+5% от entry в окне наблюдения);
+                miss / thin / missing — не подтверждено (в т.ч. из-за ликвидности или пропусков данных);
+                none — наблюдение ещё не завершено; завершённые события с исходом — исторический результат.
+                Исторические данные не являются актуальными торговыми возможностями.
+            </div>
+        </div>
+    </div>
+
+</div>
+{% endblock %}

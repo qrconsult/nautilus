@@ -1,20 +1,24 @@
 """Portfolio-level PAPER (compute-on-read, no persistence, no migrations).
 
 Virtual positions, trades, P&L and history are derived on demand from
-accepted B2 data (PortfolioMembership weights + StrategyReturnObservation
-1h returns, inner-joined on exact UTC timestamps). No real orders, no
-exchange calls, no database writes: paper state is never stored. If
-paper-state persistence is needed later, it requires a separate design and
-migration authorization.
+strictly validated B2 observations (PortfolioMembership weights + obs-v2
+StrategyReturnObservation 1h returns, inner-joined on exact UTC timestamps).
+No real orders, no exchange calls, no database writes: paper state is never
+stored. If paper-state persistence is needed later, it requires a separate
+design and migration authorization.
 
-Simulation semantics (documented): the virtual deposit is allocated at the
-opening boundary of the first common 1h bar, which is one hour before its
-closed-bar timestamp, according to membership weights. The initial equity
-point uses that same boundary and does not create an additional trade. Each
-closed bar then compounds the weighted portfolio return at its own timestamp
-(constant-weight virtual rebalance inside the simulation only — this never
-touches real portfolios); the last bar is a virtual liquidation mark. Max
-drawdown is computed on the equity curve, including the initial deposit.
+Semantics (documented): the virtual deposit is allocated at the opening
+boundary of the first common 1h bar, which is one hour before its closed-bar
+timestamp, according to membership weights. The initial equity point uses
+that same boundary and does not create an additional trade. Each closed bar
+then compounds the weighted portfolio return at its own timestamp (constant-
+weight virtual rebalance inside the simulation only — this never touches
+real portfolios); the last bar is a virtual liquidation mark. Max drawdown is
+computed on the equity curve, including the initial deposit.
+
+PAPER_RESEARCH_SIMULATION (default, non-executable) is separate from
+PAPER_LAUNCH_ELIGIBLE (requires EXECUTABLE_CONTINUOUS_ACCOUNT + full 720h).
+A normalized-index snapshot is never launch evidence.
 """
 
 import math
@@ -22,12 +26,20 @@ from datetime import timedelta
 from decimal import Decimal
 
 from apps.strategies.models import Portfolio
+from apps.strategies.oos_contract import (
+    CURVE_EXECUTABLE_ACCOUNT,
+    CURVE_NORMALIZED_INDEX,
+    PAPER_MODE_LAUNCH,
+    PAPER_MODE_RESEARCH,
+    TRUST_PAPER_LAUNCH,
+    TRUST_PAPER_RESEARCH,
+)
 from apps.strategies.portfolio_alloc import (
     LOOKBACK_BARS,
     MIN_COMMON_OBSERVATIONS,
     InsufficientOverlapError,
     InvalidObservationError,
-    aligned_observation_matrix,
+    aligned_b2_windows,
 )
 
 DEFAULT_DEPOSIT = Decimal('10000')
@@ -38,7 +50,9 @@ class PortfolioPaperError(ValueError):
 
 
 def portfolio_paper_snapshot(portfolio, deposit=DEFAULT_DEPOSIT,
-                             lookback_bars=LOOKBACK_BARS):
+                             lookback_bars=LOOKBACK_BARS, *,
+                             now_utc=None, settings=None,
+                             approved_protocols=None, paper_mode=None):
     """Compute a virtual paper snapshot for a portfolio. Read-only."""
     memberships = list(
         portfolio.memberships.select_related('strategy_version__strategy')
@@ -55,14 +69,58 @@ def portfolio_paper_snapshot(portfolio, deposit=DEFAULT_DEPOSIT,
         )
     )
     versions = [m.strategy_version for m in memberships]
-    _, rows, timestamps = aligned_observation_matrix(
-        versions, lookback_bars, with_timestamps=True
+    ordered, windows, timestamps, rows = aligned_b2_windows(
+        versions, lookback_bars=lookback_bars,
+        now_utc=now_utc, settings=settings,
+        approved_protocols=approved_protocols,
     )
     if len(rows) < MIN_COMMON_OBSERVATIONS:
         raise InsufficientOverlapError(
             f'only {len(rows)} common observations < {MIN_COMMON_OBSERVATIONS}'
         )
-    weights = [float(m.weight_pct) / 100.0 for m in memberships]
+    order_index = {v.pk: i for i, v in enumerate(ordered)}
+    membership_order = sorted(
+        memberships, key=lambda m: order_index.get(m.strategy_version_id, 0)
+    )
+    semantics = {w.curve_semantics or CURVE_NORMALIZED_INDEX for w in windows}
+    if len(semantics) > 1:
+        raise PortfolioPaperError(
+            'Mixed curve semantics across portfolio participants.'
+        )
+    curve_semantics = next(iter(semantics)) if semantics else (
+        CURVE_NORMALIZED_INDEX)
+    full_720 = (
+        bool(windows)
+        and all(w.full_720 for w in windows)
+        and len(timestamps) == LOOKBACK_BARS
+    )
+    requested_mode = paper_mode or PAPER_MODE_RESEARCH
+    if requested_mode == PAPER_MODE_LAUNCH:
+        if curve_semantics != CURVE_EXECUTABLE_ACCOUNT:
+            raise PortfolioPaperError(
+                'PAPER_LAUNCH_ELIGIBLE requires '
+                'EXECUTABLE_CONTINUOUS_ACCOUNT semantics; normalized return '
+                'index is research-only and never launch evidence.'
+            )
+        if not full_720:
+            raise PortfolioPaperError(
+                'PAPER_LAUNCH_ELIGIBLE requires contiguous full 720h window.'
+            )
+        max_weight = Decimal(str(portfolio.const_weight_max))
+        if Decimal(len(versions)) * max_weight < Decimal(1):
+            raise PortfolioPaperError(
+                'PAPER_LAUNCH_ELIGIBLE requires feasible participant count: '
+                'N × const_weight_max >= 1.'
+            )
+        tier = TRUST_PAPER_LAUNCH
+    else:
+        requested_mode = PAPER_MODE_RESEARCH
+        tier = TRUST_PAPER_RESEARCH
+    launch_eligible = tier == TRUST_PAPER_LAUNCH
+    executable = launch_eligible
+    launch_evidence = launch_eligible
+
+    weights = [float(m.weight_pct) / 100.0 for m in membership_order]
     deposit_f = float(deposit)
     if deposit_f <= 0:
         raise PortfolioPaperError('deposit must be positive')
@@ -96,7 +154,7 @@ def portfolio_paper_snapshot(portfolio, deposit=DEFAULT_DEPOSIT,
             'virtual_value': round(w * end_equity, 6),
             'unrealized_pnl': round(w * end_equity - w * deposit_f, 6),
         }
-        for m, w in zip(memberships, weights)
+        for m, w in zip(membership_order, weights)
     ]
     trades = [
         {
@@ -127,6 +185,13 @@ def portfolio_paper_snapshot(portfolio, deposit=DEFAULT_DEPOSIT,
         'trades': trades,
         'equity_curve': curve,
         'metrics': metrics,
+        'paper_mode': requested_mode,
+        'tier': tier,
+        'curve_semantics': curve_semantics,
+        'full_720': full_720,
+        'executable': executable,
+        'launch_evidence': launch_evidence,
+        'launch_eligible': launch_eligible,
     }
 
 

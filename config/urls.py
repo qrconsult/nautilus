@@ -58,6 +58,14 @@ from apps.execution.portfolio_views import (
     api_portfolios_paper,
 )
 from apps.core.views import api_system_logs_view, health_check_view
+from apps.core.control_center import control_center_view
+from apps.core.market_intelligence import market_intelligence_view
+from apps.core.strategy_management import strategy_management_view
+from apps.market_data.reliability import data_quality_view
+from apps.market_data.pump_hunter import pump_hunter_view
+from apps.market_data.asset_risk import asset_risk_view
+from apps.core.opportunity_ranking import opportunity_ranking_view
+from apps.core.config_profiles import config_profiles_view
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -123,5 +131,13 @@ urlpatterns = [
     path('api/portfolios/allocate/', api_portfolios_allocate, name='api_portfolios_allocate'),
     path('api/portfolios/<int:portfolio_id>/paper/', api_portfolios_paper, name='api_portfolios_paper'),
     path('overview/', dashboard_view, name='dashboard'),
+    path('control/', control_center_view, name='control_center'),
+    path('market-intelligence/', market_intelligence_view, name='market_intelligence'),
+    path('data-quality/', data_quality_view, name='data_quality'),
+    path('strategy-management/', strategy_management_view, name='strategy_management'),
+    path('pump-hunter/', pump_hunter_view, name='pump_hunter'),
+    path('asset-risk/', asset_risk_view, name='asset_risk'),
+    path('opportunity-ranking/', opportunity_ranking_view, name='opportunity_ranking'),
+    path('config-profiles/', config_profiles_view, name='config_profiles'),
     path('', root_view, name='home'),
 ]

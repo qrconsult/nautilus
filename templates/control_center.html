@@ -1,0 +1,214 @@
+{% extends 'base_app.html' %}
+{% block title %}Control Center | Nautilus{% endblock %}
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Control Center</h1>
+            <p class="saas-page-sub">Единая точка входа: состояние существующих подсистем и навигация по разделам. Только чтение (GET), доступ только staff.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-muted">GET only</span>
+        </div>
+    </div>
+
+    <!-- ======================== A. SYSTEM OVERVIEW ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-speedometer2 me-1"></i>System Overview</span>
+            <span class="ds-badge ds-badge-muted">SELECT-метрики из существующих моделей</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-kpi-grid">
+                {% for item in overview_metrics %}
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">{{ item.label }}</div>
+                    {% if item.metric.error %}
+                    <div class="ds-kpi-value"><span class="ds-badge ds-badge-warn">UNAVAILABLE</span></div>
+                    {% else %}
+                    <div class="ds-kpi-value">{{ item.metric.value }}</div>
+                    {% endif %}
+                    <div class="ds-kpi-meta">{{ item.meta }}</div>
+                </div>
+                {% endfor %}
+            </div>
+            <div class="text-muted-ds small">
+                Значения читаются напрямую из существующих моделей; при ошибке показывается UNAVAILABLE, а не ноль.
+                Наличие legacy BacktestResult и <span class="num">validation_status='PASSED'</span> не означает прохождение ResearchGate.
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== A2. RESULT BLOCKERS ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-exclamation-triangle me-1"></i>Причины, по которым система не может выдать результат</span>
+            <span class="ds-badge ds-badge-muted">read-only проверка данных и lifecycle</span>
+        </div>
+        <div class="ds-card-body">
+            {% if blockers %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Причина</th><th>Детали</th><th>Раздел</th></tr></thead>
+                    <tbody>
+                    {% for b in blockers %}
+                    <tr>
+                        <td><span class="ds-badge {{ b.badge }}">BLOCKER</span> <strong>{{ b.title }}</strong></td>
+                        <td class="small text-muted-ds">{{ b.detail }}</td>
+                        <td><a href="{{ b.url }}" class="small">{{ b.link_label }}</a></td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="ds-alert ds-alert-info mb-0">
+                Явных блокеров по проверенным условиям не найдено. Это не означает готовность к LIVE —
+                ResearchGate/DSR и допуск проверяются только штатным контуром.
+            </div>
+            {% endif %}
+            <div class="text-muted-ds small mt-2">
+                Блокеры фиксируют отсутствие/устарелость данных и пустые таблицы lifecycle; они не вычисляют ResearchGate/DSR
+                и не являются торговым сигналом. Проверено: {{ blockers_checked_at|date:"d.m.Y H:i" }}.
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== B. MARKET INTELLIGENCE ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-diagram-3 me-1"></i>Market Intelligence</span>
+            <span class="ds-badge ds-badge-muted">существующие разделы</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr><th>Раздел</th><th>Состояние</th><th>Описание</th><th>Маршрут</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for s in intel_links %}
+                    <tr>
+                        <td><i class="bi {{ s.icon }} me-1"></i><strong>{{ s.title }}</strong></td>
+                        <td class="small text-muted-ds num">{{ s.state|default:"—" }}</td>
+                        <td class="small text-muted-ds">{{ s.desc }}</td>
+                        <td><a href="{{ s.url }}" class="small">{{ s.url }}</a></td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== C. SYSTEM CONFIGURATION ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-sliders me-1"></i>System Configuration</span>
+            <span class="ds-badge ds-badge-muted">где хранятся настройки (без форм редактирования)</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr><th>Область</th><th>Описание</th><th>Где хранится</th><th>Доступ</th><th>Страница</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for c in config_sections %}
+                    <tr>
+                        <td><strong>{{ c.title }}</strong></td>
+                        <td class="small text-muted-ds">{{ c.description }}</td>
+                        <td class="small"><code>{{ c.storage }}</code></td>
+                        <td class="small">
+                            {% for text, cls in c.channels %}<span class="ds-badge {{ cls }}">{{ text }}</span> {% endfor %}
+                        </td>
+                        <td class="small">
+                            {% if c.url %}<a href="{{ c.url }}">{{ c.link_label|default:c.url }}</a>{% else %}—{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Настройки, доступные только через Django admin или заданные в коде (hardcoded), отмечены соответствующими метками.
+                Эта страница ничего не редактирует и не вызывает сервисы, способные создавать записи.
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== D. RESEARCH & SAFETY STATUS ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-shield-check me-1"></i>Research &amp; Safety Status</span>
+            <span class="ds-badge ds-badge-muted">только чтение настроек и констант</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-2">
+                    <thead>
+                    <tr><th>Параметр</th><th>Значение</th><th>Источник</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for row in safety_rows %}
+                    <tr>
+                        <td>{{ row.label }}</td>
+                        <td class="num">
+                            {% if row.available %}{{ row.value }}{% else %}<span class="ds-badge ds-badge-warn">UNAVAILABLE</span>{% endif %}
+                        </td>
+                        <td class="small text-muted-ds">{{ row.note }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if not settings_available %}
+            <div class="ds-alert ds-alert-warning mb-2">
+                SystemGlobalSettings: строка настроек отсутствует или недоступна — значения показаны как UNAVAILABLE.
+                Страница не создаёт запись настроек (используется SELECT, не get_or_create).
+            </div>
+            {% endif %}
+            <div class="text-muted-ds small">
+                DSR и ResearchGate на этой странице не вычисляются: показаны существующие константы и сохранённые значения настроек.
+                Наличие legacy BacktestResult или <span class="num">validation_status='PASSED'</span> не означает прохождение ResearchGate —
+                проверка выполняется только штатным ResearchGate/StrategyLifecycleService.
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== E. NAVIGATION ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-grid-3x3-gap me-1"></i>Навигация</span>
+            <span class="ds-badge ds-badge-muted">быстрый переход</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="row g-3">
+                {% for s in intel_links %}
+                <div class="col-6 col-md-4 col-lg-3">
+                    <a href="{{ s.url }}" class="d-flex align-items-center gap-2 ds-card h-100 text-decoration-none p-3">
+                        <i class="bi {{ s.icon }}"></i>
+                        <span class="fw-semibold small">{{ s.title }}</span>
+                    </a>
+                </div>
+                {% endfor %}
+                <div class="col-6 col-md-4 col-lg-3">
+                    <a href="/profile/settings/" class="d-flex align-items-center gap-2 ds-card h-100 text-decoration-none p-3">
+                        <i class="bi bi-sliders"></i>
+                        <span class="fw-semibold small">Настройки профиля</span>
+                    </a>
+                </div>
+                <div class="col-6 col-md-4 col-lg-3">
+                    <a href="/admin/" class="d-flex align-items-center gap-2 ds-card h-100 text-decoration-none p-3">
+                        <i class="bi bi-wrench-adjustable"></i>
+                        <span class="fw-semibold small">Django admin</span>
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</div>
+{% endblock %}

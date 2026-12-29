@@ -1,0 +1,190 @@
+{% extends 'base_app.html' %}
+{% block title %}Config Profiles (research) | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Configuration Profiles — research (версии и аудит)</h1>
+            <p class="saas-page-sub">Версионируемые и аудируемые профили исследовательских настроек (веса Opportunity Ranking). Доступ только staff; изменения валидируются по whitelist-схеме.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">staff-only</span>
+            <span class="ds-badge ds-badge-muted">research only</span>
+            <span class="ds-badge ds-badge-muted">CSRF</span>
+        </div>
+    </div>
+
+    <div class="ds-alert ds-alert-warning mb-3">
+        <strong>Границы:</strong> профиль меняет только веса исследовательского preview Opportunity Ranking
+        (<code>RANK_V0_DRAFT</code>). Он <strong>не</strong> меняет ResearchGate, DSR/P13, B1/B2 lifecycle, Scheduler Safety,
+        execution/риск-лимиты или SystemGlobalSettings. UI не может обойти защитные проверки: схема — строгий whitelist,
+        веса конечны, в диапазоне [{{ min_weight }}, {{ max_weight }}], сумма = 1.0 ± {{ sum_tolerance }};
+        каждая версия имеет SHA-256 хэш и неизменяема, активация и деактивация пишутся в аудит.
+    </div>
+
+    {% if errors %}
+    <div class="ds-alert ds-alert-warning mb-3">
+        <strong>Ошибки валидации:</strong>
+        <ul class="mb-0">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
+    {% if ok_message %}
+    <div class="ds-alert ds-alert-info mb-3">{{ ok_message }}</div>
+    {% endif %}
+
+    <!-- Effective -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-activity me-1"></i>Действующие веса Opportunity Ranking</span>
+            <span>
+                {% if profile_info.active %}
+                <span class="ds-badge ds-badge-long">профиль v{{ profile_info.version }} · {{ profile_info.hash|slice:":12" }}</span>
+                {% elif profile_info.errors %}
+                <span class="ds-badge ds-badge-warn">профиль отклонён → spec default</span>
+                {% else %}
+                <span class="ds-badge ds-badge-muted">{{ profile_info.source }}</span>
+                {% endif %}
+                <a href="/opportunity-ranking/" class="small">preview →</a>
+            </span>
+        </div>
+        <div class="ds-card-body">
+            {% if not profile_info.table_available %}
+            <div class="ds-alert ds-alert-warning mb-2">
+                UNAVAILABLE: таблица профилей не создана (миграция не применена на этой БД). Применены веса spec default;
+                страница не создаёт таблицы автоматически.
+            </div>
+            {% endif %}
+            {% if profile_info.errors %}
+            <div class="ds-alert ds-alert-warning mb-2">Активный профиль не применён: {{ profile_info.errors|join:"; " }}.</div>
+            {% endif %}
+            <div class="d-flex flex-wrap gap-2">
+                {% for code, val in effective_weights.items %}
+                <span class="ds-badge ds-badge-muted"><code>{{ code }}</code>: {{ val }}</span>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+
+    <!-- Create -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-plus-circle me-1"></i>Создать новую версию профиля</span>
+            <span class="ds-badge ds-badge-muted">создаётся неактивной; активация — отдельным действием</span>
+        </div>
+        <div class="ds-card-body">
+            <form method="post" action="/config-profiles/">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="create">
+                <div class="row g-2">
+                    {% for f in form_rows %}
+                    <div class="col-md-6 col-lg-3">
+                        <label class="form-label small" for="w_{{ f.code }}">{{ f.label }}</label>
+                        <input id="w_{{ f.code }}" name="w_{{ f.code }}" type="number" step="0.001"
+                               class="form-control form-control-sm" value="{{ f.value }}" required>
+                        <div class="small text-muted-ds"><code>{{ f.code }}</code></div>
+                    </div>
+                    {% endfor %}
+                </div>
+                <div class="row g-2 align-items-end mt-2">
+                    <div class="col-md-6">
+                        <label class="form-label small" for="cpNote">Примечание (что и зачем изменено)</label>
+                        <input id="cpNote" name="note" type="text" maxlength="255" class="form-control form-control-sm"
+                               value="{{ request.POST.note|default:'' }}" placeholder="например: экспериментальные веса для проверки на копии">
+                    </div>
+                    <div class="col-md-3 small text-muted-ds">
+                        Сумма введённых весов: <strong>{{ sum_preview|default_if_none:"—" }}</strong> (требуется 1.0)
+                    </div>
+                    <div class="col-md-3">
+                        <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Создать версию</button>
+                    </div>
+                </div>
+            </form>
+            <div class="text-muted-ds small mt-2">
+                Все 8 факторов обязательны, неизвестные поля отклоняются. Веса не могут отключить gate/freshness и не влияют на защищённые контуры.
+            </div>
+        </div>
+    </div>
+
+    <!-- Versions -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-layers me-1"></i>Версии профиля (immutable)</span>
+            <span class="ds-badge ds-badge-muted">всего: {{ profile_rows|length }}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if profiles_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: таблица профилей недоступна (миграция не применена или ошибка БД).</div>
+            {% elif profile_rows %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Версия</th><th>Статус</th><th>Hash</th><th>Веса</th><th>Автор</th><th>Создана</th><th>Примечание</th><th>Действие</th></tr></thead>
+                    <tbody>
+                    {% for p in profile_rows %}
+                    <tr>
+                        <td class="small"><strong>v{{ p.version }}</strong></td>
+                        <td>{% if p.is_active %}<span class="ds-badge ds-badge-long">ACTIVE</span>{% else %}<span class="ds-badge ds-badge-muted">inactive</span>{% endif %}</td>
+                        <td class="small text-muted-ds"><code>{{ p.hash_short }}</code></td>
+                        <td class="small">
+                            {% for w in p.weights %}<span class="ds-badge ds-badge-muted"><code>{{ w.code }}</code>: {{ w.value|default_if_none:"—" }}</span> {% endfor %}
+                        </td>
+                        <td class="small">{{ p.created_by }}</td>
+                        <td class="num small">{{ p.created_at|date:"d.m.Y H:i" }}</td>
+                        <td class="small text-muted-ds">{{ p.note }}</td>
+                        <td>
+                            {% if not p.is_active %}
+                            <form method="post" action="/config-profiles/" class="d-inline">
+                                {% csrf_token %}
+                                <input type="hidden" name="action" value="activate">
+                                <input type="hidden" name="profile_id" value="{{ p.id }}">
+                                <button type="submit" class="ds-btn ds-btn-sm">Активировать</button>
+                            </form>
+                            {% else %}—{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="text-muted-ds small">Профилей ещё нет — действуют веса spec default.</div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Audit -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-journal-text me-1"></i>Аудит изменений (append-only, последние 100)</span>
+            <span class="ds-badge ds-badge-muted">CREATE / ACTIVATE / DEACTIVATE</span>
+        </div>
+        <div class="ds-card-body">
+            {% if audits_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: журнал аудита недоступен.</div>
+            {% elif audit_rows %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Время</th><th>Действие</th><th>Ключ / версия</th><th>Автор</th><th>Hash</th><th>Детали</th></tr></thead>
+                    <tbody>
+                    {% for a in audit_rows %}
+                    <tr>
+                        <td class="num small">{{ a.created_at|date:"d.m.Y H:i:s" }}</td>
+                        <td><span class="ds-badge {{ a.action_badge }}">{{ a.action }}</span></td>
+                        <td class="small"><code>{{ a.key }}</code> v{{ a.version }}</td>
+                        <td class="small">{{ a.actor }}</td>
+                        <td class="small text-muted-ds"><code>{{ a.hash_short }}</code></td>
+                        <td class="small text-muted-ds">{{ a.details }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="text-muted-ds small">Записей аудита нет.</div>
+            {% endif %}
+        </div>
+    </div>
+
+</div>
+{% endblock %}

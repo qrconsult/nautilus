@@ -15,12 +15,7 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
-from apps.strategies.models import (
-    BacktestResult,
-    Strategy,
-    StrategyReturnObservation,
-    StrategyVersion,
-)
+from apps.strategies.oos_test_helpers import make_sealed_source
 from apps.strategies.portfolio_alloc import (
     ConstraintViolationError,
     InsufficientOverlapError,
@@ -157,29 +152,22 @@ class M3M4DbTests(TestCase):
         cls.base_ts = timezone.now().replace(
             minute=0, second=0, microsecond=0
         )
-        cls.versions = {}
-        for key in ('b25_a', 'b25_b', 'b25_c', 'b25_d', 'b25_e'):
-            strategy = Strategy.objects.create(key=key, name=key)
-            version = StrategyVersion.objects.create(
-                strategy=strategy, version_number=1, config_snapshot={},
-            )
-            backtest = BacktestResult.objects.create(
-                pair=cls.pair, version=version, strategy=key,
-            )
-            cls.versions[key] = (version, backtest)
+
+    def setUp(self):
+        self.versions = {}
 
     def grid_ts(self, index, total=40):
         return self.base_ts - timedelta(hours=total - 1 - index)
 
     def make_series(self, key, values):
-        version, backtest = self.versions[key]
-        for i, value in enumerate(values):
-            StrategyReturnObservation.objects.create(
-                strategy_version=version, backtest_result=backtest,
-                pair=self.pair, timestamp=self.grid_ts(i), period='1h',
-                net_return=value, equity_before=Decimal('100'),
-                equity_after=Decimal('100'),
-            )
+        timestamps = [self.grid_ts(i) for i in range(len(values))]
+        version, result = make_sealed_source(
+            pair=self.pair,
+            strategy_key=key,
+            returns=values,
+            timestamps=timestamps,
+        )
+        self.versions[key] = (version, result)
 
     def version(self, key):
         return self.versions[key][0]

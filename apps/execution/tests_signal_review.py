@@ -142,7 +142,10 @@ class EligibilityTests(SignalTestBase):
         self.assertFalse(self.classify(None).allowed)
         stale = self.result(data_end=self.now - timedelta(days=40))
         self.assertFalse(self.classify(stale).allowed)
-        self.assertTrue(ResearchGate.evaluate_result(stale, self.settings).allowed)
+        blocked = ResearchGate.evaluate_result(stale, self.settings)
+        self.assertFalse(blocked.allowed)
+        self.assertIs(blocked.result, stale)
+        self.assertIn("fail-closed", blocked.reason.lower())
         self.assertTrue(self.classify(self.result()).allowed)
 
     def test_signal_exit_overrides_must_match_snapshot(self):

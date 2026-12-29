@@ -1,0 +1,419 @@
+{% extends 'base_app.html' %}
+{% block title %}Market Intelligence | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Market Intelligence</h1>
+            <p class="saas-page-sub">Рыночная разведка: обзор рынка, движения, сигналы, возможности и качество данных. Только чтение (GET), доступ только staff.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-muted">GET only</span>
+        </div>
+    </div>
+
+    <!-- ======================== FILTERS (GET) ======================== -->
+    <form method="get" action="/market-intelligence/" class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-funnel me-1"></i>Фильтры</span>
+            <span class="ds-badge ds-badge-muted">GET-параметры; данные не изменяются</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="d-flex flex-wrap gap-2 align-items-end">
+                <div>
+                    <label class="form-label small" for="miExchange">Биржа</label>
+                    <select id="miExchange" name="exchange" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        {% for ex in filter_options.exchanges %}
+                        <option value="{{ ex.value }}" {% if filters.exchange == ex.value %}selected{% endif %}>{{ ex.label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="miSymbol">Инструмент</label>
+                    <input id="miSymbol" name="symbol" value="{{ filters.symbol }}" class="form-control form-control-sm" placeholder="напр. BTC/USDT">
+                </div>
+                <div>
+                    <label class="form-label small" for="miTimeframe">Таймфрейм</label>
+                    <select id="miTimeframe" name="timeframe" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        {% for tf in filter_options.timeframes %}
+                        <option value="{{ tf }}" {% if filters.timeframe == tf %}selected{% endif %}>{{ tf }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="miKind">Тип возможности</label>
+                    <select id="miKind" name="kind" class="form-select form-select-sm">
+                        {% for val, label in filter_options.kinds %}
+                        <option value="{{ val }}" {% if filters.kind == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="miSort">Сортировка</label>
+                    <select id="miSort" name="sort" class="form-select form-select-sm">
+                        {% for val, label in filter_options.sorts %}
+                        <option value="{{ val }}" {% if filters.sort == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Применить</button>
+                <a href="/market-intelligence/" class="ds-btn ds-btn-sm">Сбросить</a>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Биржа — MoveEvent / сигналы / Carry / Arbitrage / Cross-sectional · Инструмент — все списки ·
+                Таймфрейм — сигналы и Cross-sectional · Тип и сортировка — таблица Market Opportunities.<br>
+                Список бирж объединён из реальных источников: ExchangeAccount + ArbScan payload + CarrySnapshot;
+                в скобках указана биржа, доступная не через ExchangeAccount (например, только ArbScan).
+                Кросс-секционная панель доступна только для Research Universe (биржи, где есть Research-пары).
+            </div>
+        </div>
+    </form>
+
+    <!-- ======================== 1. MARKET OVERVIEW ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-grid-1x2 me-1"></i>1. Market Overview</span>
+            <span class="ds-badge ds-badge-muted">данные из существующих моделей</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-kpi-grid">
+                {% for card in overview_cards %}
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">{{ card.label }}</div>
+                    {% if card.available %}
+                    <div class="ds-kpi-value" style="font-size:16px;overflow-wrap:anywhere;">{{ card.value }}</div>
+                    {% else %}
+                    <div class="ds-kpi-value"><span class="ds-badge ds-badge-warn">UNAVAILABLE</span></div>
+                    {% endif %}
+                    <div class="ds-kpi-meta">{{ card.meta }}</div>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== 2. MARKET MOVERS ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-lightning-charge me-1"></i>2. Market Movers</span>
+            <span class="ds-badge ds-badge-muted">MoveEvent · PRICE_MOMENTUM_V1 · последние {{ event_limit }}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if movers_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: источник MoveEvent недоступен.</div>
+            {% else %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Время</th><th>Инструмент</th><th>Биржа</th><th>Стадия</th>
+                        <th>Движение</th><th>Причина появления</th><th>Качество</th><th>Подробнее</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for m in movers %}
+                    <tr>
+                        <td class="num small">{{ m.alerted_at|date:"d.m H:i:s" }}</td>
+                        <td><strong>{{ m.symbol }}</strong></td>
+                        <td class="small">{{ m.exchange|default:"—" }}</td>
+                        <td class="small">{{ m.stage }}</td>
+                        <td class="num small">
+                            {% if m.direction %}
+                            <span class="ds-badge {% if m.direction == 'UP' %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ m.direction }}</span>
+                            цена bid {{ m.price_pct }}%{% if m.oi_pct %} · OI {{ m.oi_pct }}%{% endif %}
+                            {% else %}UNAVAILABLE{% endif %}
+                        </td>
+                        <td class="small text-muted-ds">{{ m.reason|truncatechars:180 }}</td>
+                        <td><span class="ds-badge {{ m.fresh.badge }}">{{ m.fresh.status }}</span></td>
+                        <td><a class="small" href="{{ m.details_url }}">открыть</a></td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="8" class="text-muted-ds">Нет событий MoveEvent по текущему фильтру.</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if movers_truncated %}
+            <div class="text-muted-ds small mt-1">Показаны последние {{ event_limit }} событий (есть более ранние).</div>
+            {% endif %}
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- ======================== 3. SIGNAL INTELLIGENCE ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-broadcast me-1"></i>3. Signal Intelligence</span>
+            <span class="ds-badge ds-badge-muted">SignalIdea · SignalVerdict</span>
+        </div>
+        <div class="ds-card-body">
+            {% if signals.error %}
+            <div class="ds-alert ds-alert-warning">UNAVAILABLE: источник сигналов недоступен.</div>
+            {% else %}
+            <div class="d-flex flex-wrap gap-2 mb-3">
+                <span class="ds-badge ds-badge-muted">SignalIdea: {{ signals.idea_total }}</span>
+                <span class="ds-badge ds-badge-muted">SignalVerdict: {{ signals.verdict_total }}</span>
+                <span class="ds-badge ds-badge-long">APPROVE: {{ signals.verdict_by_decision.APPROVE|default:"0" }}</span>
+                <span class="ds-badge ds-badge-short">REJECT: {{ signals.verdict_by_decision.REJECT|default:"0" }}</span>
+                <span class="ds-badge ds-badge-warn">UNAVAILABLE: {{ signals.verdict_by_decision.UNAVAILABLE|default:"0" }}</span>
+            </div>
+            {% endif %}
+
+            <h6 class="small text-muted-ds">SignalIdea (последние {{ signal_limit }})</h6>
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mt-1 mb-3">
+                    <thead>
+                    <tr>
+                        <th>Время</th><th>Инструмент</th><th>Биржа</th><th>Стратегия</th>
+                        <th>ТФ</th><th>Направление</th><th>Источник</th><th>Причина появления</th><th>Подробнее</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for i in signals.ideas %}
+                    <tr>
+                        <td class="num small">{{ i.created_at|date:"d.m H:i" }}</td>
+                        <td>{{ i.symbol|default:"—" }}</td>
+                        <td class="small">{{ i.exchange|default:"—" }}</td>
+                        <td class="small">{{ i.strategy|default:"—" }}</td>
+                        <td class="small">{{ i.timeframe|default:"—" }}</td>
+                        <td class="small">{{ i.side }}</td>
+                        <td class="small">{{ i.source }}</td>
+                        <td class="small text-muted-ds">{{ i.reason|truncatechars:120 }}</td>
+                        <td><a class="small" href="{{ i.details_url }}">открыть</a></td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="9" class="text-muted-ds">Нет SignalIdea по текущему фильтру.</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            <h6 class="small text-muted-ds">SignalVerdict (последние {{ signal_limit }})</h6>
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mt-1 mb-0">
+                    <thead>
+                    <tr>
+                        <th>Время</th><th>Инструмент</th><th>Биржа</th><th>Стратегия</th><th>ТФ</th>
+                        <th>Направление</th><th>Вердикт</th><th>Conf.</th><th>Risk</th><th>Причина verdict</th><th>Подробнее</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for v in signals.verdicts %}
+                    <tr>
+                        <td class="num small">{{ v.created_at|date:"d.m H:i" }}</td>
+                        <td>{{ v.symbol|default:"—" }}</td>
+                        <td class="small">{{ v.exchange|default:"—" }}</td>
+                        <td class="small">{{ v.strategy|default:"—" }}</td>
+                        <td class="small">{{ v.timeframe|default:"—" }}</td>
+                        <td class="small">{{ v.side|default:"—" }}</td>
+                        <td><span class="ds-badge {{ v.decision_class }}">{{ v.decision }}</span></td>
+                        <td class="num small">{% if v.confidence %}{{ v.confidence|floatformat:2 }}{% else %}—{% endif %}</td>
+                        <td class="small">{{ v.risk_level|default:"—" }}</td>
+                        <td class="small text-muted-ds">
+                            {{ v.reasoning|truncatechars:160 }}{% if v.error %}<br><span class="text-muted-ds">error: {{ v.error|truncatechars:80 }}</span>{% endif %}
+                        </td>
+                        <td><a class="small" href="{{ v.details_url }}">открыть</a></td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="11" class="text-muted-ds">Нет SignalVerdict по текущему фильтру.</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================== 4. MARKET OPPORTUNITIES (ACTUAL) ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-stars me-1"></i>4. Market Opportunities</span>
+            <span class="ds-badge ds-badge-muted">только FRESH · Actionable — из полей источника</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="d-flex flex-wrap gap-2 mb-2 small">
+                <span class="ds-badge ds-badge-muted">
+                    Carry:
+                    {% if opportunity_blocks.carry.available %}{{ opportunity_blocks.carry.status }}{% else %}UNAVAILABLE{% endif %}
+                    {% if opportunity_blocks.carry.note %} ({{ opportunity_blocks.carry.note }}){% endif %}
+                </span>
+                <span class="ds-badge ds-badge-muted">
+                    Arbitrage:
+                    {% if opportunity_blocks.arbitrage.available %}{{ opportunity_blocks.arbitrage.status }}{% else %}UNAVAILABLE{% endif %}
+                    {% if opportunity_blocks.arbitrage.note %} ({{ opportunity_blocks.arbitrage.note }}){% endif %}
+                </span>
+                <span class="ds-badge ds-badge-muted">
+                    Cross-sectional ({{ opportunity_blocks.cross_sectional.timeframe }}):
+                    {% if opportunity_blocks.cross_sectional.available %}{{ opportunity_blocks.cross_sectional.status }}{% else %}UNAVAILABLE{% endif %}
+                    {% if opportunity_blocks.cross_sectional.note %} ({{ opportunity_blocks.cross_sectional.note }}){% endif %}
+                </span>
+            </div>
+
+            <div class="d-flex flex-column gap-1 mb-2 small text-muted-ds">
+                {% if opportunity_blocks.carry.counts %}
+                <div>Carry: найдено {{ opportunity_blocks.carry.counts.found }} ·
+                    исключено фильтрами {{ opportunity_blocks.carry.counts.filtered_out }} ·
+                    исключено из-за STALE {{ opportunity_blocks.carry.counts.stale }} ·
+                    актуальных {{ opportunity_blocks.carry.counts.current }} ·
+                    показано {{ opportunity_blocks.carry.counts.shown }} ·
+                    actionable (актуальные) {{ opportunity_blocks.carry.counts.actionable_text }}</div>
+                {% endif %}
+                {% if opportunity_blocks.arbitrage.counts %}
+                <div>Arbitrage: найдено {{ opportunity_blocks.arbitrage.counts.found }} ·
+                    исключено фильтрами {{ opportunity_blocks.arbitrage.counts.filtered_out }} ·
+                    исключено из-за STALE {{ opportunity_blocks.arbitrage.counts.stale }} ·
+                    актуальных {{ opportunity_blocks.arbitrage.counts.current }} ·
+                    показано {{ opportunity_blocks.arbitrage.counts.shown }} ·
+                    actionable (актуальные) {{ opportunity_blocks.arbitrage.counts.actionable_text }}</div>
+                {% endif %}
+                {% if opportunity_blocks.cross_sectional.counts %}
+                <div>Cross-sectional: найдено {{ opportunity_blocks.cross_sectional.counts.found }} ·
+                    исключено фильтрами {{ opportunity_blocks.cross_sectional.counts.filtered_out }} ·
+                    исключено из-за STALE {{ opportunity_blocks.cross_sectional.counts.stale }} ·
+                    актуальных {{ opportunity_blocks.cross_sectional.counts.current }} ·
+                    показано {{ opportunity_blocks.cross_sectional.counts.shown }} ·
+                    actionable {{ opportunity_blocks.cross_sectional.counts.actionable_text }}</div>
+                {% endif %}
+            </div>
+
+            {% if opportunities %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Инструмент</th><th>Биржа</th><th>Тип</th><th>Источник</th>
+                        <th>Направление</th><th>Actionable</th><th>Время</th><th>Качество данных</th>
+                        <th>Причина появления</th><th>Подробнее</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for r in opportunities %}
+                    <tr>
+                        <td><strong>{{ r.symbol|default:"—" }}</strong></td>
+                        <td class="small">{{ r.exchange|default:"—" }}</td>
+                        <td class="small">{{ r.kind_label }}</td>
+                        <td class="small">{{ r.source }}</td>
+                        <td class="small">{{ r.direction }}</td>
+                        <td><span class="ds-badge {{ r.actionable_class }}">{{ r.actionable_text }}</span></td>
+                        <td class="num small">{{ r.ts|date:"d.m H:i" }}</td>
+                        <td><span class="ds-badge {{ r.quality_badge }}">{{ r.quality }}</span></td>
+                        <td class="small text-muted-ds">
+                            {{ r.reason|truncatechars:160 }}{% if r.extra %}<br><span class="text-muted-ds">{{ r.extra }}</span>{% endif %}
+                        </td>
+                        <td><a class="small" href="{{ r.details_url }}">открыть</a></td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+                {% if all_current_stale %}
+                <div class="ds-alert ds-alert-warning mb-0">
+                    Актуальных возможностей нет: все доступные источники устарели (STALE, порог свежести {{ stale_after_hours }} ч).
+                    Исторические записи вынесены в раздел «Historical Opportunities (STALE)» и не являются актуальными торговыми возможностями.
+                </div>
+                {% else %}
+                <div class="ds-alert ds-alert-info mb-0">
+                    Актуальных возможностей по текущему фильтру нет (источники пусты, отфильтрованы или вне Research Universe).
+                </div>
+                {% endif %}
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- ======================== 5. HISTORICAL OPPORTUNITIES (STALE) ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-clock-history me-1"></i>5. Historical Opportunities (STALE)</span>
+            <span class="ds-badge ds-badge-warn">не актуально · только история</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-alert ds-alert-warning small mb-2">
+                Записи старше порога свежести ({{ stale_after_hours }} ч; для Cross-sectional — 2× таймфрейм, минимум {{ stale_after_hours }} ч).
+                Это исторические данные (STALE): они не являются актуальными торговыми возможностями и не входят в Market Opportunities.
+            </div>
+            {% if historical_opportunities %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Инструмент</th><th>Биржа</th><th>Тип</th><th>Источник</th>
+                        <th>Направление</th><th>Actionable</th><th>Время</th><th>Качество данных</th>
+                        <th>Причина появления</th><th>Подробнее</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for r in historical_opportunities %}
+                    <tr>
+                        <td><strong>{{ r.symbol|default:"—" }}</strong></td>
+                        <td class="small">{{ r.exchange|default:"—" }}</td>
+                        <td class="small">{{ r.kind_label }}</td>
+                        <td class="small">{{ r.source }}</td>
+                        <td class="small">{{ r.direction }}</td>
+                        <td><span class="ds-badge {{ r.actionable_class }}">{{ r.actionable_text }}</span></td>
+                        <td class="num small">{{ r.ts|date:"d.m H:i" }}</td>
+                        <td><span class="ds-badge {{ r.quality_badge }}">{{ r.quality }}</span></td>
+                        <td class="small text-muted-ds">
+                            {{ r.reason|truncatechars:160 }}{% if r.extra %}<br><span class="text-muted-ds">{{ r.extra }}</span>{% endif %}
+                        </td>
+                        <td><a class="small" href="{{ r.details_url }}">открыть</a></td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-1">
+                Показаны первые {{ opportunity_limit }} записей на источник; полное количество STALE — в счётчиках выше (Carry / Arbitrage / Cross-sectional).
+            </div>
+            {% else %}
+            <div class="text-muted-ds">Исторических записей (STALE) нет.</div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- ======================== 6. DATA QUALITY ======================== -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-activity me-1"></i>6. Data Quality</span>
+            <span>
+                <a href="/data-quality/" class="ds-badge ds-badge-info text-decoration-none">полная диагностика → /data-quality/</a>
+                <span class="ds-badge ds-badge-muted">порог свежести: {{ stale_after_hours }} ч</span>
+            </span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr><th>Источник</th><th>Последние данные</th><th>Возраст</th><th>Статус</th><th>Покрытие</th><th>Примечание</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for d in data_quality %}
+                    <tr>
+                        <td>{{ d.name }}</td>
+                        <td class="num small">{% if d.last_text %}{{ d.last_text }}{% else %}UNAVAILABLE{% endif %}</td>
+                        <td class="num small">{% if d.age_text %}{{ d.age_text }}{% else %}—{% endif %}</td>
+                        <td><span class="ds-badge {{ d.badge }}">{{ d.status }}</span></td>
+                        <td class="small">{% if d.coverage %}{{ d.coverage }}{% else %}UNAVAILABLE{% endif %}</td>
+                        <td class="small text-muted-ds">{{ d.note }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if missing_sources %}
+            <h6 class="small text-muted-ds mt-3">Отсутствующие / недоступные источники</h6>
+            <ul class="small text-muted-ds mb-0">
+                {% for m in missing_sources %}
+                <li><strong>{{ m.name }}</strong> — <span class="ds-badge ds-badge-warn">UNAVAILABLE</span> {{ m.note }}</li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+        </div>
+    </div>
+
+</div>
+{% endblock %}

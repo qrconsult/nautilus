@@ -16,16 +16,12 @@ from django.contrib.auth.models import User
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone as dj_timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.strategies import observation_windows
 import apps.strategies.portfolio_m5 as portfolio_m5
-from apps.strategies.models import (
-    BacktestResult,
-    Strategy,
-    StrategyReturnObservation,
-    StrategyVersion,
-)
+from apps.strategies.oos_test_helpers import make_sealed_source
 
 from apps.strategies.portfolio_alloc import (
     ConstraintViolationError,
@@ -365,31 +361,33 @@ class M5DbTests(TestCase):
         cls.other_pair = TradingPair.objects.create(
             symbol='M5B/USDT:USDT', exchange=cls.account, base_asset='M5B',
         )
-        cls.base_ts = datetime(2026, 1, 1, tzinfo=datetime_timezone.utc)
-        cls.versions = {}
-        for key in ('m5_a', 'm5_b', 'm5_c', 'm5_tie', 'm5_multi'):
-            strategy = Strategy.objects.create(key=key, name=key)
-            version = StrategyVersion.objects.create(
-                strategy=strategy, version_number=1, config_snapshot={},
-            )
-            backtest = BacktestResult.objects.create(
-                pair=cls.pair, version=version, strategy=key,
-            )
-            cls.versions[key] = (version, backtest)
+        cls.base_ts = dj_timezone.now().replace(
+            minute=0, second=0, microsecond=0
+        ) - timedelta(hours=800)
+
+    def setUp(self):
+        self.versions = {}
 
     def version(self, key):
         return self.versions[key][0]
 
     def make_rows(self, key, values, *, pair=None, start=0):
-        version, backtest = self.versions[key]
         pair = pair or self.pair
-        for i, value in enumerate(values):
-            StrategyReturnObservation.objects.create(
-                strategy_version=version, backtest_result=backtest, pair=pair,
-                timestamp=self.base_ts + timedelta(hours=start + i), period='1h',
-                net_return=value, equity_before=Decimal('100'),
-                equity_after=Decimal('100'),
-            )
+        timestamps = [
+            self.base_ts + timedelta(hours=start + i)
+            for i in range(len(values))
+        ]
+        existing = self.versions.get(key)
+        version = existing[0] if existing else None
+        version, result = make_sealed_source(
+            pair=pair,
+            strategy_key=key,
+            returns=values,
+            timestamps=timestamps,
+            version=version,
+        )
+        if existing is None:
+            self.versions[key] = (version, result)
 
     def make_pattern(self, key, offset=0, count=40, start=0):
         values = [
@@ -479,10 +477,18 @@ class M5DbTests(TestCase):
     def test_pairs_outside_selected_window_are_not_mixed(self):
         self.make_rows(
             'm5_multi', [Decimal('0.001') * (i % 4 + 1) for i in range(720)],
-            start=1000,
         )
-        self.make_rows('m5_multi', [Decimal('0.009')], pair=self.other_pair)
-        rows = _load_version_window(self.version('m5_multi'))
+        self.make_rows(
+            'm5_multi', [Decimal('0.009')], pair=self.other_pair, start=-1000,
+        )
+        # Multiple pair_ids on one version: pair_id=None fails closed.
+        with self.assertRaises(InvalidObservationError):
+            _load_version_window(self.version('m5_multi'))
+        # Explicit pair_id selects only that pair; the other pair outside the
+        # selected 720h window is not mixed in.
+        rows = _load_version_window(
+            self.version('m5_multi'), pair_id=self.pair.id
+        )
         self.assertEqual(len(rows), 720)
         self.assertTrue(all(row.pair_id == self.pair.id for row in rows))
 
@@ -492,12 +498,13 @@ class M5DbTests(TestCase):
         )
         with self.assertRaises(InvalidObservationError):
             _inner_join_windows([[row, row]])
+        # Same end_ts, contiguous windows, but only 10 common observations.
         other = [
             _ObservationRow(
-                timestamp=self.base_ts + timedelta(hours=100 + i),
+                timestamp=self.base_ts + timedelta(hours=20 + i),
                 net_return=Decimal('0.02'), pair_id=self.pair.id,
             )
-            for i in range(30)
+            for i in range(10)
         ]
         first = [
             _ObservationRow(
@@ -508,6 +515,27 @@ class M5DbTests(TestCase):
         ]
         with self.assertRaises(InsufficientOverlapError):
             _inner_join_windows([first, other])
+
+    def test_mixed_end_ts_and_gapped_windows_rejected(self):
+        first = [
+            _ObservationRow(
+                timestamp=self.base_ts + timedelta(hours=i),
+                net_return=Decimal('0.01'), pair_id=self.pair.id,
+            )
+            for i in range(30)
+        ]
+        shifted = [
+            _ObservationRow(
+                timestamp=self.base_ts + timedelta(hours=5 + i),
+                net_return=Decimal('0.01'), pair_id=self.pair.id,
+            )
+            for i in range(30)
+        ]
+        with self.assertRaises(InvalidObservationError):
+            _inner_join_windows([first, shifted])
+        gapped = first[:10] + first[11:]
+        with self.assertRaises(InvalidObservationError):
+            _inner_join_windows([gapped])
 
     def test_join_rejects_multiple_pairs_even_without_loader(self):
         mixed = [

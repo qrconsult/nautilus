@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 
 
@@ -74,3 +75,79 @@ class SchedulerLease(models.Model):
 
     def __str__(self):
         return f"{self.key}: {self.status} token={self.fencing_token}"
+
+
+class ResearchConfigProfile(models.Model):
+    """Versioned research configuration profile (non-execution, non-gate).
+
+    Scope is intentionally restricted to research presentation settings
+    (currently Opportunity Ranking weights). It cannot change ResearchGate,
+    DSR/P13, B1/B2, Scheduler Safety, execution or SystemGlobalSettings.
+    Every version is immutable content-addressed; activation is audited.
+    """
+
+    KEY_RANKING_WEIGHTS = 'ranking_weights'
+    KEY_CHOICES = (
+        (KEY_RANKING_WEIGHTS, 'Веса Opportunity Ranking (research preview)'),
+    )
+
+    key = models.CharField(max_length=64, choices=KEY_CHOICES,
+                           default=KEY_RANKING_WEIGHTS, db_index=True)
+    version = models.PositiveIntegerField(default=1)
+    config = models.JSONField(default=dict)
+    config_hash = models.CharField(max_length=64, db_index=True)
+    is_active = models.BooleanField(default=False, db_index=True)
+    note = models.CharField(max_length=255, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='+',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Конфигурационный профиль (research)'
+        verbose_name_plural = 'Конфигурационные профили (research)'
+        ordering = ('-created_at', '-version')
+        constraints = [
+            models.UniqueConstraint(fields=['key', 'version'],
+                                    name='core_researchconfig_unique_key_version'),
+            models.UniqueConstraint(
+                fields=['key'], condition=models.Q(is_active=True),
+                name='core_researchconfig_one_active_per_key'),
+        ]
+
+    def __str__(self):
+        return f"{self.key} v{self.version} ({self.config_hash[:8]})"
+
+
+class ResearchConfigAudit(models.Model):
+    """Append-only audit trail for research configuration profiles."""
+
+    ACTION_CHOICES = (
+        ('CREATE', 'CREATE'),
+        ('ACTIVATE', 'ACTIVATE'),
+        ('DEACTIVATE', 'DEACTIVATE'),
+    )
+
+    profile = models.ForeignKey(
+        ResearchConfigProfile, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='audit_events',
+    )
+    key = models.CharField(max_length=64, db_index=True)
+    version = models.PositiveIntegerField(default=0)
+    action = models.CharField(max_length=16, choices=ACTION_CHOICES)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='+',
+    )
+    config_hash = models.CharField(max_length=64, blank=True)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = 'Аудит конфигурационного профиля'
+        verbose_name_plural = 'Аудит конфигурационных профилей'
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f"{self.key} v{self.version} {self.action}"

@@ -13,12 +13,7 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
-from apps.strategies.models import (
-    BacktestResult,
-    Strategy,
-    StrategyReturnObservation,
-    StrategyVersion,
-)
+from apps.strategies.oos_test_helpers import make_sealed_source
 from apps.strategies.portfolio_alloc import (
     MIN_COMMON_OBSERVATIONS,
     ConstraintViolationError,
@@ -133,30 +128,25 @@ class M2DbTests(TestCase):
         cls.base_ts = timezone.now().replace(
             minute=0, second=0, microsecond=0
         )
-        cls.versions = {}
-        for key in ('b24_a', 'b24_b', 'b24_c', 'b24_d', 'b24_e'):
-            strategy = Strategy.objects.create(key=key, name=key)
-            version = StrategyVersion.objects.create(
-                strategy=strategy, version_number=1, config_snapshot={},
-            )
-            backtest = BacktestResult.objects.create(
-                pair=cls.pair, version=version, strategy=key,
-            )
-            cls.versions[key] = (version, backtest)
+
+    def setUp(self):
+        self.versions = {}
 
     def grid_ts(self, index, total=40):
         return self.base_ts - timedelta(hours=total - 1 - index)
 
     def make_series(self, key, values, offset_hours=0):
-        version, backtest = self.versions[key]
-        for i, value in enumerate(values):
-            StrategyReturnObservation.objects.create(
-                strategy_version=version, backtest_result=backtest,
-                pair=self.pair,
-                timestamp=self.grid_ts(i) + timedelta(hours=offset_hours),
-                period='1h', net_return=value,
-                equity_before=Decimal('100'), equity_after=Decimal('100'),
-            )
+        timestamps = [
+            self.grid_ts(i) + timedelta(hours=offset_hours)
+            for i in range(len(values))
+        ]
+        version, result = make_sealed_source(
+            pair=self.pair,
+            strategy_key=key,
+            returns=values,
+            timestamps=timestamps,
+        )
+        self.versions[key] = (version, result)
 
     def make_alternating(self, key, amplitude, count=40, offset_hours=0):
         values = [
@@ -215,9 +205,10 @@ class M2DbTests(TestCase):
 
     def test_m2_db_no_cross_alignment_needed(self):
         # M2 uses each version's own series: disjoint timestamps are fine
-        # (no covariance, no inner join required for M2).
+        # (no covariance, no inner join required for M2). Keep the shifted
+        # series in the recent past so freshness/future guards are satisfied.
         self.make_alternating('b24_a', Decimal('0.027'))
-        self.make_alternating('b24_b', Decimal('0.031'), offset_hours=1000)
+        self.make_alternating('b24_b', Decimal('0.031'), offset_hours=-1000)
         self.make_alternating('b24_c', Decimal('0.039'))
         _, weights, _ = self.m2(('b24_a', 'b24_b', 'b24_c'))
         self.assertEqual(sum(weights), Decimal('1.0000'))

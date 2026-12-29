@@ -17,7 +17,14 @@ from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
 from typing import Callable
 
-from apps.strategies.models import StrategyReturnObservation
+from django.utils import timezone
+
+from apps.strategies.b2_observations import (
+    B2QueryError,
+    load_b2_window,
+    resolve_b2_scope,
+)
+from apps.strategies.models import StrategyReturnObservation  # noqa: F401 (B2-0 source marker)
 from apps.strategies.portfolio_alloc import (
     LOOKBACK_BARS,
     MIN_COMMON_OBSERVATIONS,
@@ -462,37 +469,67 @@ def _validate_selected_rows(rows, version):
         _validate_utc_timestamp(timestamp)
 
 
-def _load_version_window(version, pair_id=None):
-    queryset = StrategyReturnObservation.objects.filter(
-        strategy_version_id=version.pk, period='1h'
-    )
-    if pair_id is not None:
-        queryset = queryset.filter(pair_id=pair_id)
-    raw_rows = list(
-        queryset.order_by('-timestamp')[: LOOKBACK_BARS + 1].values(
-            'timestamp', 'net_return', 'pair_id'
+_INSUFFICIENT_B2_CODES = {
+    'NO_VALIDATED_OBSERVATIONS', 'INCOMPLETE_WINDOW', 'INSUFFICIENT_WINDOW',
+    'INCOMPLETE_720_WINDOW',
+}
+_INVALID_B2_CODES = {
+    'PAIR_ID_AMBIGUOUS', 'MIXED_SOURCES', 'MIXED_PROVENANCE',
+    'PAIR_SCOPE_MISMATCH', 'PROVENANCE_HASH_MISMATCH',
+    'SOURCE_EVIDENCE_MISMATCH', 'INVALID_OBSERVATION',
+    'DUPLICATE_TIMESTAMP', 'OBSERVATION_NOT_HOUR_ALIGNED',
+    'END_TS_NOT_HOUR_ALIGNED', 'TIER_NOT_B2_ELIGIBLE',
+}
+
+
+def _map_b2_error(exc):
+    code = getattr(exc, 'code', '')
+    if code in _INSUFFICIENT_B2_CODES:
+        raise InsufficientOverlapError(str(exc)) from exc
+    if code in _INVALID_B2_CODES:
+        raise InvalidObservationError(str(exc)) from exc
+    raise exc
+
+
+def _load_version_window(version, pair_id=None, *, end_ts=None,
+                         lookback_bars=LOOKBACK_BARS, now_utc=None,
+                         settings=None, approved_protocols=None):
+    if pair_id is None:
+        try:
+            scope = resolve_b2_scope(version.pk, pair_id=None)
+        except B2QueryError as exc:
+            _map_b2_error(exc)
+        pair_id = scope.pair_id
+        source_result_id = scope.source_result_id
+    else:
+        source_result_id = None
+    window_kwargs = {}
+    if lookback_bars is not None and lookback_bars < LOOKBACK_BARS:
+        window_kwargs = {
+            'window_hours': int(lookback_bars),
+            'allow_research_window': True,
+        }
+    try:
+        window = load_b2_window(
+            strategy_version_id=version.pk,
+            pair_id=pair_id,
+            period='1h',
+            end_ts=end_ts,
+            source_result_id=source_result_id,
+            now_utc=now_utc or timezone.now(),
+            settings=settings,
+            approved_protocols=approved_protocols,
+            **window_kwargs,
         )
-    )
-    if (
-        len(raw_rows) > LOOKBACK_BARS
-        and raw_rows[LOOKBACK_BARS - 1]['timestamp']
-        == raw_rows[LOOKBACK_BARS]['timestamp']
-    ):
-        cutoff = raw_rows[LOOKBACK_BARS - 1]['timestamp']
-        raise InvalidObservationError(
-            f'M5 ambiguous latest-{LOOKBACK_BARS} cutoff for '
-            f'{_version_label(version)} at {cutoff.isoformat()}: '
-            'pair_id is required or the data must be disambiguated'
-        )
-    selected = raw_rows[:LOOKBACK_BARS]
-    selected.reverse()
+    except B2QueryError as exc:
+        _map_b2_error(exc)
     rows = tuple(
         _ObservationRow(
-            timestamp=row['timestamp'],
-            net_return=row['net_return'],
-            pair_id=row['pair_id'],
+            timestamp=ts,
+            net_return=value,
+            pair_id=window.pair_id,
         )
-        for row in selected
+        for ts, value in zip(window.timestamps, window.values)
     )
     _validate_selected_rows(rows, version)
     return rows
@@ -503,6 +540,7 @@ def _inner_join_windows(windows):
     if not windows:
         raise ConstraintViolationError('M5 requires at least one observation series')
     maps = []
+    ends = []
     for rows in windows:
         if len({row.pair_id for row in rows}) > 1:
             raise InvalidObservationError('M5 cannot join multiple pairs in one series')
@@ -512,7 +550,17 @@ def _inner_join_windows(windows):
             if row.timestamp in mapping:
                 raise InvalidObservationError('duplicate M5 observation timestamp')
             mapping[row.timestamp] = row.net_return
+        if mapping:
+            stamps = sorted(mapping)
+            for a, b in zip(stamps, stamps[1:]):
+                if b - a != timedelta(hours=1):
+                    raise InvalidObservationError(
+                        'M5 observations must form a contiguous hourly grid')
+            ends.append(stamps[-1])
         maps.append(mapping)
+    if ends and len(set(ends)) > 1:
+        raise InvalidObservationError(
+            'M5 mixed end_ts across participant windows')
     common = set(maps[0])
     for mapping in maps[1:]:
         common.intersection_update(mapping)
@@ -522,6 +570,10 @@ def _inner_join_windows(windows):
             f'only {len(timestamps)} common observations < '
             f'{MIN_COMMON_OBSERVATIONS}'
         )
+    for a, b in zip(timestamps, timestamps[1:]):
+        if b - a != timedelta(hours=1):
+            raise InvalidObservationError(
+                'M5 common observations must form a contiguous hourly grid')
     aligned_rows = [
         tuple(mapping[timestamp] for mapping in maps)
         for timestamp in timestamps
@@ -529,17 +581,47 @@ def _inner_join_windows(windows):
     return timestamps, aligned_rows
 
 
-def m5_weights_from_versions(versions, *, pair_id=None):
-    """Compute standalone M5 weights from B2-0 observations only.
+def m5_weights_from_versions(versions, *, pair_id=None, lookback_bars=LOOKBACK_BARS,
+                             now_utc=None, settings=None,
+                             approved_protocols=None):
+    """Compute standalone M5 weights from strict B2-validated observations.
 
     This function is read-only and deliberately does not integrate with
     PortfolioService, allocation persistence, orders, LIVE or scheduler code.
     """
     ordered = _order_participants(versions)
     _check_feasibility(len(ordered))
+    now = now_utc or timezone.now()
     windows = [
-        _load_version_window(version, pair_id=pair_id) for version in ordered
+        _load_version_window(
+            version, pair_id=pair_id, lookback_bars=lookback_bars,
+            now_utc=now, settings=settings,
+            approved_protocols=approved_protocols,
+        )
+        for version in ordered
     ]
+    pair_ids = {
+        row.pair_id for rows in windows for row in rows
+    }
+    if len(pair_ids) > 1:
+        raise InvalidObservationError(
+            'M5 mixed pairs across participant windows')
+    common_pair = next(iter(pair_ids)) if pair_ids else pair_id
+    if windows and all(windows):
+        ends = [rows[-1].timestamp for rows in windows]
+        common_end = min(ends)
+        if any(end != common_end for end in ends):
+            windows = [
+                _load_version_window(
+                    version,
+                    pair_id=pair_id if pair_id is not None else common_pair,
+                    end_ts=common_end,
+                    lookback_bars=lookback_bars,
+                    now_utc=now, settings=settings,
+                    approved_protocols=approved_protocols,
+                )
+                for version in ordered
+            ]
     timestamps, aligned_rows = _inner_join_windows(windows)
     covariance = _exact_covariance(aligned_rows)
     computation = _compute_from_covariance(covariance)

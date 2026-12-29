@@ -135,6 +135,28 @@ class BacktestResult(models.Model):
     )
     validation_evidence = models.JSONField(default=dict, blank=True)
 
+    # OOS-03 / OOS-01 remediation: sealed canonical provenance (additive, nullable/legacy).
+    evidence_schema_version = models.CharField(max_length=32, blank=True, default='')
+    curve_semantics = models.CharField(max_length=48, blank=True, default='')
+    protocol_version = models.CharField(max_length=48, blank=True, default='')
+    numeric_contract = models.CharField(max_length=64, blank=True, default='')
+    multiplicity_contract = models.JSONField(default=dict, blank=True)
+    experiment_config = models.JSONField(default=dict, blank=True)
+    experiment_config_hash = models.CharField(max_length=64, blank=True, default='')
+    full_params_hash = models.CharField(max_length=64, blank=True, default='')
+    data_manifest = models.JSONField(default=dict, blank=True)
+    data_manifest_hash = models.CharField(max_length=64, blank=True, default='')
+    coverage_manifest = models.JSONField(default=dict, blank=True)
+    coverage_manifest_hash = models.CharField(max_length=64, blank=True, default='')
+    canonical_oos_hash = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    fold_manifest_hash = models.CharField(max_length=64, blank=True, default='')
+    trades_manifest_hash = models.CharField(max_length=64, blank=True, default='')
+    manifest_hash = models.CharField(max_length=64, blank=True, default='')
+    gate_settings_snapshot = models.JSONField(default=dict, blank=True)
+    gate_settings_hash = models.CharField(max_length=64, blank=True, default='')
+    evidence_hash = models.CharField(max_length=64, blank=True, default='')
+    sealed_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -145,6 +167,60 @@ class BacktestResult(models.Model):
 
     def __str__(self):
         return f"{self.pair.symbol} {self.strategy} [{self.status}] OOS {self.oos_net_return_pct}%"
+
+
+class ResearchApprovalRecord(models.Model):
+    """Append-only operator/math approval registry for sealed OOS evidence.
+
+    Sealing/B2/gate never trust a caller-provided approval status on its own:
+    approved statuses in ``BacktestResult.multiplicity_contract`` must reference
+    an active record here whose canonical payload hash matches the expected
+    protocol/multiplicity/numeric contract. No production record is created by
+    code; operator approval is required before trusted B2/PAPER eligibility.
+    """
+
+    APPROVAL_PROTOCOL = 'PROTOCOL'
+    APPROVAL_MULTIPLICITY = 'MULTIPLICITY'
+    APPROVAL_NUMERIC = 'NUMERIC'
+    APPROVAL_TYPES = (
+        (APPROVAL_PROTOCOL, APPROVAL_PROTOCOL),
+        (APPROVAL_MULTIPLICITY, APPROVAL_MULTIPLICITY),
+        (APPROVAL_NUMERIC, APPROVAL_NUMERIC),
+    )
+    STATUS_ACTIVE = 'ACTIVE'
+    STATUS_REVOKED = 'REVOKED'
+
+    approval_type = models.CharField(max_length=16, choices=APPROVAL_TYPES)
+    approval_ref = models.CharField(max_length=128, unique=True)
+    status = models.CharField(
+        max_length=16, choices=((STATUS_ACTIVE, STATUS_ACTIVE),
+                                (STATUS_REVOKED, STATUS_REVOKED)),
+        default=STATUS_ACTIVE,
+    )
+    payload = models.JSONField(default=dict, blank=True)
+    payload_hash = models.CharField(max_length=64, blank=True, default='')
+    approved_by = models.CharField(max_length=128, blank=True, default='')
+    approved_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-approved_at',)
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ImmutableVersionError(
+                'ResearchApprovalRecord is append-only: updates are forbidden.')
+        if not self.payload_hash:
+            from apps.strategies.oos_contract import canonical_hash_v2
+            self.payload_hash = canonical_hash_v2(
+                'research.approval.v1', self.payload or {})
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ImmutableVersionError(
+            'ResearchApprovalRecord is append-only: deletion is forbidden.')
+
+    def __str__(self):
+        return f'{self.approval_type}:{self.approval_ref}:{self.status}'
 
 
 class SignalValidation(models.Model):
@@ -825,6 +901,13 @@ class ImmutableStrategyReturnObservationQuerySet(models.QuerySet):
             'Используйте индивидуальные save() вызовы для каждой записи.'
         )
 
+    def bulk_create(self, objs, *args, **kwargs):
+        """bulk_create bypasses save()/source_hash validation — fail closed."""
+        raise ImmutableVersionError(
+            'StrategyReturnObservation is append-only: bulk_create() запрещен; '
+            'используйте штатный create()/save() writer.'
+        )
+
     def delete(self):
         raise ImmutableVersionError(
             'StrategyReturnObservation is append-only: удаление запрещено.'
@@ -869,6 +952,14 @@ class StrategyReturnObservation(models.Model):
     equity_after = models.DecimalField(decimal_places=8, max_digits=18)
     source_hash = models.CharField(max_length=64)
 
+    # OOS-04/OOS-03 remediation: immutable canonical provenance (NULL/'' = legacy quarantine).
+    observation_schema_version = models.CharField(
+        max_length=32, blank=True, default='', db_index=True,
+    )
+    canonical_oos_hash = models.CharField(max_length=64, blank=True, default='')
+    fold_curve_hash = models.CharField(max_length=64, blank=True, default='')
+    source_evidence_hash = models.CharField(max_length=64, blank=True, default='')
+
     objects = StrategyReturnObservationManager()
 
     class Meta:
@@ -892,17 +983,37 @@ class StrategyReturnObservation(models.Model):
             raise ImmutableVersionError(
                 'StrategyReturnObservation is append-only: запись невозможна после создания.'
             )
-        # Compute source_hash if not set (only on initial creation)
+        # Compute source_hash if not set (only on initial creation).
+        # obs-v2 uses canonical strings + provenance (§11.2); legacy formula
+        # is preserved unchanged for quarantined legacy/research rows.
         if not self.source_hash:
-            import hashlib, json
-            data = (
-                str(self.strategy_version_id),
-                str(self.backtest_result_id),
-                self.timestamp.isoformat() if self.timestamp else '',
-                str(self.equity_before),
-                str(self.equity_after),
-            )
-            self.source_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+            if self.observation_schema_version == 'obs-v2':
+                from apps.strategies.oos_contract import (
+                    compute_observation_source_hash_v2,
+                )
+                self.source_hash = compute_observation_source_hash_v2(
+                    version_id=self.strategy_version_id,
+                    backtest_result_id=self.backtest_result_id,
+                    pair_id=self.pair_id,
+                    timestamp=self.timestamp,
+                    period=self.period,
+                    equity_before=self.equity_before,
+                    equity_after=self.equity_after,
+                    net_return=self.net_return,
+                    canonical_oos_hash=self.canonical_oos_hash,
+                    fold_curve_hash=self.fold_curve_hash,
+                    source_evidence_hash=self.source_evidence_hash,
+                )
+            else:
+                import hashlib, json
+                data = (
+                    str(self.strategy_version_id),
+                    str(self.backtest_result_id),
+                    self.timestamp.isoformat() if self.timestamp else '',
+                    str(self.equity_before),
+                    str(self.equity_after),
+                )
+                self.source_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):

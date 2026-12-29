@@ -22,12 +22,61 @@ from apps.decision.fundamentals import (
 )
 from apps.decision.rag import KnowledgeRAGService
 from apps.exchanges.models import TradingPair
+from apps.market_data.funding_admission import load_admitted_funding
 from apps.market_data.models import Candle, GeopoliticalEvent, MacroSeriesPoint
 from apps.market_data.quality import closed_candle_cutoff
 
 logger = logging.getLogger(__name__)
 
 MIN_DAILY_CANDLES_BEFORE_4H_FALLBACK = 30
+SCENARIO_FUNDING_LOOKBACK = 300
+
+
+def _json_safe(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    return str(value)
+
+
+def _funding_admission_diagnostics(admission) -> dict:
+    return _json_safe({
+        'pair_id': admission.pair_id,
+        'trusted': admission.trusted,
+        'derived_state': admission.derived_state,
+        'reasons': list(admission.reasons),
+        'reason_counts': dict(admission.reason_counts),
+        'raw_rows': admission.raw_rows,
+        'trusted_rows': admission.trusted_rows,
+        'trusted_events': admission.trusted_events,
+        'unique_events': admission.unique_events,
+        'duplicates': admission.duplicates,
+        'legacy_rows': admission.legacy_rows,
+        'missing_observations': admission.missing_observations,
+        'error_observations': admission.error_observations,
+        'invalid_rows': admission.invalid_rows,
+        'future_rows': admission.future_rows,
+        'off_grid': admission.off_grid,
+        'off_grid_rows': admission.off_grid_rows,
+        'stale': admission.stale,
+        'status_counts': dict(admission.status_counts),
+        'expected_events': admission.expected_events,
+        'missing_events': admission.missing_events,
+        'coverage_pct': admission.coverage_pct,
+        'gap_count': admission.gap_count,
+        'gaps': list(admission.gaps),
+        'intervals': list(admission.intervals),
+        'interval_hours': admission.interval_hours,
+        'max_age_hours': admission.max_age_hours,
+        'funding_age_hours': admission.funding_age_hours,
+        'last_event_timestamp': admission.last_event_timestamp,
+        'lookback': admission.lookback,
+    })
 
 
 @dataclass(frozen=True)
@@ -671,34 +720,71 @@ class MacroAnalogService:
 
         # Определяем доминирующий нарратив и фандинг-корзину на as_of
         dominant_topic = ''
-        funding_bucket = 'NEUTRAL'
+        narrative_topic_state = 'OK'
+        funding_state = 'NOT_APPLICABLE'
+        funding_reasons = ['MULTI_FACTOR_DISABLED']
+        funding_bucket = 'NOT_APPLICABLE'
+        funding_diagnostics = {
+            'pair_id': getattr(pair, 'pk', None),
+            'trusted': False,
+            'derived_state': 'NOT_APPLICABLE',
+            'reasons': ['MULTI_FACTOR_DISABLED'],
+            'reason_counts': {'MULTI_FACTOR_DISABLED': 1},
+        }
         if multi_factor:
-            try:
-                from apps.decision.models import TimelineEvent
-                from apps.market_data.models import FundingHistory
+            from apps.decision.models import TimelineEvent
 
+            try:
                 ev_topics = list(
                     TimelineEvent.objects.filter(
                         published_at__gte=as_of_utc - timedelta(hours=72),
                         published_at__lte=as_of_utc,
                     ).values_list('topic', flat=True)
                 )
-                if ev_topics:
-                    dominant_topic = max(set(ev_topics), key=ev_topics.count)
-                latest_fr = (
-                    FundingHistory.objects.filter(pair=pair, timestamp__lte=as_of_utc)
-                    .order_by('-timestamp')
-                    .values_list('rate', flat=True)
-                    .first()
+            except Exception as exc:
+                logger.warning(
+                    "MacroAnalog topic lookup failed for %s: %s",
+                    getattr(pair, 'symbol', pair), exc,
                 )
-                if latest_fr is not None:
-                    fr_val = float(latest_fr)
+                narrative_topic_state = 'UNAVAILABLE'
+                ev_topics = []
+            if ev_topics:
+                dominant_topic = max(set(ev_topics), key=ev_topics.count)
+
+            funding_state = 'UNAVAILABLE'
+            funding_reasons = ['READ_UNAVAILABLE']
+            funding_bucket = 'UNAVAILABLE'
+            funding_diagnostics = {
+                'pair_id': getattr(pair, 'pk', None),
+                'trusted': False,
+                'derived_state': 'UNAVAILABLE',
+                'reasons': ['READ_UNAVAILABLE'],
+                'reason_counts': {'READ_UNAVAILABLE': 1},
+            }
+            try:
+                funding_admission = load_admitted_funding(
+                    pair,
+                    lookback=SCENARIO_FUNDING_LOOKBACK,
+                    evaluation_time=as_of_utc,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "MacroAnalog funding admission failed for %s: %s",
+                    getattr(pair, 'symbol', pair), exc,
+                )
+            else:
+                funding_state = funding_admission.derived_state
+                funding_reasons = list(funding_admission.reasons)
+                funding_diagnostics = _funding_admission_diagnostics(funding_admission)
+                if funding_admission.trusted and funding_admission.points:
+                    fr_val = float(funding_admission.points[-1].rate)
+                    funding_bucket = 'NEUTRAL'
                     if fr_val >= 0.0003:
                         funding_bucket = 'HIGH_POS'
                     elif fr_val <= -0.0001:
                         funding_bucket = 'HIGH_NEG'
-            except Exception:
-                pass
+                else:
+                    funding_bucket = funding_state
 
         # Восстанавливаем исторических кандидатов из общего daily regime map
         bucket = base_res['current_bucket']
@@ -817,7 +903,11 @@ class MacroAnalogService:
             'factors': {
                 **bucket,
                 'narrative_topic': dominant_topic or 'any',
+                'narrative_topic_state': narrative_topic_state,
                 'funding_bucket': funding_bucket,
+                'funding_state': funding_state,
+                'funding_reasons': funding_reasons,
+                'funding_diagnostics': funding_diagnostics,
             },
             'quantiles': quantiles,
             'points': points,

@@ -1,16 +1,85 @@
 """Closed, aligned Bybit linear windows for the fixed account-1 study."""
 
+import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from ccxt import ExchangeError
+from django.conf import settings
+from django.utils import timezone as django_timezone
 
+from apps.market_data import candle_writer
 from apps.market_data.models import Candle
 from apps.market_data.quality import timeframe_delta
+
+logger = logging.getLogger(__name__)
+SCHEMA_INGESTION_VERSION = "candle-contract-v1"
 
 SYMBOLS = ('BTC/USDT:USDT', 'ETH/USDT:USDT')
 TIMEFRAMES = ('5m', '15m', '1h', '4h')
 FIELDS = ('open', 'high', 'low', 'close', 'volume')
+
+
+def _candle_writer_integration_enabled() -> bool:
+    return bool(getattr(settings, "MDF_CANDLE_WRITER_INTEGRATION_ENABLED", False))
+
+
+def _pair_exchange_id(pair):
+    try:
+        exchange = pair.exchange
+        if exchange is None or getattr(exchange, "pk", None) is None:
+            return None
+        return getattr(exchange, "exchange_id", None)
+    except Exception:
+        return None
+
+
+def _study_read_error_code(exc: Exception) -> str:
+    name = type(exc).__name__.lower()
+    if isinstance(exc, TimeoutError) or "timeout" in name:
+        return "READ_TIMEOUT"
+    if isinstance(exc, ValueError):
+        return "READ_VALIDATION_ERROR"
+    if isinstance(exc, (TypeError, KeyError, ArithmeticError)):
+        return "READ_PARSE_ERROR"
+    if isinstance(exc, ExchangeError):
+        return "SOURCE_UNAVAILABLE"
+    return "READ_ERROR"
+
+
+def _record_study_observation(pair, tf, reason_code, collection_timestamp, detail=None):
+    try:
+        return candle_writer.record_candle_observation(
+            pair=pair,
+            timeframe=tf,
+            reason_code=reason_code,
+            collection_timestamp=collection_timestamp,
+            event_timestamp=None,
+            source_exchange=_pair_exchange_id(pair),
+            schema_ingestion_version=SCHEMA_INGESTION_VERSION,
+            detail=detail,
+        )
+    except Exception as exc:
+        logger.warning("Study candle observation failed for %s %s: %s", getattr(pair, "symbol", pair), tf, exc)
+        return None
+
+
+def _reconcile_write_contract(pair, tf, ts, values, *, evaluation_time, collection_timestamp):
+    """Enabled-branch writer adapter; contains no direct Candle ORM writes."""
+    return candle_writer.write_candle(
+        pair=pair,
+        timeframe=tf,
+        event_timestamp=ts,
+        collection_timestamp=collection_timestamp,
+        open=values[0],
+        high=values[1],
+        low=values[2],
+        close=values[3],
+        volume=values[4],
+        source_exchange=_pair_exchange_id(pair),
+        schema_ingestion_version=SCHEMA_INGESTION_VERSION,
+        evaluation_time=evaluation_time,
+    )
 
 
 def require_linear(public, pair):
@@ -59,6 +128,7 @@ def _page(public, pair, tf, start, stop, step):
 
 def reconcile(public, pair, tf, now, *, history=False, apply=False):
     """Verify a rolling window, or page through history in bounded, retryable batches."""
+    contract = _candle_writer_integration_enabled()
     step = timeframe_delta(tf)
     end = closed_end(tf, now)
     series = Candle.objects.filter(pair=pair, timeframe=tf)
@@ -70,7 +140,15 @@ def reconcile(public, pair, tf, now, *, history=False, apply=False):
     checked = missing = changed = 0
     while start < end:
         stop = min(start + 1000 * step, end)
-        source = _page(public, pair, tf, start, stop, step)
+        collection_timestamp = django_timezone.now() if (contract and apply) else None
+        try:
+            source = _page(public, pair, tf, start, stop, step)
+        except Exception as exc:
+            if contract and apply:
+                _record_study_observation(
+                    pair, tf, _study_read_error_code(exc), collection_timestamp, detail=str(exc),
+                )
+            raise
         local = {ts: tuple(values) for ts, *values in series.filter(
             timestamp__gte=start, timestamp__lt=stop,
         ).values_list('timestamp', *FIELDS)}
@@ -85,8 +163,18 @@ def reconcile(public, pair, tf, now, *, history=False, apply=False):
             else:
                 missing += 1
             if apply:
-                delta.append(Candle(pair=pair, timeframe=tf, timestamp=ts, **dict(zip(FIELDS, values))))
-        if delta:
+                if contract:
+                    try:
+                        _reconcile_write_contract(
+                            pair, tf, ts, values,
+                            evaluation_time=now,
+                            collection_timestamp=collection_timestamp,
+                        )
+                    except Exception as exc:
+                        logger.warning("Study contract candle write failed for %s %s %s: %s", getattr(pair, "symbol", pair), tf, ts, exc)
+                else:
+                    delta.append(Candle(pair=pair, timeframe=tf, timestamp=ts, **dict(zip(FIELDS, values))))
+        if apply and not contract and delta:
             Candle.objects.bulk_create(delta, update_conflicts=True, update_fields=FIELDS,
                                        unique_fields=['pair', 'timeframe', 'timestamp'], batch_size=500)
         checked += len(source)

@@ -1,0 +1,69 @@
+<div class="table-responsive">
+    <table class="table table-sm ds-table align-middle mb-0">
+        <thead>
+        <tr>
+            <th>Инструмент / источник</th>
+            <th>Направление</th>
+            <th title="Edge (w=0.25)">Edge</th>
+            <th title="Качество данных (w=0.15)">Quality</th>
+            <th title="Свежесть (w=0.15)">Fresh</th>
+            <th title="Ликвидность proxy (w=0.10)">Liq</th>
+            <th title="Волатильность (w=0.10)">Vol</th>
+            <th title="Рыночный режим (w=0.05)">Regime</th>
+            <th title="Риск манипуляции (w=0.10)">Manip</th>
+            <th title="Подтверждение источниками (w=0.10)">Confirm</th>
+            <th title="S = Σ w_i r_i (missing = 0, без перенормировки)">S</th>
+            <th title="C = Σ w_i по доступным факторам">C</th>
+            <th title="RankScore = 100 * S * gate">RankScore</th>
+            <th>Gate</th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for r in rows %}
+        <tr>
+            <td>
+                <strong>{{ r.symbol }}</strong>
+                <div class="small text-muted-ds">{{ r.source }}{% if r.exchange %} · {{ r.exchange }}{% endif %}</div>
+                <div class="small text-muted-ds">{{ r.metrics_text }}</div>
+                <div class="small"><a href="{{ r.details_url }}">открыть источник</a> · {{ r.ts_text|default:"—" }}</div>
+            </td>
+            <td class="small">{{ r.direction }}<div class="text-muted-ds">{{ r.timeframe }}</div></td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.edge.badge }}" title="{{ r.factors.edge.label }} (w={{ r.factors.edge.weight }}): {{ r.factors.edge.raw_text }}{% if not r.factors.edge.available %} — {{ r.factors.edge.reason }}{% endif %}">{{ r.factors.edge.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.data_quality.badge }}" title="{{ r.factors.data_quality.label }} (w={{ r.factors.data_quality.weight }}): {{ r.factors.data_quality.raw_text }}">{{ r.factors.data_quality.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.freshness.badge }}" title="{{ r.factors.freshness.label }} (w={{ r.factors.freshness.weight }}): {{ r.factors.freshness.raw_text }}{% if not r.factors.freshness.available %} — {{ r.factors.freshness.reason }}{% endif %}">{{ r.factors.freshness.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.liquidity.badge }}" title="{{ r.factors.liquidity.label }} (w={{ r.factors.liquidity.weight }}): {{ r.factors.liquidity.raw_text }}{% if not r.factors.liquidity.available %} — {{ r.factors.liquidity.reason }}{% endif %}">{{ r.factors.liquidity.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.volatility.badge }}" title="{{ r.factors.volatility.label }} (w={{ r.factors.volatility.weight }}): {{ r.factors.volatility.raw_text }}{% if not r.factors.volatility.available %} — {{ r.factors.volatility.reason }}{% endif %}">{{ r.factors.volatility.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.market_regime.badge }}" title="{{ r.factors.market_regime.label }} (w={{ r.factors.market_regime.weight }}): {{ r.factors.market_regime.reason }}">{{ r.factors.market_regime.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.manipulation_risk.badge }}" title="{{ r.factors.manipulation_risk.label }} (w={{ r.factors.manipulation_risk.weight }}): {{ r.factors.manipulation_risk.raw_text }}{% if not r.factors.manipulation_risk.available %} — {{ r.factors.manipulation_risk.reason }}{% endif %}">{{ r.factors.manipulation_risk.r_text }}</span>
+            </td>
+            <td class="num small">
+                <span class="ds-badge {{ r.factors.confirmation.badge }}" title="{{ r.factors.confirmation.label }} (w={{ r.factors.confirmation.weight }}): {{ r.factors.confirmation.raw_text }}">{{ r.factors.confirmation.r_text }}</span>
+            </td>
+            <td class="num small">{{ r.s_text }}</td>
+            <td class="num small">{{ r.c_text }}</td>
+            <td class="num small"><strong>{{ r.rank_score_text }}</strong></td>
+            <td class="small">
+                {% if r.gate %}
+                <span class="ds-badge ds-badge-long">OK</span>
+                {% else %}
+                <span class="ds-badge ds-badge-warn">{{ r.gate_reason }}</span>
+                {% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>

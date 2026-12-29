@@ -1,0 +1,700 @@
+{% extends 'base_app.html' %}
+{% block title %}Data Quality — Market Data Reliability | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Market Data Reliability Dashboard</h1>
+            <p class="saas-page-sub">Диагностика источников рыночных данных: свежесть, покрытие, разрывы, зависимости и приоритеты восстановления. Только чтение (GET), доступ только staff.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-muted">GET only</span>
+            <span class="ds-badge ds-badge-muted">порог свежести: {{ stale_after_hours }} ч</span>
+        </div>
+    </div>
+
+    <nav class="ds-pills mb-3" aria-label="Разделы страницы">
+        <a class="ds-pill" href="#overall">1. Overall Data Health</a>
+        <a class="ds-pill" href="#source-health">2. Source Health</a>
+        <a class="ds-pill" href="#coverage-matrix">3. Coverage Matrix</a>
+        <a class="ds-pill" href="#diagnostics">4. Gap & Duplicate Diagnostics</a>
+        <a class="ds-pill" href="#dependencies">5. Dependency Impact</a>
+        <a class="ds-pill" href="#reliability-scores">6. Reliability Scores</a>
+        <a class="ds-pill" href="#priorities">7. Remediation Priorities</a>
+    </nav>
+
+    <!-- ======================== 1. OVERALL DATA HEALTH ======================== -->
+    <section class="ds-card mb-3" id="overall" aria-labelledby="overallTitle">
+        <div class="ds-card-header">
+            <span id="overallTitle"><i class="bi bi-clipboard-pulse me-1"></i>1. Overall Data Health</span>
+            <span class="ds-badge {{ overall_health.badge }}">{{ overall_health.state }}</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-kpi-grid">
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Overall Data Health Score</div>
+                    <div class="ds-kpi-value">
+                        {% if overall_health.score is not None %}{{ overall_health.score_text }}{% else %}<span class="ds-badge ds-badge-muted">UNAVAILABLE</span>{% endif %}
+                    </div>
+                    <div class="ds-kpi-meta">{{ overall_health.score_state }} · измеримых источников: {{ overall_health.scored_count }} · UNAVAILABLE: {{ overall_health.unscored_count }}</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Источники</div>
+                    <div class="ds-kpi-value">{{ sources_total }}</div>
+                    <div class="ds-kpi-meta">FRESH {{ status_counts.FRESH }} · STALE {{ status_counts.STALE }} · INCOMPLETE {{ status_counts.INCOMPLETE }}</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Проблемные статусы</div>
+                    <div class="ds-kpi-value">{{ status_counts.MISSING }} <span class="small text-muted-ds">MISSING</span> · {{ status_counts.UNAVAILABLE }} <span class="small text-muted-ds">UNAVAILABLE</span></div>
+                    <div class="ds-kpi-meta">MISSING и UNAVAILABLE разделены; UNAVAILABLE не равен 0</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Критические / высокие приоритеты</div>
+                    <div class="ds-kpi-value">{{ priority_counts.CRITICAL }} <span class="small text-muted-ds">CRITICAL</span> · {{ priority_counts.HIGH }} <span class="small text-muted-ds">HIGH</span></div>
+                    <div class="ds-kpi-meta">MEDIUM {{ priority_counts.MEDIUM }} · LOW {{ priority_counts.LOW }} · рекомендации оператору</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Пары и покрытие</div>
+                    <div class="ds-kpi-value">{{ pairs_total|default_if_none:"UNAVAILABLE" }}</div>
+                    <div class="ds-kpi-meta">TradingPair всего · в матрице рассмотрено: {{ matrix_pairs_considered }}</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Зависимости</div>
+                    <div class="ds-kpi-value">{{ dependency_counts.READY }} <span class="small text-muted-ds">READY</span></div>
+                    <div class="ds-kpi-meta">LIMITED {{ dependency_counts.LIMITED }} · BLOCKED {{ dependency_counts.BLOCKED }} · UNKNOWN {{ dependency_counts.DEPENDENCY_UNKNOWN }}</div>
+                </div>
+            </div>
+
+            <div class="ds-alert {% if overall_health.state == 'HEALTHY' %}ds-alert-success{% elif overall_health.state == 'CRITICAL' %}ds-alert-danger{% elif overall_health.state == 'UNAVAILABLE' %}ds-alert-info{% else %}ds-alert-warning{% endif %} small mt-3">
+                {{ overall_health.reason }}
+            </div>
+
+            <div class="d-flex flex-wrap gap-2 mb-2 small">
+                <span class="ds-badge ds-badge-long">FRESH: {{ status_counts.FRESH }}</span>
+                <span class="ds-badge ds-badge-warn">STALE: {{ status_counts.STALE }}</span>
+                <span class="ds-badge ds-badge-short">MISSING: {{ status_counts.MISSING }}</span>
+                <span class="ds-badge ds-badge-info">INCOMPLETE: {{ status_counts.INCOMPLETE }}</span>
+                <span class="ds-badge ds-badge-muted">UNAVAILABLE: {{ status_counts.UNAVAILABLE }}</span>
+                <span class="ds-badge ds-badge-short">ERROR: {{ status_counts.ERROR|default:"0" }}</span>
+            </div>
+            <div class="small text-muted-ds mb-2">
+                Candle contract diagnostics: trusted Candle timeframes — 5m, 15m, 1h, 4h, 1d;
+                <strong>12h — EXCLUDED_FROM_TRUSTED</strong> (Candle-only; FundingHistory
+                <code>interval_hours=12</code> остаётся валидным и независимым).
+                Off-grid/future серии получают expected/missing/coverage = <strong>NOT_AVAILABLE</strong>,
+                статус INCOMPLETE; future score=None/score_state=UNAVAILABLE; дубликаты считаются
+                отдельно по (pair, timeframe) и не увеличивают unique/expected/coverage; legacy-строки
+                остаются <strong>LEGACY_UNTRUSTED</strong> и не изменяются; MISSING, ERROR и UNAVAILABLE
+                различаются. Автоисправление/запись не выполняются.
+            </div>
+
+            {% if overall_health.top_priorities %}
+            <div class="small text-muted-ds mb-1">Главные проблемы (первые 3 приоритета):</div>
+            <div class="row g-2">
+                {% for p in overall_health.top_priorities %}
+                <div class="col-md-4">
+                    <div class="ds-card h-100 mb-0">
+                        <div class="ds-card-body p-2">
+                            <div class="d-flex justify-content-between align-items-start gap-2">
+                                <strong class="small">{{ p.title }}</strong>
+                                <span class="ds-badge {{ p.badge }}">{{ p.severity }} · {{ p.priority_score_text }}</span>
+                            </div>
+                            <div class="small text-muted-ds mt-1">{{ p.reason }}</div>
+                            <div class="small mt-1">{{ p.action }}</div>
+                        </div>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+
+            {% if overall_health.unscored_sources %}
+            <details class="small text-muted-ds mt-2">
+                <summary>Источники без численной оценки (UNAVAILABLE, не приравнены к 0/100): {{ overall_health.unscored_count }}</summary>
+                <div class="mt-1">{{ overall_health.unscored_sources|join:", " }}</div>
+            </details>
+            {% endif %}
+        </div>
+    </section>
+
+    <!-- ======================== 2. SOURCE HEALTH ======================== -->
+    <section class="ds-card mb-3" id="source-health" aria-labelledby="sourceHealthTitle">
+        <div class="ds-card-header">
+            <span id="sourceHealthTitle"><i class="bi bi-activity me-1"></i>2. Source Health</span>
+            <span class="ds-badge ds-badge-muted">только существующие модели · всего источников: {{ sources_total }}</span>
+        </div>
+        <div class="ds-card-body">
+            <p class="small text-muted-ds mb-2">
+                Статусы: <strong>FRESH</strong> — свежие и полные; <strong>STALE</strong> — старше порога {{ stale_after_hours }} ч;
+                <strong>MISSING</strong> — запрос успешен, записей 0 (отсутствие истории); <strong>INCOMPLETE</strong> — неполное покрытие;
+                <strong>UNAVAILABLE</strong> — ошибка чтения или источник не подключён (не приравнивается к нулю/хорошему состоянию);
+                <strong>ERROR</strong> — CandleObservation ERROR (отличается от MISSING и UNAVAILABLE);
+                <strong>EXCLUDED_FROM_TRUSTED</strong> — Candle timeframe 12h исключён из trusted Candle inputs
+                (FundingHistory interval_hours=12 остаётся валидным независимым интервалом).
+                Legacy-строки Candle показываются как <strong>LEGACY_UNTRUSTED</strong>, не изменяются и не считаются trusted.
+                Пустой результат ошибки не считается доказательством отсутствия данных.
+            </p>
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Источник</th>
+                        <th>Статус и причина</th>
+                        <th>Последние данные / возраст</th>
+                        <th>Ожидаемый интервал / последняя успешная проверка</th>
+                        <th>Записи / покрытие пар</th>
+                        <th>Оценка</th>
+                        <th>Примечание</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for s in sources %}
+                    <tr>
+                        <td>
+                            <strong>{{ s.name }}</strong>
+                            <div class="small text-muted-ds">{{ s.kind }}{% if s.extra %} ·
+                                {% for e in s.extra %}<span class="ds-badge {% if e.excluded %}ds-badge-muted{% elif e.present %}ds-badge-long{% else %}ds-badge-short{% endif %}">{{ e.tf }}{% if e.excluded %} · EXCLUDED_FROM_TRUSTED{% endif %}</span>{% if not forloop.last %} {% endif %}{% endfor %}
+                            {% endif %}</div>
+                        </td>
+                        <td>
+                            <span class="ds-badge {{ s.badge }}">{{ s.status }}</span>
+                            {% if s.provenance_status %}<span class="ds-badge ds-badge-muted">{{ s.provenance_status }}</span>{% endif %}
+                            {% if s.legacy_untrusted %}<span class="ds-badge ds-badge-warn">LEGACY_UNTRUSTED ({{ s.legacy_rows }})</span>{% endif %}
+                            {% if s.observation_status %}<span class="ds-badge ds-badge-muted">observation: {{ s.observation_status }}{% if s.observation_reason %} ({{ s.observation_reason }}){% endif %}</span>{% endif %}
+                            <div class="small text-muted-ds mt-1">{{ s.status_reason }}</div>
+                        </td>
+                        <td class="num small">
+                            {% if s.last_text %}{{ s.last_text }}{% else %}—{% endif %}
+                            <div class="text-muted-ds">возраст: {{ s.age_text }} ч</div>
+                        </td>
+                        <td class="small">
+                            {{ s.expected_interval_text }}
+                            <div class="text-muted-ds">успешная проверка: {% if s.last_success_text %}{{ s.last_success_text }}{% else %}нет (UNAVAILABLE){% endif %}</div>
+                            <div class="text-muted-ds">попытка: {{ s.checked_text|default:"—" }}</div>
+                        </td>
+                        <td class="small">
+                            {% if s.rows is not None %}строк: {{ s.rows }}{% else %}строк: —{% endif %}
+                            {% if s.coverage %}<div>ТФ/покрытие: {{ s.coverage }} <span class="ds-badge {{ s.coverage_badge }}">{{ s.coverage_status }}</span></div>{% endif %}
+                            <div class="text-muted-ds">пары: {% if s.pair_coverage %}{{ s.pair_coverage }}{% else %}—{% endif %}</div>
+                        </td>
+                        <td class="small">
+                            {% if s.score_state == "SCORED" %}
+                            <span class="ds-badge ds-badge-info">{{ s.score_text }}</span>
+                            {% else %}
+                            <span class="ds-badge ds-badge-muted">UNAVAILABLE</span>
+                            {% endif %}
+                            <details class="mt-1 text-muted-ds">
+                                <summary>факторы</summary>
+                                <ul class="mb-0 ps-3">
+                                    {% for f in s.score_factors %}<li>{{ f }}</li>{% endfor %}
+                                </ul>
+                            </details>
+                        </td>
+                        <td class="small text-muted-ds">{{ s.note }}{{ s.rows_text }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================== 3. COVERAGE MATRIX ======================== -->
+    <section class="ds-card mb-3" id="coverage-matrix" aria-labelledby="coverageMatrixTitle">
+        <div class="ds-card-header">
+            <span id="coverageMatrixTitle"><i class="bi bi-grid-3x3-gap me-1"></i>3. Coverage Matrix</span>
+            <span class="ds-badge ds-badge-muted">scope: {{ matrix_scope }} · Exchange × Symbol × Timeframe × Data Source · SQL-агрегаты</span>
+        </div>
+        <div class="ds-card-body">
+            <form method="get" action="/data-quality/" class="d-flex flex-wrap gap-2 align-items-end mb-2">
+                <div>
+                    <label class="form-label small" for="dqExchange">Биржа</label>
+                    <select id="dqExchange" name="exchange" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        {% for ex in filter_options.exchanges %}
+                        <option value="{{ ex }}" {% if filters.exchange == ex %}selected{% endif %}>{{ ex }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="dqMatrixSymbol">Символ</label>
+                    <input id="dqMatrixSymbol" name="symbol" value="{{ filters.symbol }}" class="form-control form-control-sm" placeholder="напр. BTC/USDT:USDT">
+                </div>
+                <div>
+                    <label class="form-label small" for="dqMatrixTimeframe">Таймфрейм</label>
+                    <select id="dqMatrixTimeframe" name="timeframe" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        {% for tf in filter_options.timeframes %}
+                        <option value="{{ tf }}" {% if filters.timeframe == tf %}selected{% endif %}>{{ tf }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="dqMatrixSource">Источник</label>
+                    <select id="dqMatrixSource" name="source" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        {% for src in filter_options.sources %}
+                        <option value="{{ src.value }}" {% if filters.source == src.value %}selected{% endif %}>{{ src.label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="dqMatrixSort">Сортировка</label>
+                    <select id="dqMatrixSort" name="sort" class="form-select form-select-sm">
+                        {% for val, label in filter_options.sorts %}
+                        <option value="{{ val }}" {% if filters.sort == val %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Применить</button>
+                <a href="/data-quality/" class="ds-btn ds-btn-sm">Сбросить</a>
+            </form>
+            <div class="small text-muted-ds mb-2">
+                Фильтр применяется только к этой матрице и detail-диагностике (scope: {{ matrix_scope }}); Dependency Impact и Remediation Priorities — глобальные.
+                Показано строк: {{ matrix_shown }} из {{ matrix_total }} · страница {{ matrix_page }} из {{ matrix_pages }}
+                · рассмотрено пар: {{ matrix_pairs_considered }} (лимит {{ matrix_pair_limit }}) · лимит строк на страницу: {{ matrix_limit }}.
+                Пропуски в матрице рассчитываются по агрегатам COUNT/MIN/MAX; детальная проверка границ и проблемных интервалов — в разделе 4.
+            </div>
+            <div class="small text-muted-ds mb-2">
+                <strong>Поддерживаемые интервалы (явно):</strong>
+                Candle trusted — 5m, 15m, 1h, 4h, 1d; <strong>Candle 12h — EXCLUDED_FROM_TRUSTED</strong>
+                (не trusted Candle input, не глобальный запрет FundingHistory);
+                FundingHistory — 1h..24h включая 12h (фактический interval_hours; 8h по умолчанию при отсутствии данных);
+                OpenInterestHistory — snapshot;
+                DerivativesMetric — 5m.
+                Неподдерживаемая комбинация получает статус NOT_APPLICABLE (без score), отсутствие данных у поддерживаемой комбинации — MISSING,
+                ошибка чтения источника — UNAVAILABLE (без score и без фиктивных MISSING-строк), ERROR-наблюдение — ERROR (без score).
+                Off-grid/future: expected/missing/coverage = NOT_AVAILABLE, статус INCOMPLETE, future score=None/score_state=UNAVAILABLE;
+                дубликаты считаются отдельно по pair×timeframe и не увеличивают покрытие; legacy-строки — LEGACY_UNTRUSTED и не изменяются.
+            </div>
+            {% if matrix_errors %}
+                {% for err in matrix_errors %}<div class="ds-alert ds-alert-warning small mb-1">{{ err }}</div>{% endfor %}
+            {% endif %}
+            {% if matrix_pair_read_error %}
+            <div class="ds-alert ds-alert-danger small mb-2">
+                <strong>FAIL-CLOSED:</strong> выборка TradingPair не прочитана. Coverage Matrix недоступна, а источники, зависящие от universe пар
+                (Candle, FundingHistory, OpenInterestHistory, DerivativesMetric), помечены UNAVAILABLE; Dependency Impact и Remediation Priorities
+                объясняют причину и не считают такие источники FRESH/MISSING.
+            </div>
+            {% endif %}
+            {% if matrix_pair_truncated %}
+            <div class="ds-alert ds-alert-warning small mb-2">
+                <strong>GLOBAL_LIMITED:</strong> глобальная выборка ограничена первыми {{ matrix_pair_limit }} парами из {{ pairs_total|default_if_none:"UNAVAILABLE" }}
+                (порядок exchange/symbol/id). Это не полная глобальная картина: Dependency Impact и Remediation Priorities имеют scope GLOBAL_LIMITED;
+                пары за пределами выборки в матрицу не попадают. Уточните биржу/символ или уменьшите universe.
+            </div>
+            {% endif %}
+            {% if matrix_filter_outside_state == "UNAVAILABLE" %}
+            <div class="ds-alert ds-alert-danger small mb-2">
+                <strong>UNAVAILABLE:</strong> auxiliary-запрос проверки совпадений фильтра за пределами глобальной выборки завершился ошибкой;
+                состояние совпадения неизвестно. Нельзя утверждать отсутствие совпадений; см. matrix_errors. Scope остаётся GLOBAL_LIMITED/FILTERED_LIMITED.
+            </div>
+            {% elif matrix_filter_outside_state == "MATCH" %}
+            <div class="ds-alert ds-alert-warning small mb-2">
+                Совпадение фильтра находится за пределами первых {{ matrix_pair_limit }} пар глобальной выборки (GLOBAL_LIMITED);
+                матрица не может показать его в этом ограниченном режиме. Detail-запрос по symbol/exchange может открыть пару напрямую.
+            </div>
+            {% endif %}
+            {% if matrix %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Биржа</th><th>Символ</th><th>ТФ</th><th>Источник</th><th>Статус</th>
+                        <th>Бары</th><th>Первый / последний</th><th>Ожидалось</th><th>Покрытие</th>
+                        <th>Пропуски / дубли / устаревание</th><th>Оценка</th><th>Диагностика</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for r in matrix %}
+                    <tr>
+                        <td class="small">{{ r.exchange }}</td>
+                        <td><strong>{{ r.symbol }}</strong></td>
+                        <td class="small">{{ r.timeframe }}</td>
+                        <td class="small">{{ r.source }}</td>
+                        <td>
+                            <span class="ds-badge {{ r.badge }}">{{ r.status }}</span>
+                            {% if r.provenance_status %}<span class="ds-badge ds-badge-muted">{{ r.provenance_status }}</span>{% endif %}
+                            {% if r.excluded_from_trusted %}<span class="ds-badge ds-badge-muted">EXCLUDED_FROM_TRUSTED</span>{% endif %}
+                            {% if r.legacy_untrusted %}<span class="ds-badge ds-badge-warn">LEGACY_UNTRUSTED</span>{% endif %}
+                            {% if r.observation_status %}<span class="ds-badge ds-badge-muted">observation: {{ r.observation_status }}{% if r.observation_reason %} ({{ r.observation_reason }}){% endif %}</span>{% endif %}
+                            <div class="small text-muted-ds">{{ r.status_reason }}</div>
+                            {% if r.contract_reasons %}<div class="small text-muted-ds">reasons: {{ r.contract_reasons|join:", " }}</div>{% endif %}
+                        </td>
+                        <td class="num small">
+                            {% if r.unavailable or r.not_applicable %}—{% elif r.present %}{{ r.bars }}{% else %}0{% endif %}
+                            {% if r.present and r.duplicates %}<div class="text-muted-ds">уникальных: {{ r.unique_bars }}</div>{% endif %}
+                        </td>
+                        <td class="num small">
+                            {% if r.first_text %}{{ r.first_text }}{% else %}—{% endif %}
+                            <div class="text-muted-ds">{% if r.last_text %}{{ r.last_text }}{% else %}—{% endif %}</div>
+                        </td>
+                        <td class="num small">{{ r.expected_text }}{% if r.expected_interval_minutes %}<div class="text-muted-ds">интервал {{ r.expected_interval_minutes }} мин</div>{% endif %}</td>
+                        <td class="num small">{{ r.coverage_text }}</td>
+                        <td class="small">
+                            пропуск: {{ r.missing_text }} · дубли: {% if r.duplicates is not None %}{{ r.duplicates }}{% else %}—{% endif %}<br>
+                            <span class="text-muted-ds">устаревшие: {% if r.stale is None %}—{% elif r.stale %}да{% else %}нет{% endif %} · возраст: {{ r.age_text }} ч</span>
+                        </td>
+                        <td class="small">
+                            {% if r.score_state == "SCORED" %}
+                            <span class="ds-badge ds-badge-info">{{ r.score_text }}</span>
+                            {% elif r.score_state == "NOT_APPLICABLE" %}
+                            <span class="ds-badge ds-badge-muted">NOT_APPLICABLE</span>
+                            {% else %}
+                            <span class="ds-badge ds-badge-muted">UNAVAILABLE</span>
+                            {% endif %}
+                            <details class="text-muted-ds mt-1">
+                                <summary>факторы</summary>
+                                <ul class="mb-0 ps-3">
+                                    {% for f in r.score_factors %}<li>{{ f }}</li>{% endfor %}
+                                </ul>
+                            </details>
+                        </td>
+                        <td class="small">
+                            {% if r.detail_url %}<a href="{{ r.detail_url }}" class="ds-btn ds-btn-sm">Открыть</a>{% else %}—{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="d-flex flex-wrap gap-2 align-items-center mt-2">
+                {% if matrix_prev_url %}<a href="{{ matrix_prev_url }}" class="ds-btn ds-btn-sm">← Предыдущая</a>{% endif %}
+                {% if matrix_next_url %}<a href="{{ matrix_next_url }}" class="ds-btn ds-btn-sm">Следующая →</a>{% endif %}
+                {% if matrix_truncated %}<span class="small text-muted-ds">Показана одна страница; используйте пагинацию или фильтры.</span>{% endif %}
+            </div>
+            {% else %}
+                {% if matrix_pair_read_error %}
+                <div class="ds-alert ds-alert-danger mb-0">FAIL-CLOSED: Coverage Matrix недоступна из-за ошибки чтения TradingPair; источники, зависящие от universe пар, помечены UNAVAILABLE.</div>
+                {% elif matrix_filter_outside_state == "UNAVAILABLE" %}
+                <div class="ds-alert ds-alert-danger mb-0">UNAVAILABLE: auxiliary-запрос проверки совпадений за пределами глобальной выборки завершился ошибкой; состояние неизвестно, нельзя утверждать отсутствие совпадений (см. matrix_errors).</div>
+                {% elif matrix_filter_outside_state == "MATCH" %}
+                <div class="ds-alert ds-alert-warning mb-0">Совпадение фильтра вне первых {{ matrix_pair_limit }} пар глобальной выборки (GLOBAL_LIMITED); используйте detail-запрос по symbol/exchange или уточните universe.</div>
+                {% elif matrix_filter_outside_state == "NO_MATCH" %}
+                <div class="ds-alert ds-alert-info mb-0">Нет строк Coverage Matrix по текущему фильтру. Проверьте биржу/символ/источник или наличие TradingPair и данных.</div>
+                {% else %}
+                <div class="ds-alert ds-alert-secondary mb-0">Состояние фильтра: {{ matrix_filter_outside_state }}.</div>
+                {% endif %}
+            {% endif %}
+        </div>
+    </section>
+
+    <!-- ======================== 4. GAP & DUPLICATE DIAGNOSTICS ======================== -->
+    <section class="ds-card mb-3" id="diagnostics" aria-labelledby="diagnosticsTitle">
+        <div class="ds-card-header">
+            <span id="diagnosticsTitle"><i class="bi bi-search me-1"></i>4. Gap & Duplicate Diagnostics</span>
+            <span class="ds-badge ds-badge-muted">последние N свечей; read-only</span>
+        </div>
+        <div class="ds-card-body">
+            <form method="get" action="/data-quality/" class="d-flex flex-wrap gap-2 align-items-end mb-2">
+                {% if filters.exchange %}<input type="hidden" name="exchange" value="{{ filters.exchange }}">{% endif %}
+                <div>
+                    <label class="form-label small" for="dqSymbol">Инструмент (symbol)</label>
+                    <input id="dqSymbol" name="symbol" value="{{ detail.symbol }}" class="form-control form-control-sm" placeholder="напр. BTC/USDT:USDT">
+                </div>
+                <div>
+                    <label class="form-label small" for="dqTimeframe">Таймфрейм</label>
+                    <select id="dqTimeframe" name="timeframe" class="form-select form-select-sm">
+                        {% for tf in detail_timeframes %}
+                        <option value="{{ tf }}" {% if detail.timeframe == tf %}selected{% endif %}>{{ tf }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label small" for="dqLimit">Свечей (30–1000)</label>
+                    <input id="dqLimit" name="limit" type="number" min="30" max="1000" value="{{ detail.limit }}" class="form-control form-control-sm">
+                </div>
+                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Проверить</button>
+            </form>
+            <p class="small text-muted-ds mb-2">
+                Проверяется временная сетка выбранного ряда: ожидаемые интервалы, пропуски, дубликаты (отдельно по pair×timeframe),
+                некорректные/off-grid/будущие timestamp и текущее отставание. Candle 12h показывается как
+                <strong>EXCLUDED_FROM_TRUSTED</strong> (FundingHistory interval_hours=12 независим).
+                Off-grid/future: expected/missing/coverage = <strong>NOT_AVAILABLE</strong>, статус INCOMPLETE;
+                future score=None/score_state=UNAVAILABLE. Границы анализа — последние N доступных свечей;
+                отсутствие истории (MISSING), ERROR-наблюдение и ошибка чтения (UNAVAILABLE) различаются.
+                Legacy-строки остаются <strong>LEGACY_UNTRUSTED</strong> и не изменяются.
+                Порядок строк: SQL ORDER BY timestamp; физический порядок вставки не проверяется (persisted sequence отсутствует).
+                Автоисправление и удаление данных не выполняются.
+            </p>
+            {% if detail.requested %}
+                {% if not detail.found %}
+                <div class="ds-alert ds-alert-warning mb-0">{{ detail.message }}</div>
+                {% else %}
+                <div class="d-flex flex-wrap gap-2 align-items-center small mb-2">
+                    <span class="ds-badge {{ detail.badge }}">{{ detail.status }}</span>
+                    <span class="ds-badge ds-badge-muted">freshness: {{ detail.freshness_status }}</span>
+                    <span class="ds-badge ds-badge-muted">integrity: {{ detail.integrity_status }}</span>
+                    {% if detail.provenance_status %}<span class="ds-badge ds-badge-muted">{{ detail.provenance_status }}</span>{% endif %}
+                    {% if detail.legacy_untrusted %}<span class="ds-badge ds-badge-warn">LEGACY_UNTRUSTED ({{ detail.legacy_rows }})</span>{% endif %}
+                    {% if detail.excluded_from_trusted %}<span class="ds-badge ds-badge-muted">EXCLUDED_FROM_TRUSTED</span>{% endif %}
+                    {% if detail.observation_status %}<span class="ds-badge ds-badge-muted">observation: {{ detail.observation_status }}{% if detail.observation_reason %} ({{ detail.observation_reason }}){% endif %}</span>{% endif %}
+                    <span class="ds-badge {% if detail.score_state == 'SCORED' %}ds-badge-info{% else %}ds-badge-muted{% endif %}">score: {{ detail.score_text }} ({{ detail.score_state }})</span>
+                    <span><strong>{{ detail.pair_label }}</strong> · ТФ {{ detail.timeframe }} · показано свечей: {{ detail.bars }} из лимита {{ detail.limit }}</span>
+                    <span class="text-muted-ds">{{ detail.message }}</span>
+                </div>
+                {% if detail.contract_reasons %}<div class="small text-muted-ds mb-2">Contract reasons: {{ detail.contract_reasons|join:", " }}</div>{% endif %}
+                {% if detail.has_history %}
+                <div class="table-responsive">
+                    <table class="table table-sm ds-table align-middle mb-2">
+                        <thead>
+                        <tr>
+                            <th>Первый бар</th><th>Последний бар</th><th>Возраст, ч</th><th>Ожидалось баров</th>
+                            <th>Покрытие</th><th>Разрывов</th><th>Пропущено баров</th><th>Дубликаты</th>
+                            <th>Неверные timestamp</th><th>Будущие</th><th>Окно ограничено</th>
+                        </tr>
+                        </thead>
+                        <tbody><tr>
+                            <td class="num small">{{ detail.first_text }}</td>
+                            <td class="num small">{{ detail.last_text }}</td>
+                            <td class="num small">{{ detail.age_text }}</td>
+                            <td class="num small">{{ detail.expected_text }}</td>
+                            <td class="num small">{{ detail.coverage_text }}</td>
+                            <td class="num small">{{ detail.gap_count }}</td>
+                            <td class="num small">{{ detail.missing_bars }}</td>
+                            <td class="num small">{{ detail.duplicates }}</td>
+                            <td class="num small">{{ detail.invalid_timestamps }} <span class="text-muted-ds">(misaligned {{ detail.misaligned }}, naive {{ detail.naive }})</span></td>
+                            <td class="num small">{{ detail.future_bars }}</td>
+                            <td class="small">{% if detail.window_limited %}да ({{ detail.limit }} бар.){% else %}нет{% endif %}</td>
+                        </tr></tbody>
+                    </table>
+                </div>
+                <div class="small mb-2">
+                    <strong>Первый проблемный интервал:</strong>
+                    {% if detail.first_problem %}
+                        {% if detail.first_problem.kind == "gap" %}разрыв после {{ detail.first_problem.after_text }} → до {{ detail.first_problem.before_text }} (пропущено {{ detail.first_problem.missing }})
+                        {% else %}{{ detail.first_problem.kind }}: {{ detail.first_problem.timestamp_text }}{% endif %}
+                    {% else %}не обнаружен{% endif %}
+                    <br><strong>Последний проблемный интервал:</strong>
+                    {% if detail.last_problem %}
+                        {% if detail.last_problem.kind == "gap" %}разрыв после {{ detail.last_problem.after_text }} → до {{ detail.last_problem.before_text }} (пропущено {{ detail.last_problem.missing }})
+                        {% else %}{{ detail.last_problem.kind }}: {{ detail.last_problem.timestamp_text }}{% endif %}
+                    {% else %}не обнаружен{% endif %}
+                </div>
+                {% if detail.gaps %}
+                <div class="small text-muted-ds">Первые разрывы (показаны до 5):</div>
+                <ul class="small text-muted-ds mb-0">
+                    {% for g in detail.gaps %}
+                    <li>после {{ g.after_text }} → до {{ g.before_text }} · пропущено баров: {{ g.missing }}</li>
+                    {% endfor %}
+                </ul>
+                {% if detail.gaps_truncated %}<div class="small text-muted-ds">Показаны первые 5 разрывов; всего разрывов: {{ detail.gap_count }}.</div>{% endif %}
+                {% endif %}
+                {% else %}
+                <div class="ds-alert ds-alert-info mb-0">{{ detail.message }}</div>
+                {% endif %}
+                {% endif %}
+            {% else %}
+            <div class="text-muted-ds small">Введите инструмент (например, BTC/USDT:USDT) и нажмите «Проверить».</div>
+            {% endif %}
+            <div class="text-muted-ds small mt-2">
+                Уникальность в схеме: Candle(pair, timeframe, timestamp), FundingHistory(pair, timestamp),
+                OpenInterestHistory(pair, timestamp), DerivativesMetric(pair, timestamp) — дубли исключены UNIQUE-ограничениями.
+                Detail-выборка уже упорядочена SQL ORDER BY timestamp, поэтому out-of-order физического порядка вставки в UI не утверждается;
+                чистая проверка out-of-order в _diagnose_stamps относится только к переданной последовательности до сортировки.
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================== 5. DEPENDENCY IMPACT ======================== -->
+    <section class="ds-card mb-3" id="dependencies" aria-labelledby="dependenciesTitle">
+        <div class="ds-card-header">
+            <span id="dependenciesTitle"><i class="bi bi-diagram-3 me-1"></i>5. Dependency Impact</span>
+            <span class="d-flex flex-wrap gap-1 align-items-center">
+                <span class="ds-badge ds-badge-info">scope: {{ dependency_scope }}</span>
+                <span class="ds-badge ds-badge-long">READY: {{ dependency_counts.READY }}</span>
+                <span class="ds-badge ds-badge-warn">LIMITED: {{ dependency_counts.LIMITED }}</span>
+                <span class="ds-badge ds-badge-short">BLOCKED: {{ dependency_counts.BLOCKED }}</span>
+                <span class="ds-badge ds-badge-muted">DEPENDENCY_UNKNOWN: {{ dependency_counts.DEPENDENCY_UNKNOWN }}</span>
+            </span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr><th>Зависимая подсистема</th><th>Статус</th><th>Необходимые источники / факт</th><th>Влияние</th><th>Причина</th><th>Что восстановить</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for d in dependencies %}
+                    <tr>
+                        <td>
+                            <strong>{{ d.subsystem }}</strong>
+                            <div class="small text-muted-ds">{{ d.modules }}</div>
+                        </td>
+                        <td><span class="ds-badge {{ d.badge }}">{{ d.status }}</span>{% if not d.researched %}<div class="small text-muted-ds mt-1">зависимости не исследованы</div>{% endif %}</td>
+                        <td class="small">
+                            {% if d.required_sources %}
+                                <div class="text-muted-ds">Требуются: {{ d.required_sources|join:", " }}</div>
+                                {% for s in d.source_states %}
+                                <div class="mt-1">
+                                    <span class="ds-badge {{ s.badge }}">{{ s.status }}</span>
+                                    <strong>{{ s.name }}</strong>
+                                    <span class="text-muted-ds">· {{ s.reason }}</span>
+                                </div>
+                                {% endfor %}
+                            {% else %}
+                                <span class="text-muted-ds">Не исследовано (источники не определены)</span>
+                            {% endif %}
+                        </td>
+                        <td class="small">{{ d.impact }}</td>
+                        <td class="small">
+                            {{ d.reason }}
+                            {% if d.details %}
+                            <ul class="mb-0 ps-3 mt-1 text-muted-ds">
+                                {% for item in d.details %}<li>{{ item }}</li>{% endfor %}
+                            </ul>
+                            {% endif %}
+                        </td>
+                        <td class="small">{{ d.remediation }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Scope: <strong>{{ dependency_scope }}</strong> — фильтры Coverage Matrix/detail на зависимости не влияют.
+                {% if dependency_scope == "GLOBAL_LIMITED" %}Scope ограничен первыми {{ matrix_pair_limit }} парами; это не полная глобальная картина.{% endif %}
+                Непроверенные зависимости получают статус <strong>DEPENDENCY_UNKNOWN</strong> и не объявляются заблокированными.
+                Статусы READY/LIMITED/BLOCKED основаны только на состоянии перечисленных реальных источников.
+            </div>
+        </div>
+    </section>
+
+    <!-- ======================== 6. RELIABILITY SCORES ======================== -->
+    <section class="ds-card mb-3" id="reliability-scores" aria-labelledby="scoresTitle">
+        <div class="ds-card-header">
+            <span id="scoresTitle"><i class="bi bi-speedometer me-1"></i>6. Reliability Scores</span>
+            <span class="ds-badge ds-badge-muted">0–100 · качество данных, не прибыльность</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-alert ds-alert-info small mb-3">{{ score_formula }}</div>
+            <h6 class="small text-muted-ds">Оценки по источникам</h6>
+            <div class="table-responsive mb-3">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Источник</th><th>Статус</th><th>Оценка</th><th>Объяснение факторов</th></tr></thead>
+                    <tbody>
+                    {% for s in sources %}
+                    <tr>
+                        <td><strong>{{ s.name }}</strong></td>
+                        <td><span class="ds-badge {{ s.badge }}">{{ s.status }}</span></td>
+                        <td class="small">{% if s.score_state == "SCORED" %}<span class="ds-badge ds-badge-info">{{ s.score_text }}</span>{% else %}<span class="ds-badge ds-badge-muted">UNAVAILABLE</span>{% endif %}</td>
+                        <td class="small">
+                            <div class="text-muted-ds">{{ s.score_reason }}</div>
+                            <ul class="mb-0 ps-3">{% for f in s.score_factors %}<li>{{ f }}</li>{% endfor %}</ul>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <h6 class="small text-muted-ds">Оценки по паре и таймфрейму (всего строк: {{ pair_scores_total }}; показаны худшие 20)</h6>
+            {% if pair_scores %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Биржа</th><th>Символ</th><th>ТФ</th><th>Источник</th><th>Статус</th><th>Оценка</th><th>Факторы</th></tr></thead>
+                    <tbody>
+                    {% for ps in pair_scores|slice:":20" %}
+                    <tr>
+                        <td class="small">{{ ps.exchange }}</td>
+                        <td>{{ ps.symbol }}</td>
+                        <td class="small">{{ ps.timeframe }}</td>
+                        <td class="small">{{ ps.source }}</td>
+                        <td><span class="ds-badge {{ ps.badge }}">{{ ps.status }}</span></td>
+                        <td class="small">{% if ps.score_state == "SCORED" %}<span class="ds-badge ds-badge-info">{{ ps.score_text }}</span>{% elif ps.score_state == "NOT_APPLICABLE" %}<span class="ds-badge ds-badge-muted">NOT_APPLICABLE</span>{% else %}<span class="ds-badge ds-badge-muted">UNAVAILABLE</span>{% endif %}</td>
+                        <td class="small text-muted-ds">{{ ps.score_factors|join:"; " }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="ds-alert ds-alert-info mb-0">Нет рядов для оценки по паре/таймфрейму.</div>
+            {% endif %}
+        </div>
+    </section>
+
+    <!-- ======================== 7. REMEDIATION PRIORITIES ======================== -->
+    <section class="ds-card mb-3" id="priorities" aria-labelledby="prioritiesTitle">
+        <div class="ds-card-header">
+            <span id="prioritiesTitle"><i class="bi bi-list-check me-1"></i>7. Remediation Priorities</span>
+            <span class="d-flex flex-wrap gap-1 align-items-center">
+                <span class="ds-badge ds-badge-info">scope: {{ priorities_scope }}</span>
+                <span class="ds-badge ds-badge-muted">рекомендации оператору · не автоматические действия</span>
+            </span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-alert ds-alert-info small mb-3">{{ priority_formula }}</div>
+            {% if priorities_scope == "GLOBAL_LIMITED" %}
+            <div class="ds-alert ds-alert-warning small mb-2">
+                Scope: <strong>GLOBAL_LIMITED</strong> — приоритеты рассчитаны по первым {{ matrix_pair_limit }} парам глобальной выборки,
+                а не по полному universe пар.
+            </div>
+            {% endif %}
+            {% if priorities %}
+            <div class="d-flex flex-wrap gap-2 mb-2 small">
+                <span class="ds-badge ds-badge-short">CRITICAL: {{ priority_counts.CRITICAL }}</span>
+                <span class="ds-badge ds-badge-warn">HIGH: {{ priority_counts.HIGH }}</span>
+                <span class="ds-badge ds-badge-info">MEDIUM: {{ priority_counts.MEDIUM }}</span>
+                <span class="ds-badge ds-badge-muted">LOW: {{ priority_counts.LOW }}</span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Приоритет</th><th>Источник / проблема</th><th>Что сделать</th><th>Обоснование</th><th>Затронутые подсистемы</th></tr></thead>
+                    <tbody>
+                    {% for p in priorities %}
+                    <tr>
+                        <td>
+                            <span class="ds-badge {{ p.badge }}">{{ p.severity }}</span>
+                            <div class="small text-muted-ds mt-1">score {{ p.priority_score_text }}</div>
+                        </td>
+                        <td>
+                            <strong>{{ p.source }}</strong>
+                            <div class="small text-muted-ds">Статус: {{ p.status }} · затронуто строк: {{ p.affected_rows_count }}</div>
+                            <div class="small mt-1">{{ p.reason }}</div>
+                        </td>
+                        <td class="small">{{ p.action }}</td>
+                        <td class="small">
+                            <ul class="mb-0 ps-3">{% for item in p.rationale %}<li>{{ item }}</li>{% endfor %}</ul>
+                        </td>
+                        <td class="small">
+                            {% if p.affected_subsystems %}
+                                {{ p.affected_subsystems|join:", " }}
+                            {% else %}
+                                <span class="text-muted-ds">не определены</span>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="ds-alert ds-alert-success mb-0">Проблем не обнаружено: все источники FRESH.</div>
+            {% endif %}
+        </div>
+    </section>
+
+    <!-- Limitations -->
+    <section class="ds-card mb-3" aria-labelledby="limitationsTitle">
+        <div class="ds-card-header">
+            <span id="limitationsTitle"><i class="bi bi-info-circle me-1"></i>Ограничения анализа</span>
+            <span class="ds-badge ds-badge-muted">read-only</span>
+        </div>
+        <div class="ds-card-body">
+            <ul class="small text-muted-ds mb-0">
+                {% for lim in limitations %}<li>{{ lim }}</li>{% endfor %}
+            </ul>
+        </div>
+    </section>
+
+    <div class="d-flex flex-wrap gap-2">
+        <a href="/market-intelligence/" class="ds-btn ds-btn-sm"><i class="bi bi-compass"></i> Market Intelligence</a>
+        <a href="/control/" class="ds-btn ds-btn-sm"><i class="bi bi-speedometer2"></i> Control Center</a>
+        <a href="/pump-hunter/" class="ds-btn ds-btn-sm"><i class="bi bi-lightning-charge"></i> Pump Hunter</a>
+    </div>
+
+</div>
+{% endblock %}

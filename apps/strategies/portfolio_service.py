@@ -15,7 +15,13 @@ No production DB operations, no scheduler, no orders, no LIVE, no Git.
 from decimal import Decimal
 
 from django.db import transaction
+from django.utils import timezone
 
+from apps.strategies.b2_observations import (
+    B2QueryError,
+    load_b2_window,
+    resolve_b2_scope,
+)
 from apps.strategies.lifecycle import StrategyLifecycleService
 from apps.strategies.models import (
     ImmutableVersionError,
@@ -28,6 +34,8 @@ from apps.strategies.models import (
 from apps.strategies.portfolio_alloc import (
     CONST_WEIGHT_MIN,
     ConstraintViolationError,
+    InsufficientOverlapError,
+    InvalidObservationError,
     equal_weight_weights,
     m2_weights_from_versions,
     m3_erc_from_versions,
@@ -47,7 +55,8 @@ class PortfolioService:
     """Controlled portfolio allocation service (B2-6/B2-7)."""
 
     @classmethod
-    def allocate(cls, portfolio, versions, method, *, actor=None):
+    def allocate(cls, portfolio, versions, method, *, actor=None,
+                 now_utc=None, settings=None, approved_protocols=None):
         """Allocate a DRAFT portfolio with an accepted method (M1-M5).
 
         All steps run in one transaction.atomic(): on any domain error the
@@ -63,6 +72,7 @@ class PortfolioService:
         versions = sorted(
             versions, key=lambda v: (v.strategy.key, v.version_number)
         )
+        now = now_utc or timezone.now()
         with transaction.atomic():
             locked = Portfolio.objects.select_for_update().get(pk=portfolio.pk)
             if locked.status != 'DRAFT':
@@ -93,9 +103,19 @@ class PortfolioService:
                 len(versions), locked.min_strategies,
                 locked.max_strategies, locked.const_weight_max,
             )
-            weights, metrics = cls._compute_weights(locked, versions, method)
+            cls._validate_observations(
+                versions, now_utc=now, settings=settings,
+                approved_protocols=approved_protocols,
+            )
+            weights, metrics = cls._compute_weights(
+                locked, versions, method, now_utc=now, settings=settings,
+                approved_protocols=approved_protocols,
+            )
             if method != 'M1':
-                validate_versions_correlation(versions)
+                validate_versions_correlation(
+                    versions, now_utc=now, settings=settings,
+                    approved_protocols=approved_protocols,
+                )
             pcts = weights_to_pct(weights)
             memberships = [
                 PortfolioMembership.objects.create(
@@ -146,12 +166,53 @@ class PortfolioService:
             )
 
     @staticmethod
-    def _compute_weights(portfolio, versions, method):
+    def _validate_observations(versions, *, now_utc=None, settings=None,
+                               approved_protocols=None):
+        """Every participant must have one strictly validated obs-v2 source."""
+        now = now_utc or timezone.now()
+        insufficient_codes = {
+            'NO_VALIDATED_OBSERVATIONS', 'INCOMPLETE_WINDOW',
+            'INSUFFICIENT_WINDOW', 'INCOMPLETE_720_WINDOW',
+        }
+        invalid_codes = {
+            'PAIR_ID_AMBIGUOUS', 'MIXED_SOURCES', 'MIXED_PROVENANCE',
+            'PAIR_SCOPE_MISMATCH', 'PROVENANCE_HASH_MISMATCH',
+            'SOURCE_EVIDENCE_MISMATCH', 'INVALID_OBSERVATION',
+            'DUPLICATE_TIMESTAMP', 'OBSERVATION_NOT_HOUR_ALIGNED',
+            'END_TS_NOT_HOUR_ALIGNED', 'TIER_NOT_B2_ELIGIBLE',
+        }
+        for version in versions:
+            try:
+                scope = resolve_b2_scope(version.pk, pair_id=None)
+                load_b2_window(
+                    strategy_version_id=version.pk,
+                    pair_id=scope.pair_id,
+                    period='1h',
+                    source_result_id=scope.source_result_id,
+                    now_utc=now,
+                    settings=settings,
+                    approved_protocols=approved_protocols,
+                )
+            except B2QueryError as exc:
+                code = getattr(exc, 'code', '')
+                if code in insufficient_codes:
+                    raise InsufficientOverlapError(str(exc)) from exc
+                if code in invalid_codes:
+                    raise InvalidObservationError(str(exc)) from exc
+                raise
+
+    @staticmethod
+    def _compute_weights(portfolio, versions, method, *, now_utc=None,
+                         settings=None, approved_protocols=None):
         kwargs = dict(
             min_strategies=portfolio.min_strategies,
             max_strategies=portfolio.max_strategies,
             min_weight=CONST_WEIGHT_MIN,
             max_weight=portfolio.const_weight_max,
+        )
+        window_kwargs = dict(
+            now_utc=now_utc, settings=settings,
+            approved_protocols=approved_protocols,
         )
         if method == 'M1':
             weights = equal_weight_weights(
@@ -159,16 +220,19 @@ class PortfolioService:
             )
             return weights, {}
         if method == 'M2':
-            _, weights, sigmas = m2_weights_from_versions(versions, **kwargs)
+            _, weights, sigmas = m2_weights_from_versions(
+                versions, **kwargs, **window_kwargs)
             return weights, {'sigmas': [str(s) for s in sigmas]}
         if method == 'M3':
-            _, weights = m3_erc_from_versions(versions, **kwargs)
+            _, weights = m3_erc_from_versions(
+                versions, **kwargs, **window_kwargs)
             return weights, {}
         if method == 'M4':
-            _, weights = m4_min_variance_from_versions(versions, **kwargs)
+            _, weights = m4_min_variance_from_versions(
+                versions, **kwargs, **window_kwargs)
             return weights, {}
         if method == 'M5':
-            result = m5_weights_from_versions(versions)
+            result = m5_weights_from_versions(versions, **window_kwargs)
             weights = [Decimal(w) for w in result.weights]
             validate_weight_bounds(
                 weights, CONST_WEIGHT_MIN, portfolio.const_weight_max,

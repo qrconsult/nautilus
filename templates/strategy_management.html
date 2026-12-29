@@ -1,0 +1,196 @@
+{% extends 'base_app.html' %}
+{% block title %}Strategy Management | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Strategy Management</h1>
+            <p class="saas-page-sub">Каталог стратегий и исследовательских конфигураций + переходы в существующие экраны управления. Только чтение (GET), доступ только staff.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-muted">изменения — в существующих разделах</span>
+        </div>
+    </div>
+
+    <!-- Existing management screens -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-gear me-1"></i>Управление (существующие экраны)</span>
+            <span class="ds-badge ds-badge-muted">без параллельных редакторов</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="row g-3">
+                {% for l in links %}
+                <div class="col-6 col-md-4 col-lg-3">
+                    <a href="{{ l.url }}" class="d-flex flex-column gap-1 ds-card h-100 text-decoration-none p-3">
+                        <span class="fw-semibold small"><i class="bi {{ l.icon }} me-1"></i>{{ l.title }}</span>
+                        <span class="small text-muted-ds">{{ l.desc }}</span>
+                    </a>
+                </div>
+                {% endfor %}
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Studio-стратегии редактируются и активируются в Strategy Studio (/strategies/, staff);
+                B1 Strategy / StrategyVersion — только через StrategyLifecycleService (ResearchGate + DSR fail-closed),
+                UI-редактирования нет; ResearchGate/DSR не обходятся. StrategyParams / прочие модели — Django admin.
+            </div>
+        </div>
+    </div>
+
+    <!-- Engine strategies -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-cpu me-1"></i>Стратегии движка (BacktestEngine, {{ engine_version }})</span>
+            <span class="ds-badge ds-badge-muted">ALL_STRATEGIES: {{ all_strategies|length }}</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr><th>Стратегия</th><th>В ALL_STRATEGIES</th><th>Warmup, баров</th><th>Сетка по умолчанию (trials)</th><th>Примечание</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for r in engine_rows %}
+                    <tr>
+                        <td><strong>{{ r.name }}</strong></td>
+                        <td>{% if r.in_all %}<span class="ds-badge ds-badge-long">да</span>{% else %}<span class="ds-badge ds-badge-muted">нет</span>{% endif %}</td>
+                        <td class="num small">{{ r.warmup_text }}</td>
+                        <td class="num small">{{ r.grid_text }}</td>
+                        <td class="small text-muted-ds">{{ r.note }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Сетки заданы в коде (BacktestEngine._default_grid) и не редактируются из UI. ALL_STRATEGIES:
+                {{ all_strategies|join:", " }}.
+            </div>
+        </div>
+    </div>
+
+    <!-- Studio strategies -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-sliders2 me-1"></i>Strategy Studio конфигурации (StudioStrategy)</span>
+            <span class="ds-badge ds-badge-muted">активных: {{ studio_active }}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if studio_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: не удалось прочитать StudioStrategy.</div>
+            {% else %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr><th>ID</th><th>Название</th><th>ТФ</th><th>Правил (вкл./всего)</th><th>Версия</th><th>Hash</th><th>Тип</th><th>Активна</th><th>Изменить</th></tr>
+                    </thead>
+                    <tbody>
+                    {% for s in studio_rows %}
+                    <tr>
+                        <td class="small"><code>{{ s.id }}</code></td>
+                        <td>{{ s.name }}</td>
+                        <td class="small">{{ s.timeframe }}</td>
+                        <td class="num small">{{ s.rules_enabled }} / {{ s.rules_total }}</td>
+                        <td class="num small">{{ s.version }}</td>
+                        <td class="small text-muted-ds"><code>{{ s.config_hash }}</code></td>
+                        <td>{% if s.builtin %}<span class="ds-badge ds-badge-muted">builtin</span>{% else %}<span class="ds-badge ds-badge-info">custom</span>{% endif %}</td>
+                        <td>{% if s.active %}<span class="ds-badge ds-badge-long">ACTIVE</span>{% else %}<span class="ds-badge ds-badge-muted">—</span>{% endif %}</td>
+                        <td><a class="small" href="/strategies/">открыть Studio</a></td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="9" class="text-muted-ds">Studio-стратегий нет.</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                StudioStrategy — отдельная сущность от B1 Strategy/StrategyVersion (не смешивается).
+                Включение/отключение и правка рецептов — в существующем Strategy Studio (/strategies/, POST /api/studio/strategies/).
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- B1 lifecycle -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-diagram-3 me-1"></i>B1 Strategy / StrategyVersion (lifecycle)</span>
+            <span class="ds-badge ds-badge-muted">ResearchGate + DSR fail-closed</span>
+        </div>
+        <div class="ds-card-body">
+            {% if b1 %}
+            <div class="d-flex flex-wrap gap-2 mb-2 small">
+                <span class="ds-badge ds-badge-muted">Strategy: {{ b1.count_strategy }}</span>
+                <span class="ds-badge ds-badge-muted">StrategyVersion: {{ b1.count_version }}</span>
+                <span class="ds-badge ds-badge-muted">связанных BacktestResult: {{ b1.linked_backtests }}</span>
+                {% for st, n in b1.status_counts.items %}
+                <span class="ds-badge ds-badge-info">{{ st }}: {{ n }}</span>
+                {% endfor %}
+            </div>
+            {% if b1.versions %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Стратегия</th><th>Версия</th><th>Статус</th><th>Hash</th><th>Создана</th></tr></thead>
+                    <tbody>
+                    {% for v in b1.versions %}
+                    <tr>
+                        <td>{{ v.key }}</td>
+                        <td class="num small">v{{ v.version_number }}</td>
+                        <td class="small">{{ v.status }}</td>
+                        <td class="small text-muted-ds"><code>{{ v.config_hash }}</code></td>
+                        <td class="num small">{{ v.created_at|date:"d.m H:i" }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <div class="text-muted-ds small">Strategy / StrategyVersion ещё не создавались (0 записей).</div>
+            {% endif %}
+            <div class="text-muted-ds small mt-2">
+                Создание версий/активация — только через StrategyLifecycleService; гейт ResearchGate и DSR
+                на этой странице не вычисляются и не обходятся.
+            </div>
+            {% else %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: не удалось прочитать B1-данные.</div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Working set (watchlist plan links) -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-list-check me-1"></i>Рабочий набор (SignalPlanLink)</span>
+            <span class="ds-badge ds-badge-muted">{% if watchlist %}строк: {{ watchlist.total }} · включено: {{ watchlist.enabled }}{% endif %}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if watchlist %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Инструмент</th><th>Стратегия</th><th>ТФ</th><th>Приоритет</th><th>Включена</th><th>Примечание</th></tr></thead>
+                    <tbody>
+                    {% for r in watchlist.rows %}
+                    <tr>
+                        <td><strong>{{ r.pair }}</strong></td>
+                        <td class="small">{{ r.strategy }}</td>
+                        <td class="small">{{ r.timeframe }}</td>
+                        <td class="num small">{{ r.priority }}</td>
+                        <td>{% if r.enabled %}<span class="ds-badge ds-badge-long">да</span>{% else %}<span class="ds-badge ds-badge-muted">нет</span>{% endif %}</td>
+                        <td class="small text-muted-ds">{{ r.note }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">Связки «пара × стратегия × таймфрейм» для режима WATCHLIST; редактирование — в разделе сигналов (/signals/).</div>
+            {% else %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: не удалось прочитать SignalPlanLink.</div>
+            {% endif %}
+        </div>
+    </div>
+
+</div>
+{% endblock %}

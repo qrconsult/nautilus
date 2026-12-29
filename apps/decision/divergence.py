@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
 
 from django.utils import timezone
 
@@ -12,9 +13,121 @@ from apps.decision.credibility import SourceCredibilityService
 from apps.decision.fundamentals import FundamentalRegimeService
 from apps.decision.models import DivergenceSnapshot, NarrativeCluster, TimelineEvent
 from apps.exchanges.models import TradingPair
-from apps.market_data.models import Candle, DerivativesMetric, FundingHistory, OpenInterestHistory
+from apps.market_data.funding_admission import load_admitted_funding
+from apps.market_data.models import Candle
+from apps.market_data.oi_admission import load_admitted_oi
 
 logger = logging.getLogger(__name__)
+
+DIVERGENCE_FUNDING_LOOKBACK = 750
+DIVERGENCE_FUNDING_WINDOW_DAYS = 30
+DIVERGENCE_OI_LOOKBACK = 300
+DIVERGENCE_OI_WINDOW_HOURS = 36
+
+
+def _json_safe(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    return str(value)
+
+
+def _funding_admission_diagnostics(admission) -> dict:
+    if admission is None:
+        return {
+            'pair_id': None,
+            'trusted': False,
+            'derived_state': 'UNAVAILABLE',
+            'reasons': ['READ_UNAVAILABLE'],
+            'reason_counts': {'READ_UNAVAILABLE': 1},
+        }
+    return _json_safe({
+        'pair_id': admission.pair_id,
+        'trusted': admission.trusted,
+        'derived_state': admission.derived_state,
+        'reasons': list(admission.reasons),
+        'reason_counts': dict(admission.reason_counts),
+        'raw_rows': admission.raw_rows,
+        'trusted_rows': admission.trusted_rows,
+        'trusted_events': admission.trusted_events,
+        'unique_events': admission.unique_events,
+        'duplicates': admission.duplicates,
+        'legacy_rows': admission.legacy_rows,
+        'missing_observations': admission.missing_observations,
+        'error_observations': admission.error_observations,
+        'invalid_rows': admission.invalid_rows,
+        'future_rows': admission.future_rows,
+        'off_grid': admission.off_grid,
+        'off_grid_rows': admission.off_grid_rows,
+        'stale': admission.stale,
+        'status_counts': dict(admission.status_counts),
+        'expected_events': admission.expected_events,
+        'missing_events': admission.missing_events,
+        'coverage_pct': admission.coverage_pct,
+        'gap_count': admission.gap_count,
+        'gaps': list(admission.gaps),
+        'intervals': list(admission.intervals),
+        'interval_hours': admission.interval_hours,
+        'max_age_hours': admission.max_age_hours,
+        'funding_age_hours': admission.funding_age_hours,
+        'last_event_timestamp': admission.last_event_timestamp,
+        'lookback': admission.lookback,
+    })
+
+
+def _oi_admission_diagnostics(admission) -> dict:
+    if admission is None:
+        return {
+            'pair_id': None,
+            'trusted': False,
+            'derived_state': 'UNAVAILABLE',
+            'reasons': ['READ_UNAVAILABLE'],
+            'reason_counts': {'READ_UNAVAILABLE': 1},
+            'manual_research_only': True,
+            'continuous_oi_claimed': False,
+        }
+    return _json_safe({
+        'pair_id': admission.pair_id,
+        'trusted': admission.trusted,
+        'derived_state': admission.derived_state,
+        'reasons': list(admission.reasons),
+        'reason_counts': dict(admission.reason_counts),
+        'raw_rows': admission.raw_rows,
+        'trusted_rows': admission.trusted_rows,
+        'trusted_events': admission.trusted_events,
+        'unique_events': admission.unique_events,
+        'duplicates': admission.duplicates,
+        'legacy_rows': admission.legacy_rows,
+        'missing_observations': admission.missing_observations,
+        'error_observations': admission.error_observations,
+        'invalid_rows': admission.invalid_rows,
+        'future_events': admission.future_events,
+        'future_collections': admission.future_collections,
+        'off_grid': admission.off_grid,
+        'off_grid_rows': admission.off_grid_rows,
+        'stale': admission.stale,
+        'status_counts': dict(admission.status_counts),
+        'expected_events': admission.expected_events,
+        'missing_events': admission.missing_events,
+        'coverage_pct': admission.coverage_pct,
+        'gap_count': admission.gap_count,
+        'gaps': list(admission.gaps),
+        'grid_policy_supplied': admission.grid_policy_supplied,
+        'grid_step_hours': admission.grid_step_hours,
+        'max_age_hours': admission.max_age_hours,
+        'oi_age_hours': admission.oi_age_hours,
+        'last_event_timestamp': admission.last_event_timestamp,
+        'lookback': admission.lookback,
+        'manual_research_only': admission.manual_research_only,
+        'continuous_oi_claimed': admission.continuous_oi_claimed,
+    })
 
 
 def _to_utc(dt: datetime | None) -> datetime:
@@ -117,50 +230,133 @@ class DivergenceService:
         oi_change_24h_pct: float | None = None
         price_change_24h_pct: float | None = None
         derivatives_score = 0.0
+        funding_state = 'MISSING'
+        funding_reasons = ['NO_PAIR']
+        funding_diagnostics = {
+            'pair_id': None,
+            'trusted': False,
+            'derived_state': 'MISSING',
+            'reasons': ['NO_PAIR'],
+            'reason_counts': {'NO_PAIR': 1},
+        }
+        oi_state = 'MISSING'
+        oi_reasons = ['NO_PAIR']
+        oi_diagnostics = {
+            'pair_id': None,
+            'trusted': False,
+            'derived_state': 'MISSING',
+            'reasons': ['NO_PAIR'],
+            'reason_counts': {'NO_PAIR': 1},
+            'manual_research_only': True,
+            'continuous_oi_claimed': False,
+        }
 
         if pair is not None:
-            fr_rows = [
-                float(r)
-                for r in FundingHistory.objects.filter(
-                    pair=pair,
-                    timestamp__gte=as_of_utc - timedelta(days=30),
-                    timestamp__lte=as_of_utc,
+            try:
+                funding_admission = load_admitted_funding(
+                    pair,
+                    lookback=DIVERGENCE_FUNDING_LOOKBACK,
+                    evaluation_time=as_of_utc,
                 )
-                .order_by('timestamp')
-                .values_list('rate', flat=True)
-            ]
-            if fr_rows:
-                cur_fr = fr_rows[-1]
-                latest_fr_pct = round(cur_fr * 100.0, 4)
-                less_or_eq = sum(1 for v in fr_rows if v <= cur_fr)
-                funding_pctile = round(less_or_eq / len(fr_rows), 3)
-                derivatives_score = (funding_pctile - 0.5) * 2.0
+            except Exception as exc:
+                logger.warning(
+                    "Funding admission failed for %s: %s",
+                    getattr(pair, 'symbol', pair), exc,
+                )
+                funding_state = 'UNAVAILABLE'
+                funding_reasons = ['READ_UNAVAILABLE']
+                funding_diagnostics = {
+                    'pair_id': getattr(pair, 'pk', None),
+                    'trusted': False,
+                    'derived_state': 'UNAVAILABLE',
+                    'reasons': ['READ_UNAVAILABLE'],
+                    'reason_counts': {'READ_UNAVAILABLE': 1},
+                }
             else:
-                dm = DerivativesMetric.objects.filter(pair=pair, timestamp__lte=as_of_utc).order_by('-timestamp').first()
-                if dm and dm.funding_rate is not None:
-                    cur_fr = float(dm.funding_rate)
-                    latest_fr_pct = round(cur_fr * 100.0, 4)
-                    derivatives_score = _clamp(cur_fr / 0.0005)
-                    funding_pctile = round((derivatives_score + 1.0) / 2.0, 3)
+                funding_state = funding_admission.derived_state
+                funding_reasons = list(funding_admission.reasons)
+                funding_diagnostics = _funding_admission_diagnostics(funding_admission)
+                if funding_admission.trusted and funding_admission.points:
+                    window_start = as_of_utc - timedelta(days=DIVERGENCE_FUNDING_WINDOW_DAYS)
+                    window_points = [
+                        point for point in funding_admission.points
+                        if point.event_timestamp >= window_start
+                    ]
+                    if window_points:
+                        fr_rows = [float(point.rate) for point in window_points]
+                        cur_fr = fr_rows[-1]
+                        latest_fr_pct = round(cur_fr * 100.0, 4)
+                        less_or_eq = sum(1 for v in fr_rows if v <= cur_fr)
+                        funding_pctile = round(less_or_eq / len(fr_rows), 3)
+                        derivatives_score = (funding_pctile - 0.5) * 2.0
 
-            oi_rows = list(
-                OpenInterestHistory.objects.filter(
-                    pair=pair,
-                    timestamp__gte=as_of_utc - timedelta(hours=36),
-                    timestamp__lte=as_of_utc,
+            try:
+                oi_admission = load_admitted_oi(
+                    pair,
+                    evaluation_time=as_of_utc,
+                    lookback=DIVERGENCE_OI_LOOKBACK,
                 )
-                .order_by('timestamp')
-                .values_list('timestamp', 'open_interest_usd', 'open_interest')
-            )
-            if len(oi_rows) >= 2:
-                first_oi = float(oi_rows[0][1] or oi_rows[0][2] or 0)
-                last_oi = float(oi_rows[-1][1] or oi_rows[-1][2] or 0)
-                if first_oi > 0:
-                    oi_change_24h_pct = round((last_oi - first_oi) / first_oi * 100.0, 2)
-                    if (funding_pctile or 0.5) >= 0.75 and oi_change_24h_pct > 2.0:
-                        derivatives_score = min(1.0, derivatives_score + 0.15)
-                    elif (funding_pctile or 0.5) <= 0.25 and oi_change_24h_pct > 2.0:
-                        derivatives_score = max(-1.0, derivatives_score - 0.15)
+            except Exception as exc:
+                logger.warning(
+                    "OI admission failed for %s: %s",
+                    getattr(pair, 'symbol', pair), exc,
+                )
+                oi_state = 'UNAVAILABLE'
+                oi_reasons = ['READ_UNAVAILABLE']
+                oi_diagnostics = {
+                    'pair_id': getattr(pair, 'pk', None),
+                    'trusted': False,
+                    'derived_state': 'UNAVAILABLE',
+                    'reasons': ['READ_UNAVAILABLE'],
+                    'reason_counts': {'READ_UNAVAILABLE': 1},
+                    'manual_research_only': True,
+                    'continuous_oi_claimed': False,
+                }
+            else:
+                oi_state = oi_admission.derived_state
+                oi_reasons = list(oi_admission.reasons)
+                oi_diagnostics = _oi_admission_diagnostics(oi_admission)
+                if oi_admission.trusted and oi_admission.points:
+                    oi_window_start = as_of_utc - timedelta(
+                        hours=DIVERGENCE_OI_WINDOW_HOURS
+                    )
+                    oi_points = [
+                        point for point in oi_admission.points
+                        if point.event_timestamp >= oi_window_start
+                        and point.event_timestamp <= as_of_utc
+                    ]
+                    if len(oi_points) >= 2:
+                        first_point = oi_points[0]
+                        last_point = oi_points[-1]
+                        first_raw = (
+                            first_point.open_interest_usd
+                            if first_point.open_interest_usd is not None
+                            else first_point.open_interest
+                        )
+                        last_raw = (
+                            last_point.open_interest_usd
+                            if last_point.open_interest_usd is not None
+                            else last_point.open_interest
+                        )
+                        if first_raw is not None and last_raw is not None:
+                            first_oi = float(first_raw)
+                            last_oi = float(last_raw)
+                            if first_oi > 0:
+                                oi_change_24h_pct = round(
+                                    (last_oi - first_oi) / first_oi * 100.0, 2
+                                )
+                                if (
+                                    funding_pctile is not None
+                                    and oi_change_24h_pct > 2.0
+                                ):
+                                    if funding_pctile >= 0.75:
+                                        derivatives_score = min(
+                                            1.0, derivatives_score + 0.15
+                                        )
+                                    elif funding_pctile <= 0.25:
+                                        derivatives_score = max(
+                                            -1.0, derivatives_score - 0.15
+                                        )
 
             c_rows = list(
                 Candle.objects.filter(
@@ -226,6 +422,12 @@ class DivergenceService:
         details = {
             'funding_pctile': funding_pctile,
             'latest_funding_pct': latest_fr_pct,
+            'funding_state': funding_state,
+            'funding_reasons': funding_reasons,
+            'funding_diagnostics': funding_diagnostics,
+            'oi_state': oi_state,
+            'oi_reasons': oi_reasons,
+            'oi_diagnostics': oi_diagnostics,
             'oi_change_24h_pct': oi_change_24h_pct,
             'price_change_24h_pct': price_change_24h_pct,
             'contrarian_pressure': contrarian_pressure,

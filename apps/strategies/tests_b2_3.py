@@ -16,14 +16,13 @@ from django.utils import timezone
 
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.strategies.models import (
-    BacktestResult,
     ImmutableVersionError,
     Portfolio,
     PortfolioMembership,
     Strategy,
-    StrategyReturnObservation,
     StrategyVersion,
 )
+from apps.strategies.oos_test_helpers import make_sealed_source
 from apps.strategies.portfolio_alloc import (
     MIN_COMMON_OBSERVATIONS,
     ConstraintViolationError,
@@ -173,7 +172,7 @@ class CorrelationSpecTests(SimpleTestCase):
 
 
 class CorrelationDbTests(TestCase):
-    """C-06/C-07 against real StrategyReturnObservation rows (test DB)."""
+    """C-06/C-07 against real sealed obs-v2 observations (test DB)."""
 
     @classmethod
     def setUpTestData(cls):
@@ -188,29 +187,25 @@ class CorrelationDbTests(TestCase):
         cls.base_ts = timezone.now().replace(
             minute=0, second=0, microsecond=0
         )
-        cls.versions = {}
-        for key in ('b23_a', 'b23_b', 'b23_c', 'b23_d', 'b23_e'):
-            strategy = Strategy.objects.create(key=key, name=key)
-            version = StrategyVersion.objects.create(
-                strategy=strategy, version_number=1, config_snapshot={},
-            )
-            backtest = BacktestResult.objects.create(
-                pair=cls.pair, version=version, strategy=key,
-            )
-            cls.versions[key] = (version, backtest)
+
+    def setUp(self):
+        self.versions = {}
 
     def grid_ts(self, index, total=40):
         return self.base_ts - timedelta(hours=total - 1 - index)
 
     def make_series(self, key, indexed_values):
-        version, backtest = self.versions[key]
-        for index, value in indexed_values:
-            StrategyReturnObservation.objects.create(
-                strategy_version=version, backtest_result=backtest,
-                pair=self.pair, timestamp=self.grid_ts(index), period='1h',
-                net_return=value, equity_before=Decimal('100'),
-                equity_after=Decimal('100'),
-            )
+        indexed_values = sorted(indexed_values, key=lambda item: item[0])
+        indices = [index for index, _ in indexed_values]
+        values = [value for _, value in indexed_values]
+        timestamps = [self.grid_ts(index) for index in indices]
+        version, result = make_sealed_source(
+            pair=self.pair,
+            strategy_key=key,
+            returns=values,
+            timestamps=timestamps,
+        )
+        self.versions[key] = (version, result)
 
     def version(self, key):
         return self.versions[key][0]
@@ -261,15 +256,33 @@ class CorrelationDbTests(TestCase):
                 [self.version('b23_a'), self.version('b23_e')]
             )
 
-    def test_aligned_window_limit(self):
+    def test_aligned_window_limit_and_contract(self):
         xs = self.xs()
         self.make_series('b23_a', list(enumerate(xs)))
-        series = aligned_return_series(self.version('b23_a').pk, lookback_bars=3)
-        self.assertEqual(len(series), 3)
+        # Default 720 lookback allows contiguous short history (40 bars).
+        default_series = aligned_return_series(self.version('b23_a').pk)
+        self.assertEqual(len(default_series), 40)
+        # Explicit 30h research window returns the last 30 contiguous bars.
+        series = aligned_return_series(
+            self.version('b23_a').pk, lookback_bars=30
+        )
+        self.assertEqual(len(series), 30)
         self.assertEqual(
             [ts for ts, _ in series],
-            [self.grid_ts(37), self.grid_ts(38), self.grid_ts(39)],
+            [self.grid_ts(10), self.grid_ts(39)][:1]
+            + [self.grid_ts(i) for i in range(11, 40)],
         )
+        # Explicit research lookback > available is clamped to actual
+        # contiguous history (40) rather than reading rows/gaps.
+        longer = aligned_return_series(
+            self.version('b23_a').pk, lookback_bars=60
+        )
+        self.assertEqual(len(longer), 40)
+        # Explicit window below MIN_COMMON_OBSERVATIONS fails closed.
+        with self.assertRaises(InsufficientOverlapError):
+            aligned_return_series(
+                self.version('b23_a').pk, lookback_bars=20
+            )
 
 
 class PortfolioDeletionGuardTests(TestCase):

@@ -1,6 +1,8 @@
 """Observation window rules for strategy-level return series (M2–M5).
 
-Provides:
+All window reads delegate to the strict B2 loader (validated sealed source,
+mandatory pair/period='1h', exact contiguous calendar grid, future/stale
+fail-closed). Provides:
 - LOOKBACK_BARS = 720 (30 calendar days of 1h closed bars)
 - MIN_COMMON_OBSERVATIONS = 30 (minimum overlapping observations)
 - Inner join by exact UTC timestamp
@@ -10,13 +12,12 @@ Provides:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from math import isfinite
 from typing import List, Optional, Tuple
 
-from django.db.models import QuerySet
-
+from apps.strategies.b2_observations import B2QueryError, load_b2_window
 from apps.strategies.models import StrategyReturnObservation
-from apps.strategies.dsr import _deflated_sharpe, TRIALS_MULTIPLICITY
+from apps.strategies.oos_contract import OBS_SCHEMA_VERSION
 
 # Window constants
 LOOKBACK_BARS: int = 720  # 30 calendar days × 24 hours = 720 bars of 1h period
@@ -47,21 +48,32 @@ class InvalidObservationError(ValueError):
     """
 
 
+_INSUFFICIENT_B2_CODES = {
+    'NO_VALIDATED_OBSERVATIONS', 'INCOMPLETE_WINDOW', 'INSUFFICIENT_WINDOW',
+    'INCOMPLETE_720_WINDOW',
+}
+_INVALID_B2_CODES = {
+    'PAIR_ID_AMBIGUOUS', 'MIXED_SOURCES', 'MIXED_PROVENANCE',
+    'PAIR_SCOPE_MISMATCH', 'PROVENANCE_HASH_MISMATCH',
+    'SOURCE_EVIDENCE_MISMATCH', 'INVALID_OBSERVATION',
+    'DUPLICATE_TIMESTAMP', 'OBSERVATION_NOT_HOUR_ALIGNED',
+    'END_TS_NOT_HOUR_ALIGNED',
+}
+
+
 def _fetch_observations(
     strategy_version_id: int,
     pair_id: int,
     lookback_start: datetime,
     lookback_end: datetime,
 ) -> List[StrategyReturnObservation]:
-    """Fetch observations within the lookback window for a given strategy+pair.
-
-    Filters by strategy_version, pair, and timestamp range [lookback_start, lookback_end).
-    Results are ordered by timestamp for deterministic processing.
-    """
-    return (
+    """Legacy range lookup kept for diagnostics; B2/PAPER must use loader."""
+    return list(
         StrategyReturnObservation.objects.filter(
             strategy_version_id=strategy_version_id,
             pair_id=pair_id,
+            period="1h",
+            observation_schema_version=OBS_SCHEMA_VERSION,
             timestamp__gte=lookback_start,
             timestamp__lt=lookback_end,
         )
@@ -88,9 +100,7 @@ def _check_variance(observations: List[StrategyReturnObservation]) -> None:
 def _check_for_invalid(observations: List[StrategyReturnObservation]) -> None:
     """Fail-closed: raise InvalidObservationError if any observation has NaN/inf data."""
     for o in observations:
-        # Check net_return finiteness
         try:
-            from math import isfinite
             if not isfinite(float(o.net_return)):
                 raise InvalidObservationError(
                     f"Invalid net_return (NaN/inf) in observation id={o.id}, "
@@ -100,7 +110,6 @@ def _check_for_invalid(observations: List[StrategyReturnObservation]) -> None:
             raise InvalidObservationError(
                 f"Invalid net_return (NaN/inf) in observation id={o.id}"
             )
-        # Check equity values
         if o.equity_before is not None and o.equity_before <= 0:
             raise InvalidObservationError(
                 f"Invalid equity_before (<=0) in observation id={o.id}"
@@ -115,7 +124,11 @@ def compute_series_for_strategy_pair(
     strategy_version_id: int,
     pair_id: int,
     lookback_days: int = 30,
-) -> Tuple[List[Decimal], int]:
+    *,
+    now_utc: datetime | None = None,
+    settings=None,
+    approved_protocols=None,
+) -> Tuple[List, int]:
     """Compute the strategy+pair return series within the lookback window.
 
     Returns:
@@ -128,41 +141,57 @@ def compute_series_for_strategy_pair(
         ZeroVarianceError: if all returns are identical
         InvalidObservationError: if any observation has invalid data
     """
-    # Window boundaries: lookback_days × 24 hours back from now (UTC now, floored to 1h)
-    now_utc = datetime.now(timezone.utc)
-    # Floor to the nearest 1h bar behind
-    hours_offset = now_utc.hour % 1  # always 0 for whole hours, but keep for correctness
-    lookback_start = now_utc - timedelta(days=lookback_days) + timedelta(hours=-now_utc.hour % 1)
-    lookback_end = now_utc.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    now = now_utc or datetime.now(timezone.utc)
+    hours = int(lookback_days) * 24
+    kwargs = {}
+    if hours < LOOKBACK_BARS:
+        kwargs = {
+            'window_hours': hours,
+            'allow_research_window': True,
+        }
+    try:
+        window = load_b2_window(
+            strategy_version_id=strategy_version_id,
+            pair_id=pair_id,
+            period='1h',
+            now_utc=now,
+            settings=settings,
+            approved_protocols=approved_protocols,
+            **kwargs,
+        )
+    except B2QueryError as exc:
+        code = getattr(exc, 'code', '')
+        if code in _INSUFFICIENT_B2_CODES:
+            raise InsufficientOverlapError(str(exc)) from exc
+        if code in _INVALID_B2_CODES:
+            raise InvalidObservationError(str(exc)) from exc
+        raise
 
-    # Fetch observations in the lookback window
-    observations = _fetch_observations(
-        strategy_version_id=strategy_version_id,
-        pair_id=pair_id,
-        lookback_start=lookback_start,
-        lookback_end=lookback_end,
-    )
-
-    common_count = len(observations)
-
-    # Fail-closed: check minimum overlap
+    values = list(window.values)
+    common_count = len(values)
     if common_count < MIN_COMMON_OBSERVATIONS:
         raise InsufficientOverlapError(
-            f"Insufficient common observations: {common_count} < MIN_COMMON_OBSERVATIONS={MIN_COMMON_OBSERVATIONS}. "
+            f"Insufficient common observations: {common_count} < "
+            f"MIN_COMMON_OBSERVATIONS={MIN_COMMON_OBSERVATIONS}. "
             f"Cannot proceed with M2–M5 methods."
         )
-
-    # Fail-closed: check for invalid data (NaN/inf)
-    _check_for_invalid(observations)
-
-    # Fail-closed: check for zero variance
-    _check_variance(observations)
-
-    # Sort by timestamp and extract returns as Decimals
-    observations.sort(key=lambda o: o.timestamp)
-    returns = [o.net_return for o in observations]  # Already DecimalField
-
-    return returns, common_count
+    floats = []
+    for value in values:
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            raise InvalidObservationError(
+                "Invalid net_return in validated B2 window")
+        if not isfinite(f):
+            raise InvalidObservationError(
+                "Invalid net_return (NaN/inf) in validated B2 window")
+        floats.append(f)
+    if len(set(floats)) <= 1:
+        raise ZeroVarianceError(
+            f"Zero variance in {common_count} observations: "
+            f"all net_return values are identical ({floats[0] if floats else 'N/A'})"
+        )
+    return [value for value in values], common_count
 
 
 def inner_join_observations(
@@ -171,20 +200,20 @@ def inner_join_observations(
     timestamp: datetime,
     period: str = "1h",
 ) -> Optional[StrategyReturnObservation]:
-    """Inner join: fetch the unique observation for a given (strategy, pair, timestamp, period).
+    """Inner join: fetch the unique obs-v2 observation for a given key.
 
     Returns the single matching observation, or None if no match exists.
-    The unique_strategy_return_observation constraint ensures at most one match.
-
-    Raises:
-        InvalidObservationError: if multiple observations match (constraint breach).
+    Legacy/quarantine rows (no obs-v2 provenance) are ignored.
     """
+    if period != "1h":
+        raise InvalidObservationError("Only 1h period is supported")
     obs = (
         StrategyReturnObservation.objects.filter(
             strategy_version_id=strategy_version_id,
             pair_id=pair_id,
             timestamp=timestamp,
             period=period,
+            observation_schema_version=OBS_SCHEMA_VERSION,
         )
         .order_by("timestamp")
     )

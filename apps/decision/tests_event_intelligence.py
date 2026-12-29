@@ -357,11 +357,20 @@ class Wave2CredibilityDivergenceCascadeTests(TestCase):
     def test_divergence_crowded_top_and_cascade_edges(self):
         now = datetime(2026, 11, 25, 12, 0, tzinfo=dt_timezone.utc)
         # Funding history with extreme high latest rate (95th+ percentile)
+        latest_event = datetime(2026, 11, 25, 8, 0, tzinfo=dt_timezone.utc)
         for i in range(30):
+            event_ts = latest_event - timedelta(hours=8 * (29 - i))
             FundingHistory.objects.create(
                 pair=self.btc,
-                timestamp=now - timedelta(hours=8 * (30 - i)),
+                timestamp=event_ts,
+                event_timestamp=event_ts,
+                collection_timestamp=event_ts + timedelta(minutes=5),
                 rate=Decimal('0.0001') if i < 29 else Decimal('0.0008'),
+                interval_hours=8,
+                source=self.account.exchange_id,
+                source_exchange=self.account.exchange_id,
+                status='OK',
+                schema_ingestion_version='funding-contract-v1',
             )
         OpenInterestHistory.objects.create(
             pair=self.btc, timestamp=now - timedelta(hours=24),

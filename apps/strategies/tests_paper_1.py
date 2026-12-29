@@ -24,6 +24,7 @@ from apps.strategies.models import (
     StrategyReturnObservation,
     StrategyVersion,
 )
+from apps.strategies.oos_test_helpers import make_sealed_source
 from apps.strategies.portfolio_alloc import InsufficientOverlapError
 from apps.strategies.portfolio_paper import (
     PortfolioPaperError,
@@ -43,28 +44,12 @@ class Paper1TestBase(TestCase):
             symbol='P1/USDT:USDT', exchange=self.account, base_asset='P1',
         )
         self.settings = SystemGlobalSettings.get_settings()
-        self.base_ts = datetime(
-            2026, 1, 1, 0, 0, tzinfo=datetime_timezone.utc
+        # Recent closed-bar grid: 30 bars ending 19h before now (fresh).
+        self.base_ts = (
+            datetime.now(datetime_timezone.utc).replace(
+                minute=0, second=0, microsecond=0
+            ) - timedelta(hours=48)
         )
-
-    def make_version(self, key):
-        strategy = Strategy.objects.create(key=key, name=key)
-        version = StrategyVersion.objects.create(
-            strategy=strategy, version_number=1, config_snapshot={},
-            status='PASSED',
-        )
-        BacktestResult.objects.create(
-            pair=self.pair, strategy=key, version=version,
-            engine_version=ResearchGate.ENGINE_VERSION, status='PASSED',
-            is_oos_positive=True, oos_trades=50,
-            oos_max_drawdown_pct=Decimal('5'),
-            oos_net_return_pct=Decimal('3'),
-            deflated_sharpe=Decimal('0.9682'),
-            deflated_sharpe_multiplicity=Decimal('0.9682'),
-            deflated_sharpe_trials=TRIALS_MULTIPLICITY,
-            data_end=self.base_ts,
-        )
-        return version
 
     def make_portfolio(self, name, max_weight='0.40'):
         return Portfolio.objects.create(
@@ -86,19 +71,6 @@ class Paper1TestBase(TestCase):
         portfolio.save(update_fields=['total_allocated_pct'])
         return memberships
 
-    def add_observations(self, version, values, reverse=False):
-        backtest = version.backtest_results.first()
-        indexes = list(range(len(values)))
-        if reverse:
-            indexes.reverse()
-        for i in indexes:
-            StrategyReturnObservation.objects.create(
-                strategy_version=version, backtest_result=backtest,
-                pair=self.pair, timestamp=self.base_ts + timedelta(hours=i),
-                period='1h', net_return=values[i],
-                equity_before=Decimal('100'), equity_after=Decimal('100'),
-            )
-
     def make_fixed_portfolio(
         self, name, prefix, *, reverse=False, zero=False,
         weights=('40.00', '30.00', '30.00'), max_weight='0.40', bars=30,
@@ -113,12 +85,6 @@ class Paper1TestBase(TestCase):
         drawdown from the 10400 peak to 10296 is exactly 1%.
         """
         portfolio = self.make_portfolio(name, max_weight=max_weight)
-        versions = [
-            self.make_version(f'{prefix}_a'),
-            self.make_version(f'{prefix}_b'),
-            self.make_version(f'{prefix}_c'),
-        ]
-        self.add_memberships(portfolio, versions, weights)
         values_a = [Decimal('0') for _ in range(bars)]
         values_b = [Decimal('0') for _ in range(bars)]
         values_c = [Decimal('0') for _ in range(bars)]
@@ -126,10 +92,21 @@ class Paper1TestBase(TestCase):
             values_a[0] = Decimal('0.10')
             values_a[28] = Decimal('-0.10')
             values_b[28] = Decimal('0.10')
-        for version, values in zip(
-            versions, (values_a, values_b, values_c)
+        timestamps = [
+            self.base_ts + timedelta(hours=i) for i in range(bars)
+        ]
+        versions = []
+        for suffix, values in zip(
+            ('a', 'b', 'c'), (values_a, values_b, values_c)
         ):
-            self.add_observations(version, values, reverse=reverse)
+            version, _result = make_sealed_source(
+                pair=self.pair,
+                strategy_key=f'{prefix}_{suffix}',
+                returns=values,
+                timestamps=timestamps,
+            )
+            versions.append(version)
+        self.add_memberships(portfolio, versions, weights)
         return portfolio, versions
 
     def db_counts(self):
@@ -142,9 +119,9 @@ class Paper1TestBase(TestCase):
         }
 
     def assert_fixed_snapshot(self, snapshot, prefix='paper'):
-        initial_ts = '2025-12-31T23:00:00+00:00'
-        first_bar_ts = '2026-01-01T00:00:00+00:00'
-        end_ts = '2026-01-02T05:00:00+00:00'
+        initial_ts = (self.base_ts - timedelta(hours=1)).isoformat()
+        first_bar_ts = self.base_ts.isoformat()
+        end_ts = (self.base_ts + timedelta(hours=29)).isoformat()
         self.assertEqual(snapshot['metrics'], {
             'deposit': '10000',
             'start_equity': 10000.0,

@@ -1,0 +1,190 @@
+{% extends 'base_app.html' %}
+{% block title %}Opportunity Ranking (preview) | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Unified Opportunity Ranking — preview</h1>
+            <p class="saas-page-sub">Исследовательский рейтинг возможностей из существующих источников: нормализация внутри классов, явные веса и объяснимость. Только чтение (GET), доступ только staff.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-warn">{{ formula_version }}</span>
+            <span class="ds-badge ds-badge-muted">не торговый сигнал</span>
+        </div>
+    </div>
+
+    <div class="ds-alert ds-alert-warning mb-3">
+        <strong>{{ formula_version }} (preview):</strong> математика и веса из
+        <code>UNIFIED_RANKING_SPEC_DRAFT.md</code>. Рейтинг не является вероятностью, не сравнивает классы между собой
+        и не заменяет ResearchGate/DSR. Строки с <strong>gate=0</strong> (STALE/MISSING/UNAVAILABLE) не входят в актуальный
+        рейтинг и показаны отдельно как исторические/непрошедшие проверку.
+    </div>
+
+    <!-- Summary -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-bar-chart me-1"></i>Сводка preview</span>
+            <span class="ds-badge ds-badge-muted">as_of: {{ as_of_text }} · N_min={{ n_min }}</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="ds-kpi-grid">
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Формула</div>
+                    <div class="ds-kpi-value" style="font-size:16px;">{{ formula_version }}</div>
+                    <div class="ds-kpi-meta">сумма весов: {{ weights_sum }}</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Кандидатов</div>
+                    <div class="ds-kpi-value">{{ candidates_total }}</div>
+                    <div class="ds-kpi-meta">из существующих источников</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Актуальных (gate=1)</div>
+                    <div class="ds-kpi-value">{{ active_total }}</div>
+                    <div class="ds-kpi-meta">допущены к сравнению внутри класса</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Исторических / gate=0</div>
+                    <div class="ds-kpi-value">{{ historical_total }}</div>
+                    <div class="ds-kpi-meta">STALE/MISSING/UNAVAILABLE</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Классов сопоставимости</div>
+                    <div class="ds-kpi-value">{{ classes_total }}</div>
+                    <div class="ds-kpi-meta">межклассовое сравнение запрещено</div>
+                </div>
+            </div>
+            {% if notes %}
+            <div class="ds-alert ds-alert-info mb-0 mt-2">
+                <strong>Ограничения источников:</strong> {{ notes|join:"; " }}
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Formula / weights -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-calculator me-1"></i>Математика и веса ({{ formula_version }})</span>
+            <span class="d-flex flex-wrap align-items-center gap-2">
+                {% if profile_info.active %}
+                <span class="ds-badge ds-badge-info">профиль v{{ profile_info.version }} · {{ profile_info.hash|slice:":12" }}</span>
+                {% elif profile_info.errors %}
+                <span class="ds-badge ds-badge-warn">активный профиль отклонён → spec default</span>
+                {% else %}
+                <span class="ds-badge ds-badge-muted">spec default ({{ profile_info.source }})</span>
+                {% endif %}
+                <a href="/config-profiles/" class="small">профили → /config-profiles/</a>
+            </span>
+        </div>
+        <div class="ds-card-body">
+            {% if profile_info.errors %}
+            <div class="ds-alert ds-alert-warning mb-2">Активный профиль не применён: {{ profile_info.errors|join:"; " }}. Использованы веса spec default.</div>
+            {% endif %}
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <div class="table-responsive">
+                        <table class="table table-sm ds-table align-middle mb-0">
+                            <thead><tr><th>Фактор</th><th>Код</th><th>Вес</th></tr></thead>
+                            <tbody>
+                            {% for w in weights_rows %}
+                            <tr>
+                                <td class="small">{{ w.label }}</td>
+                                <td class="small"><code>{{ w.code }}</code></td>
+                                <td class="num small">{{ w.weight_text }}</td>
+                            </tr>
+                            {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="col-lg-6 small">
+                    <p class="mb-2"><code>S = Σ_i w_i · r_i</code> по доступным факторам; <code>C = Σ_i w_i</code> по доступным факторам (confidence, 0..1); <code>RankScore = 100 · S · gate</code>.</p>
+                    <ul class="mb-0">
+                        <li>Нормализация — percentile rank внутри <code>class_id</code>; при размере когорты &lt; {{ n_min }} фактор <code>UNAVAILABLE</code>.</li>
+                        <li>Пропущенный фактор не подменяется нулём/средним и не перенормируется: вклад 0, <code>C</code> снижается.</li>
+                        <li><code>market_regime</code> всегда <code>UNAVAILABLE</code> до появления утверждённого regime-слоя.</li>
+                        <li>Свежесть: <code>r_fresh = clamp(1 − age_h / max_age_h, 0, 1)</code>; при <code>age_h &gt; max_age_h</code> <code>gate=0</code> (STALE).</li>
+                        <li>Риск манипуляции: <code>r = clamp(1 − 0.20·k, 0, 1)</code>, где k — число эвристических флагов Asset Risk (не подтверждённый факт); нет данных → <code>UNAVAILABLE</code>.</li>
+                        <li>Подтверждение: <code>r = min(1, max(k_src−1, 0)/2)</code>, где k_src — число независимых семейств источников по тому же символу/направлению в окне свежести.</li>
+                        <li>Волатильность — штраф (инверсия percentile) для Carry/Arbitrage; для Cross-sectional направление не утверждено → <code>UNAVAILABLE</code>.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Active ranking -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-trophy me-1"></i>Актуальный рейтинг по классам (gate=1)</span>
+            <span class="ds-badge ds-badge-muted">активных строк: {{ active_total }}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if active_total %}
+                {% for class in classes %}
+                    {% if class.active_count %}
+                    <div class="mb-3">
+                        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                            <span class="ds-badge ds-badge-info">{{ class.family_label }}</span>
+                            <code class="small">{{ class.class_id }}</code>
+                            <span class="ds-badge ds-badge-muted">активных: {{ class.active_count }} из {{ class.total }}</span>
+                            {% if class.cohort_below_min %}<span class="ds-badge ds-badge-warn">когорта &lt; {{ n_min }}: percentile-факторы UNAVAILABLE</span>{% endif %}
+                        </div>
+                        {% include "_ranking_table.html" with rows=class.active %}
+                    </div>
+                    {% endif %}
+                {% endfor %}
+            {% else %}
+            <div class="ds-alert ds-alert-warn mb-0">
+                Актуальных (gate=1) возможностей нет: все кандидаты устарели (STALE) или не имеют отметки времени.
+                Система не выдаёт ложный актуальный рейтинг; исторические/gated строки показаны ниже.
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Historical / gated -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-clock-history me-1"></i>Исторические / непрошедшие gate (gate=0)</span>
+            <span class="ds-badge ds-badge-muted">строк: {{ historical_total }}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if historical_total %}
+                {% for class in classes %}
+                    {% if class.historical_count %}
+                    <div class="mb-3">
+                        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                            <span class="ds-badge ds-badge-muted">{{ class.family_label }}</span>
+                            <code class="small">{{ class.class_id }}</code>
+                            <span class="ds-badge ds-badge-warn">gate=0: {{ class.historical_count }} из {{ class.total }}</span>
+                        </div>
+                        {% include "_ranking_table.html" with rows=class.historical %}
+                    </div>
+                    {% endif %}
+                {% endfor %}
+            {% else %}
+            <div class="text-muted-ds small">Исторических/gated строк нет.</div>
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Disclaimers -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-info-circle me-1"></i>Ограничения и определения</span>
+            <span class="ds-badge ds-badge-muted">preview research</span>
+        </div>
+        <div class="ds-card-body">
+            <ul class="small mb-0">
+                {% for n in source_notes %}<li>{{ n }}</li>{% endfor %}
+            </ul>
+        </div>
+    </div>
+
+</div>
+{% endblock %}

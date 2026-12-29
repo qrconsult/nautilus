@@ -35,6 +35,7 @@ def configure_sqlite(sender, connection, **kwargs):
         cursor.execute('PRAGMA journal_mode=WAL;')
         cursor.execute(f'PRAGMA busy_timeout={_busy_timeout_ms()};')
         cursor.execute('PRAGMA synchronous=NORMAL;')
+        cursor.execute('PRAGMA recursive_triggers=ON;')
 
 
 class CoreConfig(AppConfig):

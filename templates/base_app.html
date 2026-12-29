@@ -109,6 +109,46 @@
                 <span class="sb-label">Настройки</span>
             </a>
             {% if request.user.is_staff %}
+            <a href="/control/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'control' %}active{% endif %}" title="Control Center — состояние подсистем (read-only)">
+                <i class="bi bi-speedometer2"></i>
+                <span class="sb-label">Control Center</span>
+            </a>
+            <a href="/market-intelligence/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'market_intelligence' %}active{% endif %}" title="Market Intelligence — рыночная разведка (read-only)">
+                <i class="bi bi-compass"></i>
+                <span class="sb-label">Market Intelligence</span>
+            </a>
+            <a href="/data-quality/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'data_quality' %}active{% endif %}" title="Data Quality — надёжность и покрытие данных (read-only)">
+                <i class="bi bi-clipboard-pulse"></i>
+                <span class="sb-label">Data Quality</span>
+            </a>
+            <a href="/strategy-management/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'strategy_management' %}active{% endif %}" title="Strategy Management — каталог стратегий (read-only)">
+                <i class="bi bi-diagram-3"></i>
+                <span class="sb-label">Strategy Management</span>
+            </a>
+            <a href="/pump-hunter/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'pump_hunter' %}active{% endif %}" title="Pump Hunter — исследовательский контур (read-only)">
+                <i class="bi bi-lightning-charge"></i>
+                <span class="sb-label">Pump Hunter</span>
+            </a>
+            <a href="/asset-risk/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'asset_risk' %}active{% endif %}" title="Asset Risk — исследовательская оценка риска актива (read-only)">
+                <i class="bi bi-shield-exclamation"></i>
+                <span class="sb-label">Asset Risk</span>
+            </a>
+            <a href="/opportunity-ranking/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'opportunity_ranking' %}active{% endif %}" title="Opportunity Ranking — исследовательский preview рейтинга (read-only)">
+                <i class="bi bi-trophy"></i>
+                <span class="sb-label">Opportunity Ranking</span>
+            </a>
+            <a href="/config-profiles/{% if account %}?account_id={{ account.id }}{% endif %}" data-account-link
+               class="sb-link {% if nav_active == 'config_profiles' %}active{% endif %}" title="Config Profiles — версионируемые research-профили (staff)">
+                <i class="bi bi-layers"></i>
+                <span class="sb-label">Config Profiles</span>
+            </a>
             <a href="/admin/" class="sb-link" title="Администрирование">
                 <i class="bi bi-wrench-adjustable"></i>
                 <span class="sb-label">Админка</span>

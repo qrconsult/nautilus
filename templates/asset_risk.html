@@ -1,0 +1,335 @@
+{% extends 'base_app.html' %}
+{% block title %}Asset Risk | Nautilus{% endblock %}
+
+{% block content %}
+<div class="saas-page">
+
+    <div class="saas-page-header">
+        <div>
+            <h1 class="saas-page-title">Asset Risk — исследовательский контур (Scam / Rug / Honeypot)</h1>
+            <p class="saas-page-sub">Оценка риска актива на существующих рыночных данных. Эвристика не является подтверждённым фактом; контрактные/ончейн-источники не подключены. Только чтение (GET), доступ только staff.</p>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="ds-badge ds-badge-info">READ-ONLY</span>
+            <span class="ds-badge ds-badge-muted">не торговый сигнал</span>
+            <span class="ds-badge ds-badge-muted">порог свежести: {{ stale_after_hours }} ч</span>
+        </div>
+    </div>
+
+    <div class="ds-alert ds-alert-warning mb-3">
+        <strong>Границы контура:</strong> подтверждённые признаки (honeypot-симуляция, концентрация владения, ликвидность пула, права контракта)
+        в v0 недоступны — внешние API и on-chain данные не используются. Поэтому «подтверждённых признаков: 0» означает
+        <strong>отсутствие подтверждающих источников</strong>, а не безопасность актива. Отсутствие эвристических флагов — это
+        «недостаточно доказательств», а не «чисто».
+    </div>
+
+    <!-- Confirmed signs sources -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-shield-exclamation me-1"></i>Подтверждённые признаки (contract-level)</span>
+            <span class="ds-badge ds-badge-muted">подтверждено: {{ confirmed_count }} · источники не подключены</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive mb-2">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Источник подтверждения</th><th>Где хранится</th><th>Статус</th><th>Примечание</th></tr></thead>
+                    <tbody>
+                    {% for s in confirmed_sources %}
+                    <tr>
+                        <td><strong>{{ s.name }}</strong></td>
+                        <td class="small text-muted-ds">{{ s.storage }}</td>
+                        <td><span class="ds-badge {{ s.badge }}">{{ s.status }}</span></td>
+                        <td class="small text-muted-ds">{{ s.note }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small">
+                Пока ни один подтверждающий источник не подключён, страница не может выставить статус CONFIRMED.
+                Подозрительные признаки ниже — только эвристики по имеющимся рыночным данным.
+            </div>
+        </div>
+    </div>
+
+    <!-- Summary -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-bar-chart me-1"></i>Сводка по активам с событиями MoveEvent</span>
+            <span class="ds-badge ds-badge-muted">эвристики: {{ rules|length }} правил · всего флагов: {{ flags_total }}</span>
+        </div>
+        <div class="ds-card-body">
+            {% if assets_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: не удалось прочитать MoveEvent.</div>
+            {% else %}
+            <div class="ds-kpi-grid">
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Активов с событиями</div>
+                    <div class="ds-kpi-value">{{ counts.SUSPICIOUS|add:counts.INSUFFICIENT_EVIDENCE|add:counts.NO_DATA }}</div>
+                    <div class="ds-kpi-meta">уникальных symbol в MoveEvent</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Подозрительные признаки</div>
+                    <div class="ds-kpi-value">{{ counts.SUSPICIOUS }}</div>
+                    <div class="ds-kpi-meta">≥1 эвристический флаг; не доказательство</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Недостаточно доказательств</div>
+                    <div class="ds-kpi-value">{{ counts.INSUFFICIENT_EVIDENCE }}</div>
+                    <div class="ds-kpi-meta">данные есть, флагов нет; подтверждений нет</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Нет данных</div>
+                    <div class="ds-kpi-value">{{ counts.NO_DATA }}</div>
+                    <div class="ds-kpi-meta">событие без пригодных метрик</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Подтверждено (CONFIRMED)</div>
+                    <div class="ds-kpi-value">0</div>
+                    <div class="ds-kpi-meta">подтверждающие источники UNAVAILABLE</div>
+                </div>
+                <div class="ds-kpi">
+                    <div class="ds-kpi-label">Событий MoveEvent</div>
+                    <div class="ds-kpi-value">{{ events_total|default_if_none:"UNAVAILABLE" }}</div>
+                    <div class="ds-kpi-meta">{% if events_meta %}загружено для анализа: {{ events_meta.loaded }}{% if events_meta.truncated %} (ограничение выборки){% endif %}{% endif %}</div>
+                </div>
+            </div>
+            {% if not assets %}
+            <div class="ds-alert ds-alert-info mb-0">
+                Событий MoveEvent нет — оценки активов отсутствуют. Это «нет данных», а не «безопасно»/«подозрительно».
+            </div>
+            {% endif %}
+            {% endif %}
+        </div>
+    </div>
+
+    <!-- Heuristic rules -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-list-check me-1"></i>Эвристические правила (пороговые константы)</span>
+            <span class="ds-badge ds-badge-muted">не является подтверждением</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Код</th><th>Признак</th><th>Порог</th><th>Источник данных</th><th>Описание</th><th>Активов с флагом</th></tr></thead>
+                    <tbody>
+                    {% for r in rules %}
+                    <tr>
+                        <td class="small"><code>{{ r.code }}</code></td>
+                        <td><strong>{{ r.label }}</strong></td>
+                        <td class="small num">{{ r.threshold }}</td>
+                        <td class="small text-muted-ds">{{ r.source }}</td>
+                        <td class="small text-muted-ds">{{ r.description }}</td>
+                        <td class="num small">{{ r.flagged }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <div class="text-muted-ds small mt-2">
+                Пороги — презентационные константы исследования (см. apps/market_data/asset_risk.py) и не являются доказательством манипуляции.
+                Правило volume_spike вычисляется только в детальной проверке по выбранному символу.
+            </div>
+        </div>
+    </div>
+
+    <!-- Assets table -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-search me-1"></i>Активы (по агрегированным событиям)</span>
+            <span class="ds-badge ds-badge-muted">показано {{ assets_shown }} из {{ assets_filtered_total }} · до {{ assets_limit }} за раз; сначала с флагами</span>
+        </div>
+        <div class="ds-card-body">
+            <form method="get" action="/asset-risk/" class="d-flex flex-wrap gap-2 align-items-end mb-3">
+                <div>
+                    <label class="form-label small" for="arSymbol">Инструмент</label>
+                    <input id="arSymbol" name="symbol" value="{{ filters.symbol }}" class="form-control form-control-sm" placeholder="напр. BLESS/USDT:USDT">
+                </div>
+                <div>
+                    <label class="form-label small" for="arCategory">Категория</label>
+                    <select id="arCategory" name="category" class="form-select form-select-sm">
+                        <option value="">Все</option>
+                        <option value="SUSPICIOUS" {% if filters.category == 'SUSPICIOUS' %}selected{% endif %}>подозрительные признаки</option>
+                        <option value="INSUFFICIENT_EVIDENCE" {% if filters.category == 'INSUFFICIENT_EVIDENCE' %}selected{% endif %}>недостаточно доказательств</option>
+                        <option value="NO_DATA" {% if filters.category == 'NO_DATA' %}selected{% endif %}>нет данных</option>
+                    </select>
+                </div>
+                <button type="submit" class="ds-btn ds-btn-primary ds-btn-sm">Применить</button>
+                <a href="/asset-risk/" class="ds-btn ds-btn-sm">Сбросить</a>
+            </form>
+
+            {% if assets_error %}
+            <div class="ds-alert ds-alert-warning mb-0">UNAVAILABLE: источник MoveEvent недоступен.</div>
+            {% elif assets %}
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead>
+                    <tr>
+                        <th>Инструмент</th><th>Событий</th><th>Последнее</th><th>Мин. глубина</th>
+                        <th>Макс. спред</th><th>Мин. оборот</th><th>Макс. peak</th><th>Мин. drawdown</th>
+                        <th>Флаги (эвристика)</th><th>Категория</th><th></th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    {% for a in assets %}
+                    <tr>
+                        <td><strong>{{ a.symbol }}</strong></td>
+                        <td class="num small">{{ a.events }}</td>
+                        <td class="num small">{{ a.last_alert_text|default:"—" }}
+                            {% if a.freshness == 'STALE' %}<span class="ds-badge ds-badge-warn">STALE</span>{% endif %}
+                        </td>
+                        <td class="num small">{{ a.min_depth_text }}</td>
+                        <td class="num small">{{ a.max_spread_text }}</td>
+                        <td class="num small">{{ a.min_turnover_text }}</td>
+                        <td class="num small">{{ a.max_peak_text }}</td>
+                        <td class="num small">{{ a.min_drawdown_text }}</td>
+                        <td class="small">
+                            {% for f in a.flags %}
+                            <span class="ds-badge {{ f.badge }}" title="{{ f.value }} ({{ f.threshold }})">{{ f.code }}: {{ f.value }}</span>
+                            {% empty %}
+                            <span class="text-muted-ds">—</span>
+                            {% endfor %}
+                        </td>
+                        <td><span class="ds-badge {{ a.assessment.badge }}">{{ a.assessment.label }}</span></td>
+                        <td><a class="small" href="/asset-risk/?symbol={{ a.symbol|urlencode }}">детально</a></td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if assets_truncated %}
+            <div class="text-muted-ds small mt-1">Показаны первые {{ assets_limit }} из {{ assets_filtered_total }} отфильтрованных активов; уточните фильтр по инструменту или категории.</div>
+            {% endif %}
+            {% else %}
+            <div class="ds-alert ds-alert-info mb-0">Активов по текущему фильтру нет (нет данных для оценки).</div>
+            {% endif %}
+            <div class="text-muted-ds small mt-2">
+                Метрики — минимум/максимум по событиям MoveEvent (исторические наблюдения). Отсутствие флага не означает отсутствие риска.
+            </div>
+        </div>
+    </div>
+
+    <!-- Detail -->
+    {% if detail.requested %}
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-clipboard-data me-1"></i>Детальная проверка: {{ detail.symbol }}</span>
+            {% if detail.found %}
+            <span class="ds-badge {{ detail.assessment.badge }}">{{ detail.assessment.label }}</span>
+            {% else %}
+            <span class="ds-badge ds-badge-muted">NO_DATA</span>
+            {% endif %}
+        </div>
+        <div class="ds-card-body">
+            {% if not detail.found %}
+            <div class="ds-alert ds-alert-info mb-0">{{ detail.message|default:"Нет данных по инструменту." }}</div>
+            {% else %}
+            <div class="mb-2 small">
+                <span class="text-muted-ds">Итоговая категория детальной проверки:</span>
+                <span class="ds-badge {{ detail.assessment.badge }}">{{ detail.assessment.label }}</span>
+                <span class="text-muted-ds">· подтверждающие источники UNAVAILABLE (CONFIRMED недоступен)</span>
+            </div>
+
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <div class="ds-card h-100">
+                        <div class="ds-card-header"><span>Эвристические флаги</span><span class="ds-badge ds-badge-muted">{{ detail.flags|length }}</span></div>
+                        <div class="ds-card-body">
+                            {% if detail.flags %}
+                            <div class="table-responsive">
+                                <table class="table table-sm ds-table align-middle mb-0">
+                                    <thead><tr><th>Код</th><th>Значение</th><th>Порог</th><th>Источник</th></tr></thead>
+                                    <tbody>
+                                    {% for f in detail.flags %}
+                                    <tr>
+                                        <td><span class="ds-badge {{ f.badge }}">{{ f.code }}</span><div class="small text-muted-ds">{{ f.label }}</div></td>
+                                        <td class="num small">{{ f.value }}</td>
+                                        <td class="small num">{{ f.threshold }}</td>
+                                        <td class="small text-muted-ds">{{ f.source }}</td>
+                                    </tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+                            </div>
+                            {% else %}
+                            <div class="text-muted-ds small">Флагов нет — это недостаточно доказательств, а не «безопасно».</div>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="ds-card h-100">
+                        <div class="ds-card-header">
+                            <span>Свечи 1h (последние {{ detail.candles.bars|default:0 }} баров)</span>
+                            <span class="ds-badge ds-badge-muted">{{ detail.candles.freshness }}</span>
+                        </div>
+                        <div class="ds-card-body">
+                            {% if detail.candles.found %}
+                            <div class="table-responsive">
+                                <table class="table table-sm ds-table align-middle mb-0">
+                                    <tbody>
+                                    <tr><td class="small text-muted-ds">Последняя свеча</td><td class="num small">{{ detail.candles.last_text }}{% if detail.candles.stale %} <span class="ds-badge ds-badge-warn">STALE</span>{% endif %}</td></tr>
+                                    <tr><td class="small text-muted-ds">Возраст, ч</td><td class="num small">{{ detail.candles.age_hours|default_if_none:"—" }}</td></tr>
+                                    <tr><td class="small text-muted-ds">Волатильность (среднее |return|, 1h)</td><td class="num small">{{ detail.candles.metrics.volatility_text }}</td></tr>
+                                    <tr><td class="small text-muted-ds">Макс. просадка по close</td><td class="num small">{{ detail.candles.metrics.max_drawdown_text }}</td></tr>
+                                    <tr><td class="small text-muted-ds">Volume spike (max 24 / median prior)</td><td class="num small">{{ detail.candles.metrics.volume_spike_text }}</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                            {% else %}
+                            <div class="ds-alert ds-alert-info mb-0">{{ detail.candles.message }}</div>
+                            {% endif %}
+                            <div class="text-muted-ds small mt-2">{{ detail.candles.message }}</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            {% if detail.asset %}
+            <div class="mt-3 small">
+                <strong>События MoveEvent:</strong>
+                всего {{ detail.asset.events }} · завершено {{ detail.asset.finished }} · hit {{ detail.asset.hit }} · miss {{ detail.asset.miss }}
+                · последнее {{ detail.asset.last_alert_text|default:"—" }}
+                · глубина мин {{ detail.asset.min_depth_text }}
+                · спред макс {{ detail.asset.max_spread_text }}
+                · оборот мин {{ detail.asset.min_turnover_text }}
+                · peak {{ detail.asset.max_peak_text }}
+                · drawdown {{ detail.asset.min_drawdown_text }}
+            </div>
+            {% else %}
+            <div class="mt-3 small text-muted-ds">Событий MoveEvent по инструменту нет — оценка основана только на свечах (или данных нет).</div>
+            {% endif %}
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- Data sources -->
+    <div class="ds-card mb-3">
+        <div class="ds-card-header">
+            <span><i class="bi bi-activity me-1"></i>Доступность существующих источников</span>
+            <span class="ds-badge ds-badge-muted">SELECT-проверка; UNAVAILABLE/MISSING не маскируются</span>
+        </div>
+        <div class="ds-card-body">
+            <div class="table-responsive">
+                <table class="table table-sm ds-table align-middle mb-0">
+                    <thead><tr><th>Источник</th><th>Статус</th><th>Строк</th><th>Последние данные</th><th>Примечание</th></tr></thead>
+                    <tbody>
+                    {% for s in sources %}
+                    <tr>
+                        <td><strong>{{ s.name }}</strong></td>
+                        <td><span class="ds-badge {{ s.badge }}">{{ s.status }}</span></td>
+                        <td class="small num">{{ s.rows_text }}</td>
+                        <td class="num small">{{ s.last_text }}</td>
+                        <td class="small text-muted-ds">{{ s.note }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+</div>
+{% endblock %}

@@ -18,9 +18,16 @@ raise instead of being skipped or clipped.
 """
 
 import math
+from datetime import timedelta
 from decimal import Decimal, ROUND_FLOOR
 
-from apps.strategies.models import StrategyReturnObservation
+from django.utils import timezone
+
+from apps.strategies.b2_observations import (
+    B2QueryError,
+    load_b2_window,
+    resolve_b2_scope,
+)
 
 # D-G2-2 (decision record §8.2): module constants. Portfolio fields are
 # NOT added; accepted stage-A drift reconciliation stays untouched.
@@ -150,20 +157,74 @@ def weight_from_pct(pct):
     return (Decimal(pct) / 100).quantize(WEIGHT_QUANTUM)
 
 
-def aligned_return_series(version_id, lookback_bars=LOOKBACK_BARS,
-                          pair_id=None):
-    """Most recent ``lookback_bars`` 1h observations of a StrategyVersion,
-    ascending by timestamp. StrategyReturnObservation is the only source."""
-    qs = (
-        StrategyReturnObservation.objects
-        .filter(strategy_version_id=version_id, period='1h')
-        .order_by('-timestamp')
-    )
+_INSUFFICIENT_B2_CODES = {
+    'NO_VALIDATED_OBSERVATIONS', 'INCOMPLETE_WINDOW', 'INSUFFICIENT_WINDOW',
+    'INCOMPLETE_720_WINDOW',
+}
+_INVALID_B2_CODES = {
+    'PAIR_ID_AMBIGUOUS', 'MIXED_SOURCES', 'MIXED_PROVENANCE',
+    'PAIR_SCOPE_MISMATCH', 'PROVENANCE_HASH_MISMATCH',
+    'SOURCE_EVIDENCE_MISMATCH', 'INVALID_OBSERVATION',
+    'DUPLICATE_TIMESTAMP', 'OBSERVATION_NOT_HOUR_ALIGNED',
+    'END_TS_NOT_HOUR_ALIGNED', 'TIER_NOT_B2_ELIGIBLE',
+}
+
+
+def _map_b2_error(exc):
+    code = getattr(exc, 'code', '')
+    if code in _INSUFFICIENT_B2_CODES:
+        raise InsufficientOverlapError(str(exc)) from exc
+    if code in _INVALID_B2_CODES:
+        raise InvalidObservationError(str(exc)) from exc
+    raise exc
+
+
+def _window_args(lookback_bars):
+    if lookback_bars is None or lookback_bars >= LOOKBACK_BARS:
+        return {}
+    return {
+        'window_hours': int(lookback_bars),
+        'allow_research_window': True,
+    }
+
+
+def _resolved_pair_id(version_id, pair_id):
     if pair_id is not None:
-        qs = qs.filter(pair_id=pair_id)
-    rows = [(row.timestamp, row.net_return) for row in qs[:lookback_bars]]
-    rows.reverse()
-    return rows
+        return pair_id, None
+    try:
+        scope = resolve_b2_scope(version_id, pair_id=None)
+    except B2QueryError as exc:
+        _map_b2_error(exc)
+    return scope.pair_id, scope.source_result_id
+
+
+def aligned_return_series(version_id, lookback_bars=LOOKBACK_BARS,
+                          pair_id=None, *, now_utc=None, settings=None,
+                          approved_protocols=None):
+    """Validated contiguous 1h observation series of a StrategyVersion,
+    ascending by timestamp, via the strict B2 loader.
+
+    ``pair_id=None`` is resolved only when the version has exactly one pair;
+    multiple pairs fail closed. Default ``lookback_bars=720`` is the
+    math/PAPER snapshot mode: contiguous short history (30..720) is allowed
+    with actual window_hours and full_720=False inside the loader.
+    """
+    resolved_pair, source_result_id = _resolved_pair_id(version_id, pair_id)
+    kwargs = _window_args(lookback_bars)
+    try:
+        window = load_b2_window(
+            strategy_version_id=version_id,
+            pair_id=resolved_pair,
+            period='1h',
+            source_result_id=source_result_id,
+            now_utc=now_utc or timezone.now(),
+            settings=settings,
+            approved_protocols=approved_protocols,
+            **kwargs,
+        )
+    except B2QueryError as exc:
+        _map_b2_error(exc)
+    return list(zip(window.timestamps, window.values))
 
 
 def _series_map(series, label):
@@ -228,7 +289,8 @@ def ensure_correlation_allowed(r, threshold=CORRELATION_THRESHOLD,
 
 
 def validate_versions_correlation(versions, lookback_bars=LOOKBACK_BARS,
-                                  pair_id=None):
+                                  pair_id=None, *, now_utc=None, settings=None,
+                                  approved_protocols=None):
     """C-06/C-07 over all unordered participant pairs.
 
     ``versions`` may be unordered; the deterministic order is
@@ -238,9 +300,20 @@ def validate_versions_correlation(versions, lookback_bars=LOOKBACK_BARS,
     ordered = sorted(
         versions, key=lambda v: (v.strategy.key, v.version_number)
     )
+    if pair_id is None and ordered:
+        resolved_pairs = {
+            _resolved_pair_id(v.pk, None)[0] for v in ordered
+        }
+        if len(resolved_pairs) > 1:
+            raise InvalidObservationError(
+                'mixed pairs across versions: pair_id must be explicit'
+            )
+        pair_id = next(iter(resolved_pairs))
     series = {
         v.pk: aligned_return_series(
-            v.pk, lookback_bars=lookback_bars, pair_id=pair_id
+            v.pk, lookback_bars=lookback_bars, pair_id=pair_id,
+            now_utc=now_utc, settings=settings,
+            approved_protocols=approved_protocols,
         )
         for v in ordered
     }
@@ -318,8 +391,10 @@ def inverse_volatility_weights(sigmas, *, min_strategies, max_strategies,
 
 def m2_weights_from_versions(versions, *, min_strategies, max_strategies,
                              min_weight=CONST_WEIGHT_MIN, max_weight,
-                             lookback_bars=LOOKBACK_BARS, pair_id=None):
-    """M2 over StrategyVersions using B2-0 observations only.
+                             lookback_bars=LOOKBACK_BARS, pair_id=None,
+                             now_utc=None, settings=None,
+                             approved_protocols=None):
+    """M2 over StrategyVersions using strict B2-validated observations only.
 
     Each version's σ is computed on its own last `lookback_bars` 1h
     observations — M2 needs no cross-version alignment (no covariance).
@@ -332,7 +407,9 @@ def m2_weights_from_versions(versions, *, min_strategies, max_strategies,
     sigmas = []
     for v in ordered:
         series = aligned_return_series(
-            v.pk, lookback_bars=lookback_bars, pair_id=pair_id
+            v.pk, lookback_bars=lookback_bars, pair_id=pair_id,
+            now_utc=now_utc, settings=settings,
+            approved_protocols=approved_protocols,
         )
         sigmas.append(sample_volatility([value for _, value in series]))
     weights = inverse_volatility_weights(
@@ -371,35 +448,103 @@ def regularize_cov(cov, lam=COV_REG_LAMBDA):
     ]
 
 
-def aligned_observation_matrix(versions, lookback_bars=LOOKBACK_BARS,
-                               pair_id=None, with_timestamps=False):
-    """Inner join of 1h observations across all versions on exact UTC
-    timestamps. Returns (ordered_versions, rows) where each row is a tuple
-    of Decimal net_return values in deterministic version order
-    (strategy.key, version_number). Fail-closed on duplicate timestamps
-    within one version's series. With ``with_timestamps=True`` also returns
-    the aligned timestamp list as a third element."""
+def aligned_b2_windows(versions, lookback_bars=LOOKBACK_BARS,
+                       pair_id=None, *, now_utc=None, settings=None,
+                       approved_protocols=None, end_ts=None):
+    """Load strict B2 windows for all participants sharing one pair/end_ts.
+
+    Returns (ordered_versions, windows, timestamps, rows). All windows end at
+    the same ``end_ts`` (explicit or min latest valid timestamp); the common
+    timestamps are the exact contiguous tail intersection (full calendar grid
+    without gaps); fewer than MIN_COMMON_OBSERVATIONS fails closed.
+    """
     ordered = sorted(
         versions, key=lambda v: (v.strategy.key, v.version_number)
     )
-    maps = []
+    if not ordered:
+        return ordered, [], [], []
+    now = now_utc or timezone.now()
+    resolved = []
     for v in ordered:
-        series = aligned_return_series(
-            v.pk, lookback_bars=lookback_bars, pair_id=pair_id
+        resolved_pair, source_result_id = _resolved_pair_id(v.pk, pair_id)
+        resolved.append((resolved_pair, source_result_id))
+    pairs = {pair for pair, _ in resolved}
+    if len(pairs) > 1:
+        raise InvalidObservationError(
+            'mixed pairs across versions: pair_id must be explicit'
         )
-        mapping = {}
-        for ts, value in series:
-            if ts in mapping:
-                raise InvalidObservationError(
-                    f'duplicate observations for {v.strategy.key} at {ts}'
+    common_pair = next(iter(pairs))
+    kwargs = _window_args(lookback_bars)
+
+    def _load(win_end=None):
+        windows = []
+        for v, (_, source_result_id) in zip(ordered, resolved):
+            try:
+                window = load_b2_window(
+                    strategy_version_id=v.pk,
+                    pair_id=common_pair,
+                    period='1h',
+                    end_ts=win_end,
+                    source_result_id=source_result_id,
+                    now_utc=now,
+                    settings=settings,
+                    approved_protocols=approved_protocols,
+                    **kwargs,
                 )
-            mapping[ts] = value
-        maps.append(mapping)
-    common = set(maps[0])
-    for mapping in maps[1:]:
-        common &= set(mapping)
-    timestamps = sorted(common)
-    rows = [tuple(m[ts] for m in maps) for ts in timestamps]
+            except B2QueryError as exc:
+                _map_b2_error(exc)
+            windows.append(window)
+        return windows
+
+    windows = _load(end_ts)
+    if end_ts is None and windows:
+        common_end = min(w.end_ts for w in windows)
+        if any(w.end_ts != common_end for w in windows):
+            windows = _load(common_end)
+    timestamps = [ts for ts in windows[0].timestamps]
+    if windows:
+        maps = [
+            dict(zip(w.timestamps, w.values)) for w in windows
+        ]
+        for w in windows:
+            if w.end_ts != windows[0].end_ts:
+                raise InvalidObservationError('mixed end_ts across versions')
+        timestamps = sorted(
+            set(windows[0].timestamps).intersection(
+                *[set(w.timestamps) for w in windows[1:]]
+            )
+        )
+        if timestamps:
+            for a, b in zip(timestamps, timestamps[1:]):
+                if b - a != timedelta(hours=1):
+                    raise InvalidObservationError(
+                        'non-contiguous common observation grid'
+                    )
+        if len(timestamps) < MIN_COMMON_OBSERVATIONS:
+            raise InsufficientOverlapError(
+                f'only {len(timestamps)} common observations < '
+                f'{MIN_COMMON_OBSERVATIONS}'
+            )
+        rows = [tuple(m[ts] for m in maps) for ts in timestamps]
+    else:
+        rows = []
+    return ordered, windows, timestamps, rows
+
+
+def aligned_observation_matrix(versions, lookback_bars=LOOKBACK_BARS,
+                               pair_id=None, with_timestamps=False, *,
+                               now_utc=None, settings=None,
+                               approved_protocols=None, end_ts=None):
+    """Strict B2 inner join of 1h observations across all versions on exact
+    UTC timestamps. Returns (ordered_versions, rows) where each row is a tuple
+    of Decimal net_return values in deterministic version order
+    (strategy.key, version_number). With ``with_timestamps=True`` also returns
+    the aligned timestamp list as a third element."""
+    ordered, _windows, timestamps, rows = aligned_b2_windows(
+        versions, lookback_bars=lookback_bars, pair_id=pair_id,
+        now_utc=now_utc, settings=settings,
+        approved_protocols=approved_protocols, end_ts=end_ts,
+    )
     if with_timestamps:
         return ordered, rows, timestamps
     return ordered, rows
@@ -534,18 +679,28 @@ def min_variance_weights(cov_reg, *, min_strategies, max_strategies,
     return weights
 
 
-def _cov_from_versions(versions, lookback_bars, pair_id):
-    ordered, rows = aligned_observation_matrix(versions, lookback_bars, pair_id)
+def _cov_from_versions(versions, lookback_bars, pair_id, *, now_utc=None,
+                       settings=None, approved_protocols=None):
+    ordered, rows = aligned_observation_matrix(
+        versions, lookback_bars, pair_id,
+        now_utc=now_utc, settings=settings,
+        approved_protocols=approved_protocols,
+    )
     sigmas, cov = covariance_from_aligned(rows)
     return ordered, sigmas, regularize_cov(cov)
 
 
 def m3_erc_from_versions(versions, *, min_strategies, max_strategies,
                          min_weight=CONST_WEIGHT_MIN, max_weight,
-                         lookback_bars=LOOKBACK_BARS, pair_id=None):
-    """M3 ERC over StrategyVersions from B2-0 observations (aligned 1h
+                         lookback_bars=LOOKBACK_BARS, pair_id=None,
+                         now_utc=None, settings=None, approved_protocols=None):
+    """M3 ERC over StrategyVersions from strict B2 observations (aligned 1h
     inner join, ddof=0 covariance, Σ_reg = Σ + 1e-8·I). No DB writes."""
-    ordered, _, cov_reg = _cov_from_versions(versions, lookback_bars, pair_id)
+    ordered, _, cov_reg = _cov_from_versions(
+        versions, lookback_bars, pair_id,
+        now_utc=now_utc, settings=settings,
+        approved_protocols=approved_protocols,
+    )
     weights = erc_weights(
         cov_reg, min_strategies=min_strategies, max_strategies=max_strategies,
         min_weight=min_weight, max_weight=max_weight,
@@ -555,11 +710,17 @@ def m3_erc_from_versions(versions, *, min_strategies, max_strategies,
 
 def m4_min_variance_from_versions(versions, *, min_strategies, max_strategies,
                                   min_weight=CONST_WEIGHT_MIN, max_weight,
-                                  lookback_bars=LOOKBACK_BARS, pair_id=None):
+                                  lookback_bars=LOOKBACK_BARS, pair_id=None,
+                                  now_utc=None, settings=None,
+                                  approved_protocols=None):
     """M4 minimum variance over StrategyVersions (same Σ as M3).
     Box projection/clipping is NOT applied: bound violations raise
     ConstraintViolationError. No DB writes."""
-    ordered, _, cov_reg = _cov_from_versions(versions, lookback_bars, pair_id)
+    ordered, _, cov_reg = _cov_from_versions(
+        versions, lookback_bars, pair_id,
+        now_utc=now_utc, settings=settings,
+        approved_protocols=approved_protocols,
+    )
     weights = min_variance_weights(
         cov_reg, min_strategies=min_strategies, max_strategies=max_strategies,
         min_weight=min_weight, max_weight=max_weight,

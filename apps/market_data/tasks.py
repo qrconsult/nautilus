@@ -6,13 +6,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
 from decimal import Decimal
 
+from django.conf import settings
 from django.utils import timezone
 
 from apps.core.models import SystemHeartbeat
 from apps.core.build_info import build_details
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.accounts.models import UserTradingProfile, SystemGlobalSettings
-from apps.market_data.services import CryptoCollector
+from apps.market_data.services import CandleReadAttempt, CryptoCollector
 from apps.strategies.resolver import (
     evaluate_active_strategy,
     evaluate_active_strategy_multitf,
@@ -63,6 +64,57 @@ def _throttle_candle_request():
 
 
 logger = logging.getLogger(__name__)
+
+
+def _candle_writer_integration_enabled() -> bool:
+    return bool(getattr(settings, "MDF_CANDLE_WRITER_INTEGRATION_ENABLED", False))
+
+
+def _record_contract_candle_attempt(collector, pair, timeframe, attempt, *,
+                                    evaluation_time, collection_timestamp):
+    """Bounded scheduler helper for a structured Candle read attempt.
+
+    Excludes 12h and isolates failures per pair/timeframe; actual writes and
+    observation routing remain in the service/writer contract path.
+    """
+    if timeframe == '12h':
+        return 0
+    try:
+        save_attempt = getattr(collector, "save_candles_attempt", None)
+        if callable(save_attempt):
+            return save_attempt(
+                pair, timeframe, attempt,
+                evaluation_time=evaluation_time,
+                collection_timestamp=collection_timestamp,
+            )
+        rows = getattr(attempt, "rows", None)
+        if rows:
+            return collector.save_candles(
+                pair, timeframe, rows,
+                evaluation_time=evaluation_time,
+                collection_timestamp=collection_timestamp,
+            )
+        return 0
+    except Exception as exc:
+        logger.error(
+            "Contract candle attempt failed for %s %s: %s",
+            getattr(pair, "symbol", pair), timeframe, exc,
+        )
+        return 0
+
+
+def _record_contract_candle_failure(collector, pair, timeframe, exc, *,
+                                    evaluation_time, collection_timestamp):
+    """Route a contract-mode fetch exception to a READ_* observation."""
+    if timeframe == '12h':
+        return 0
+    reason = "READ_TIMEOUT" if isinstance(exc, TimeoutError) else "READ_ERROR"
+    attempt = CandleReadAttempt(rows=[], reason_code=reason, detail=str(exc))
+    return _record_contract_candle_attempt(
+        collector, pair, timeframe, attempt,
+        evaluation_time=evaluation_time,
+        collection_timestamp=collection_timestamp,
+    )
 
 
 def rotate_stale_proposals(
@@ -384,6 +436,8 @@ def run_market_data_scheduler(*, include_study=True):
     lease_details = lease.heartbeat_fields() if lease is not None else {}
 
     started = timezone.now()
+    use_contract_writer = _candle_writer_integration_enabled()
+    contract_evaluation_time = started if use_contract_writer else None
     accounts = ExchangeAccount.objects.filter(is_active=True)
     profiles = UserTradingProfile.objects.all()
     global_settings = SystemGlobalSettings.get_settings()
@@ -541,6 +595,8 @@ def run_market_data_scheduler(*, include_study=True):
             for tf_extra in ('1h', '4h', '12h', '1d'):
                 if tf_extra not in needed_tfs:
                     needed_tfs.append(tf_extra)
+        if use_contract_writer:
+            needed_tfs = [tf for tf in needed_tfs if tf != '12h']
 
         # 2. Метрики — из готового снимка, без запросов по каждой паре.
         # Здесь же решаем, какие свечи надо догрузить.
@@ -604,7 +660,10 @@ def run_market_data_scheduler(*, include_study=True):
 
             def _fetch(symbol, tf, limit):
                 _throttle_candle_request()
-                return _client_for_thread().fetch_ohlcv_rows(symbol, tf, limit)
+                client = _client_for_thread()
+                if use_contract_writer:
+                    return client.fetch_ohlcv_rows_attempt(symbol, tf, limit)
+                return client.fetch_ohlcv_rows(symbol, tf, limit)
 
             try:
                 with ThreadPoolExecutor(max_workers=MAX_CANDLE_WORKERS) as pool:
@@ -615,15 +674,35 @@ def run_market_data_scheduler(*, include_study=True):
                     for future in as_completed(futures):
                         pair, tf = futures[future]
                         try:
-                            rows = future.result()
+                            result = future.result()
                         except Exception as exc:
                             logger.warning("Свечи %s %s не загружены: %s", pair.symbol, tf, exc)
+                            if use_contract_writer:
+                                try:
+                                    _record_contract_candle_failure(
+                                        collector, pair, tf, exc,
+                                        evaluation_time=contract_evaluation_time,
+                                        collection_timestamp=timezone.now(),
+                                    )
+                                except Exception as obs_exc:
+                                    logger.error("Свечи %s %s наблюдение не записано: %s", pair.symbol, tf, obs_exc)
                             continue
                         # Пишем сразу, пока следующая пачка ещё грузится: память
                         # держит одну пару, а не весь цикл.
-                        if rows:
+                        if use_contract_writer:
                             try:
-                                collector.save_candles(pair, tf, rows)
+                                _record_contract_candle_attempt(
+                                    collector, pair, tf, result,
+                                    evaluation_time=contract_evaluation_time,
+                                    collection_timestamp=timezone.now(),
+                                )
+                            except Exception as exc:
+                                # Одна пара не должна ронять весь цикл и
+                                # оставлять heartbeat в состоянии «идёт».
+                                logger.error("Свечи %s %s не сохранены: %s", pair.symbol, tf, exc)
+                        elif result:
+                            try:
+                                collector.save_candles(pair, tf, result)
                             except Exception as exc:
                                 # Одна пара не должна ронять весь цикл и
                                 # оставлять heartbeat в состоянии «идёт».

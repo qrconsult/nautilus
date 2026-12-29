@@ -1,6 +1,7 @@
 import uuid
 
 from django.db import models
+from django.db.models import F, Q
 from apps.exchanges.models import TradingPair
 
 from .orderbook_execution import EXECUTION_STATUSES
@@ -23,17 +24,93 @@ class Candle(models.Model):
     low = models.DecimalField(max_digits=18, decimal_places=8)
     close = models.DecimalField(max_digits=18, decimal_places=8)
     volume = models.DecimalField(max_digits=24, decimal_places=8)
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    collection_timestamp = models.DateTimeField(null=True, blank=True)
+    source_exchange = models.CharField(max_length=32, null=True, blank=True)
+    status = models.CharField(
+        max_length=8,
+        choices=[('OK', 'OK')],
+        null=True,
+        blank=True,
+    )
+    schema_ingestion_version = models.CharField(max_length=32, null=True, blank=True)
 
     class Meta:
         verbose_name = "Свеча (OHLCV)"
         verbose_name_plural = "Свечи (OHLCV)"
         unique_together = ('pair', 'timeframe', 'timestamp')
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__isnull=True) | Q(status='OK'),
+                name='chk_candle_status',
+            ),
+            models.CheckConstraint(
+                condition=Q(event_timestamp__isnull=True) | Q(timestamp=F('event_timestamp')),
+                name='chk_candle_ts_mirror',
+            ),
+            models.UniqueConstraint(
+                fields=('pair', 'timeframe', 'event_timestamp'),
+                condition=(
+                    Q(status='OK')
+                    & Q(event_timestamp__isnull=False)
+                    & Q(collection_timestamp__isnull=False)
+                    & Q(source_exchange__isnull=False)
+                    & Q(schema_ingestion_version__isnull=False)
+                ),
+                name='uniq_candle_trusted_id',
+            ),
+        ]
         indexes = [
             models.Index(fields=['pair', 'timeframe', '-timestamp']),
+            models.Index(fields=['pair', 'timeframe', '-event_timestamp'], name='idx_candle_event_ts'),
+            models.Index(fields=['pair', 'timeframe', 'status', '-event_timestamp'], name='idx_candle_status_scope'),
+            models.Index(fields=['source_exchange', 'schema_ingestion_version', '-collection_timestamp'], name='idx_candle_source_ver'),
         ]
 
     def __str__(self):
         return f"{self.pair.symbol} [{self.timeframe}] {self.timestamp} Close={self.close}"
+
+
+class CandleObservation(models.Model):
+    STATUS_CHOICES = [('MISSING', 'MISSING'), ('ERROR', 'ERROR')]
+    TIMEFRAME_CHOICES = [
+        ('5m', '5 минут'), ('15m', '15 минут'), ('1h', '1 час'),
+        ('4h', '4 часа'), ('1d', '1 день'),
+    ]
+
+    pair = models.ForeignKey(
+        TradingPair, on_delete=models.PROTECT, related_name='candle_observations'
+    )
+    timeframe = models.CharField(max_length=8, choices=TIMEFRAME_CHOICES)
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    collection_timestamp = models.DateTimeField()
+    source_exchange = models.CharField(max_length=32, null=True, blank=True)
+    status = models.CharField(max_length=8, choices=STATUS_CHOICES)
+    schema_ingestion_version = models.CharField(max_length=32, null=True, blank=True)
+    reason_code = models.CharField(max_length=64, null=True, blank=True)
+    detail = models.TextField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = "Наблюдение Candle (MISSING/ERROR)"
+        verbose_name_plural = "Наблюдения Candle (MISSING/ERROR)"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=['MISSING', 'ERROR']),
+                name='chk_candle_obs_status',
+            ),
+            models.CheckConstraint(
+                condition=Q(timeframe__in=['5m', '15m', '1h', '4h', '1d']),
+                name='chk_candle_obs_timeframe',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['pair', 'timeframe', '-event_timestamp'], name='idx_candle_obs_scope'),
+            models.Index(fields=['pair', 'timeframe', 'status', '-event_timestamp'], name='idx_candle_obs_status'),
+            models.Index(fields=['source_exchange', '-collection_timestamp'], name='idx_candle_obs_source'),
+        ]
+
+    def __str__(self):
+        return f"{self.pair.symbol} [{self.timeframe}] {self.status} {self.collection_timestamp}"
 
 
 class DerivativesMetric(models.Model):
@@ -41,11 +118,30 @@ class DerivativesMetric(models.Model):
     Метрики деривативов: Funding Rate и Open Interest (OI).
     Ядро альфы системы: отслеживание перегретости позиций и ликвидаций.
     """
+    STATUS_CHOICES = [
+        ('OK', 'OK'),
+        ('PARTIAL', 'PARTIAL'),
+        ('MISSING', 'MISSING'),
+        ('ERROR', 'ERROR'),
+    ]
+    FIELD_STATUS_CHOICES = [
+        ('OK', 'OK'),
+        ('MISSING', 'MISSING'),
+        ('ERROR', 'ERROR'),
+        ('NOT_APPLICABLE', 'NOT_APPLICABLE'),
+    ]
+
     pair = models.ForeignKey(TradingPair, on_delete=models.CASCADE, related_name='metrics')
     timestamp = models.DateTimeField(db_index=True)
-    funding_rate = models.DecimalField(max_digits=12, decimal_places=8, help_text="Текущая ставка финансирования (например: 0.0001 = 0.01%)")
+    funding_rate = models.DecimalField(
+        max_digits=12, decimal_places=8, null=True, blank=True,
+        help_text="Текущая ставка финансирования (например: 0.0001 = 0.01%)",
+    )
     predicted_funding_rate = models.DecimalField(max_digits=12, decimal_places=8, null=True, blank=True)
-    open_interest = models.DecimalField(max_digits=24, decimal_places=4, help_text="Открытый интерес в контрактах/монетах")
+    open_interest = models.DecimalField(
+        max_digits=24, decimal_places=4, null=True, blank=True,
+        help_text="Открытый интерес в контрактах/монетах",
+    )
     open_interest_usd = models.DecimalField(max_digits=24, decimal_places=2, null=True, blank=True, help_text="OI в долларовом эквиваленте")
     mark_price = models.DecimalField(max_digits=18, decimal_places=8, null=True, blank=True)
     spot_price = models.DecimalField(
@@ -56,17 +152,176 @@ class DerivativesMetric(models.Model):
         null=True, blank=True, db_index=True,
         help_text="Момент следующего funding-расчета на бирже (UTC)",
     )
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    collection_timestamp = models.DateTimeField(null=True, blank=True)
+    source_exchange = models.CharField(max_length=32, null=True, blank=True)
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, null=True, blank=True,
+    )
+    funding_status = models.CharField(
+        max_length=16, choices=FIELD_STATUS_CHOICES, null=True, blank=True,
+    )
+    oi_status = models.CharField(
+        max_length=16, choices=FIELD_STATUS_CHOICES, null=True, blank=True,
+    )
+    mark_status = models.CharField(
+        max_length=16, choices=FIELD_STATUS_CHOICES, null=True, blank=True,
+    )
+    spot_status = models.CharField(
+        max_length=16, choices=FIELD_STATUS_CHOICES, null=True, blank=True,
+    )
+    schema_ingestion_version = models.CharField(max_length=32, null=True, blank=True)
+    reason_code = models.CharField(max_length=64, null=True, blank=True)
+    detail = models.TextField(null=True, blank=True)
 
     class Meta:
         verbose_name = "Метрика деривативов (Funding & OI)"
         verbose_name_plural = "Метрики деривативов (Funding & OI)"
         unique_together = ('pair', 'timestamp')
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | Q(status__in=['OK', 'PARTIAL', 'MISSING', 'ERROR'])
+                ),
+                name='chk_deriv_status',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(event_timestamp__isnull=True)
+                    | Q(timestamp=F('event_timestamp'))
+                ),
+                name='chk_deriv_ts_mirror',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | Q(collection_timestamp__isnull=False)
+                ),
+                name='chk_deriv_collection',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (
+                        Q(funding_status__isnull=False)
+                        & Q(funding_status__in=[
+                            'OK', 'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(oi_status__isnull=False)
+                        & Q(oi_status__in=[
+                            'OK', 'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(mark_status__isnull=False)
+                        & Q(mark_status__in=[
+                            'OK', 'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(spot_status__isnull=False)
+                        & Q(spot_status__in=[
+                            'OK', 'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                    )
+                ),
+                name='chk_deriv_field_statuses',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(funding_status='OK') & Q(funding_rate__isnull=False))
+                    | (
+                        Q(funding_status__in=[
+                            'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(funding_rate__isnull=True)
+                        & Q(predicted_funding_rate__isnull=True)
+                    )
+                ),
+                name='chk_deriv_funding_val_status',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(oi_status='OK') & Q(open_interest__isnull=False))
+                    | (
+                        Q(oi_status__in=[
+                            'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(open_interest__isnull=True)
+                        & Q(open_interest_usd__isnull=True)
+                    )
+                ),
+                name='chk_deriv_oi_val_status',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(mark_status='OK') & Q(mark_price__isnull=False))
+                    | (
+                        Q(mark_status__in=[
+                            'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(mark_price__isnull=True)
+                    )
+                ),
+                name='chk_deriv_mark_val_status',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(spot_status='OK') & Q(spot_price__isnull=False))
+                    | (
+                        Q(spot_status__in=[
+                            'MISSING', 'ERROR', 'NOT_APPLICABLE',
+                        ])
+                        & Q(spot_price__isnull=True)
+                    )
+                ),
+                name='chk_deriv_spot_val_status',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | Q(status__in=['MISSING', 'ERROR'])
+                    | (
+                        Q(event_timestamp__isnull=False)
+                        & Q(collection_timestamp__isnull=False)
+                        & Q(source_exchange__isnull=False)
+                        & Q(schema_ingestion_version__isnull=False)
+                    )
+                ),
+                name='chk_deriv_ok_provenance',
+            ),
+            models.UniqueConstraint(
+                fields=('pair', 'event_timestamp'),
+                condition=(
+                    Q(status__in=['OK', 'PARTIAL'])
+                    & Q(event_timestamp__isnull=False)
+                    & Q(collection_timestamp__isnull=False)
+                    & Q(source_exchange__isnull=False)
+                    & Q(schema_ingestion_version__isnull=False)
+                ),
+                name='uniq_deriv_trusted_id',
+            ),
+        ]
         indexes = [
             models.Index(fields=['pair', '-timestamp']),
+            models.Index(fields=['pair', '-event_timestamp'], name='idx_deriv_event_ts'),
+            models.Index(fields=['pair', 'status', '-event_timestamp'], name='idx_deriv_status_scope'),
+            models.Index(fields=['source_exchange', 'schema_ingestion_version', '-collection_timestamp'], name='idx_deriv_source_ver'),
         ]
 
     def __str__(self):
-        return f"{self.pair.symbol} {self.timestamp} FR={self.funding_rate*100:.4f}% OI=${self.open_interest_usd or 0:,.0f}"
+        fr_text = (
+            f"{self.funding_rate * 100:.4f}%"
+            if self.funding_rate is not None
+            else "—"
+        )
+        oi_text = (
+            f"${self.open_interest_usd:,.0f}"
+            if self.open_interest_usd is not None
+            else "—"
+        )
+        return f"{self.pair.symbol} {self.timestamp} FR={fr_text} OI={oi_text}"
 
 
 class FundingHistory(models.Model):
@@ -76,39 +331,182 @@ class FundingHistory(models.Model):
     Используется для честного бэктеста и carry-сканера: именно эти ставки
     биржа фактически начисляет/списывает на расчётных границах.
     """
+    STATUS_CHOICES = [('OK', 'OK'), ('MISSING', 'MISSING'), ('ERROR', 'ERROR')]
+
     pair = models.ForeignKey(TradingPair, on_delete=models.CASCADE, related_name='funding_history')
     timestamp = models.DateTimeField(db_index=True, help_text="Момент расчёта funding (UTC)")
-    rate = models.DecimalField(max_digits=14, decimal_places=10)
+    rate = models.DecimalField(max_digits=14, decimal_places=10, null=True, blank=True)
     interval_hours = models.PositiveSmallIntegerField(default=8)
     source = models.CharField(max_length=32, blank=True)
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    collection_timestamp = models.DateTimeField(null=True, blank=True)
+    source_exchange = models.CharField(max_length=32, null=True, blank=True)
+    status = models.CharField(max_length=8, choices=STATUS_CHOICES, null=True, blank=True)
+    schema_ingestion_version = models.CharField(max_length=32, null=True, blank=True)
+    reason_code = models.CharField(max_length=64, null=True, blank=True)
+    detail = models.TextField(null=True, blank=True)
 
     class Meta:
         verbose_name = "История Funding"
         verbose_name_plural = "История Funding"
         unique_together = ('pair', 'timestamp')
-        indexes = [models.Index(fields=['pair', '-timestamp'])]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__isnull=True) | Q(status__in=['OK', 'MISSING', 'ERROR']),
+                name='chk_funding_status',
+            ),
+            models.CheckConstraint(
+                condition=Q(event_timestamp__isnull=True) | Q(timestamp=F('event_timestamp')),
+                name='chk_funding_ts_mirror',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(status='OK') & Q(rate__isnull=False))
+                    | (Q(status__in=['MISSING', 'ERROR']) & Q(rate__isnull=True))
+                ),
+                name='chk_funding_rate_status',
+            ),
+            models.CheckConstraint(
+                condition=Q(status__isnull=True) | Q(collection_timestamp__isnull=False),
+                name='chk_funding_collection',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(interval_hours__gte=1) & Q(interval_hours__lte=24))
+                ),
+                name='chk_funding_interval',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | Q(status__in=['MISSING', 'ERROR'])
+                    | (
+                        Q(event_timestamp__isnull=False)
+                        & Q(collection_timestamp__isnull=False)
+                        & Q(source_exchange__isnull=False)
+                        & Q(schema_ingestion_version__isnull=False)
+                    )
+                ),
+                name='chk_funding_ok_provenance',
+            ),
+            models.UniqueConstraint(
+                fields=('pair', 'event_timestamp'),
+                condition=(
+                    Q(status='OK')
+                    & Q(event_timestamp__isnull=False)
+                    & Q(collection_timestamp__isnull=False)
+                    & Q(source_exchange__isnull=False)
+                    & Q(schema_ingestion_version__isnull=False)
+                ),
+                name='uniq_funding_trusted_id',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['pair', '-timestamp']),
+            models.Index(fields=['pair', '-event_timestamp'], name='idx_funding_event_ts'),
+            models.Index(fields=['pair', 'status', '-event_timestamp'], name='idx_funding_status_scope'),
+            models.Index(fields=['source_exchange', 'schema_ingestion_version', '-collection_timestamp'], name='idx_funding_source_ver'),
+        ]
 
     def __str__(self):
-        return f"{self.pair.symbol} {self.timestamp} FR={self.rate*100:.4f}%"
+        rate_text = f"{self.rate * 100:.4f}%" if self.rate is not None else "—"
+        return f"{self.pair.symbol} {self.timestamp} FR={rate_text}"
 
 
 class OpenInterestHistory(models.Model):
     """Исторические снимки открытого интереса с привязкой к паре и бирже."""
+    STATUS_CHOICES = [('OK', 'OK'), ('MISSING', 'MISSING'), ('ERROR', 'ERROR')]
+
     pair = models.ForeignKey(TradingPair, on_delete=models.CASCADE, related_name='oi_history')
     timestamp = models.DateTimeField(db_index=True)
-    open_interest = models.DecimalField(max_digits=24, decimal_places=4, default=0)
+    open_interest = models.DecimalField(
+        max_digits=24, decimal_places=4, null=True, blank=True,
+    )
     open_interest_usd = models.DecimalField(max_digits=24, decimal_places=2, null=True, blank=True)
     mark_price = models.DecimalField(max_digits=18, decimal_places=8, null=True, blank=True)
     source = models.CharField(max_length=32, blank=True)
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    collection_timestamp = models.DateTimeField(null=True, blank=True)
+    source_exchange = models.CharField(max_length=32, null=True, blank=True)
+    status = models.CharField(
+        max_length=8, choices=STATUS_CHOICES, null=True, blank=True,
+    )
+    schema_ingestion_version = models.CharField(max_length=32, null=True, blank=True)
+    reason_code = models.CharField(max_length=64, null=True, blank=True)
+    detail = models.TextField(null=True, blank=True)
 
     class Meta:
         verbose_name = "История Open Interest"
         verbose_name_plural = "История Open Interest"
         unique_together = ('pair', 'timestamp')
-        indexes = [models.Index(fields=['pair', '-timestamp'])]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__isnull=True) | Q(status__in=['OK', 'MISSING', 'ERROR']),
+                name='chk_oi_status',
+            ),
+            models.CheckConstraint(
+                condition=Q(event_timestamp__isnull=True) | Q(timestamp=F('event_timestamp')),
+                name='chk_oi_ts_mirror',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | (Q(status='OK') & Q(open_interest__isnull=False))
+                    | (
+                        Q(status__in=['MISSING', 'ERROR'])
+                        & Q(open_interest__isnull=True)
+                        & Q(open_interest_usd__isnull=True)
+                        & Q(mark_price__isnull=True)
+                    )
+                ),
+                name='chk_oi_value_status',
+            ),
+            models.CheckConstraint(
+                condition=Q(status__isnull=True) | Q(collection_timestamp__isnull=False),
+                name='chk_oi_collection',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status__isnull=True)
+                    | Q(status__in=['MISSING', 'ERROR'])
+                    | (
+                        Q(event_timestamp__isnull=False)
+                        & Q(collection_timestamp__isnull=False)
+                        & Q(source_exchange__isnull=False)
+                        & Q(schema_ingestion_version__isnull=False)
+                    )
+                ),
+                name='chk_oi_ok_provenance',
+            ),
+            models.UniqueConstraint(
+                fields=('pair', 'event_timestamp'),
+                condition=(
+                    Q(status='OK')
+                    & Q(event_timestamp__isnull=False)
+                    & Q(collection_timestamp__isnull=False)
+                    & Q(source_exchange__isnull=False)
+                    & Q(schema_ingestion_version__isnull=False)
+                ),
+                name='uniq_oi_trusted_id',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['pair', '-timestamp']),
+            models.Index(fields=['pair', '-event_timestamp'], name='idx_oi_event_ts'),
+            models.Index(fields=['pair', 'status', '-event_timestamp'], name='idx_oi_status_scope'),
+            models.Index(fields=['source_exchange', 'schema_ingestion_version', '-collection_timestamp'], name='idx_oi_source_ver'),
+        ]
 
     def __str__(self):
-        return f"{self.pair.symbol} {self.timestamp} OI=${self.open_interest_usd or 0:,.0f}"
+        if self.open_interest_usd is not None:
+            oi_text = f"OI=${self.open_interest_usd:,.0f}"
+        elif self.open_interest is not None:
+            oi_text = f"OI={self.open_interest:,.4f}"
+        else:
+            oi_text = "OI=—"
+        return f"{self.pair.symbol} {self.timestamp} {oi_text}"
 
 
 class CarrySnapshot(models.Model):
