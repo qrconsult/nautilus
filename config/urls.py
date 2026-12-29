@@ -69,6 +69,9 @@ from apps.core.spa_shell import (
     api_spa_mi_asset_risk,
     api_spa_mi_regime,
     api_spa_desk_agent_context,
+    api_spa_desk_events,
+    api_spa_desk_risk_calc,
+    api_spa_mi_morning_brief,
 )
 from apps.core.strategy_management import strategy_management_view
 from apps.market_data.reliability import data_quality_view
@@ -158,5 +161,8 @@ urlpatterns = [
     path('api/spa/mi/asset-risk/', api_spa_mi_asset_risk, name='api_spa_mi_asset_risk'),
     path('api/spa/mi/regime/', api_spa_mi_regime, name='api_spa_mi_regime'),
     path('api/spa/desk/agent-context/', api_spa_desk_agent_context, name='api_spa_desk_agent_context'),
+    path('api/spa/desk/events/', api_spa_desk_events, name='api_spa_desk_events'),
+    path('api/spa/desk/risk-calc/', api_spa_desk_risk_calc, name='api_spa_desk_risk_calc'),
+    path('api/spa/mi/morning-brief/', api_spa_mi_morning_brief, name='api_spa_mi_morning_brief'),
     path('', root_view, name='home'),
 ]

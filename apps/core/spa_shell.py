@@ -6,12 +6,13 @@ no collectors, no network, no execution actions and no secret exposure.
 from __future__ import annotations
 
 from datetime import date, datetime, timezone as dt_timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import logging
 import math
 
 from django.contrib.auth.decorators import login_required
+from django.db.models import Q
 from django.http import HttpResponseNotFound, JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
@@ -902,6 +903,9 @@ def spa_shell_view(request, mode="market"):
         "miRegimeUrl": "/api/spa/mi/regime/",
         "terminalChartUrl": "/api/terminal/chart/",
         "deskAgentContextUrl": "/api/spa/desk/agent-context/",
+        "deskEventsUrl": "/api/spa/desk/events/",
+        "deskRiskCalcUrl": "/api/spa/desk/risk-calc/",
+        "miMorningBriefUrl": "/api/spa/mi/morning-brief/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -1485,3 +1489,411 @@ def api_spa_desk_agent_context(request):
             ),
         )
     )
+
+
+def _parse_positive_decimal(value):
+    """Parse a positive finite Decimal; returns (value|None, error|None)."""
+    if value is None or str(value).strip() == "":
+        return None, "MISSING"
+    try:
+        parsed = Decimal(str(value).strip().replace(",", "."))
+    except (InvalidOperation, ValueError):
+        return None, "INVALID"
+    if not parsed.is_finite() or parsed <= 0:
+        return None, "INVALID"
+    return parsed, None
+
+
+def _desk_macro_terms():
+    return (
+        "macro", "fed", "cpi", "inflation", "interest rate",
+        "геополит", "ставка", "инфляц",
+    )
+
+
+def _desk_events(pair, from_dt, to_dt, limit):
+    """SELECT-only KnowledgeChunk event lookup; returns (events, ok)."""
+    symbol = str(getattr(pair, "symbol", "") or "")
+    base_asset = str(getattr(pair, "base_asset", "") or "")
+    terms = [term for term in (symbol, base_asset) if term]
+    terms.extend(_desk_macro_terms())
+    filters = Q(published_at__isnull=False)
+    if from_dt is not None:
+        filters &= Q(published_at__gte=from_dt)
+    if to_dt is not None:
+        filters &= Q(published_at__lte=to_dt)
+    text_filter = Q()
+    for term in terms:
+        text_filter |= (
+            Q(title__icontains=term)
+            | Q(text__icontains=term)
+            | Q(category__icontains=term)
+        )
+    filters &= text_filter
+    try:
+        rows = list(
+            KnowledgeChunk.objects.filter(filters)
+            .order_by("published_at", "id")[:limit]
+        )
+    except Exception as exc:  # noqa: BLE001 - degrade safely, never fabricate
+        logger.warning("SPA desk events unavailable: %s", exc)
+        return [], False
+    events = [
+        {
+            "id": str(getattr(item, "pk", "")),
+            "timestamp": getattr(item, "published_at", None),
+            "title": getattr(item, "title", "") or getattr(item, "doc_id", ""),
+            "source_type": getattr(item, "category", "") or getattr(item, "source", ""),
+            "symbol": symbol or None,
+        }
+        for item in rows
+    ]
+    events.sort(
+        key=lambda item: (
+            item["timestamp"].isoformat()
+            if isinstance(item["timestamp"], datetime) else ""
+        )
+    )
+    return events, True
+
+
+@login_required
+@require_GET
+def api_spa_desk_events(request):
+    now_utc = _now_utc()
+    symbol = (request.GET.get("symbol") or "").strip()
+    if not symbol:
+        return _error_envelope_response(
+            now_utc, 400, "Укажите symbol.", "MISSING_SYMBOL",
+        )
+    from_dt, from_error = _parse_context_timestamp(
+        request.GET.get("from_ts"),
+    )
+    if from_error:
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный from_ts.", "INVALID_FROM_TS",
+        )
+    to_dt, to_error = _parse_context_timestamp(request.GET.get("to_ts"))
+    if to_error:
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный to_ts.", "INVALID_TO_TS",
+        )
+    if from_dt is not None and to_dt is not None and from_dt > to_dt:
+        return _error_envelope_response(
+            now_utc, 400, "from_ts больше to_ts.", "INVALID_RANGE",
+        )
+    raw_limit = request.GET.get("limit")
+    try:
+        limit = int(raw_limit) if raw_limit is not None else 20
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(limit, 50))
+    pair = _resolve_request_pair(request, symbol)
+    if pair is None:
+        return _error_envelope_response(
+            now_utc, 404, "Инструмент не найден.", "PAIR_NOT_FOUND",
+        )
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    events, events_ok = _desk_events(pair, from_dt, to_dt, limit)
+    if not events_ok:
+        data_state = "UNAVAILABLE"
+    elif events:
+        data_state = "FRESH"
+    else:
+        data_state = "NO_SIGNAL"
+    data = {
+        "symbol": symbol,
+        "from_ts": from_dt.isoformat() if from_dt is not None else None,
+        "to_ts": to_dt.isoformat() if to_dt is not None else None,
+        "limit": limit,
+        "events": events,
+        "events_count": len(events),
+        "events_available": events_ok,
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state=data_state,
+            signal_state="OBSERVED" if events else "UNAVAILABLE",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
+        )
+    )
+
+
+def _risk_calc_payload(
+    account, pair, side, entry, stop, take_profit, risk_pct, policy,
+):
+    def invalid(reason):
+        return {
+            "valid": False,
+            "reason": reason,
+            "symbol": getattr(pair, "symbol", None),
+            "side": side,
+            "entry_price": entry,
+            "stop_loss": stop,
+            "take_profit": take_profit,
+            "risk_usd": None,
+            "stop_distance_pct": None,
+            "position_notional_usd": None,
+            "position_qty": None,
+            "rr_ratio": None,
+            "fees_usd": None,
+            "fees_pct": None,
+            "balances_used_usd": None,
+            "entry_locked_for_open_positions": True,
+        }
+
+    if stop == entry:
+        return invalid("ZERO_STOP_DISTANCE")
+    if side == "LONG" and stop >= entry:
+        return invalid("INVALID_LONG_STOP")
+    if side == "SHORT" and stop <= entry:
+        return invalid("INVALID_SHORT_STOP")
+    balance = getattr(account, "balance_usdt", None)
+    try:
+        balance_dec = Decimal(balance) if balance is not None else None
+    except (TypeError, ValueError, ArithmeticError):
+        balance_dec = None
+    if balance_dec is None or not balance_dec.is_finite() or balance_dec <= 0:
+        return invalid("UNAVAILABLE_BALANCE")
+    stop_distance = abs(entry - stop)
+    if stop_distance <= 0:
+        return invalid("ZERO_STOP_DISTANCE")
+    policy_risk_pct = getattr(policy, "max_risk_per_trade_pct", None)
+    risk_pct_used = risk_pct
+    if risk_pct_used is None and policy_risk_pct is not None:
+        try:
+            risk_pct_used = Decimal(policy_risk_pct)
+        except (TypeError, ValueError, ArithmeticError):
+            risk_pct_used = None
+    if risk_pct_used is None:
+        return invalid("UNAVAILABLE_RISK_PCT")
+    risk_usd = balance_dec * risk_pct_used / Decimal("100")
+    stop_distance_pct = stop_distance / entry * Decimal("100")
+    if stop_distance_pct <= 0:
+        return invalid("ZERO_STOP_DISTANCE")
+    position_notional = risk_usd / (stop_distance_pct / Decimal("100"))
+    policy_max_position_pct = getattr(policy, "max_position_pct", None)
+    if policy_max_position_pct is not None:
+        try:
+            max_pct = Decimal(policy_max_position_pct)
+        except (TypeError, ValueError, ArithmeticError):
+            max_pct = None
+        if max_pct is not None and max_pct > 0:
+            max_notional = balance_dec * max_pct / Decimal("100")
+            if position_notional > max_notional:
+                position_notional = max_notional
+    if position_notional <= 0 or not position_notional.is_finite():
+        return invalid("ZERO_STOP_DISTANCE")
+    position_qty = position_notional / entry
+    rr_ratio = None
+    if take_profit is not None and stop_distance > 0:
+        reward = abs(take_profit - entry)
+        rr_ratio = reward / stop_distance
+    fees_usd = Decimal("0")
+    fees_pct = Decimal("0")
+    return {
+        "valid": True,
+        "reason": None,
+        "symbol": getattr(pair, "symbol", None),
+        "side": side,
+        "entry_price": entry,
+        "stop_loss": stop,
+        "take_profit": take_profit,
+        "risk_usd": risk_usd,
+        "stop_distance_pct": stop_distance_pct,
+        "position_notional_usd": position_notional,
+        "position_qty": position_qty,
+        "rr_ratio": rr_ratio,
+        "fees_usd": fees_usd,
+        "fees_pct": fees_pct,
+        "fees_estimated": False,
+        "balances_used_usd": balance_dec,
+        "risk_pct_used": risk_pct_used,
+        "entry_locked_for_open_positions": True,
+    }
+
+
+@login_required
+@require_GET
+def api_spa_desk_risk_calc(request):
+    now_utc = _now_utc()
+    symbol = (request.GET.get("symbol") or "").strip()
+    if not symbol:
+        return _error_envelope_response(
+            now_utc, 400, "Укажите symbol.", "MISSING_SYMBOL",
+        )
+    side = (request.GET.get("side") or "").strip().upper()
+    if side not in ("LONG", "SHORT"):
+        return _error_envelope_response(
+            now_utc, 400, "side должен быть LONG или SHORT.", "INVALID_SIDE",
+        )
+    entry, entry_error = _parse_positive_decimal(
+        request.GET.get("entry_price"),
+    )
+    if entry_error:
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный entry_price.", "INVALID_ENTRY",
+        )
+    stop, stop_error = _parse_positive_decimal(
+        request.GET.get("stop_loss"),
+    )
+    if stop_error:
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный stop_loss.", "INVALID_STOP",
+        )
+    take_profit = None
+    raw_take_profit = request.GET.get("take_profit")
+    if raw_take_profit not in (None, ""):
+        take_profit, tp_error = _parse_positive_decimal(raw_take_profit)
+        if tp_error:
+            return _error_envelope_response(
+                now_utc, 400, "Некорректный take_profit.", "INVALID_TP",
+            )
+    risk_pct = None
+    raw_risk_pct = request.GET.get("risk_pct")
+    if raw_risk_pct not in (None, ""):
+        risk_pct, risk_error = _parse_positive_decimal(raw_risk_pct)
+        if risk_error or risk_pct > Decimal("100"):
+            return _error_envelope_response(
+                now_utc, 400, "Некорректный risk_pct.", "INVALID_RISK_PCT",
+            )
+    pair = _resolve_request_pair(request, symbol)
+    if pair is None:
+        return _error_envelope_response(
+            now_utc, 404, "Инструмент не найден.", "PAIR_NOT_FOUND",
+        )
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    policy = _safe(
+        lambda: RiskSettings.objects.filter(is_active=True)
+        .order_by("-pk").first(),
+        None, "risk_settings",
+    )
+    _accounts, account = _resolve_accounts(request)
+    result = _risk_calc_payload(
+        account, pair, side, entry, stop, take_profit, risk_pct, policy,
+    )
+    data = {
+        **result,
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    if not result["valid"]:
+        data_state = "UNAVAILABLE"
+        if result["reason"] in (
+            "ZERO_STOP_DISTANCE", "INVALID_LONG_STOP",
+            "INVALID_SHORT_STOP",
+        ):
+            data_state = "PARTIAL"
+    else:
+        data_state = "FRESH"
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state=data_state,
+            signal_state="OBSERVED" if result["valid"] else "UNAVAILABLE",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
+        )
+    )
+
+
+@login_required
+@require_GET
+def api_spa_mi_morning_brief(request):
+    now_utc = _now_utc()
+    if not request.user.is_staff:
+        return _staff_forbidden_response(now_utc)
+    timeframe = request.GET.get("timeframe") or "1h"
+    if timeframe not in SPA_MI_REGIME_TIMEFRAMES:
+        return _error_envelope_response(
+            now_utc, 400, "Неподдерживаемый timeframe.", "INVALID_TIMEFRAME",
+        )
+    symbol = (request.GET.get("symbol") or "").strip()
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    pair = _resolve_request_pair(request, symbol) if symbol else None
+    regime = None
+    if pair is not None:
+        assessment = _safe(
+            lambda: load_regime_assessment(
+                pair, timeframe=timeframe, evaluation_time=now_utc,
+            ),
+            None, "morning_regime",
+        )
+        if assessment is not None:
+            regime = _safe(
+                lambda: assessment.to_dict(), None, "morning_regime",
+            )
+    asset_risk = None
+    if pair is not None:
+        risk_assessment = _safe(
+            lambda: load_asset_risk_assessment(
+                pair, evaluation_time=now_utc,
+            ),
+            None, "morning_asset_risk",
+        )
+        if risk_assessment is not None:
+            asset_risk = _safe(
+                lambda: risk_assessment.to_dict(), None,
+                "morning_asset_risk",
+            )
+    ranking = _safe(
+        lambda: build_ranking(now=now_utc), None, "morning_ranking",
+    )
+    top_opportunities = []
+    ranking_is_current = False
+    if isinstance(ranking, dict):
+        ranking_is_current = bool(ranking.get("ranking_is_current"))
+        rows = ranking.get("rows") or []
+        active_rows = [row for row in rows if row.get("gate") == 1]
+        for row in (active_rows or rows)[:5]:
+            top_opportunities.append({
+                "symbol": row.get("symbol"),
+                "opportunity_score": row.get("opportunity_score"),
+                "signal_data_state": row.get("signal_data_state"),
+                "gate": row.get("gate"),
+            })
+    knowledge_chunks = _safe(
+        lambda: KnowledgeChunk.objects.count(), 0, "morning_knowledge",
+    )
+    data = {
+        "symbol": symbol or None,
+        "timeframe": timeframe,
+        "system_health": system_health,
+        "regime": regime,
+        "asset_risk": asset_risk,
+        "unknown_is_not_safe": True,
+        "top_opportunities": top_opportunities,
+        "ranking_is_current": ranking_is_current,
+        "knowledge_chunks_total": knowledge_chunks,
+        "age_seconds": 0,
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    data_state = "FRESH" if system_health.get("state") == "HEALTHY" else "PARTIAL"
+    if system_health.get("state") in (None, "UNAVAILABLE"):
+        data_state = "UNAVAILABLE"
+    payload = _envelope(
+        True,
+        data,
+        system_health=system_health,
+        data_state=data_state,
+        signal_state="OBSERVED" if top_opportunities else "UNAVAILABLE",
+        evaluation_time=now_utc,
+        reasons=system_health.get("reasons") or (),
+    )
+    payload["meta"]["age_seconds"] = 0
+    return JsonResponse(payload)

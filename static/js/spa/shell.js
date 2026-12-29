@@ -22,7 +22,10 @@
         miAssetRiskUrl: "/api/spa/mi/asset-risk/",
         miRegimeUrl: "/api/spa/mi/regime/",
         terminalChartUrl: "/api/terminal/chart/",
-        deskAgentContextUrl: "/api/spa/desk/agent-context/"
+        deskAgentContextUrl: "/api/spa/desk/agent-context/",
+        deskEventsUrl: "/api/spa/desk/events/",
+        deskRiskCalcUrl: "/api/spa/desk/risk-calc/",
+        miMorningBriefUrl: "/api/spa/mi/morning-brief/"
     };
     var elements = {};
     var replayActive = false;
@@ -35,6 +38,13 @@
     var proposalLevels = [];
     var keptLevels = {};
     var levelLines = {};
+    var rangePickActive = false;
+    var rangePickTimes = [];
+    var eventsController = null;
+    var currentEventsToken = 0;
+    var riskController = null;
+    var currentRiskToken = 0;
+    var pollTimer = null;
 
     function parseConfig() {
         var node = document.getElementById("spaConfig");
@@ -51,6 +61,9 @@
                 if (typeof parsed.miRegimeUrl === "string") config.miRegimeUrl = parsed.miRegimeUrl;
                 if (typeof parsed.terminalChartUrl === "string") config.terminalChartUrl = parsed.terminalChartUrl;
                 if (typeof parsed.deskAgentContextUrl === "string") config.deskAgentContextUrl = parsed.deskAgentContextUrl;
+                if (typeof parsed.deskEventsUrl === "string") config.deskEventsUrl = parsed.deskEventsUrl;
+                if (typeof parsed.deskRiskCalcUrl === "string") config.deskRiskCalcUrl = parsed.deskRiskCalcUrl;
+                if (typeof parsed.miMorningBriefUrl === "string") config.miMorningBriefUrl = parsed.miMorningBriefUrl;
             }
         } catch (exc) {
             config = config;
@@ -546,6 +559,9 @@
         if (elements.deskBar) elements.deskBar.hidden = false;
         if (elements.deskTools) elements.deskTools.hidden = !isDesk;
         if (elements.agentPanel) elements.agentPanel.hidden = !isDesk;
+        if (elements.eventsPanel) elements.eventsPanel.hidden = !isDesk;
+        if (elements.riskCalcPanel) elements.riskCalcPanel.hidden = !isDesk;
+        if (elements.morningBriefBox) elements.morningBriefBox.hidden = currentMode !== "market";
         if (elements.chartContainer) {
             if (isDesk) elements.chartContainer.hidden = false;
             else elements.chartContainer.hidden = true;
@@ -689,6 +705,7 @@
             if (replayIndex > loadedBars.length) replayIndex = loadedBars.length;
             applyReplayData();
             drawKeptLevels();
+            subscribeRangePick();
             if (chartHandle.timeScale && typeof chartHandle.timeScale === "function") {
                 chartHandle.timeScale().fitContent();
             }
@@ -1009,6 +1026,299 @@
         }
     }
 
+    function setRangeBadge(from, to) {
+        if (!elements.chartRangeBadge) return;
+        if (from === undefined || from === null || to === undefined || to === null) {
+            elements.chartRangeBadge.hidden = true;
+            elements.chartRangeBadge.textContent = "RANGE: UNAVAILABLE";
+            elements.chartRangeBadge.className = "ds-badge ds-badge-muted";
+            return;
+        }
+        elements.chartRangeBadge.hidden = false;
+        elements.chartRangeBadge.textContent = "RANGE: " + from + " — " + to;
+        elements.chartRangeBadge.className = "ds-badge ds-badge-long";
+    }
+
+    function toggleRangePick() {
+        if (!chartHandle || typeof chartHandle.subscribeClick !== "function") {
+            showStale("Выделение диапазона недоступно: график не поддерживает клики.");
+            return;
+        }
+        rangePickActive = !rangePickActive;
+        rangePickTimes = [];
+        if (elements.chartRangePickBtn) {
+            elements.chartRangePickBtn.className = "spa-mini-btn" + (rangePickActive ? " active" : "");
+        }
+        if (rangePickActive) {
+            showStale("Режим выделения: кликните 2 бара на графике.");
+        } else {
+            showStale(null);
+        }
+    }
+
+    function subscribeRangePick() {
+        if (!chartHandle || typeof chartHandle.subscribeClick !== "function") return;
+        chartHandle.subscribeClick(function (param) {
+            if (!rangePickActive) return;
+            var time = param && param.time !== undefined && param.time !== null ? Number(param.time) : null;
+            if (time === null) return;
+            rangePickTimes.push(time);
+            if (rangePickTimes.length < 2) return;
+            var sorted = rangePickTimes.slice().sort(function (a, b) { return a - b; });
+            var fromTs = sorted[0];
+            var toTs = sorted[sorted.length - 1];
+            if (elements.agentFrom) elements.agentFrom.value = String(fromTs);
+            if (elements.agentTo) elements.agentTo.value = String(toTs);
+            setRangeBadge(fromTs, toTs);
+            rangePickActive = false;
+            rangePickTimes = [];
+            if (elements.chartRangePickBtn) elements.chartRangePickBtn.className = "spa-mini-btn";
+            showStale(null);
+            loadDeskEvents(fromTs, toTs);
+        });
+    }
+
+    function eventEpoch(event) {
+        if (!event || !event.timestamp) return null;
+        var parsed = Date.parse(event.timestamp);
+        if (!isFinite(parsed)) return null;
+        return Math.floor(parsed / 1000);
+    }
+
+    function nearestBarTime(epoch) {
+        if (!loadedBars.length || epoch === null) return null;
+        for (var i = 0; i < loadedBars.length; i += 1) {
+            if (Number(loadedBars[i].time) >= epoch) return Number(loadedBars[i].time);
+        }
+        return null;
+    }
+
+    function renderDeskEvents(payload, token) {
+        var box = elements.eventsList;
+        if (!box) return;
+        clearNode(box);
+        var data = payload && payload.data ? payload.data : null;
+        var events = data && data.events ? data.events : [];
+        if (!data || data.events_available === false) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        if (!events.length) {
+            box.appendChild(badge("NO_SIGNAL", "ds-badge-muted"));
+            return;
+        }
+        for (var i = 0; i < events.length; i += 1) {
+            var event = events[i] || {};
+            var item = createEl("div", "spa-item");
+            item.appendChild(createEl("div", "", (event.timestamp || "UNAVAILABLE") + " · " + (event.source_type || "UNAVAILABLE")));
+            item.appendChild(createEl("div", "", event.title || "UNAVAILABLE"));
+            box.appendChild(item);
+        }
+        if (token !== requestToken) return;
+        if (chartSeries && typeof chartSeries.setMarkers === "function") {
+            var markers = [];
+            for (var m = 0; m < events.length; m += 1) {
+                var epoch = eventEpoch(events[m]);
+                var time = nearestBarTime(epoch);
+                if (time === null) continue;
+                markers.push({
+                    time: time,
+                    position: "aboveBar",
+                    color: "#2563eb",
+                    shape: "circle",
+                    text: String(events[m].title || "").slice(0, 40)
+                });
+            }
+            try {
+                chartSeries.setMarkers(markers);
+            } catch (exc) {
+                markers = [];
+            }
+        }
+    }
+
+    function loadDeskEvents(fromTs, toTs) {
+        if (!config.deskEventsUrl || !currentSymbol) {
+            renderDeskEvents(null, requestToken);
+            return Promise.resolve();
+        }
+        var reqSymbol = currentSymbol;
+        var reqToken = ++currentEventsToken;
+        var token = requestToken;
+        if (eventsController) {
+            try { eventsController.abort(); } catch (exc) { eventsController = null; }
+        }
+        eventsController = new AbortController();
+        var url = withQuery(config.deskEventsUrl, {
+            symbol: reqSymbol,
+            from_ts: fromTs,
+            to_ts: toTs,
+            limit: 20,
+            account_id: currentAccountId
+        });
+        return requestJson(url, eventsController.signal).then(function (result) {
+            if (reqToken !== currentEventsToken || reqSymbol !== currentSymbol || token !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderDeskEvents(null, token);
+                return;
+            }
+            renderDeskEvents(result.payload, token);
+        }).catch(function (err) {
+            if (reqToken !== currentEventsToken || reqSymbol !== currentSymbol) return;
+            if (err && err.name === "AbortError") return;
+            renderDeskEvents(null, token);
+        });
+    }
+
+    function renderRiskCalc(data) {
+        var box = elements.riskCalcResult;
+        if (!box) return;
+        clearNode(box);
+        if (!data) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        if (data.valid === false) {
+            box.appendChild(badge(String(data.reason || "INVALID"), "ds-badge-warn"));
+            box.appendChild(createEl("div", "", "Расчёт недоступен. Позиция не рассчитана."));
+            return;
+        }
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Notional USD", data.position_notional_usd);
+        addCell(grid, "Quantity", data.position_qty);
+        addCell(grid, "Risk USD", data.risk_usd);
+        addCell(grid, "Stop distance %", data.stop_distance_pct);
+        addCell(grid, "R:R", data.rr_ratio === undefined || data.rr_ratio === null ? "NOT_APPLICABLE" : data.rr_ratio);
+        addCell(grid, "Fees $", data.fees_usd === undefined || data.fees_usd === null ? "UNAVAILABLE" : "$" + data.fees_usd);
+        addCell(grid, "Fees %", data.fees_pct === undefined || data.fees_pct === null ? "UNAVAILABLE" : data.fees_pct + "%");
+        addCell(grid, "Entry locked", data.entry_locked_for_open_positions ? "YES" : "NO");
+        box.appendChild(grid);
+    }
+
+    function runRiskCalc() {
+        if (!config.deskRiskCalcUrl) {
+            renderRiskCalc(null);
+            return;
+        }
+        if (!currentSymbol) {
+            renderRiskCalc({ valid: false, reason: "UNAVAILABLE_SYMBOL" });
+            return;
+        }
+        var reqSymbol = currentSymbol;
+        var reqToken = ++currentRiskToken;
+        if (riskController) {
+            try { riskController.abort(); } catch (exc) { riskController = null; }
+        }
+        riskController = new AbortController();
+        var url = withQuery(config.deskRiskCalcUrl, {
+            symbol: reqSymbol,
+            side: elements.riskSide ? elements.riskSide.value : "LONG",
+            entry_price: elements.riskEntry ? elements.riskEntry.value : "",
+            stop_loss: elements.riskStop ? elements.riskStop.value : "",
+            take_profit: elements.riskTp ? elements.riskTp.value : "",
+            risk_pct: elements.riskPct ? elements.riskPct.value : "",
+            account_id: currentAccountId
+        });
+        requestJson(url, riskController.signal).then(function (result) {
+            if (reqToken !== currentRiskToken || reqSymbol !== currentSymbol) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderRiskCalc(null);
+                return;
+            }
+            renderRiskCalc(result.payload.data || null);
+        }).catch(function (err) {
+            if (reqToken !== currentRiskToken || reqSymbol !== currentSymbol) return;
+            if (err && err.name === "AbortError") return;
+            renderRiskCalc(null);
+        });
+    }
+
+    function renderMorningBrief(payload, token) {
+        var box = elements.morningBriefContent;
+        if (!box) return;
+        if (token !== requestToken) return;
+        clearNode(box);
+        if (!payload || payload.ok === false || !payload.data) {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        var data = payload.data;
+        var meta = payload.meta || {};
+        var age = meta.age_seconds !== undefined && meta.age_seconds !== null ? meta.age_seconds : data.age_seconds;
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "System", meta.system_state || "UNAVAILABLE");
+        addCell(grid, "Data state", meta.data_state || "UNAVAILABLE");
+        addCell(grid, "Age seconds", age === undefined || age === null ? "UNAVAILABLE" : age);
+        addCell(grid, "Age status", age !== undefined && age !== null && Number(age) > 60 ? "STALE" : "CURRENT");
+        addCell(grid, "Symbol", data.symbol || "NOT_APPLICABLE");
+        addCell(grid, "Regime", data.regime && data.regime.state ? data.regime.state : "UNAVAILABLE");
+        addCell(grid, "Risk", data.asset_risk && data.asset_risk.risk_level ? data.asset_risk.risk_level : "UNAVAILABLE");
+        addCell(grid, "UNKNOWN != SAFE", data.unknown_is_not_safe === false ? "NO" : "YES");
+        box.appendChild(grid);
+        var opportunities = data.top_opportunities || [];
+        if (opportunities.length) {
+            var rows = [];
+            for (var i = 0; i < opportunities.length; i += 1) {
+                var row = opportunities[i] || {};
+                rows.push((row.symbol || "UNAVAILABLE") + " · score=" + (row.opportunity_score === undefined || row.opportunity_score === null ? "UNAVAILABLE" : row.opportunity_score) + " · " + (row.signal_data_state || "UNAVAILABLE"));
+            }
+            addList(box, rows);
+        } else {
+            box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+        }
+    }
+
+    function loadMorningBrief(token, controller) {
+        if (!config.miMorningBriefUrl) {
+            renderMorningBrief(null, token);
+            return Promise.resolve();
+        }
+        var url = withQuery(config.miMorningBriefUrl, {
+            symbol: currentSymbol || "",
+            timeframe: currentTimeframe
+        });
+        return requestJson(url, controller.signal).then(function (result) {
+            if (token !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderMorningBrief(null, token);
+                return;
+            }
+            renderMorningBrief(result.payload, token);
+        }).catch(function (err) {
+            if (token !== requestToken) return;
+            if (err && err.name === "AbortError") return;
+            renderMorningBrief(null, token);
+        });
+    }
+
+    function setPollingStatus(active) {
+        if (!elements.pollingStatus) return;
+        elements.pollingStatus.textContent = active ? "POLLING ACTIVE" : "PAUSED (HIDDEN)";
+        elements.pollingStatus.className = "ds-badge " + (active ? "ds-badge-long" : "ds-badge-muted");
+    }
+
+    function handleVisibilityChange() {
+        if (document.hidden) {
+            setPollingStatus(false);
+            return;
+        }
+        setPollingStatus(true);
+        loadMode(currentMode);
+    }
+
+    function startPolling() {
+        if (pollTimer !== null) return;
+        setPollingStatus(!document.hidden);
+        pollTimer = window.setInterval(function () {
+            if (document.hidden) {
+                setPollingStatus(false);
+                return;
+            }
+            setPollingStatus(true);
+            loadMode(currentMode);
+        }, 30000);
+    }
+
     function renderForbiddenNotice(title) {
         var section = addSection(title);
         var grid = createEl("div", "spa-grid");
@@ -1022,7 +1332,8 @@
         var signal = controller.signal;
         var overviewPromise = config.miOverviewUrl ? requestJson(config.miOverviewUrl, signal) : Promise.resolve(null);
         var opportunitiesPromise = config.miOpportunitiesUrl ? requestJson(config.miOpportunitiesUrl, signal) : Promise.resolve(null);
-        return Promise.all([overviewPromise, opportunitiesPromise]).then(function (results) {
+        var briefPromise = loadMorningBrief(token, controller);
+        return Promise.all([overviewPromise, opportunitiesPromise, briefPromise]).then(function (results) {
             if (token !== requestToken) return;
             var overviewResult = results[0];
             var opportunitiesResult = results[1];
@@ -1086,6 +1397,11 @@
             } else {
                 showChartPlaceholder("График: UNAVAILABLE");
             }
+            var eventsFrom = elements.agentFrom && elements.agentFrom.value ? elements.agentFrom.value : null;
+            var eventsTo = elements.agentTo && elements.agentTo.value ? elements.agentTo.value : null;
+            if (!eventsFrom && loadedBars.length) eventsFrom = loadedBars[0].time;
+            if (!eventsTo && loadedBars.length) eventsTo = loadedBars[loadedBars.length - 1].time;
+            loadDeskEvents(eventsFrom, eventsTo);
             if (regimeResult && regimeResult.payload && regimeResult.payload.ok !== false && regimeResult.payload.data) {
                 renderRegimeSection(regimeResult.payload.data);
             } else {
@@ -1274,6 +1590,13 @@
         if (elements.agentAskBtn) {
             elements.agentAskBtn.addEventListener("click", askAgent);
         }
+        if (elements.chartRangePickBtn) {
+            elements.chartRangePickBtn.addEventListener("click", toggleRangePick);
+        }
+        if (elements.riskCalcBtn) {
+            elements.riskCalcBtn.addEventListener("click", runRiskCalc);
+        }
+        document.addEventListener("visibilitychange", handleVisibilityChange);
         window.addEventListener("popstate", function () {
             navigate(modeFromLocation(), false);
         });
@@ -1314,6 +1637,21 @@
             agentResultBox: document.getElementById("spaAgentResultBox"),
             proposalsList: document.getElementById("spaAgentProposalsList"),
             savedLevelsList: document.getElementById("spaSavedLevelsList"),
+            chartRangePickBtn: document.getElementById("spaChartRangePickBtn"),
+            chartRangeBadge: document.getElementById("spaChartRangeBadge"),
+            eventsPanel: document.getElementById("spaDeskEventsPanel"),
+            eventsList: document.getElementById("spaDeskEventsList"),
+            riskCalcPanel: document.getElementById("spaRiskCalcPanel"),
+            riskSide: document.getElementById("spaRiskSideSelect"),
+            riskEntry: document.getElementById("spaRiskEntryInput"),
+            riskStop: document.getElementById("spaRiskStopInput"),
+            riskTp: document.getElementById("spaRiskTpInput"),
+            riskPct: document.getElementById("spaRiskPctInput"),
+            riskCalcBtn: document.getElementById("spaRiskCalcBtn"),
+            riskCalcResult: document.getElementById("spaRiskCalcResult"),
+            pollingStatus: document.getElementById("spaPollingStatus"),
+            morningBriefBox: document.getElementById("spaMorningBriefBox"),
+            morningBriefContent: document.getElementById("spaMorningBriefContent"),
             loading: document.getElementById("spaLoadingBanner"),
             error: document.getElementById("spaErrorBanner"),
             stale: document.getElementById("spaStaleBanner"),
@@ -1329,6 +1667,7 @@
         syncDeskControls();
         renderKeptLevels();
         bindEvents();
+        startPolling();
         loadBootstrap(currentMode).then(function (ok) {
             if (ok) loadMode(currentMode);
         });

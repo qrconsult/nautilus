@@ -816,3 +816,356 @@ class SpaShellSpa3StaticTests(TestCase):
             "spaSavedLevelsList", "REPLAY MODE (NO LOOK-AHEAD)",
         ):
             self.assertIn(token, template)
+
+
+class SpaShellDeskEventsTests(TestCase):
+    """SPA-4 read-only desk events endpoint."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "spa4_events_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff,
+            name="SPA4 Events Account",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000"),
+            is_testnet=True,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            is_active=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/desk/events/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def test_events_auth_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_events_validation(self):
+        self.client.force_login(self.staff)
+        missing = self.client.get(self.url)
+        self.assertEqual(missing.status_code, 400)
+        self._envelope(missing, expected_ok=False)
+
+        bad_ts = self.client.get(
+            self.url, {"symbol": self.pair.symbol, "from_ts": "not-a-date"},
+        )
+        self.assertEqual(bad_ts.status_code, 400)
+
+        bad_range = self.client.get(
+            self.url,
+            {
+                "symbol": self.pair.symbol,
+                "from_ts": "2000000000",
+                "to_ts": "1000000000",
+            },
+        )
+        self.assertEqual(bad_range.status_code, 400)
+
+        unknown = self.client.get(
+            self.url, {"symbol": "NOT/REAL:USDT"},
+        )
+        self.assertEqual(unknown.status_code, 404)
+        self._envelope(unknown, expected_ok=False)
+
+    def test_events_empty_is_no_signal(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url, {"symbol": self.pair.symbol},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["data"]["events"], [])
+        self.assertEqual(payload["data"]["events_count"], 0)
+        self.assertIn(payload["meta"]["data_state"], ("NO_SIGNAL", "UNAVAILABLE"))
+
+    def test_events_with_knowledge_chunk_and_db_stability(self):
+        from apps.decision.models import KnowledgeChunk
+        from django.utils import timezone
+
+        now = timezone.now()
+        KnowledgeChunk.objects.create(
+            doc_id="spa4-doc-1",
+            chunk_index=0,
+            source="rss",
+            category="news",
+            title="BTC macro update",
+            text="Fed CPI inflation commentary",
+            published_at=now,
+            content_hash="a" * 64,
+        )
+        before = KnowledgeChunk.objects.count()
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url, {"symbol": self.pair.symbol, "limit": 50},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        events = payload["data"]["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["title"], "BTC macro update")
+        self.assertEqual(events[0]["source_type"], "news")
+        self.assertEqual(events[0]["symbol"], self.pair.symbol)
+        self.assertTrue(events[0]["id"])
+        self.assertEqual(KnowledgeChunk.objects.count(), before)
+
+
+class SpaShellRiskCalcTests(TestCase):
+    """SPA-4 read-only server risk / R:R calculator."""
+
+    def setUp(self):
+        from apps.risk.models import RiskSettings
+
+        self.staff = User.objects.create_user(
+            "spa4_risk_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff,
+            name="SPA4 Risk Account",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000"),
+            is_testnet=True,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            is_active=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/desk/risk-calc/"
+        self.risk_settings_count = RiskSettings.objects.count()
+        self.assertEqual(self.risk_settings_count, 0)
+
+    def _get(self, **params):
+        payload = {"symbol": self.pair.symbol}
+        payload.update(params)
+        return self.client.get(self.url, payload)
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        return payload
+
+    def test_risk_calc_auth_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_risk_calc_invalid_params(self):
+        self.client.force_login(self.staff)
+        no_symbol = self.client.get(
+            self.url,
+            {"side": "LONG", "entry_price": "100", "stop_loss": "95"},
+        )
+        self.assertEqual(no_symbol.status_code, 400)
+        self._envelope(no_symbol, expected_ok=False)
+        cases = (
+            {"entry_price": "100", "stop_loss": "95"},  # missing side
+            {"side": "SIDEWAYS", "entry_price": "100", "stop_loss": "95"},
+            {"side": "LONG", "entry_price": "0", "stop_loss": "95"},
+            {"side": "LONG", "entry_price": "100", "stop_loss": "-1"},
+            {"side": "LONG", "entry_price": "100", "stop_loss": "95", "take_profit": "0"},
+            {"side": "LONG", "entry_price": "100", "stop_loss": "95", "risk_pct": "101"},
+        )
+        for params in cases:
+            with self.subTest(params=params):
+                response = self._get(**params)
+                self.assertEqual(response.status_code, 400)
+                self._envelope(response, expected_ok=False)
+
+    def test_risk_calc_zero_stop_distance_no_nan(self):
+        self.client.force_login(self.staff)
+        response = self._get(
+            side="LONG", entry_price="100", stop_loss="100", risk_pct="1",
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode("utf-8")
+        self.assertNotIn("NaN", body)
+        self.assertNotIn("Infinity", body)
+        payload = self._envelope(response)
+        data = payload["data"]
+        self.assertIs(data["valid"], False)
+        self.assertEqual(data["reason"], "ZERO_STOP_DISTANCE")
+        self.assertIsNone(data["position_notional_usd"])
+        self.assertIsNone(data["position_qty"])
+        self.assertIsNone(data["rr_ratio"])
+
+    def test_risk_calc_directional_stop_validation(self):
+        self.client.force_login(self.staff)
+        long_bad = self._get(
+            side="LONG", entry_price="100", stop_loss="105", risk_pct="1",
+        )
+        self.assertEqual(long_bad.status_code, 200)
+        self.assertEqual(
+            self._envelope(long_bad)["data"]["reason"],
+            "INVALID_LONG_STOP",
+        )
+        short_bad = self._get(
+            side="SHORT", entry_price="100", stop_loss="95", risk_pct="1",
+        )
+        self.assertEqual(short_bad.status_code, 200)
+        self.assertEqual(
+            self._envelope(short_bad)["data"]["reason"],
+            "INVALID_SHORT_STOP",
+        )
+
+    def test_risk_calc_valid_long_and_short_math(self):
+        self.client.force_login(self.staff)
+        long_response = self._get(
+            side="LONG", entry_price="100", stop_loss="95",
+            take_profit="110", risk_pct="1",
+        )
+        self.assertEqual(long_response.status_code, 200)
+        long_data = self._envelope(long_response)["data"]
+        self.assertIs(long_data["valid"], True)
+        self.assertAlmostEqual(long_data["risk_usd"], 10.0, places=6)
+        self.assertAlmostEqual(long_data["stop_distance_pct"], 5.0, places=6)
+        self.assertAlmostEqual(
+            long_data["position_notional_usd"], 200.0, places=6,
+        )
+        self.assertAlmostEqual(long_data["position_qty"], 2.0, places=6)
+        self.assertAlmostEqual(long_data["rr_ratio"], 2.0, places=6)
+        self.assertEqual(long_data["fees_usd"], 0.0)
+        self.assertEqual(long_data["fees_pct"], 0.0)
+        self.assertIs(long_data["entry_locked_for_open_positions"], True)
+
+        short_response = self._get(
+            side="SHORT", entry_price="100", stop_loss="105",
+            take_profit="90", risk_pct="2",
+        )
+        self.assertEqual(short_response.status_code, 200)
+        short_data = self._envelope(short_response)["data"]
+        self.assertIs(short_data["valid"], True)
+        self.assertAlmostEqual(short_data["risk_usd"], 20.0, places=6)
+        self.assertAlmostEqual(
+            short_data["position_notional_usd"], 400.0, places=6,
+        )
+        self.assertAlmostEqual(short_data["position_qty"], 4.0, places=6)
+        self.assertAlmostEqual(short_data["rr_ratio"], 2.0, places=6)
+
+    def test_risk_calc_does_not_create_risk_settings(self):
+        from apps.risk.models import RiskSettings
+
+        self.client.force_login(self.staff)
+        self._get(side="LONG", entry_price="100", stop_loss="95")
+        self._get(side="LONG", entry_price="100", stop_loss="95", risk_pct="1")
+        self.assertEqual(RiskSettings.objects.count(), 0)
+
+
+class SpaShellMorningBriefTests(TestCase):
+    """SPA-4 staff-gated morning brief."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "spa4_brief_staff", password="x", is_staff=True,
+        )
+        self.other = User.objects.create_user("spa4_brief_other", password="x")
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff,
+            name="SPA4 Brief Account",
+            exchange_id="bybit",
+            balance_usdt=Decimal("1000"),
+            is_testnet=True,
+            is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account,
+            symbol="BTC/USDT:USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            is_active=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/mi/morning-brief/"
+
+    def test_morning_brief_staff_gate(self):
+        self.client.force_login(self.other)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 403)
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], False)
+
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        self.assertIn("age_seconds", payload["meta"])
+        data = payload["data"]
+        self.assertIs(data["unknown_is_not_safe"], True)
+        self.assertIn("system_health", data)
+        self.assertIn("top_opportunities", data)
+        self.assertIn("knowledge_chunks_total", data)
+
+    def test_morning_brief_invalid_timeframe(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url, {"timeframe": "7m"})
+        self.assertEqual(response.status_code, 400)
+
+
+class SpaShellSpa4StaticTests(TestCase):
+    def test_range_events_risk_brief_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        template = (root / "templates" / "spa_shell.html").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "deskEventsUrl", "deskRiskCalcUrl", "miMorningBriefUrl",
+            "visibilitychange", "setMarkers", "subscribeClick",
+            "setInterval", "POLLING ACTIVE",
+            "PAUSED (HIDDEN)", "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        self.assertNotIn("innerHTML", js)
+        self.assertNotIn("insertAdjacentHTML", js)
+        self.assertNotIn("outerHTML", js)
+        self.assertNotIn("document.write", js)
+        self.assertNotIn("innerHTML", template)
+        for token in (
+            "spaChartRangePickBtn", "spaChartRangeBadge",
+            "spaDeskEventsList", "spaRiskCalcPanel", "spaRiskSideSelect",
+            "spaRiskEntryInput", "spaRiskStopInput", "spaRiskTpInput",
+            "spaRiskPctInput", "spaRiskCalcBtn", "spaRiskCalcResult",
+            "spaMorningBriefBox", "spaPollingStatus",
+        ):
+            self.assertIn(token, template)

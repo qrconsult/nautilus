@@ -82,9 +82,48 @@
         <button type="button" class="spa-mini-btn" id="spaReplayForwardBtn">Шаг ▶</button>
         <button type="button" class="spa-mini-btn" id="spaReplayResetBtn">Сброс</button>
         <span id="spaReplayStatus" class="ds-badge ds-badge-warn">REPLAY MODE (NO LOOK-AHEAD)</span>
+        <button type="button" class="spa-mini-btn" id="spaChartRangePickBtn">Выделить диапазон на графике</button>
+        <span id="spaChartRangeBadge" class="ds-badge ds-badge-muted" hidden>RANGE: UNAVAILABLE</span>
+        <span id="spaPollingStatus" class="ds-badge ds-badge-muted">POLLING PAUSED</span>
     </div>
     <div id="spaChartContainer" class="spa-chart-container" hidden>
         <div class="spa-chart-placeholder" id="spaChartPlaceholder">UNAVAILABLE</div>
+    </div>
+    <div class="spa-panel" id="spaDeskEventsPanel" hidden>
+        <h3>События диапазона (UTC)</h3>
+        <div id="spaDeskEventsList"><span class="ds-badge ds-badge-warn">UNAVAILABLE</span></div>
+    </div>
+    <div class="spa-panel" id="spaRiskCalcPanel" hidden>
+        <h3>Risk / R:R калькулятор (read-only)</h3>
+        <div class="spa-agent-grid">
+            <div>
+                <label for="spaRiskSideSelect">Side</label>
+                <select id="spaRiskSideSelect" class="ds-select">
+                    <option value="LONG" selected>LONG</option>
+                    <option value="SHORT">SHORT</option>
+                </select>
+            </div>
+            <div>
+                <label for="spaRiskEntryInput">Entry</label>
+                <input id="spaRiskEntryInput" class="ds-input" type="text" inputmode="decimal" />
+            </div>
+            <div>
+                <label for="spaRiskStopInput">Stop</label>
+                <input id="spaRiskStopInput" class="ds-input" type="text" inputmode="decimal" />
+            </div>
+            <div>
+                <label for="spaRiskTpInput">Take profit (optional)</label>
+                <input id="spaRiskTpInput" class="ds-input" type="text" inputmode="decimal" />
+            </div>
+            <div>
+                <label for="spaRiskPctInput">Risk % (optional)</label>
+                <input id="spaRiskPctInput" class="ds-input" type="text" inputmode="decimal" />
+            </div>
+            <div class="spa-desk-tools" style="margin:0; align-self:end;">
+                <button type="button" class="spa-mini-btn" id="spaRiskCalcBtn">Рассчитать</button>
+            </div>
+        </div>
+        <div id="spaRiskCalcResult" class="spa-item">UNAVAILABLE</div>
     </div>
     <div class="spa-panel" id="spaAgentPanel" hidden>
         <h3>Chart → Agent (read-only)</h3>
@@ -113,6 +152,10 @@
         <div id="spaStaleBanner" class="ds-alert ds-alert-warning" role="status" hidden></div>
     </div>
     <div id="spaContentRoot" class="spa-content-root"></div>
+    <div class="spa-panel" id="spaMorningBriefBox" hidden>
+        <h3>Morning Brief (UTC)</h3>
+        <div id="spaMorningBriefContent">UNAVAILABLE</div>
+    </div>
 </div>
 <script id="spaConfig" type="application/json">{{ spa_config_json|safe }}</script>
 {% endblock %}
