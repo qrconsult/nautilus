@@ -27,9 +27,14 @@ def backfill_funding():
     давая по два бесполезных обращения к бирже на каждую пару.
     Пары, которых нет в каталоге биржи, тоже пропускаются — истории по ним нет.
     """
+    from django.conf import settings
     from apps.exchanges.models import TradingPair
     from apps.market_data.services import CryptoCollector
 
+    use_funding_contract = bool(
+        getattr(settings, 'MDF_FUNDING_WRITER_INTEGRATION_ENABLED', False)
+    )
+    eval_time = timezone.now() if use_funding_contract else None
     updated = 0
     collectors: dict[int, CryptoCollector] = {}
     for pair in TradingPair.objects.filter(is_active=True).select_related('exchange'):
@@ -44,7 +49,14 @@ def backfill_funding():
         try:
             if collector.get_market(pair.symbol) is None:
                 continue
-            updated += collector.backfill_funding_for_pair(pair, days=30)
+            if use_funding_contract:
+                updated += collector.backfill_funding_for_pair(
+                    pair, days=30,
+                    evaluation_time=eval_time,
+                    collection_timestamp=timezone.now(),
+                )
+            else:
+                updated += collector.backfill_funding_for_pair(pair, days=30)
         except Exception as exc:
             logger.warning("Funding backfill failed for %s: %s", pair.symbol, exc)
     return updated

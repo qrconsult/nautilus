@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import User
 from django.core.management import call_command
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from apps.accounts.models import SystemGlobalSettings, UserTradingProfile
@@ -177,6 +177,34 @@ class SchedulerTasksTests(_UnguardedSchedulerTestMixin, SimpleTestCase):
             run_scheduler_cmd.run_full_cycle()
             self.assertEqual(sched.call_count, 4)
             self.assertEqual(funding.call_count, 2)
+
+    @override_settings(MDF_FUNDING_WRITER_INTEGRATION_ENABLED=True)
+    def test_backfill_funding_passes_utc_times_when_contract_flag_enabled(self):
+        fake_exchange = SimpleNamespace(exchange_id='bybit')
+        fake_pair = SimpleNamespace(
+            exchange_id=1,
+            exchange=fake_exchange,
+            symbol='BTC/USDT:USDT',
+        )
+        fake_qs = MagicMock()
+        fake_qs.select_related.return_value = [fake_pair]
+        fake_collector = MagicMock()
+        fake_collector.get_market.return_value = {'id': 'BTCUSDT'}
+        fake_collector.backfill_funding_for_pair.return_value = 3
+
+        with patch('apps.exchanges.models.TradingPair.objects.filter', return_value=fake_qs), \
+             patch('apps.market_data.services.CryptoCollector', return_value=fake_collector):
+            updated = run_scheduler_cmd.backfill_funding()
+
+        self.assertEqual(updated, 3)
+        self.assertEqual(fake_collector.backfill_funding_for_pair.call_count, 1)
+        args, kwargs = fake_collector.backfill_funding_for_pair.call_args
+        self.assertEqual(args, (fake_pair,))
+        self.assertEqual(kwargs['days'], 30)
+        self.assertIsNotNone(kwargs['evaluation_time'])
+        self.assertIsNotNone(kwargs['collection_timestamp'])
+        self.assertEqual(kwargs['evaluation_time'].utcoffset(), timedelta(0))
+        self.assertEqual(kwargs['collection_timestamp'].utcoffset(), timedelta(0))
 
 
 class SchedulerProcessIsolationTests(_UnguardedSchedulerTestMixin, TestCase):

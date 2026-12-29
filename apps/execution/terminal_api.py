@@ -14,6 +14,7 @@ import logging
 from datetime import date, datetime, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.db import transaction
 from django.http import JsonResponse
@@ -249,6 +250,12 @@ def _select_pair(pairs, symbol=None):
         found = pairs.filter(symbol=symbol).first()
         if found:
             return found
+    btc_default = (
+        pairs.filter(symbol='BTC/USDT:USDT', is_active=True).first()
+        or pairs.filter(symbol='BTC/USDT:USDT').first()
+    )
+    if btc_default:
+        return btc_default
     return pairs.filter(is_active=True).first() or pairs.first()
 
 
@@ -1080,7 +1087,15 @@ def api_terminal_watchlist(request):
             pair.save(update_fields=['is_active'])
 
         try:
-            collector.backfill_funding_for_pair(pair, days=30)
+            if getattr(settings, 'MDF_FUNDING_WRITER_INTEGRATION_ENABLED', False):
+                now_utc = timezone.now()
+                collector.backfill_funding_for_pair(
+                    pair, days=30,
+                    evaluation_time=now_utc,
+                    collection_timestamp=now_utc,
+                )
+            else:
+                collector.backfill_funding_for_pair(pair, days=30)
         except Exception as exc:
             logger.warning("Terminal funding backfill failed for %s: %s", pair.symbol, exc)
 
@@ -1089,7 +1104,15 @@ def api_terminal_watchlist(request):
         except Exception as exc:
             logger.warning("Terminal initial candles failed for %s: %s", pair.symbol, exc)
         try:
-            collector.fetch_and_save_derivatives(pair.symbol, account)
+            if getattr(settings, 'MDF_DERIV_WRITER_INTEGRATION_ENABLED', False):
+                now_utc = timezone.now()
+                collector.fetch_and_save_derivatives(
+                    pair.symbol, account,
+                    evaluation_time=now_utc,
+                    collection_timestamp=now_utc,
+                )
+            else:
+                collector.fetch_and_save_derivatives(pair.symbol, account)
         except Exception as exc:
             logger.warning("Terminal initial derivatives failed for %s: %s", pair.symbol, exc)
 

@@ -54,7 +54,7 @@
         bottomTab: 'positions',
         rightTab: 'trade',
         ticketSide: 'LONG',
-        watchFilter: 'all',
+        watchFilter: 'favorites',
         isStaff: !!cfg.is_staff,
         username: cfg.username || '',
         bootstrap: null,

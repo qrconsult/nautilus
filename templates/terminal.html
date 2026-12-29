@@ -115,10 +115,10 @@
                     <select id="myTickersSelect" class="rail-mine-select" aria-label="Выбрать загруженный тикер"></select>
                 </div>
                 <div class="rail-filters" id="railFilters">
-                    <button type="button" class="rail-filter-btn active" data-action="set-watch-filter" data-filter="all">Все</button>
+                    <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="all">Все</button>
                     <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="signals">Сигналы</button>
                     <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="positions">Позиции</button>
-                    <button type="button" class="rail-filter-btn" data-action="set-watch-filter" data-filter="favorites">Избранное</button>
+                    <button type="button" class="rail-filter-btn active" data-action="set-watch-filter" data-filter="favorites">Избранное</button>
                 </div>
             </div>
             <div id="watchList" class="watch-list subtle-scroll"></div>
@@ -357,5 +357,5 @@
 {% block extra_js %}
 <script src="{% static 'js/lightweight-charts.js' %}"></script>
 <script src="{% static 'js/terminal/chart.js' %}?v=20261207d"></script>
-<script src="{% static 'js/terminal/app.js' %}?v=20261222b"></script>
+<script src="{% static 'js/terminal/app.js' %}?v=20261230d"></script>
 {% endblock %}

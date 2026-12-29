@@ -483,14 +483,26 @@ class RuntimeServiceManager:
                     kwargs['symbols'] = list(symbols)
                 call_command('sync_history', **kwargs)
                 if symbols:
+                    from django.conf import settings
                     from apps.exchanges.models import TradingPair
                     from apps.market_data.services import CryptoCollector
 
+                    use_funding_contract = bool(
+                        getattr(settings, 'MDF_FUNDING_WRITER_INTEGRATION_ENABLED', False)
+                    )
                     for symbol in symbols:
                         pair = TradingPair.objects.filter(symbol=symbol).first()
                         if pair and pair.exchange:
                             collector = CryptoCollector(pair.exchange.exchange_id, pair.exchange)
-                            collector.backfill_funding_for_pair(pair, days=safe_days)
+                            if use_funding_contract:
+                                now_utc = datetime.now(timezone.utc)
+                                collector.backfill_funding_for_pair(
+                                    pair, days=safe_days,
+                                    evaluation_time=now_utc,
+                                    collection_timestamp=now_utc,
+                                )
+                            else:
+                                collector.backfill_funding_for_pair(pair, days=safe_days)
                 with cls._lock:
                     cls._state['sync_history']['last_run'] = _now_iso()
                     cls._state['sync_history']['last_status'] = f"Готово: {safe_days}д ({timeframe})"

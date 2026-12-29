@@ -786,10 +786,16 @@ class TerminalApiTests(TestCase):
         self.assertEqual(btc_item['change_24h_pct'], -4.2)
 
     def test_terminal_template_exposes_stale_snapshot_hook_and_updated_js_cachebuster(self):
+        TradingPair.objects.create(
+            exchange=self.account, symbol='0G/USDT', base_asset='0G',
+            quote_asset='USDT', min_notional=Decimal('5.0'), is_active=True,
+        )
         page = self.client.get(f'/terminal/?account_id={self.account.id}')
         self.assertEqual(page.status_code, 200)
         self.assertContains(page, 'id="radarStaleBadge"')
-        self.assertContains(page, 'terminal/app.js?v=20261222b')
+        self.assertContains(page, 'terminal/app.js?v=20261230d')
+        self.assertContains(page, '"symbol": "BTC/USDT:USDT"')
+        self.assertContains(page, 'class="rail-filter-btn active" data-action="set-watch-filter" data-filter="favorites"')
 
         js_text = Path(settings.BASE_DIR, 'static', 'js', 'terminal', 'app.js').read_text(encoding='utf-8')
         self.assertIn('snapshots_stale', js_text)

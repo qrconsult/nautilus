@@ -570,7 +570,15 @@ class CryptoCollector:
 
                     last_fh = FundingHistory.objects.filter(pair=pair).order_by('-timestamp').first()
                     if last_fh is None or (timezone.now() - last_fh.timestamp).total_seconds() > 12 * 3600:
-                        self.backfill_funding_for_pair(pair, days=7)
+                        if _funding_writer_integration_enabled():
+                            now_utc = timezone.now()
+                            self.backfill_funding_for_pair(
+                                pair, days=7,
+                                evaluation_time=now_utc,
+                                collection_timestamp=now_utc,
+                            )
+                        else:
+                            self.backfill_funding_for_pair(pair, days=7)
                 except Exception as bfe:
                     logger.debug(f"[{source_id}] Auto funding backfill skipped for {symbol}: {bfe}")
 
