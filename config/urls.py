@@ -77,6 +77,7 @@ from apps.core.spa_shell import (
     api_spa_portfolio_monte_carlo,
     api_spa_portfolio_analytics,
     api_spa_research_learning,
+    api_spa_desk_microstructure,
 )
 from apps.core.strategy_management import strategy_management_view
 from apps.market_data.reliability import data_quality_view
@@ -174,5 +175,6 @@ urlpatterns = [
     path('api/spa/portfolio/monte-carlo/', api_spa_portfolio_monte_carlo, name='api_spa_portfolio_monte_carlo'),
     path('api/spa/portfolio/analytics/', api_spa_portfolio_analytics, name='api_spa_portfolio_analytics'),
     path('api/spa/research/learning/', api_spa_research_learning, name='api_spa_research_learning'),
+    path('api/spa/desk/microstructure/', api_spa_desk_microstructure, name='api_spa_desk_microstructure'),
     path('', root_view, name='home'),
 ]

@@ -2392,3 +2392,163 @@ class SpaShellLearningTests(TestCase):
             self.assertIn(token, js)
         for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
             self.assertNotIn(sink, js)
+
+
+class SpaShellMicrostructureTests(TestCase):
+    """S7-1 admitted-candle CVD proxy, pump anomaly & explicit L2 UNAVAILABLE."""
+
+    def setUp(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        self.staff = User.objects.create_user(
+            "s71_micro_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff, name="S71 Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/desk/microstructure/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def _seed_candles(self, canonical=True, count=20, spike=True):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.market_data.models import Candle
+
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        for index in range(count):
+            ts = now - timedelta(hours=count + 5 - index)
+            is_last = spike and index == count - 1
+            volume = Decimal("100") if is_last else Decimal("10" if index % 2 == 0 else "12")
+            half_range = Decimal("3") if is_last else Decimal("1")
+            open_p = Decimal("100")
+            close_p = Decimal("102") if is_last else Decimal("100")
+            Candle.objects.create(
+                pair=self.pair,
+                timeframe="1h",
+                timestamp=ts,
+                event_timestamp=ts,
+                collection_timestamp=ts,
+                open=open_p,
+                high=open_p + half_range,
+                low=open_p - half_range,
+                close=close_p,
+                volume=volume,
+                source_exchange="bybit",
+                status="OK",
+                schema_ingestion_version=(
+                    "candle-contract-v1" if canonical else None
+                ),
+            )
+
+    def test_microstructure_auth_method_and_validation(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+        cases = (
+            {},
+            {"symbol": self.pair.symbol, "timeframe": "7m"},
+            {"symbol": self.pair.symbol, "lookback": "5"},
+            {"symbol": self.pair.symbol, "lookback": "241"},
+            {"symbol": self.pair.symbol, "lookback": "bad"},
+        )
+        for params in cases:
+            with self.subTest(params=params):
+                response = self.client.get(self.url, params)
+                self.assertEqual(response.status_code, 400)
+                self._envelope(response, expected_ok=False)
+        unknown = self.client.get(self.url, {"symbol": "NOT/REAL:USDT"})
+        self.assertEqual(unknown.status_code, 404)
+
+    def test_microstructure_empty_and_legacy_fail_closed(self):
+        self.client.force_login(self.staff)
+        empty = self.client.get(self.url, {"symbol": self.pair.symbol})
+        self.assertEqual(empty.status_code, 200)
+        payload = self._envelope(empty)
+        self.assertEqual(payload["meta"]["data_state"], "UNAVAILABLE")
+        self.assertEqual(payload["meta"]["signal_state"], "UNAVAILABLE")
+        self.assertFalse(payload["data"]["cvd_proxy"]["available"])
+        self.assertEqual(payload["data"]["cvd_proxy"]["points"], [])
+        self.assertEqual(payload["data"]["orderbook_l2"]["status"], "UNAVAILABLE")
+        self.assertEqual(
+            payload["data"]["orderbook_l2"]["reason"],
+            "WS_STREAM_NOT_CONNECTED",
+        )
+        self.assertEqual(payload["data"]["pump_anomaly"]["level"], "UNAVAILABLE")
+
+        self._seed_candles(canonical=False, count=20)
+        legacy = self.client.get(self.url, {"symbol": self.pair.symbol})
+        self.assertEqual(legacy.status_code, 200)
+        legacy_payload = self._envelope(legacy)
+        self.assertEqual(legacy_payload["meta"]["data_state"], "UNAVAILABLE")
+        self.assertFalse(legacy_payload["data"]["cvd_proxy"]["available"])
+        self.assertEqual(
+            legacy_payload["data"]["pump_anomaly"]["level"], "UNAVAILABLE",
+        )
+
+    def test_microstructure_admitted_candles_cvd_and_pump(self):
+        self._seed_candles(canonical=True, count=20, spike=True)
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url, {"symbol": self.pair.symbol, "timeframe": "1h"},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        self.assertEqual(payload["meta"]["data_state"], "TRUSTED")
+        data = payload["data"]
+        l2 = data["orderbook_l2"]
+        self.assertFalse(l2["available"])
+        self.assertEqual(l2["status"], "UNAVAILABLE")
+        self.assertFalse(l2["stream_connected"])
+        self.assertEqual(l2["transport"], "POLLING_FALLBACK")
+        self.assertEqual(l2["reason"], "WS_STREAM_NOT_CONNECTED")
+        self.assertNotIn("bids", l2)
+        self.assertNotIn("asks", l2)
+
+        cvd = data["cvd_proxy"]
+        self.assertTrue(cvd["available"])
+        self.assertEqual(cvd["source"], "ADMITTED_CANDLE_PROXY")
+        self.assertLessEqual(len(cvd["points"]), 30)
+        self.assertGreater(cvd["latest_delta"], 0)
+        self.assertIsNotNone(cvd["cumulative_cvd"])
+
+        pump = data["pump_anomaly"]
+        self.assertIn(pump["level"], ("ELEVATED", "EXTREME"))
+        self.assertGreater(pump["volume_zscore"], 2.0)
+        self.assertGreaterEqual(pump["range_expansion_ratio"], 2.0)
+        self.assertEqual(payload["meta"]["signal_state"], "SIGNAL_PRESENT")
+
+    def test_microstructure_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "spaMicrostructurePanel", "deskMicrostructureUrl",
+            "/api/spa/desk/microstructure/", "orderbook_l2", "cvd_proxy",
+            "WS_STREAM_NOT_CONNECTED", "currentMicroToken",
+            "AbortController", "requestToken", "textContent",
+        ):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)

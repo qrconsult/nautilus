@@ -35,6 +35,7 @@ from apps.core.system_health import collect_system_health
 from apps.decision.models import KnowledgeChunk, KnowledgeSyncJob
 from apps.exchanges.models import ExchangeAccount, TradingPair
 from apps.execution.models import Position, TradeProposal
+from apps.market_data.derivatives_admission import load_admitted_derivatives
 from apps.market_data.models import CarrySnapshot
 from apps.market_data.quality import load_admitted_candles
 from apps.risk.models import RiskSettings
@@ -966,6 +967,7 @@ def spa_shell_view(request, mode="market"):
         "portfolioMonteCarloUrl": "/api/spa/portfolio/monte-carlo/",
         "portfolioAnalyticsUrl": "/api/spa/portfolio/analytics/",
         "researchLearningUrl": "/api/spa/research/learning/",
+        "deskMicrostructureUrl": "/api/spa/desk/microstructure/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -3275,6 +3277,243 @@ def api_spa_research_learning(request):
             system_health=system_health,
             data_state=data_state,
             signal_state="OBSERVED" if has_signal else "UNAVAILABLE",
+            evaluation_time=now_utc,
+            reasons=system_health.get("reasons") or (),
+        )
+    )
+
+
+def _orderbook_l2_unavailable():
+    return {
+        "available": False,
+        "status": "UNAVAILABLE",
+        "stream_connected": False,
+        "transport": "POLLING_FALLBACK",
+        "reason": "WS_STREAM_NOT_CONNECTED",
+    }
+
+
+def _microstructure_unavailable(symbol, timeframe, lookback):
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "lookback": lookback,
+        "cvd_proxy": {"available": False, "status": "UNAVAILABLE", "points": []},
+        "orderbook_l2": _orderbook_l2_unavailable(),
+        "pump_anomaly": {
+            "level": "UNAVAILABLE",
+            "volume_zscore": None,
+            "range_expansion_ratio": None,
+            "funding_rate": None,
+            "open_interest_usd": None,
+        },
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+
+
+def _cvd_proxy_from_bars(bars):
+    cumulative = 0.0
+    points = []
+    latest_delta = 0.0
+    for bar in bars:
+        try:
+            ts, open_p, high_p, low_p, close_p, volume = (
+                bar[0], float(bar[1]), float(bar[2]),
+                float(bar[3]), float(bar[4]), float(bar[5]),
+            )
+        except (TypeError, ValueError, ArithmeticError, IndexError):
+            continue
+        span = high_p - low_p
+        delta = (
+            volume * ((close_p - open_p) / span)
+            if span > 0 and math.isfinite(span) else 0.0
+        )
+        if not math.isfinite(delta):
+            delta = 0.0
+        cumulative += delta
+        latest_delta = delta
+        ts_iso = (
+            ts.isoformat() if isinstance(ts, datetime)
+            else _json_safe(ts)
+        )
+        points.append({
+            "time": ts_iso,
+            "delta": round(delta, 6),
+            "cvd": round(cumulative, 6),
+        })
+    return {
+        "available": True,
+        "status": "TRUSTED",
+        "source": "ADMITTED_CANDLE_PROXY",
+        "points": points[-30:],
+        "latest_delta": round(latest_delta, 6),
+        "cumulative_cvd": round(cumulative, 6),
+    }
+
+
+def _pump_anomaly_from_bars(bars, derivatives_result):
+    prior = bars[:-1]
+    last = bars[-1]
+    prior_volumes = []
+    prior_ranges = []
+    for bar in prior:
+        try:
+            prior_volumes.append(float(bar[5]))
+            prior_ranges.append(float(bar[2]) - float(bar[3]))
+        except (TypeError, ValueError, ArithmeticError, IndexError):
+            continue
+    try:
+        last_volume = float(last[5])
+        last_range = float(last[2]) - float(last[3])
+    except (TypeError, ValueError, ArithmeticError, IndexError):
+        return {
+            "level": "UNAVAILABLE", "volume_zscore": None,
+            "range_expansion_ratio": None, "funding_rate": None,
+            "open_interest_usd": None,
+        }
+    n = len(prior_volumes)
+    mean_vol = (sum(prior_volumes) / n) if n else 0.0
+    variance = (
+        sum((value - mean_vol) ** 2 for value in prior_volumes) / n
+    ) if n else 0.0
+    std_vol = math.sqrt(variance) if variance > 0 else 0.0
+    volume_zscore = (
+        (last_volume - mean_vol) / std_vol
+        if std_vol > 0 and math.isfinite(std_vol) else None
+    )
+    mean_range = (
+        sum(prior_ranges) / len(prior_ranges) if prior_ranges else 0.0
+    )
+    range_expansion = (
+        last_range / mean_range
+        if mean_range > 0 and math.isfinite(mean_range) else None
+    )
+    z_ok = volume_zscore is not None
+    r_ok = range_expansion is not None
+    if z_ok and r_ok and volume_zscore >= 3.0 and range_expansion >= 2.0:
+        level = "EXTREME"
+    elif (z_ok and volume_zscore >= 2.0) or (r_ok and range_expansion >= 1.8):
+        level = "ELEVATED"
+    elif z_ok and volume_zscore >= 1.2:
+        level = "WATCH"
+    else:
+        level = "NONE"
+    point = getattr(derivatives_result, "latest_point", None)
+    funding_rate = None
+    open_interest_usd = None
+    if point is not None:
+        if getattr(point, "funding_trusted", False):
+            funding_rate = _json_safe(getattr(point, "funding_rate", None))
+        if getattr(point, "oi_trusted", False):
+            open_interest_usd = _json_safe(
+                getattr(point, "open_interest_usd", None),
+            )
+    return {
+        "level": level,
+        "volume_zscore": (
+            round(volume_zscore, 4) if volume_zscore is not None else None
+        ),
+        "range_expansion_ratio": (
+            round(range_expansion, 4) if range_expansion is not None else None
+        ),
+        "funding_rate": funding_rate,
+        "open_interest_usd": open_interest_usd,
+        "funding_state": "TRUSTED" if funding_rate is not None else "UNAVAILABLE",
+        "oi_state": (
+            "TRUSTED" if open_interest_usd is not None else "UNAVAILABLE"
+        ),
+    }
+
+
+@login_required
+@require_GET
+def api_spa_desk_microstructure(request):
+    now_utc = _now_utc()
+    symbol = (request.GET.get("symbol") or "").strip()
+    if not symbol:
+        return _error_envelope_response(
+            now_utc, 400, "Укажите symbol.", "MISSING_SYMBOL",
+        )
+    timeframe = request.GET.get("timeframe") or "1h"
+    if timeframe not in SPA_MI_REGIME_TIMEFRAMES:
+        return _error_envelope_response(
+            now_utc, 400, "Неподдерживаемый timeframe.", "INVALID_TIMEFRAME",
+        )
+    try:
+        lookback = int(request.GET.get("lookback") or 60)
+    except (TypeError, ValueError):
+        return _error_envelope_response(
+            now_utc, 400, "Некорректный lookback.", "INVALID_LOOKBACK",
+        )
+    if lookback < 10 or lookback > 240:
+        return _error_envelope_response(
+            now_utc, 400, "lookback должно быть 10..240.", "INVALID_LOOKBACK",
+        )
+    pair = _resolve_request_pair(request, symbol)
+    if pair is None:
+        return _error_envelope_response(
+            now_utc, 404, "Инструмент не найден.", "PAIR_NOT_FOUND",
+        )
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    candles = _safe(
+        lambda: load_admitted_candles(
+            pair, timeframe, lookback=lookback, evaluation_time=now_utc,
+        ),
+        None, "micro_candles",
+    )
+    bars = (
+        list(getattr(candles, "bars", ()) or ())
+        if candles is not None and bool(getattr(candles, "trusted", False))
+        else []
+    )
+    if len(bars) < 10:
+        data = _microstructure_unavailable(symbol, timeframe, lookback)
+        return JsonResponse(
+            _envelope(
+                True,
+                data,
+                system_health=system_health,
+                data_state="UNAVAILABLE",
+                signal_state="UNAVAILABLE",
+                evaluation_time=now_utc,
+                reasons=("CANDLES_UNAVAILABLE",),
+            )
+        )
+    derivatives = _safe(
+        lambda: load_admitted_derivatives(
+            pair, evaluation_time=now_utc,
+        ),
+        None, "micro_derivatives",
+    )
+    cvd_proxy = _cvd_proxy_from_bars(bars)
+    pump_anomaly = _pump_anomaly_from_bars(bars, derivatives)
+    data = {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "lookback": lookback,
+        "bars_count": len(bars),
+        "cvd_proxy": cvd_proxy,
+        "orderbook_l2": _orderbook_l2_unavailable(),
+        "pump_anomaly": pump_anomaly,
+        "read_only": True,
+        "live_blocked": True,
+        "contract_version": SPA_CONTRACT_VERSION,
+    }
+    signal_state = (
+        "SIGNAL_PRESENT"
+        if pump_anomaly["level"] in ("ELEVATED", "EXTREME")
+        else "NO_SIGNAL"
+    )
+    return JsonResponse(
+        _envelope(
+            True,
+            data,
+            system_health=system_health,
+            data_state="TRUSTED",
+            signal_state=signal_state,
             evaluation_time=now_utc,
             reasons=system_health.get("reasons") or (),
         )

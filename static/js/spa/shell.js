@@ -38,7 +38,8 @@
         researchLabInspectorUrl: "/api/spa/research/lab-inspector/",
         portfolioMonteCarloUrl: "/api/spa/portfolio/monte-carlo/",
         portfolioAnalyticsUrl: "/api/spa/portfolio/analytics/",
-        researchLearningUrl: "/api/spa/research/learning/"
+        researchLearningUrl: "/api/spa/research/learning/",
+        deskMicrostructureUrl: "/api/spa/desk/microstructure/"
     };
     var elements = {};
     var replayActive = false;
@@ -67,6 +68,8 @@
     var currentAnalyticsToken = 0;
     var learningController = null;
     var currentLearningToken = 0;
+    var microController = null;
+    var currentMicroToken = 0;
     var pollTimer = null;
 
     function parseConfig() {
@@ -92,6 +95,7 @@
                 if (typeof parsed.portfolioMonteCarloUrl === "string") config.portfolioMonteCarloUrl = parsed.portfolioMonteCarloUrl;
                 if (typeof parsed.portfolioAnalyticsUrl === "string") config.portfolioAnalyticsUrl = parsed.portfolioAnalyticsUrl;
                 if (typeof parsed.researchLearningUrl === "string") config.researchLearningUrl = parsed.researchLearningUrl;
+                if (typeof parsed.deskMicrostructureUrl === "string") config.deskMicrostructureUrl = parsed.deskMicrostructureUrl;
             }
         } catch (exc) {
             config = config;
@@ -1900,6 +1904,66 @@
         if (!existing) elements.content.appendChild(panel);
     }
 
+    function renderMicrostructurePanel(data, token, reqSymbol, reqTimeframe) {
+        if (token !== currentMicroToken || reqSymbol !== currentSymbol || reqTimeframe !== currentTimeframe) return;
+        if (!elements.content) return;
+        var existing = document.getElementById("spaMicrostructurePanel");
+        if (existing && existing.parentNode === elements.content) clearNode(existing);
+        var panel = existing || createEl("section", "spa-section");
+        panel.id = "spaMicrostructurePanel";
+        panel.appendChild(createEl("h2", "", "Microstructure / Orderflow (read-only)"));
+        if (!data) {
+            panel.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        var l2 = data.orderbook_l2 || {};
+        var cvd = data.cvd_proxy || {};
+        var pump = data.pump_anomaly || {};
+        var grid = createEl("div", "spa-grid");
+        addCell(grid, "Orderbook L2", "UNAVAILABLE (" + (l2.reason || "WS_STREAM_NOT_CONNECTED") + ")");
+        addCell(grid, "CVD Proxy", cvd.available ? (cvd.source || "ADMITTED_CANDLE_PROXY") : "UNAVAILABLE");
+        addCell(grid, "Latest CVD delta", cvd.latest_delta === undefined || cvd.latest_delta === null ? "UNAVAILABLE" : cvd.latest_delta);
+        addCell(grid, "Cumulative CVD", cvd.cumulative_cvd === undefined || cvd.cumulative_cvd === null ? "UNAVAILABLE" : cvd.cumulative_cvd);
+        addCell(grid, "Volume Z-Score", pump.volume_zscore === undefined || pump.volume_zscore === null ? "UNAVAILABLE" : pump.volume_zscore);
+        addCell(grid, "Range Expansion", pump.range_expansion_ratio === undefined || pump.range_expansion_ratio === null ? "UNAVAILABLE" : pump.range_expansion_ratio);
+        addCell(grid, "Funding rate", pump.funding_rate === undefined || pump.funding_rate === null ? "UNAVAILABLE" : pump.funding_rate);
+        addCell(grid, "OI USD", pump.open_interest_usd === undefined || pump.open_interest_usd === null ? "UNAVAILABLE" : pump.open_interest_usd);
+        addCell(grid, "Pump Anomaly Level", pump.level || "UNAVAILABLE");
+        panel.appendChild(grid);
+        if (!existing) elements.content.appendChild(panel);
+    }
+
+    function loadMicrostructure() {
+        if (!config.deskMicrostructureUrl || !currentSymbol) return Promise.resolve();
+        var url = config.deskMicrostructureUrl || "/api/spa/desk/microstructure/";
+        var reqToken = ++currentMicroToken;
+        var reqSymbol = currentSymbol;
+        var reqTimeframe = currentTimeframe;
+        var modeToken = requestToken;
+        if (microController) {
+            try { microController.abort(); } catch (exc) { microController = null; }
+        }
+        microController = new AbortController();
+        var fullUrl = withQuery(url, {
+            symbol: reqSymbol,
+            timeframe: reqTimeframe,
+            lookback: 60,
+            account_id: currentAccountId
+        });
+        return requestJson(fullUrl, microController.signal).then(function (result) {
+            if (reqToken !== currentMicroToken || reqSymbol !== currentSymbol || reqTimeframe !== currentTimeframe || modeToken !== requestToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderMicrostructurePanel(null, reqToken, reqSymbol, reqTimeframe);
+                return;
+            }
+            renderMicrostructurePanel(result.payload.data || null, reqToken, reqSymbol, reqTimeframe);
+        }).catch(function (err) {
+            if (reqToken !== currentMicroToken || reqSymbol !== currentSymbol || reqTimeframe !== currentTimeframe) return;
+            if (err && err.name === "AbortError") return;
+            renderMicrostructurePanel(null, reqToken, reqSymbol, reqTimeframe);
+        });
+    }
+
     function renderForbiddenNotice(title) {
         var section = addSection(title);
         var grid = createEl("div", "spa-grid");
@@ -1983,6 +2047,7 @@
             if (!eventsFrom && loadedBars.length) eventsFrom = loadedBars[0].time;
             if (!eventsTo && loadedBars.length) eventsTo = loadedBars[loadedBars.length - 1].time;
             loadDeskEvents(eventsFrom, eventsTo);
+            loadMicrostructure();
             if (regimeResult && regimeResult.payload && regimeResult.payload.ok !== false && regimeResult.payload.data) {
                 renderRegimeSection(regimeResult.payload.data);
             } else {
