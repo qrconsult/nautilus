@@ -1,0 +1,86 @@
+{% extends "base_app.html" %}
+{% load static %}
+{% block title %}Nautilus SPA{% endblock %}
+{% block extra_css %}
+<style>
+.spa-page-wrap { padding: 18px 22px 32px; max-width: 1400px; margin: 0 auto; }
+.spa-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; background: #ffffff; border: 1px solid var(--border-color, #e2e8f0); border-radius: 10px; margin-bottom: 12px; }
+.spa-status-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.spa-status-label { font-size: 11px; color: var(--text-muted, #64748b); text-transform: uppercase; letter-spacing: .06em; }
+.spa-account-wrap { display: flex; align-items: center; gap: 8px; }
+.spa-account-wrap label { font-size: 12px; color: var(--text-muted, #64748b); margin: 0; white-space: nowrap; }
+.spa-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--border-color, #e2e8f0); padding-bottom: 8px; }
+.spa-tab { border: 1px solid var(--border-color, #e2e8f0); background: #ffffff; color: #1e293b; border-radius: 8px; padding: 7px 12px; font-size: 13px; cursor: pointer; }
+.spa-tab.active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
+.spa-banners { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.spa-content-root { min-height: 240px; }
+.spa-section { background: #ffffff; border: 1px solid var(--border-color, #e2e8f0); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+.spa-section h2 { font-size: 15px; margin: 0 0 10px; }
+.spa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.spa-cell { border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; padding: 10px; background: #f8fafc; }
+.spa-cell-label { font-size: 11px; color: #64748b; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 4px; }
+.spa-cell-value { font-size: 14px; color: #1e293b; word-break: break-word; }
+.spa-list { margin: 0; padding-left: 18px; font-size: 13px; color: #1e293b; }
+.spa-list li { margin-bottom: 4px; }
+.spa-desk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.spa-desk-bar label { font-size: 12px; color: var(--text-muted, #64748b); margin: 0; white-space: nowrap; }
+.spa-chart-container { width: 100%; height: 420px; background: #ffffff; border: 1px solid var(--border-color, #e2e8f0); border-radius: 10px; margin-bottom: 12px; }
+.spa-chart-placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: #64748b; font-size: 13px; }
+</style>
+{% endblock %}
+{% block content %}
+<div class="spa-page-wrap" id="spaShellPage" data-initial-mode="{{ initial_mode }}">
+    <div class="spa-topbar">
+        <div class="spa-status-group">
+            <span class="spa-status-label">System</span>
+            <span id="spaSystemState" class="ds-badge ds-badge-warn">UNAVAILABLE</span>
+            <span class="spa-status-label">Ranking</span>
+            <span id="spaRankingFreshness" class="ds-badge ds-badge-warn">UNAVAILABLE</span>
+            <span class="ds-badge ds-badge-muted">READ-ONLY</span>
+            <span class="ds-badge ds-badge-warn">LIVE BLOCKED</span>
+        </div>
+        <div class="spa-account-wrap">
+            <label for="spaAccountSelect">Активный счёт</label>
+            <select id="spaAccountSelect" class="ds-select" style="min-width: 210px; max-width: 320px;">
+                <option value="">Нет активного счёта</option>
+            </select>
+        </div>
+    </div>
+    <nav class="spa-tabs" aria-label="Режимы SPA">
+        <button type="button" class="spa-tab{% if initial_mode == 'market' %} active{% endif %}" data-spa-mode="market">Обзор и Рынок</button>
+        <button type="button" class="spa-tab{% if initial_mode == 'desk' %} active{% endif %}" data-spa-mode="desk">Рабочий стол и График</button>
+        <button type="button" class="spa-tab{% if initial_mode == 'research' %} active{% endif %}" data-spa-mode="research">Стратегии и Исследования</button>
+        <button type="button" class="spa-tab{% if initial_mode == 'portfolio' %} active{% endif %}" data-spa-mode="portfolio">Портфель и Риск</button>
+        <button type="button" class="spa-tab{% if initial_mode == 'system' %} active{% endif %}" data-spa-mode="system">Знания, Агенты и Настройки</button>
+    </nav>
+    <div class="spa-desk-bar" id="spaDeskBar">
+        <label for="spaSymbolSelect">Инструмент</label>
+        <select id="spaSymbolSelect" class="ds-select" style="min-width: 200px; max-width: 280px;">
+            <option value="">UNAVAILABLE</option>
+        </select>
+        <label for="spaTimeframeSelect">Таймфрейм</label>
+        <select id="spaTimeframeSelect" class="ds-select" style="min-width: 110px;">
+            <option value="5m">5m</option>
+            <option value="15m">15m</option>
+            <option value="1h" selected>1h</option>
+            <option value="4h">4h</option>
+            <option value="1d">1d</option>
+        </select>
+        <span class="ds-badge ds-badge-warn">UNKNOWN != SAFE</span>
+    </div>
+    <div id="spaChartContainer" class="spa-chart-container" hidden>
+        <div class="spa-chart-placeholder" id="spaChartPlaceholder">UNAVAILABLE</div>
+    </div>
+    <div class="spa-banners">
+        <div id="spaLoadingBanner" class="ds-alert ds-alert-info" hidden>Загрузка данных SPA…</div>
+        <div id="spaErrorBanner" class="ds-alert ds-alert-danger" role="alert" hidden></div>
+        <div id="spaStaleBanner" class="ds-alert ds-alert-warning" role="status" hidden></div>
+    </div>
+    <div id="spaContentRoot" class="spa-content-root"></div>
+</div>
+<script id="spaConfig" type="application/json">{{ spa_config_json|safe }}</script>
+{% endblock %}
+{% block extra_js %}
+<script src="{% static 'js/lightweight-charts.js' %}" defer></script>
+<script src="{% static 'js/spa/shell.js' %}" defer></script>
+{% endblock %}

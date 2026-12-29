@@ -60,6 +60,15 @@ from apps.execution.portfolio_views import (
 from apps.core.views import api_system_logs_view, health_check_view
 from apps.core.control_center import control_center_view
 from apps.core.market_intelligence import market_intelligence_view
+from apps.core.spa_shell import (
+    spa_shell_view,
+    api_spa_bootstrap,
+    api_spa_mode_data,
+    api_spa_mi_overview,
+    api_spa_mi_opportunities,
+    api_spa_mi_asset_risk,
+    api_spa_mi_regime,
+)
 from apps.core.strategy_management import strategy_management_view
 from apps.market_data.reliability import data_quality_view
 from apps.market_data.pump_hunter import pump_hunter_view
@@ -139,5 +148,13 @@ urlpatterns = [
     path('asset-risk/', asset_risk_view, name='asset_risk'),
     path('opportunity-ranking/', opportunity_ranking_view, name='opportunity_ranking'),
     path('config-profiles/', config_profiles_view, name='config_profiles'),
+    path('app/', spa_shell_view, name='spa_shell'),
+    path('app/<str:mode>/', spa_shell_view, name='spa_shell_mode'),
+    path('api/spa/bootstrap/', api_spa_bootstrap, name='api_spa_bootstrap'),
+    path('api/spa/mode/<str:mode>/', api_spa_mode_data, name='api_spa_mode_data'),
+    path('api/spa/mi/overview/', api_spa_mi_overview, name='api_spa_mi_overview'),
+    path('api/spa/mi/opportunities/', api_spa_mi_opportunities, name='api_spa_mi_opportunities'),
+    path('api/spa/mi/asset-risk/', api_spa_mi_asset_risk, name='api_spa_mi_asset_risk'),
+    path('api/spa/mi/regime/', api_spa_mi_regime, name='api_spa_mi_regime'),
     path('', root_view, name='home'),
 ]
