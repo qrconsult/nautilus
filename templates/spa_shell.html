@@ -34,6 +34,7 @@
 .spa-item-actions { display: flex; gap: 6px; margin-top: 6px; }
 .spa-mini-btn { border: 1px solid #cbd5e1; background: #ffffff; color: #1e293b; border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
 .spa-mini-btn:hover { background: #f1f5f9; }
+.spa-recipe-json { background: #f8fafc; border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; padding: 10px; font-size: 12px; color: #1e293b; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 </style>
 {% endblock %}
 {% block content %}
@@ -155,6 +156,31 @@
     <div class="spa-panel" id="spaMorningBriefBox" hidden>
         <h3>Morning Brief (UTC)</h3>
         <div id="spaMorningBriefContent">UNAVAILABLE</div>
+    </div>
+    <div class="spa-panel" id="spaRecipePanel" hidden>
+        <h3>Тест стратегии словами (JSON-рецепт)</h3>
+        <div class="spa-agent-grid">
+            <div>
+                <label for="spaRecipeTextInput">Описание стратегии</label>
+                <textarea id="spaRecipeTextInput" class="ds-input" rows="3" placeholder="RSI < 30, EMA 20/50, стоп 2%, тейк 4%, лонг"></textarea>
+            </div>
+            <div>
+                <label for="spaRecipeTimeframeSelect">Timeframe</label>
+                <select id="spaRecipeTimeframeSelect" class="ds-select">
+                    <option value="1m">1m</option>
+                    <option value="5m">5m</option>
+                    <option value="15m">15m</option>
+                    <option value="1h" selected>1h</option>
+                    <option value="4h">4h</option>
+                    <option value="1d">1d</option>
+                </select>
+            </div>
+            <div class="spa-desk-tools" style="margin:0; align-self:end;">
+                <button type="button" class="spa-mini-btn" id="spaRecipePreviewBtn">Собрать JSON-рецепт</button>
+            </div>
+        </div>
+        <div id="spaRecipeResultBox" class="spa-item">UNAVAILABLE</div>
+        <pre id="spaRecipeJsonPreview" class="spa-recipe-json">UNAVAILABLE</pre>
     </div>
 </div>
 <script id="spaConfig" type="application/json">{{ spa_config_json|safe }}</script>

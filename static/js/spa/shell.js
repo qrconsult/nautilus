@@ -33,7 +33,8 @@
         deskAgentContextUrl: "/api/spa/desk/agent-context/",
         deskEventsUrl: "/api/spa/desk/events/",
         deskRiskCalcUrl: "/api/spa/desk/risk-calc/",
-        miMorningBriefUrl: "/api/spa/mi/morning-brief/"
+        miMorningBriefUrl: "/api/spa/mi/morning-brief/",
+        researchRecipePreviewUrl: "/api/spa/research/recipe-preview/"
     };
     var elements = {};
     var replayActive = false;
@@ -52,6 +53,8 @@
     var currentEventsToken = 0;
     var riskController = null;
     var currentRiskToken = 0;
+    var recipeController = null;
+    var currentRecipeToken = 0;
     var pollTimer = null;
 
     function parseConfig() {
@@ -72,6 +75,7 @@
                 if (typeof parsed.deskEventsUrl === "string") config.deskEventsUrl = parsed.deskEventsUrl;
                 if (typeof parsed.deskRiskCalcUrl === "string") config.deskRiskCalcUrl = parsed.deskRiskCalcUrl;
                 if (typeof parsed.miMorningBriefUrl === "string") config.miMorningBriefUrl = parsed.miMorningBriefUrl;
+                if (typeof parsed.researchRecipePreviewUrl === "string") config.researchRecipePreviewUrl = parsed.researchRecipePreviewUrl;
             }
         } catch (exc) {
             config = config;
@@ -614,6 +618,7 @@
         if (elements.eventsPanel) elements.eventsPanel.hidden = !isDesk;
         if (elements.riskCalcPanel) elements.riskCalcPanel.hidden = !isDesk;
         if (elements.morningBriefBox) elements.morningBriefBox.hidden = currentMode !== "market";
+        if (elements.recipePanel) elements.recipePanel.hidden = currentMode !== "research";
         if (elements.chartContainer) {
             if (isDesk) elements.chartContainer.hidden = false;
             else elements.chartContainer.hidden = true;
@@ -1372,6 +1377,71 @@
         }, 30000);
     }
 
+    function renderRecipePreview(payload, token) {
+        if (token !== currentRecipeToken) return;
+        var box = elements.recipeResultBox;
+        var pre = elements.recipeJsonPreview;
+        if (box) clearNode(box);
+        if (pre) pre.textContent = "UNAVAILABLE";
+        if (!payload || payload.ok === false || !payload.data) {
+            if (box) box.appendChild(badge("UNAVAILABLE", "ds-badge-warn"));
+            return;
+        }
+        var data = payload.data;
+        if (box) {
+            box.appendChild(badge(data.valid === true ? "TRUSTED" : "UNAVAILABLE", data.valid === true ? "ds-badge-long" : "ds-badge-warn"));
+            box.appendChild(badge("research_gate_passed: false", "ds-badge-muted"));
+            box.appendChild(badge("code_self_modification_allowed: false", "ds-badge-muted"));
+            if (data.valid === false) {
+                box.appendChild(createEl("div", "", String(data.reason || "UNSUPPORTED_OR_AMBIGUOUS_RECIPE")));
+            } else {
+                var grid = createEl("div", "spa-grid");
+                addCell(grid, "Side", data.side || "UNAVAILABLE");
+                addCell(grid, "Timeframe", data.timeframe || "UNAVAILABLE");
+                addCell(grid, "Entry rules", (data.entry_rules || []).length);
+                addCell(grid, "Indicators", (data.indicators || []).length);
+                addCell(grid, "Stop loss %", data.risk_params && data.risk_params.stop_loss_pct !== null && data.risk_params.stop_loss_pct !== undefined ? data.risk_params.stop_loss_pct : "NOT_APPLICABLE");
+                addCell(grid, "Take profit %", data.risk_params && data.risk_params.take_profit_pct !== null && data.risk_params.take_profit_pct !== undefined ? data.risk_params.take_profit_pct : "NOT_APPLICABLE");
+                box.appendChild(grid);
+            }
+        }
+        if (pre) {
+            pre.textContent = data.valid === true && data.recipe
+                ? JSON.stringify(data.recipe, null, 2)
+                : "UNAVAILABLE";
+        }
+    }
+
+    function requestRecipePreview() {
+        if (!config.researchRecipePreviewUrl) {
+            renderRecipePreview(null, currentRecipeToken);
+            return;
+        }
+        var text = elements.recipeText ? elements.recipeText.value : "";
+        var timeframe = elements.recipeTimeframe ? elements.recipeTimeframe.value : "1h";
+        var reqToken = ++currentRecipeToken;
+        if (recipeController) {
+            try { recipeController.abort(); } catch (exc) { recipeController = null; }
+        }
+        recipeController = new AbortController();
+        var url = withQuery(config.researchRecipePreviewUrl, {
+            text: text,
+            timeframe: timeframe
+        });
+        requestJson(url, recipeController.signal).then(function (result) {
+            if (reqToken !== currentRecipeToken) return;
+            if (!result || !result.ok || !result.payload || result.payload.ok === false) {
+                renderRecipePreview(null, reqToken);
+                return;
+            }
+            renderRecipePreview(result.payload, reqToken);
+        }).catch(function (err) {
+            if (reqToken !== currentRecipeToken) return;
+            if (err && err.name === "AbortError") return;
+            renderRecipePreview(null, reqToken);
+        });
+    }
+
     function renderForbiddenNotice(title) {
         var section = addSection(title);
         var grid = createEl("div", "spa-grid");
@@ -1649,6 +1719,9 @@
         if (elements.riskCalcBtn) {
             elements.riskCalcBtn.addEventListener("click", runRiskCalc);
         }
+        if (elements.recipePreviewBtn) {
+            elements.recipePreviewBtn.addEventListener("click", requestRecipePreview);
+        }
         document.addEventListener("visibilitychange", handleVisibilityChange);
         window.addEventListener("popstate", function () {
             navigate(modeFromLocation(), false);
@@ -1705,6 +1778,12 @@
             pollingStatus: document.getElementById("spaPollingStatus"),
             morningBriefBox: document.getElementById("spaMorningBriefBox"),
             morningBriefContent: document.getElementById("spaMorningBriefContent"),
+            recipePanel: document.getElementById("spaRecipePanel"),
+            recipeText: document.getElementById("spaRecipeTextInput"),
+            recipeTimeframe: document.getElementById("spaRecipeTimeframeSelect"),
+            recipePreviewBtn: document.getElementById("spaRecipePreviewBtn"),
+            recipeResultBox: document.getElementById("spaRecipeResultBox"),
+            recipeJsonPreview: document.getElementById("spaRecipeJsonPreview"),
             loading: document.getElementById("spaLoadingBanner"),
             error: document.getElementById("spaErrorBanner"),
             stale: document.getElementById("spaStaleBanner"),

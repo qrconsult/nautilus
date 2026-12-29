@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import logging
 import math
+import re
 
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
@@ -955,6 +956,7 @@ def spa_shell_view(request, mode="market"):
         "deskEventsUrl": "/api/spa/desk/events/",
         "deskRiskCalcUrl": "/api/spa/desk/risk-calc/",
         "miMorningBriefUrl": "/api/spa/mi/morning-brief/",
+        "researchRecipePreviewUrl": "/api/spa/research/recipe-preview/",
     }
     spa_config_json = (
         json.dumps(spa_config, ensure_ascii=False)
@@ -1946,3 +1948,214 @@ def api_spa_mi_morning_brief(request):
     )
     payload["meta"]["age_seconds"] = 0
     return JsonResponse(payload)
+
+
+def _normalize_recipe_text(text):
+    return str(text or "").lower().replace("ё", "е")
+
+
+def _recipe_number(value):
+    try:
+        return float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def _bounded_pct(value):
+    number = _recipe_number(value)
+    if number is None or number <= 0 or number > 50:
+        return None
+    return round(number, 4)
+
+
+def _translate_strategy_words_to_recipe(text, timeframe):
+    """Pure deterministic RU/EN keyword parser. No eval/exec, no network."""
+    source_text = str(text or "")
+    normalized = _normalize_recipe_text(source_text)
+    valid_timeframe = (
+        timeframe if timeframe in SPA_MI_REGIME_TIMEFRAMES else None
+    )
+    indicators = []
+    entry_rules = []
+
+    def add_indicator(name, **fields):
+        row = {"name": name}
+        row.update(fields)
+        if row not in indicators:
+            indicators.append(row)
+
+    def add_rule(rule):
+        if rule and rule not in entry_rules:
+            entry_rules.append(rule)
+
+    long_hit = bool(re.search(r"\b(long|лонг)\b", normalized))
+    short_hit = bool(re.search(r"\b(short|шорт)\b", normalized))
+
+    rsi_match = re.search(
+        r"\brsi\s*(?:\(\s*(\d{1,3})\s*\))?\s*([<>]=?)\s*"
+        r"(\d{1,3}(?:[.,]\d+)?)",
+        normalized,
+    )
+    if rsi_match:
+        period = int(rsi_match.group(1)) if rsi_match.group(1) else 14
+        operator = rsi_match.group(2)
+        threshold = _recipe_number(rsi_match.group(3))
+        add_indicator(
+            "RSI", period=period, operator=operator, threshold=threshold,
+        )
+        add_rule("rsi %s %s" % (operator, rsi_match.group(3).replace(",", ".")))
+    else:
+        rsi_period = re.search(r"\brsi\s*\(\s*(\d{1,3})\s*\)", normalized)
+        if rsi_period:
+            add_indicator("RSI", period=int(rsi_period.group(1)))
+        elif re.search(r"\brsi\b", normalized):
+            add_indicator("RSI", period=14)
+
+    for match in re.finditer(
+        r"\b(ema|sma)\s*\(?\s*(\d{1,3})\s*\)?\s*"
+        r"(?:([/<>])\s*(?:(ema|sma)\s*)?\(?\s*(\d{1,3})\s*\)?)?",
+        normalized,
+    ):
+        name = match.group(1).upper()
+        fast = int(match.group(2))
+        slow = int(match.group(5)) if match.group(5) else None
+        if slow is not None:
+            add_indicator(name, fast=fast, slow=slow)
+            operator = match.group(3) or ">"
+            add_rule(
+                "%s%s %s %s%s" % (
+                    name.lower(), fast, operator, name.lower(), slow,
+                )
+            )
+        else:
+            add_indicator(name, period=fast)
+
+    if re.search(r"\bmacd\b", normalized):
+        add_indicator("MACD")
+        add_rule("macd signal cross")
+
+    if re.search(
+        r"\b(bb|bollinger)\b|боллинджер|боллиндж", normalized,
+    ):
+        add_indicator("BB", period=20, std=2)
+        add_rule("price at bollinger band")
+
+    if re.search(r"\batr\b", normalized):
+        atr_period = re.search(r"\batr\s*\(?\s*(\d{1,3})", normalized)
+        add_indicator(
+            "ATR", period=int(atr_period.group(1)) if atr_period else 14,
+        )
+
+    if re.search(r"\bvolume\b|объем", normalized):
+        add_indicator("Volume")
+        if re.search(
+            r"(volume|объем)\s*(?:>|выше|above|всплеск|spike)",
+            normalized,
+        ):
+            add_rule("volume above average")
+
+    stop_loss_pct = None
+    stop_match = re.search(
+        r"(?:sl|stop[\s_-]?loss|стоп[\s_-]?лосс|стоп)\s*[:=]?\s*"
+        r"(\d{1,3}(?:[.,]\d+)?)\s*%?",
+        normalized,
+    )
+    if stop_match:
+        stop_loss_pct = _bounded_pct(stop_match.group(1))
+    take_profit_pct = None
+    take_match = re.search(
+        r"(?:tp|take[\s_-]?profit|тейк[\s_-]?профит|тейк|тп)\s*[:=]?\s*"
+        r"(\d{1,3}(?:[.,]\d+)?)\s*%?",
+        normalized,
+    )
+    if take_match:
+        take_profit_pct = _bounded_pct(take_match.group(1))
+
+    has_entry_rules = bool(entry_rules)
+    if long_hit and not short_hit:
+        side = "LONG"
+    elif short_hit and not long_hit:
+        side = "SHORT"
+    else:
+        side = "BOTH" if has_entry_rules else None
+
+    risk_params = {
+        "stop_loss_pct": stop_loss_pct,
+        "take_profit_pct": take_profit_pct,
+    }
+    valid = has_entry_rules
+    reason = None if valid else "UNSUPPORTED_OR_AMBIGUOUS_RECIPE"
+    recipe = None
+    if valid:
+        recipe = {
+            "timeframe": valid_timeframe,
+            "side": side,
+            "indicators": indicators,
+            "entry_rules": entry_rules,
+            "risk_params": risk_params,
+            "execution": {
+                "mode": "PREVIEW_ONLY",
+                "live_allowed": False,
+                "orders_enabled": False,
+            },
+            "research": {
+                "research_gate_passed": False,
+                "requires_oos_dsr_validation": True,
+            },
+            "safety": {
+                "code_self_modification_allowed": False,
+            },
+        }
+    return {
+        "valid": valid,
+        "reason": reason,
+        "recipe": recipe,
+        "timeframe": valid_timeframe,
+        "side": side,
+        "indicators": indicators,
+        "entry_rules": entry_rules,
+        "risk_params": risk_params,
+        "research_gate_passed": False,
+        "code_self_modification_allowed": False,
+        "requires_oos_dsr_validation": True,
+        "source_text": source_text[:1000],
+    }
+
+
+@login_required
+@require_GET
+def api_spa_research_recipe_preview(request):
+    now_utc = _now_utc()
+    raw_text = request.GET.get("text")
+    if raw_text is None or str(raw_text).strip() == "":
+        return _error_envelope_response(
+            now_utc, 400, "Укажите text.", "MISSING_TEXT",
+        )
+    if len(str(raw_text)) > 1000:
+        return _error_envelope_response(
+            now_utc, 400, "text слишком длинный (макс. 1000).",
+            "TEXT_TOO_LONG",
+        )
+    timeframe = request.GET.get("timeframe") or "1h"
+    if timeframe not in SPA_MI_REGIME_TIMEFRAMES:
+        return _error_envelope_response(
+            now_utc, 400, "Неподдерживаемый timeframe.", "INVALID_TIMEFRAME",
+        )
+    settings_row = _settings_row()
+    system_health = _system_health(now_utc, settings_row)
+    payload = _translate_strategy_words_to_recipe(raw_text, timeframe)
+    return JsonResponse(
+        _envelope(
+            True,
+            payload,
+            system_health=system_health,
+            data_state="TRUSTED" if payload["valid"] else "UNAVAILABLE",
+            signal_state="NO_SIGNAL",
+            evaluation_time=now_utc,
+            reasons=(
+                (system_health.get("reasons") or ())
+                if payload["valid"]
+                else (payload["reason"],)
+            ),
+        )
+    )

@@ -1467,3 +1467,145 @@ class SpaShellContractSweepTests(TestCase):
             self.assertIn(token, js)
         for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
             self.assertNotIn(sink, js)
+
+
+class SpaShellRecipePreviewTests(TestCase):
+    """S4-1 deterministic 'strategy in words' -> strict JSON recipe preview."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "s41_recipe_staff", password="x", is_staff=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+        self.url = "/api/spa/research/recipe-preview/"
+
+    def _envelope(self, response, *, expected_ok=True):
+        self.assertEqual(
+            response["Content-Type"].split(";")[0], "application/json",
+        )
+        payload = json.loads(response.content.decode("utf-8"))
+        self.assertIs(payload["ok"], expected_ok)
+        self.assertEqual(
+            payload["meta"]["contract_version"], SPA_CONTRACT_VERSION,
+        )
+        return payload
+
+    def test_recipe_preview_auth_and_method_guard(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login/", response["Location"])
+        self.client.force_login(self.staff)
+        for method in ("post", "put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(self.url)
+                self.assertEqual(response.status_code, 405)
+
+    def test_recipe_preview_validation_errors(self):
+        self.client.force_login(self.staff)
+        missing = self.client.get(self.url)
+        self.assertEqual(missing.status_code, 400)
+        self._envelope(missing, expected_ok=False)
+
+        empty = self.client.get(self.url, {"text": "   "})
+        self.assertEqual(empty.status_code, 400)
+
+        too_long = self.client.get(self.url, {"text": "x" * 1001})
+        self.assertEqual(too_long.status_code, 400)
+
+        bad_tf = self.client.get(
+            self.url, {"text": "RSI < 30", "timeframe": "7m"},
+        )
+        self.assertEqual(bad_tf.status_code, 400)
+
+    def test_recipe_preview_ambiguous_is_fail_closed(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(self.url, {"text": "купи красиво"})
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        self.assertIs(data["valid"], False)
+        self.assertEqual(
+            data["reason"], "UNSUPPORTED_OR_AMBIGUOUS_RECIPE",
+        )
+        self.assertIsNone(data["recipe"])
+        self.assertIs(data["research_gate_passed"], False)
+        self.assertIs(data["code_self_modification_allowed"], False)
+        self.assertIs(data["requires_oos_dsr_validation"], True)
+        self.assertEqual(payload["meta"]["data_state"], "UNAVAILABLE")
+        self.assertEqual(payload["meta"]["signal_state"], "NO_SIGNAL")
+
+    def test_recipe_preview_valid_russian(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url,
+            {
+                "text": "RSI < 30, EMA 20/50, стоп 2%, тейк 4%, лонг",
+                "timeframe": "4h",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = self._envelope(response)
+        data = payload["data"]
+        self.assertIs(data["valid"], True)
+        self.assertEqual(payload["meta"]["data_state"], "TRUSTED")
+        self.assertEqual(payload["meta"]["signal_state"], "NO_SIGNAL")
+        self.assertEqual(data["side"], "LONG")
+        self.assertEqual(data["timeframe"], "4h")
+        self.assertGreaterEqual(len(data["indicators"]), 2)
+        self.assertGreaterEqual(len(data["entry_rules"]), 2)
+        names = [item["name"] for item in data["indicators"]]
+        self.assertIn("RSI", names)
+        self.assertIn("EMA", names)
+        self.assertEqual(data["risk_params"]["stop_loss_pct"], 2.0)
+        self.assertEqual(data["risk_params"]["take_profit_pct"], 4.0)
+        recipe = data["recipe"]
+        self.assertEqual(recipe["side"], "LONG")
+        self.assertEqual(recipe["timeframe"], "4h")
+        self.assertIs(recipe["research"]["research_gate_passed"], False)
+        self.assertIs(
+            recipe["safety"]["code_self_modification_allowed"], False,
+        )
+        self.assertIs(recipe["execution"]["live_allowed"], False)
+        self.assertIs(data["research_gate_passed"], False)
+        self.assertIs(data["code_self_modification_allowed"], False)
+
+    def test_recipe_preview_valid_english_short(self):
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            self.url,
+            {
+                "text": "short when RSI > 70 and MACD cross, stop loss 1.5%, take profit 3%",
+                "timeframe": "1h",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = self._envelope(response)["data"]
+        self.assertIs(data["valid"], True)
+        self.assertEqual(data["side"], "SHORT")
+        names = [item["name"] for item in data["indicators"]]
+        self.assertIn("RSI", names)
+        self.assertIn("MACD", names)
+        self.assertEqual(data["risk_params"]["stop_loss_pct"], 1.5)
+        self.assertEqual(data["risk_params"]["take_profit_pct"], 3.0)
+
+    def test_recipe_preview_static_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        template = (root / "templates" / "spa_shell.html").read_text(
+            encoding="utf-8",
+        )
+        for token in (
+            "researchRecipePreviewUrl", "recipeController",
+            "currentRecipeToken", "JSON.stringify", "textContent",
+        ):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)
+        for token in (
+            "spaRecipePanel", "spaRecipeTextInput",
+            "spaRecipeTimeframeSelect", "spaRecipePreviewBtn",
+            "spaRecipeResultBox", "spaRecipeJsonPreview",
+        ):
+            self.assertIn(token, template)
