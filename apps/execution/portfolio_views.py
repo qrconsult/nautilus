@@ -95,6 +95,12 @@ def api_portfolios_allocate(request):
         payload = json.loads(request.body.decode('utf-8') or '{}')
     except (ValueError, UnicodeDecodeError):
         return JsonResponse({'error': 'invalid JSON body'}, status=400)
+    from apps.core.spa_shell import check_mutation_gate
+    gate_resp = check_mutation_gate(
+        request, "portfolios_allocate", payload=payload,
+    )
+    if gate_resp is not None:
+        return gate_resp
     if not payload.get('confirm'):
         return JsonResponse(
             {'error': 'confirmation required: confirm=true'}, status=400

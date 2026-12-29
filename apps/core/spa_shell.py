@@ -12,6 +12,7 @@ import logging
 import math
 
 from django.contrib.auth.decorators import login_required
+from django.core.cache import cache
 from django.db.models import Q
 from django.http import HttpResponseNotFound, JsonResponse
 from django.shortcuts import render
@@ -115,6 +116,54 @@ def _envelope(
             "reasons": _json_safe(list(reasons or ())),
         },
     }
+
+
+def check_mutation_gate(request, action_name, payload=None):
+    """Read-only mutation gate: system_state block + idempotency keys.
+
+    Returns a JsonResponse (423/409) when the mutation must be blocked, or
+    None when the caller may proceed. Performs no DB writes.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    settings_row = _settings_row()
+    now_utc = _now_utc()
+    system_health = _system_health(now_utc, settings_row)
+    system_state = str(system_health.get("state") or "UNAVAILABLE")
+    execution_mode = str(getattr(settings_row, "execution_mode", "") or "")
+    gate_header = request.headers.get("X-SPA-Gate") == "1"
+    gate_payload = bool(payload.get("enforce_spa_gate"))
+    read_only_enforced = (
+        execution_mode == "READ_ONLY" or gate_header or gate_payload
+    )
+    if system_state == "HALTED" or (
+        system_state == "READ_ONLY" and read_only_enforced
+    ):
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": "Blocked by system_state=%s" % system_state,
+                "code": "SYSTEM_%s" % system_state,
+                "system_state": system_state,
+            },
+            status=423,
+        )
+    idem_key = payload.get("idempotency_key") or request.headers.get(
+        "X-Idempotency-Key",
+    )
+    if idem_key:
+        cache_key = "spa_idem:%s:%s:%s" % (
+            getattr(request.user, "id", "anonymous"), action_name, idem_key,
+        )
+        if not cache.add(cache_key, "1", timeout=300):
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": "Duplicate idempotency_key",
+                    "code": "DUPLICATE_IDEMPOTENCY_KEY",
+                },
+                status=409,
+            )
+    return None
 
 
 def _error_envelope_response(now_utc, status, message, reason):

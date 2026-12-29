@@ -1405,6 +1405,42 @@ def api_terminal_action(request):
         return _error(exc, 400)
 
     action = str(data.get('action') or '').strip().lower()
+    from apps.core.spa_shell import check_mutation_gate
+    gate_resp = check_mutation_gate(
+        request, f"terminal_action:{action}", payload=data,
+    )
+    if gate_resp is not None:
+        return gate_resp
+    entry_price_supplied = data.get('entry_price') is not None
+    if entry_price_supplied and action not in (
+        'open_trade', 'take_signal', 'scan_pair', 'scan_all',
+    ):
+        modify_actions = {
+            'modify_position', 'update_position', 'edit_position',
+            'update_open_position', 'move_stop', 'update_stop',
+            'modify_trade',
+        }
+        position_id = data.get('position_id') or data.get('id')
+        open_positions = Position.objects.filter(
+            account__user=request.user, status='OPEN',
+        )
+        if position_id is not None:
+            try:
+                open_positions = open_positions.filter(pk=int(position_id))
+            except (TypeError, ValueError):
+                open_positions = open_positions.none()
+            if open_positions.exists():
+                return JsonResponse({
+                    'ok': False,
+                    'error': 'entry_price заблокирован для открытой позиции',
+                    'code': 'OPEN_POSITION_ENTRY_LOCKED',
+                }, status=400)
+        elif action in modify_actions and open_positions.exists():
+            return JsonResponse({
+                'ok': False,
+                'error': 'entry_price заблокирован для открытой позиции',
+                'code': 'OPEN_POSITION_ENTRY_LOCKED',
+            }, status=400)
     accounts, account = _resolve_user_account(request.user, data.get('account_id'))
     global_settings = SystemGlobalSettings.get_settings()
 

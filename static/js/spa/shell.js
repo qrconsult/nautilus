@@ -3,6 +3,14 @@
 
     var SPA_MODES = ["market", "desk", "research", "portfolio", "system"];
     var SPA_TIMEFRAMES = ["5m", "15m", "1h", "4h", "1d"];
+    var TF_STEP_SECONDS = {
+        "1m": 60,
+        "5m": 300,
+        "15m": 900,
+        "1h": 3600,
+        "4h": 14400,
+        "1d": 86400
+    };
     var MAX_CACHE_ENTRIES = 20;
     var responseCache = new Map();
     var activeController = null;
@@ -80,6 +88,50 @@
     function clearNode(node) {
         if (!node) return;
         while (node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    function normalizeChartBar(bar, stepSeconds) {
+        if (!bar || typeof bar !== "object") return null;
+        var time = Number(bar.time);
+        var open = Number(bar.open);
+        var high = Number(bar.high);
+        var low = Number(bar.low);
+        var close = Number(bar.close);
+        if (!isFinite(time) || !isFinite(open) || !isFinite(high) || !isFinite(low) || !isFinite(close)) return null;
+        if (stepSeconds && time % stepSeconds !== 0) return null;
+        return { time: time, open: open, high: high, low: low, close: close };
+    }
+
+    function mergeChartBars(existingBars, incomingBars, timeframe) {
+        var step = TF_STEP_SECONDS[String(timeframe || "").toLowerCase()] || null;
+        var result = [];
+        var source = Array.isArray(existingBars) ? existingBars : [];
+        for (var i = 0; i < source.length; i += 1) {
+            var existing = normalizeChartBar(source[i], step);
+            if (!existing) continue;
+            var last = result.length ? result[result.length - 1] : null;
+            if (!last) {
+                result.push(existing);
+            } else if (existing.time === last.time) {
+                result[result.length - 1] = existing;
+            } else if (existing.time > last.time) {
+                result.push(existing);
+            }
+        }
+        var incoming = Array.isArray(incomingBars) ? incomingBars : [];
+        for (var j = 0; j < incoming.length; j += 1) {
+            var bar = normalizeChartBar(incoming[j], step);
+            if (!bar) continue;
+            var tail = result.length ? result[result.length - 1] : null;
+            if (!tail) {
+                result.push(bar);
+            } else if (bar.time === tail.time) {
+                result[result.length - 1] = bar;
+            } else if (bar.time > tail.time) {
+                result.push(bar);
+            }
+        }
+        return result;
     }
 
     function badge(text, kind) {
@@ -695,7 +747,8 @@
                 return;
             }
             var changed = loadedBarsSymbol !== currentSymbol || loadedBarsTimeframe !== currentTimeframe;
-            loadedBars = rows;
+            var mergedBars = mergeChartBars(changed ? [] : loadedBars, rows, currentTimeframe);
+            loadedBars = mergedBars.length ? mergedBars : rows;
             loadedBarsSymbol = currentSymbol;
             loadedBarsTimeframe = currentTimeframe;
             if (changed) {
@@ -1671,6 +1724,18 @@
         loadBootstrap(currentMode).then(function (ok) {
             if (ok) loadMode(currentMode);
         });
+    }
+
+    if (typeof window !== "undefined") {
+        window.__SPA_HELPERS__ = window.__SPA_HELPERS__ || {};
+        window.__SPA_HELPERS__.mergeChartBars = mergeChartBars;
+    }
+
+    if (typeof document === "undefined") {
+        if (typeof module !== "undefined" && module.exports) {
+            module.exports = { mergeChartBars: mergeChartBars };
+        }
+        return;
     }
 
     if (document.readyState === "loading") {

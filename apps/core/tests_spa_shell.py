@@ -4,6 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
@@ -1169,3 +1170,300 @@ class SpaShellSpa4StaticTests(TestCase):
             "spaMorningBriefBox", "spaPollingStatus",
         ):
             self.assertIn(token, template)
+
+
+class _FakeHealthResult:
+    def __init__(self, state):
+        self.state = state
+
+    def to_dict(self):
+        return {
+            "state": self.state,
+            "ranking_is_current": False,
+            "reasons": [self.state],
+        }
+
+
+class SpaShellMutationGateTests(TestCase):
+    """SPA-5 check_mutation_gate + terminal action / portfolio allocate."""
+
+    def setUp(self):
+        from django.contrib.auth.models import Permission
+        from django.core.cache import cache
+        from apps.accounts.models import SystemGlobalSettings
+
+        cache.clear()
+        self.staff = User.objects.create_user(
+            "spa5_gate_staff", password="x", is_staff=True,
+        )
+        permission = Permission.objects.get(codename="add_portfolio")
+        self.staff.user_permissions.add(permission)
+        SystemGlobalSettings.objects.create()
+        self.terminal_url = "/api/terminal/action/"
+        self.alloc_url = "/api/portfolios/allocate/"
+
+    def tearDown(self):
+        from django.core.cache import cache
+
+        cache.clear()
+
+    def _post(self, url, payload, **headers):
+        return self.client.post(
+            url, data=json.dumps(payload),
+            content_type="application/json", **headers,
+        )
+
+    def test_terminal_action_halted_returns_423(self):
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HALTED"),
+        ):
+            response = self._post(self.terminal_url, {"action": "unknown_action"})
+        self.assertEqual(response.status_code, 423)
+        data = json.loads(response.content.decode("utf-8"))
+        self.assertIs(data["ok"], False)
+        self.assertEqual(data["code"], "SYSTEM_HALTED")
+        self.assertEqual(data["system_state"], "HALTED")
+
+    def test_terminal_action_read_only_gate_returns_423(self):
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("READ_ONLY"),
+        ):
+            header_response = self._post(self.terminal_url, {"action": "unknown_action"}, HTTP_X_SPA_GATE="1")
+            payload_response = self._post(
+                self.terminal_url,
+                {"action": "unknown_action", "enforce_spa_gate": True},
+            )
+        self.assertEqual(header_response.status_code, 423)
+        self.assertEqual(payload_response.status_code, 423)
+        self.assertEqual(
+            json.loads(header_response.content.decode("utf-8"))["code"],
+            "SYSTEM_READ_ONLY",
+        )
+
+    def test_terminal_action_read_only_settings_mode_returns_423(self):
+        from apps.accounts.models import SystemGlobalSettings
+
+        SystemGlobalSettings.objects.update(execution_mode="READ_ONLY")
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("READ_ONLY"),
+        ):
+            response = self._post(self.terminal_url, {"action": "unknown_action"})
+        self.assertEqual(response.status_code, 423)
+
+    def test_terminal_action_duplicate_idempotency_key_returns_409(self):
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HEALTHY"),
+        ):
+            first = self._post(
+                self.terminal_url,
+                {"action": "unknown_action", "idempotency_key": "idem-1"},
+            )
+            second = self._post(
+                self.terminal_url,
+                {"action": "unknown_action", "idempotency_key": "idem-1"},
+            )
+            unique = self._post(
+                self.terminal_url,
+                {"action": "unknown_action", "idempotency_key": "idem-2"},
+            )
+        self.assertEqual(first.status_code, 400)
+        self.assertEqual(second.status_code, 409)
+        data = json.loads(second.content.decode("utf-8"))
+        self.assertEqual(data["code"], "DUPLICATE_IDEMPOTENCY_KEY")
+        self.assertEqual(unique.status_code, 400)
+
+    def test_terminal_action_entry_lock_on_open_position(self):
+        from decimal import Decimal
+        from apps.exchanges.models import ExchangeAccount, TradingPair
+        from apps.execution.models import Position
+
+        account = ExchangeAccount.objects.create(
+            user=self.staff, name="SPA5 Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        pair = TradingPair.objects.create(
+            exchange=account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        position = Position.objects.create(
+            account=account, pair=pair, mode="MANUAL", side="LONG",
+            status="OPEN", entry_price=Decimal("100"),
+            size=Decimal("1"), stop_loss_price=Decimal("95"),
+        )
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HEALTHY"),
+        ):
+            response = self._post(
+                self.terminal_url,
+                {
+                    "action": "update_position",
+                    "position_id": position.id,
+                    "entry_price": "101",
+                },
+            )
+        self.assertEqual(response.status_code, 400)
+        data = json.loads(response.content.decode("utf-8"))
+        self.assertEqual(data["code"], "OPEN_POSITION_ENTRY_LOCKED")
+        position.refresh_from_db()
+        self.assertEqual(position.entry_price, Decimal("100"))
+
+    def test_portfolios_allocate_halted_returns_423(self):
+        self.client.force_login(self.staff)
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HALTED"),
+        ):
+            response = self._post(
+                self.alloc_url,
+                {"confirm": True, "portfolio_id": 1, "version_ids": []},
+            )
+        self.assertEqual(response.status_code, 423)
+        data = json.loads(response.content.decode("utf-8"))
+        self.assertEqual(data["code"], "SYSTEM_HALTED")
+
+    def test_portfolios_allocate_duplicate_idempotency_key_returns_409(self):
+        self.client.force_login(self.staff)
+        payload = {
+            "confirm": True,
+            "portfolio_id": 999999,
+            "version_ids": [],
+            "idempotency_key": "alloc-1",
+        }
+        with patch(
+            "apps.core.spa_shell.collect_system_health",
+            return_value=_FakeHealthResult("HEALTHY"),
+        ):
+            first = self._post(self.alloc_url, payload)
+            second = self._post(self.alloc_url, payload)
+        self.assertEqual(first.status_code, 404)
+        self.assertEqual(second.status_code, 409)
+        data = json.loads(second.content.decode("utf-8"))
+        self.assertEqual(data["code"], "DUPLICATE_IDEMPOTENCY_KEY")
+
+
+class SpaShellBarMergeTests(TestCase):
+    """SPA-5 mergeChartBars invariant verification via node."""
+
+    def test_merge_chart_bars_invariants(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable")
+        root = Path(__file__).resolve().parents[2]
+        js_path = root / "static" / "js" / "spa" / "shell.js"
+        script = (
+            "const {mergeChartBars}=require(process.argv[1]);"
+            "const bar=(t,o)=>({time:t,open:o,high:o+1,low:o-1,close:o});"
+            "const out={"
+            "aligned:mergeChartBars([bar(3600,1)],[bar(7200,2)],'1h').map(b=>b.time),"
+            "backward:mergeChartBars([bar(3600,1)],[bar(1800,9)],'1h').map(b=>b.time),"
+            "misaligned:mergeChartBars([bar(3600,1)],[bar(3700,9)],'1h').map(b=>b.time),"
+            "sameBucket:mergeChartBars([bar(3600,1)],[bar(3600,5)],'1h'),"
+            "gap:mergeChartBars([],[bar(3600,1),bar(10800,2)],'1h').map(b=>b.time)"
+            "};console.log(JSON.stringify(out));"
+        )
+        result = subprocess.run(
+            [node, "-e", script, str(js_path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout.strip())
+        self.assertEqual(data["aligned"], [3600, 7200])
+        self.assertEqual(data["backward"], [3600])
+        self.assertEqual(data["misaligned"], [3600])
+        self.assertEqual(len(data["sameBucket"]), 1)
+        self.assertEqual(data["sameBucket"][0]["open"], 5)
+        self.assertEqual(data["gap"], [3600, 10800])
+
+
+class SpaShellContractSweepTests(TestCase):
+    """SPA-5 full 5-mode + /api/spa/* contract and invariants sweep."""
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "spa5_sweep_staff", password="x", is_staff=True,
+        )
+        self.account = ExchangeAccount.objects.create(
+            user=self.staff, name="SPA5 Sweep Account", exchange_id="bybit",
+            balance_usdt=Decimal("1000"), is_testnet=True, is_active=True,
+        )
+        self.pair = TradingPair.objects.create(
+            exchange=self.account, symbol="BTC/USDT:USDT",
+            base_asset="BTC", quote_asset="USDT", is_active=True,
+        )
+        self.settings = SystemGlobalSettings.objects.create()
+
+    def test_full_modes_and_spa_contract_sweep(self):
+        self.client.force_login(self.staff)
+        paths = ["/app/"] + ["/app/%s/" % m for m in SPA_MODES]
+        for path in paths:
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+        api_paths = [
+            "/api/spa/bootstrap/",
+            "/api/spa/mode/market/",
+            "/api/spa/mode/desk/",
+            "/api/spa/mode/research/",
+            "/api/spa/mode/portfolio/",
+            "/api/spa/mode/system/",
+            "/api/spa/mi/overview/",
+            "/api/spa/mi/opportunities/",
+            "/api/spa/mi/asset-risk/?symbol=%s" % self.pair.symbol,
+            "/api/spa/mi/regime/?symbol=%s&timeframe=1h" % self.pair.symbol,
+            "/api/spa/mi/morning-brief/",
+            "/api/spa/desk/agent-context/?symbol=%s" % self.pair.symbol,
+            "/api/spa/desk/events/?symbol=%s" % self.pair.symbol,
+        ]
+        for path in api_paths:
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                payload = json.loads(response.content.decode("utf-8"))
+                self.assertIs(payload["ok"], True)
+                meta = payload["meta"]
+                self.assertEqual(
+                    meta["contract_version"], SPA_CONTRACT_VERSION,
+                )
+                for key in (
+                    "system_state", "ranking_is_current", "data_state",
+                    "signal_state", "evaluation_time", "reasons",
+                ):
+                    self.assertIn(key, meta)
+                body = response.content.decode("utf-8")
+                for forbidden in (
+                    "api_key", "api_secret", "api_password",
+                    "telegram_bot_token",
+                ):
+                    self.assertNotIn(forbidden, body)
+        risk = self.client.get(
+            "/api/spa/desk/risk-calc/",
+            {
+                "symbol": self.pair.symbol, "side": "LONG",
+                "entry_price": "100", "stop_loss": "95", "risk_pct": "1",
+            },
+        )
+        self.assertEqual(risk.status_code, 200)
+        risk_data = json.loads(risk.content.decode("utf-8"))["data"]
+        self.assertTrue(risk_data["read_only"])
+        self.assertTrue(risk_data["live_blocked"])
+        root = Path(__file__).resolve().parents[2]
+        js = (root / "static" / "js" / "spa" / "shell.js").read_text(
+            encoding="utf-8",
+        )
+        for token in ("mergeChartBars", "__SPA_HELPERS__", "TF_STEP_SECONDS"):
+            self.assertIn(token, js)
+        for sink in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
+            self.assertNotIn(sink, js)
