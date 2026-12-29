@@ -570,15 +570,7 @@ class CryptoCollector:
 
                     last_fh = FundingHistory.objects.filter(pair=pair).order_by('-timestamp').first()
                     if last_fh is None or (timezone.now() - last_fh.timestamp).total_seconds() > 12 * 3600:
-                        if _funding_writer_integration_enabled():
-                            now_utc = timezone.now()
-                            self.backfill_funding_for_pair(
-                                pair, days=7,
-                                evaluation_time=now_utc,
-                                collection_timestamp=now_utc,
-                            )
-                        else:
-                            self.backfill_funding_for_pair(pair, days=7)
+                        self.backfill_funding_for_pair(pair, days=7)
                 except Exception as bfe:
                     logger.debug(f"[{source_id}] Auto funding backfill skipped for {symbol}: {bfe}")
 
@@ -1103,6 +1095,49 @@ class CryptoCollector:
             return value if 1 <= value <= 24 else None
         return None
 
+    @staticmethod
+    def _market_funding_interval_hours(market: dict | None) -> int | None:
+        """Extract authentic funding interval in whole hours from exchange market metadata.
+
+        Checks `info.fundingIntervalHour` (1..24) first, then Bybit v5
+        `info.fundingInterval` in minutes (must be an exact multiple of 60 in 1..24h).
+        Never guesses ambiguous values or defaults to 8.
+        """
+        if not isinstance(market, dict):
+            return None
+        info = market.get('info')
+        if not isinstance(info, dict):
+            return None
+
+        raw_hour = info.get('fundingIntervalHour')
+        if raw_hour is not None and not isinstance(raw_hour, bool):
+            if isinstance(raw_hour, int):
+                if 1 <= raw_hour <= 24:
+                    return raw_hour
+            elif isinstance(raw_hour, str):
+                text = raw_hour.strip()
+                if text.isdigit():
+                    val = int(text)
+                    if 1 <= val <= 24:
+                        return val
+
+        raw_minutes = info.get('fundingInterval')
+        if raw_minutes is not None and not isinstance(raw_minutes, bool):
+            if isinstance(raw_minutes, int):
+                minutes = raw_minutes
+            elif isinstance(raw_minutes, str):
+                text = raw_minutes.strip()
+                if not text.isdigit():
+                    return None
+                minutes = int(text)
+            else:
+                return None
+            if minutes >= 60 and minutes % 60 == 0:
+                hours = minutes // 60
+                if 1 <= hours <= 24:
+                    return hours
+        return None
+
     def fetch_ohlcv_range(self, symbol: str, timeframe: str = '1h',
                           since=None, until=None, limit: int = 1000,
                           max_pages: int = 200) -> list[list]:
@@ -1197,6 +1232,11 @@ class CryptoCollector:
             pages += 1
             if not batch:
                 break
+            markets = getattr(ex_client, 'markets', None)
+            market_interval_hours = (
+                self._market_funding_interval_hours(markets.get(symbol))
+                if isinstance(markets, dict) else None
+            )
             new = 0
             last_ts = None
             for row in batch:
@@ -1206,7 +1246,14 @@ class CryptoCollector:
                 key = int(ts.timestamp() * 1000)
                 last_ts = max(last_ts or 0, key)
                 if key not in rows:
-                    rows[key] = row
+                    if (
+                        isinstance(row, dict)
+                        and self._funding_interval_contract(row) is None
+                        and market_interval_hours is not None
+                    ):
+                        rows[key] = {**row, 'interval_hours': market_interval_hours}
+                    else:
+                        rows[key] = row
                     new += 1
             if new == 0 or last_ts is None:
                 break

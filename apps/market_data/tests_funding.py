@@ -37,6 +37,50 @@ class FundingBackfillTests(TestCase):
         self.assertTrue(FundingHistory.objects.filter(pair=self.pair).exists())
         self.assertEqual(FundingHistory.objects.filter(pair=self.pair).count(), n)
 
+    def test_fetch_funding_history_attaches_interval_from_bybit_market_metadata(self):
+        ts_ms = int(timezone.now().timestamp() * 1000)
+
+        class FakeExchange:
+            def __init__(self, market_info):
+                self.markets = {'BTC/USDT:USDT': {'info': market_info}}
+                self.calls = 0
+
+            def fetch_funding_rate_history(self, symbol, since=None, limit=1000, params=None):
+                self.calls += 1
+                if self.calls > 1:
+                    return []
+                return [{'timestamp': ts_ms, 'fundingRate': 0.0001, 'info': {}}]
+
+        collector = CryptoCollector('bybit', self.account)
+        for info, expected in (({'fundingInterval': 480}, 8), ({'fundingInterval': '240'}, 4)):
+            ex = FakeExchange(info)
+            with patch.object(CryptoCollector, '_public_exchange_for', return_value=(ex, 'bybit')):
+                rows = collector.fetch_funding_history('BTC/USDT:USDT')
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].get('interval_hours'), expected)
+
+    def test_fetch_funding_history_leaves_interval_unset_when_metadata_missing_or_invalid(self):
+        ts_ms = int(timezone.now().timestamp() * 1000)
+
+        class FakeExchange:
+            def __init__(self, market_info):
+                self.markets = {'BTC/USDT:USDT': {'info': market_info}}
+                self.calls = 0
+
+            def fetch_funding_rate_history(self, symbol, since=None, limit=1000, params=None):
+                self.calls += 1
+                if self.calls > 1:
+                    return []
+                return [{'timestamp': ts_ms, 'fundingRate': 0.0001, 'info': {}}]
+
+        collector = CryptoCollector('bybit', self.account)
+        for bad_info in ({}, {'fundingInterval': 45}, {'fundingInterval': None}, {'fundingInterval': True}):
+            ex = FakeExchange(bad_info)
+            with patch.object(CryptoCollector, '_public_exchange_for', return_value=(ex, 'bybit')):
+                rows = collector.fetch_funding_history('BTC/USDT:USDT')
+            self.assertEqual(len(rows), 1)
+            self.assertNotIn('interval_hours', rows[0])
+
 
 class SpotPairDerivativesTests(TestCase):
     """Спотовые пары не должны дёргать funding/OI: у спота их не существует."""
