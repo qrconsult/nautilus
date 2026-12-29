@@ -58,6 +58,84 @@ html, body {
     opacity: 0.8;
 }
 
+/* ---------------- Bootstrap 5.3 dark-theme overrides ---------------- */
+/* Bootstrap loaded without data-bs-theme="dark" renders white controls;
+   force them onto the Nautilus dark tokens. */
+
+.card {
+    --bs-card-bg: var(--bg-panel);
+    --bs-card-color: var(--text-primary);
+    --bs-card-border-color: var(--border);
+    --bs-card-cap-bg: var(--bg-panel);
+    background: var(--bg-panel);
+    border-color: var(--border);
+    color: var(--text-primary);
+}
+.card-header, .card-footer {
+    background: var(--bg-panel);
+    border-color: var(--border);
+    color: var(--text-primary);
+}
+
+.form-control, .form-select {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+}
+.form-control:focus, .form-select:focus {
+    background-color: var(--bg-elevated);
+    border-color: var(--accent-focus);
+    color: var(--text-primary);
+}
+.form-control:disabled, .form-control[readonly], .form-select:disabled {
+    background-color: var(--bg-panel);
+    color: var(--text-muted);
+}
+.form-control::placeholder { color: var(--text-muted); }
+.form-select {
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23eaecef' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+}
+.form-select option {
+    background-color: var(--bg-elevated);
+    color: var(--text-primary);
+}
+
+.form-check-input {
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+}
+.form-check-input:checked {
+    background-color: var(--accent-focus);
+    border-color: var(--accent-focus);
+}
+.form-check-input:focus {
+    border-color: var(--accent-focus);
+    box-shadow: 0 0 0 0.2rem rgba(59, 130, 246, 0.25);
+}
+
+.table {
+    --bs-table-bg: transparent;
+    --bs-table-color: var(--text-primary);
+    --bs-table-border-color: var(--border);
+    --bs-table-hover-bg: rgba(255, 255, 255, 0.04);
+    --bs-table-striped-bg: rgba(255, 255, 255, 0.02);
+    color: var(--text-primary);
+    border-color: var(--border);
+}
+.table > :not(caption) > * > * {
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-primary);
+    border-bottom-color: var(--border);
+}
+.table-striped > tbody > tr:nth-of-type(odd) > * {
+    background: rgba(255, 255, 255, 0.02);
+}
+.table-hover > tbody > tr:hover > * {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+}
+
 .num, .tabular {
     font-variant-numeric: tabular-nums;
 }
@@ -83,10 +161,15 @@ html, body {
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
     transition: width 180ms ease;
     z-index: 40;
     user-select: none;
+    position: sticky;
+    top: 0;
+    align-self: flex-start;
+    height: 100dvh;
+    overflow-y: auto;
+    overflow-x: hidden;
 }
 
 .saas-shell.sidebar-collapsed .saas-sidebar {
@@ -244,6 +327,7 @@ html, body {
 }
 
 .sb-bottom {
+    margin-top: auto;
     padding: 10px 8px;
     border-top: 1px solid var(--border);
     display: flex;
@@ -289,6 +373,7 @@ html, body {
     min-width: 0;
     display: flex;
     flex-direction: column;
+    transition: opacity 120ms ease; /* PJAX fade (saas-pjax.js) */
 }
 
 .saas-mobile-bar {
@@ -531,6 +616,7 @@ html, body {
         top: 0;
         left: 0;
         bottom: 0;
+        height: auto;
         transform: translateX(-100%);
         transition: transform 180ms ease;
         width: var(--sidebar-w) !important;

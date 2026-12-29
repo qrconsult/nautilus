@@ -656,7 +656,14 @@
     (() => {
         const box = document.getElementById('moves-panel');
         let busy = false;
+        let timer = null;
         async function refreshMoves() {
+            if (!box || !box.isConnected) {
+                // PJAX: страница покинута — останавливаемся и снимаем слушатель.
+                if (timer) { clearInterval(timer); timer = null; }
+                document.removeEventListener('visibilitychange', refreshMoves);
+                return;
+            }
             if (busy || document.hidden) return;
             busy = true;
             try {
@@ -673,7 +680,7 @@
             } finally { busy = false; }
         }
         document.addEventListener('visibilitychange', refreshMoves);
-        setInterval(refreshMoves, 30000);
+        timer = setInterval(refreshMoves, 30000);
     })();
     </script>
     {% endif %}

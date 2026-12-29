@@ -1086,7 +1086,14 @@
         });
     }
 
+    var pollTimer = null;
+
     function poll() {
+        if (!document.querySelector('.term-shell')) {
+            // PJAX: терминал покинут — останавливаем polling сами.
+            if (pollTimer) { window.clearInterval(pollTimer); pollTimer = null; }
+            return;
+        }
         if (document.hidden) return;
         apiGet(bootstrapUrl()).then(function (b) {
             if (!b) return;
@@ -1343,7 +1350,7 @@
     /* ------------------------------------------------------------ events   */
 
     function bindEvents() {
-        document.addEventListener('click', function (ev) {
+        var docClickHandler = function (ev) {
             var target = ev.target.closest('[data-action]');
             if (!target) {
                 if ($('#indicatorPopover') && !ev.target.closest('#indicatorPopover') && !ev.target.closest('#indicatorBtn')) {
@@ -1421,7 +1428,14 @@
                 case 'test-telegram': testTelegram(); break;
                 default: break;
             }
-        });
+        };
+        // PJAX: при повторном заходе на терминал снимаем старый обработчик
+        // (с closure на detached-DOM) и вешаем новый.
+        if (window.__nautilusTermDocClick) {
+            document.removeEventListener('click', window.__nautilusTermDocClick);
+        }
+        window.__nautilusTermDocClick = docClickHandler;
+        document.addEventListener('click', docClickHandler);
 
         var search = $('#railSearch');
         if (search) {
@@ -1582,7 +1596,8 @@
         }
         bindEvents();
         loadBootstrap().then(function () {
-            window.setInterval(poll, 60000);
+            if (!document.querySelector('.term-shell')) return;
+            pollTimer = window.setInterval(poll, 60000);
         });
     }
 
