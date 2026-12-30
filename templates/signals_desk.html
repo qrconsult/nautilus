@@ -32,6 +32,11 @@
     }
     .sig-card-long { border-left: 3px solid var(--accent-long); }
     .sig-card-short { border-left: 3px solid var(--accent-short); }
+    .radar-status-card { display: flex; flex-direction: column; }
+    .radar-table-scroll { max-height: 680px; overflow-y: auto; }
+    @media (min-width: 992px) {
+        .radar-table-scroll { flex: 1 1 0; min-height: 540px; max-height: none; overflow-y: auto; }
+    }
     .sig-metric-pill {
         background: var(--bg-canvas);
         border: 1px solid var(--border);
@@ -1210,7 +1215,7 @@
     <!-- Bottom 2 Columns: Multi-TF Radar + Knowledge Context -->
     <div class="row g-3 mb-4">
         <div class="col-lg-7">
-            <div class="ds-card h-100" id="radar-status">
+            <div class="ds-card h-100 radar-status-card" id="radar-status">
                 <div class="ds-card-header flex-wrap gap-2">
                     <div class="d-flex flex-wrap align-items-center gap-2">
                         <span><i class="bi bi-activity text-primary"></i> Статус радара ({{ radar_strategy }})</span>
@@ -1234,7 +1239,7 @@
                            style="padding:3px 9px;font-size:11.5px;">{{ tf_label }}</a>
                     {% endfor %}
                 </div>
-                <div class="ds-card-body p-0" style="max-height: 540px; overflow-y: auto;">
+                <div class="ds-card-body p-0 radar-table-scroll">
                     <table class="ds-table">
                         <thead>
                             <tr>
