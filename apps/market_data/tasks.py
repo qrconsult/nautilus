@@ -443,7 +443,7 @@ def run_market_data_scheduler(*, include_study=True):
     use_contract_writer = _candle_writer_integration_enabled()
     use_deriv_contract_writer = _derivatives_writer_integration_enabled()
     contract_evaluation_time = started if use_contract_writer else None
-    accounts = ExchangeAccount.objects.filter(is_active=True)
+    accounts = ExchangeAccount.objects.filter(is_active=True, kill_switch_active=False)
     profiles = UserTradingProfile.objects.all()
     global_settings = SystemGlobalSettings.get_settings()
     strategy_mode = global_settings.strategy_mode

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
@@ -105,6 +106,8 @@ def api_terminal_exchange_switch(request):
     )
     created = False
     if account is None:
+        if ExchangeAccount.objects.filter(user=request.user).count() >= 20:
+            return _error("Достигнут лимит количества биржевых аккаунтов (20).", 400)
         account = ExchangeAccount.objects.create(
             user=request.user,
             name=f"{exchange_id.upper()} (Публичный)",
@@ -253,9 +256,11 @@ def api_arbitrage_scan(request):
         return _error(str(exc), 400)
 
     try:
-        notional = float(data.get('notional_usd') or 1000.0)
+        notional = float(data.get('notional_usd') if data.get('notional_usd') is not None else 1000.0)
     except (TypeError, ValueError):
-        notional = 1000.0
+        return _error("Поле notional_usd должно быть положительным конечным числом (до 10 000 000).", 400)
+    if not math.isfinite(notional) or notional <= 0 or notional > 10_000_000:
+        return _error("Поле notional_usd должно быть положительным конечным числом (до 10 000 000).", 400)
 
     _, account = _resolve_user_account(request.user, data.get('account_id'))
     # Sync scans block the HTTP worker for up to 8 exchanges x 7s timeouts;
@@ -641,6 +646,8 @@ def api_knowledge_upload(request):
     uploaded = request.FILES.get('file')
     if not uploaded:
         return _error("Прикрепите файл (.txt, .md или .vtt).", 400)
+    if getattr(uploaded, 'size', 0) > 5 * 1024 * 1024:
+        return _error("Файл превышает допустимый размер (5 МБ).", 400)
     try:
         saved = KnowledgeRAGService.upload_text_document(uploaded.name, uploaded.read())
     except (ValueError, RuntimeError) as exc:

@@ -127,7 +127,7 @@ class ExchangeGateway:
 
     def fetch_balance_usdt(self) -> Decimal | None:
         try:
-            balance = self.exchange.fetch_balance()
+            balance = self._read_with_retry(self.exchange.fetch_balance)
             total = balance.get('total') or {}
             usdt = total.get('USDT')
             return Decimal(str(usdt)) if usdt is not None else None
@@ -622,7 +622,7 @@ class ExchangeGateway:
                     return 1
                 except ccxt.BaseError:
                     pass
-            orders = self.exchange.fetch_open_orders(symbol)
+            orders = self.fetch_open_orders(symbol) or []
             for order in orders:
                 if order.get('id') and self.cancel_order(order.get('symbol') or symbol, order['id']):
                     cancelled += 1
@@ -646,7 +646,7 @@ class ExchangeGateway:
         Все открытые позиции аккаунта. None — API недоступен (НЕ «позиций нет»).
         """
         try:
-            positions = self.exchange.fetch_positions()
+            positions = self._read_with_retry(self.exchange.fetch_positions)
         except ccxt.BaseError as e:
             logger.warning(f"[{self.account.exchange_id}] fetch_positions недоступен: {e}")
             return None

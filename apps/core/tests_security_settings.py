@@ -214,10 +214,19 @@ class SettingsHardeningSubprocessTests(SimpleTestCase):
         self.assertTrue(result['token_prefix_ok'])
         self.assertTrue(result['crypto_roundtrip'])
 
-    def test_test_argv_detection_enables_local_mode(self):
-        # `python -c <script> test` puts 'test' in sys.argv, simulating a
-        # Django test-run detection without pytest.
+    def test_arbitrary_test_argv_rejected_in_production(self):
+        # Arbitrary `python -c <script> test` must NOT bypass production secret checks.
         result = _run_bootstrap(_SETTINGS_BOOTSTRAP, overrides={}, extra_argv=('test',))
+        self.assertEqual(result['startup'], 'runtime_error', result)
+        self.assertIn('SECRET_KEY', result['error'])
+
+    def test_manage_py_test_argv_enables_local_mode(self):
+        # Only `manage.py test` enables test-run fallback defaults without pytest.
+        template = _SETTINGS_BOOTSTRAP.replace(
+            'import config.settings as s',
+            "sys.argv = ['manage.py', 'test']\n    import config.settings as s",
+        )
+        result = _run_bootstrap(template, overrides={})
         self.assertEqual(result['startup'], 'ok', result)
         self.assertTrue(result['LOCAL_DEV_MODE'])
         self.assertTrue(result['secret_key_is_dev_fallback'])

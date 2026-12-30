@@ -702,6 +702,153 @@ class LiveExecutionSafetyTests(ExecutionTestCase):
         self.account.refresh_from_db()
         self.assertEqual(self.account.balance_usdt, synced_balance)
 
+    def test_partial_live_close_keeps_fill_committed_when_stop_replace_fails(self):
+        position = Position.objects.create(
+            account=self.account, pair=self.pair, mode='LIVE', side='LONG',
+            entry_price=Decimal('100'), current_price=Decimal('110'),
+            size=Decimal('1'), stop_loss_price=Decimal('95'),
+        )
+        Order.objects.create(
+            position=position, order_type='MARKET', side='LONG', status='FILLED',
+            amount=Decimal('1'), filled_amount=Decimal('1'), fee=Decimal('0.10'),
+        )
+        Order.objects.create(
+            position=position, order_type='STOP_MARKET', side='SHORT', status='NEW',
+            exchange_order_id='stop-old', price=Decimal('95'), amount=Decimal('1'),
+        )
+
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class, \
+             patch.object(ExecutionEngine, '_set_stop', side_effect=RuntimeError('stop api down')):
+            gateway = gateway_class.return_value
+            gateway.fetch_balance_usdt.return_value = None
+            gateway.close_market_order.return_value = {
+                'id': 'close-partial-1', 'price': Decimal('110'),
+                'filled': Decimal('0.4'), 'fee': Decimal('0.02'),
+            }
+            with self.assertRaises(PartialLiveCloseError):
+                ExecutionEngine._close_live_position(position, 'stop fail test')
+
+        position.refresh_from_db()
+        partial = Order.objects.get(exchange_order_id='close-partial-1')
+        self.assertEqual(position.status, 'OPEN')
+        self.assertEqual(position.size, Decimal('0.60000000'))
+        self.assertEqual(position.realized_pnl, Decimal('3.9400'))
+        self.assertEqual(partial.status, 'FILLED')
+        self.assertTrue(
+            ReconciliationEvent.objects.filter(
+                account=self.account, kind='STOP_FAILURE', severity='CRITICAL',
+            ).exists()
+        )
+
+    def test_close_live_position_acquires_select_for_update_lock(self):
+        from django.db.models.query import QuerySet
+
+        position = Position.objects.create(
+            account=self.account, pair=self.pair, mode='LIVE', side='LONG',
+            entry_price=Decimal('100'), current_price=Decimal('105'),
+            size=Decimal('1'), stop_loss_price=Decimal('95'),
+        )
+        sfu_models = []
+        original_sfu = QuerySet.select_for_update
+
+        def tracking_sfu(self, *args, **kwargs):
+            sfu_models.append(self.model)
+            return original_sfu(self, *args, **kwargs)
+
+        with patch.object(QuerySet, 'select_for_update', tracking_sfu), \
+             patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.fetch_balance_usdt.return_value = None
+            gateway.close_market_order.return_value = {
+                'id': 'close-lock-1', 'price': Decimal('105'),
+                'filled': Decimal('1'), 'fee': Decimal('0.05'),
+            }
+            ExecutionEngine._close_live_position(position, 'lock test')
+
+        self.assertIn(Position, sfu_models)
+
+    def test_open_live_unresolved_entry_blocks_opposite_side(self):
+        Order.objects.create(
+            account=self.account,
+            symbol=self.pair.symbol,
+            client_order_id='existing-short-entry',
+            order_type='MARKET',
+            side='SHORT',
+            status='NEW',
+            amount=Decimal('1'),
+        )
+
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            with self.assertRaises(ExchangeGatewayError) as ctx:
+                ExecutionEngine._open_live(
+                    self.account, self.pair, 'LONG', Decimal('100'),
+                    Decimal('100'), Decimal('95'), None,
+                )
+            self.assertIn('уже есть входной ордер', str(ctx.exception))
+            gateway.open_market_order.assert_not_called()
+
+    def test_open_live_db_error_cancels_exchange_stop_and_prepersists_emergency_close(self):
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class, \
+             patch('apps.execution.services.Position.objects.create', side_effect=RuntimeError('db write boom')):
+            gateway = gateway_class.return_value
+            gateway.amount_to_precision.return_value = Decimal('1')
+            gateway.open_market_order.return_value = {
+                'id': 'entry-db-err', 'price': Decimal('100'),
+                'filled': Decimal('1'), 'fee': Decimal('0.1'),
+            }
+            gateway.price_to_precision.return_value = Decimal('95')
+            gateway.place_stop_order.return_value = {'id': 'stop-orphan-1', 'price': Decimal('95')}
+            gateway.cancel_order.return_value = True
+            gateway.close_market_order.return_value = {
+                'id': 'ec-close-1', 'price': Decimal('99.9'),
+                'filled': Decimal('1'), 'fee': Decimal('0.1'),
+            }
+
+            with self.assertRaises(RuntimeError):
+                ExecutionEngine._open_live(
+                    self.account, self.pair, 'LONG', Decimal('100'),
+                    Decimal('100'), Decimal('95'), None,
+                )
+
+            gateway.cancel_order.assert_called_once_with(self.pair.symbol, 'stop-orphan-1')
+            stop_order = Order.objects.get(
+                account=self.account, symbol=self.pair.symbol, order_type='STOP_MARKET',
+            )
+            self.assertEqual(stop_order.status, 'CANCELLED')
+            ec_order = Order.objects.get(exchange_order_id='ec-close-1')
+            self.assertEqual(ec_order.status, 'FILLED')
+            self.assertEqual(ec_order.filled_amount, Decimal('1.00000000'))
+
+    def test_finalize_close_does_not_mark_order_cancelled_when_exchange_cancel_fails(self):
+        position = Position.objects.create(
+            account=self.account, pair=self.pair, mode='LIVE', side='LONG',
+            entry_price=Decimal('100'), current_price=Decimal('105'),
+            size=Decimal('1'), stop_loss_price=Decimal('95'),
+        )
+        stop = Order.objects.create(
+            position=position, account=self.account, symbol=self.pair.symbol,
+            order_type='STOP_MARKET', side='SHORT', status='NEW',
+            exchange_order_id='stop-stuck-1', price=Decimal('95'), amount=Decimal('1'),
+        )
+
+        with patch('apps.execution.services.ExchangeGateway') as gateway_class:
+            gateway = gateway_class.return_value
+            gateway.cancel_order.return_value = False
+            gateway.fetch_balance_usdt.return_value = None
+            ExecutionEngine.finalize_close(
+                position, Decimal('105'), reason='manual',
+                order_type='MARKET', exchange_already_closed=True,
+            )
+
+        stop.refresh_from_db()
+        self.assertEqual(stop.status, 'NEW')
+        self.assertTrue(
+            ReconciliationEvent.objects.filter(
+                account=self.account, kind='RECONCILIATION_ERROR', severity='CRITICAL',
+            ).exists()
+        )
+
 
 class ReconciliationTests(ExecutionTestCase):
     def _live_position(self):

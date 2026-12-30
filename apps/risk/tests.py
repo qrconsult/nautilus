@@ -218,3 +218,88 @@ class RiskGuardTests(TestCase):
         self.assertTrue(Order.objects.filter(position=pos, order_type='STOP_MARKET', status='NEW').exists())
         self.assertEqual(len(result['errors']), 1)
         self.assertIn('частично', result['errors'][0].lower())
+
+    def test_kill_switch_does_not_mark_order_cancelled_on_exchange_cancel_failure(self):
+        self.account.api_key = 'test-key'
+        self.account.api_secret = 'test-secret'
+        self.account.save(update_fields=['api_key', 'api_secret'])
+        stuck_order = Order.objects.create(
+            account=self.account, symbol=self.pair.symbol,
+            exchange_order_id='ex-stuck-1', order_type='LIMIT',
+            side='LONG', status='NEW', amount=Decimal('1'),
+        )
+        gateway = MagicMock()
+        gateway.cancel_order.return_value = False
+        gateway.fetch_open_orders.return_value = []
+
+        with patch('apps.execution.exchange_gateway.ExchangeGateway', return_value=gateway):
+            result = RiskManager.execute_kill_switch(self.account)
+
+        stuck_order.refresh_from_db()
+        self.assertEqual(stuck_order.status, 'NEW')
+        self.assertEqual(result['cancelled_orders'], 0)
+        self.assertTrue(any('ex-stuck-1' in e for e in result['errors']))
+
+    def test_kill_switch_sets_persistent_halt_flag_and_blocks_new_entries(self):
+        RiskManager.execute_kill_switch(self.account)
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.kill_switch_active)
+
+        ok, reason = self._validate()
+        self.assertFalse(ok)
+        self.assertIn('kill switch', reason.lower())
+
+    def test_kill_switch_sweeps_orphan_exchange_orders_preserving_open_stops(self):
+        self.account.api_key = 'test-key'
+        self.account.api_secret = 'test-secret'
+        self.account.save(update_fields=['api_key', 'api_secret'])
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='LIVE', side='LONG', status='OPEN',
+            entry_price=Decimal('100'), current_price=Decimal('100'), size=Decimal('1'),
+            stop_loss_price=Decimal('90'),
+        )
+        Order.objects.create(
+            position=pos, account=self.account, symbol=self.pair.symbol,
+            exchange_order_id='stop-keep-1', order_type='STOP_MARKET',
+            side='SHORT', status='NEW', price=Decimal('90'), amount=Decimal('1'),
+        )
+        gateway = MagicMock()
+        gateway.close_market_order.return_value = {
+            'id': 'c-1', 'filled': Decimal('0.5'), 'price': Decimal('100'), 'fee': Decimal('0'),
+        }
+        gateway.fetch_balance_usdt.return_value = Decimal('1000')
+        gateway.place_stop_order.return_value = {'id': 'stop-keep-1', 'price': Decimal('90')}
+        gateway.fetch_open_orders.return_value = [
+            {'id': 'stop-keep-1', 'symbol': self.pair.symbol},
+            {'id': 'orphan-limit-1', 'symbol': self.pair.symbol},
+        ]
+        gateway.cancel_order.return_value = True
+
+        with patch('apps.execution.exchange_gateway.ExchangeGateway', return_value=gateway), \
+             patch('apps.execution.services.ExchangeGateway', return_value=gateway):
+            RiskManager.execute_kill_switch(self.account)
+
+        cancelled_ids = [c.args[1] for c in gateway.cancel_order.call_args_list]
+        self.assertIn('orphan-limit-1', cancelled_ids)
+        self.assertNotIn('stop-keep-1', cancelled_ids)
+
+    def test_kill_switch_manual_position_does_not_apply_slippage(self):
+        pos = Position.objects.create(
+            account=self.account, pair=self.pair, mode='MANUAL', side='LONG', status='OPEN',
+            entry_price=Decimal('100'), current_price=Decimal('100'), size=Decimal('1'),
+            stop_loss_price=Decimal('90'),
+        )
+        RiskManager.execute_kill_switch(self.account)
+        pos.refresh_from_db()
+        self.assertEqual(pos.status, 'CLOSED')
+        self.assertEqual(pos.exit_price, Decimal('100.00000000'))
+
+    def test_drawdown_includes_open_unrealized_loss(self):
+        Position.objects.create(
+            account=self.account, pair=self.pair, mode='PAPER', side='LONG', status='OPEN',
+            entry_price=Decimal('100'), current_price=Decimal('69'), size=Decimal('1'),
+            unrealized_pnl=Decimal('-31.00'),
+        )
+        ok, reason = self._validate()
+        self.assertFalse(ok)
+        self.assertIn('дневной', reason.lower())

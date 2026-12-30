@@ -109,12 +109,17 @@ def _parse_json_body(request) -> dict:
 
 
 def _to_decimal(value, field: str) -> Decimal:
+    if isinstance(value, (bool, list, dict, tuple, set)):
+        raise ValueError(f"Некорректное числовое значение поля '{field}'.")
     if value is None or value == '':
         raise ValueError(f"Не указано числовое поле: {field}")
     try:
-        return Decimal(str(value).strip().replace(',', '.'))
+        dec = Decimal(str(value).strip().replace(',', '.'))
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise ValueError(f"Некорректное числовое значение поля '{field}'.") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Поле '{field}' должно быть конечным числом.")
+    return dec
 
 
 def _as_bool(value) -> bool:

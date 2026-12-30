@@ -20,6 +20,10 @@ class Command(BaseCommand):
             '--confirm', action='store_true',
             help='Подтвердить выполнение. Без флага команда ничего не делает.',
         )
+        parser.add_argument(
+            '--resume', action='store_true',
+            help='Снять флаг kill_switch_active и разрешить торговлю (требует --confirm).',
+        )
 
     def handle(self, *args, **options):
         if not options['confirm']:
@@ -31,6 +35,15 @@ class Command(BaseCommand):
             account = ExchangeAccount.objects.get(pk=options['account'])
         except ExchangeAccount.DoesNotExist:
             raise CommandError(f"Аккаунт #{options['account']} не найден.")
+
+        if options['resume']:
+            account.kill_switch_active = False
+            account.save(update_fields=['kill_switch_active'])
+            self.stdout.write(
+                f"KILL SWITCH снят для {account.name} ({account.exchange_id}); "
+                "торговля и обработка в планировщике снова разрешены."
+            )
+            return
 
         self.stdout.write(
             f"KILL SWITCH: {account.name} ({account.exchange_id}), "

@@ -100,6 +100,8 @@ class RiskManager:
         policy = cls.get_active_policy()
 
         # 0. Базовая валидация входа
+        if getattr(account, 'kill_switch_active', False):
+            return False, "Торговля остановлена аварийным Kill Switch для этого аккаунта."
         if side not in ('LONG', 'SHORT'):
             return False, f"Недопустимое направление: {side}"
         if desired_size_usd is None or Decimal(str(desired_size_usd)) <= 0:
@@ -129,9 +131,15 @@ class RiskManager:
         desired_size_usd = Decimal(str(desired_size_usd))
         open_positions = list(Position.objects.filter(account=account, status='OPEN'))
 
-        # 1. Open-position count limit
-        if len(open_positions) >= policy.max_open_positions:
-            return False, f"Too many open positions: {len(open_positions)} >= {policy.max_open_positions}"
+        # 1. Open-position count limit (includes unresolved NEW entry orders)
+        unresolved_entries = Order.objects.filter(
+            account=account, position__isnull=True, order_type='MARKET', status='NEW',
+        ).count()
+        if len(open_positions) + unresolved_entries >= policy.max_open_positions:
+            return False, (
+                f"Too many open positions: {len(open_positions)} open + "
+                f"{unresolved_entries} pending >= {policy.max_open_positions}"
+            )
 
         # 2. Leverage limit
         max_lev = Decimal(str(policy.max_leverage))
@@ -184,23 +192,29 @@ class RiskManager:
                 f"({policy.max_risk_per_trade_pct}% от ${balance:.2f})"
             )
 
-        # 4. Дневная просадка
+        # 4. Дневная просадка (realized + floating unrealized loss)
+        open_unrealized_loss = sum(
+            (Decimal(str(p.unrealized_pnl or 0)) for p in open_positions if Decimal(str(p.unrealized_pnl or 0)) < ZERO),
+            ZERO,
+        )
         day_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
         daily_pnl = cls._realized_pnl(account, since=day_start)
         max_daily_loss = balance * Decimal(str(policy.max_daily_drawdown_pct)) / Decimal('100.0')
-        if daily_pnl <= -max_daily_loss:
+        if daily_pnl + open_unrealized_loss <= -max_daily_loss:
             return False, (
-                f"Достигнут дневной лимит просадки: PnL ${daily_pnl:.2f} "
-                f"(лимит -${max_daily_loss:.2f}, {policy.max_daily_drawdown_pct}%)"
+                f"Достигнут дневной лимит просадки: PnL ${daily_pnl + open_unrealized_loss:.2f} "
+                f"(realized ${daily_pnl:.2f}, unrealized loss ${open_unrealized_loss:.2f}, "
+                f"лимит -${max_daily_loss:.2f}, {policy.max_daily_drawdown_pct}%)"
             )
 
-        # 5. Общая просадка
+        # 5. Общая просадка (realized + floating unrealized loss)
         total_pnl = cls._realized_pnl(account)
         max_total_loss = balance * Decimal(str(policy.max_total_drawdown_pct)) / Decimal('100.0')
-        if total_pnl <= -max_total_loss:
+        if total_pnl + open_unrealized_loss <= -max_total_loss:
             return False, (
-                f"Достигнут общий лимит просадки: PnL ${total_pnl:.2f} "
-                f"(лимит -${max_total_loss:.2f}, {policy.max_total_drawdown_pct}%)"
+                f"Достигнут общий лимит просадки: PnL ${total_pnl + open_unrealized_loss:.2f} "
+                f"(realized ${total_pnl:.2f}, unrealized loss ${open_unrealized_loss:.2f}, "
+                f"лимит -${max_total_loss:.2f}, {policy.max_total_drawdown_pct}%)"
             )
 
         # 6. Cooldown после убыточной сделки
@@ -238,8 +252,13 @@ class RiskManager:
         - биржевые и локальные активные ордера отменяются;
         - PnL и комиссии фиксируются, баланс пересчитывается.
         """
+        from apps.execution.models import ReconciliationEvent
         from apps.execution.services import ExecutionEngine, PartialLiveCloseError
         from apps.execution.exchange_gateway import ExchangeGateway
+
+        # Persist halt flag immediately so scheduler and RiskManager block new entries.
+        account.kill_switch_active = True
+        account.save(update_fields=['kill_switch_active'])
 
         results = {
             "closed_positions": 0, "cancelled_orders": 0,
@@ -278,7 +297,7 @@ class RiskManager:
                 ExecutionEngine.finalize_close(
                     pos, Decimal(str(exit_price)),
                     reason="KILL SWITCH", order_type='MARKET',
-                    apply_slippage=True,
+                    apply_slippage=(pos.mode == 'PAPER'),
                 )
                 results["closed_positions"] += 1
             except PartialLiveCloseError as e:
@@ -288,20 +307,123 @@ class RiskManager:
                 results["errors"].append(f"{pos.pair.symbol}: {e}")
                 logger.error(f"KILL SWITCH: не удалось закрыть {pos.pair.symbol}: {e}")
 
-        # Отмена активных ордеров (сначала на бирже, затем локально)
-        pending_orders = Order.objects.filter(
+        # Отмена активных ордеров (сначала на бирже, затем локально только при подтверждении)
+        pending_orders = list(Order.objects.filter(
             Q(position__account=account) | Q(account=account), status='NEW',
-        ).exclude(position__status='OPEN', order_type='STOP_MARKET').select_related('position__pair')
+        ).exclude(position__status='OPEN', order_type='STOP_MARKET').select_related('position__pair'))
+
+        needs_gw_for_orders = (
+            bool(getattr(account, 'api_key', ''))
+            and bool(getattr(account, 'api_secret', ''))
+            and (
+                any(o.exchange_order_id for o in pending_orders)
+                or any(o.position_id is None and o.client_order_id for o in pending_orders)
+            )
+        )
+        if gateway is None and needs_gw_for_orders:
+            try:
+                gateway = ExchangeGateway(account)
+            except Exception as e:
+                results["errors"].append(f"LIVE-шлюз недоступен для отмены ордеров: {e}")
+                logger.error(f"KILL SWITCH: gateway init for orders failed: {e}")
+
+        cancelled_exchange_ids: set[str] = set()
         for order in pending_orders:
             symbol = order.position.pair.symbol if order.position_id else order.symbol
-            if gateway and order.exchange_order_id and symbol:
+            exchange_oid = str(order.exchange_order_id or '')
+
+            # For orphan/unlinked entry orders, verify they did not execute on exchange before cancelling.
+            if order.position_id is None and order.client_order_id:
+                if gateway is not None:
+                    try:
+                        found = gateway.fetch_order_by_client_id(symbol, order.client_order_id)
+                    except Exception as e:
+                        results["errors"].append(f"verify {order.client_order_id}: {e}")
+                        continue
+                    if isinstance(found, dict):
+                        f_status = str(found.get('status') or '').lower()
+                        try:
+                            f_filled = float(found.get('filled') or 0)
+                        except (TypeError, ValueError):
+                            f_filled = 0.0
+                        if f_status in ('closed', 'filled') or f_filled > 0:
+                            ReconciliationEvent.objects.create(
+                                account=account, kind='ORPHAN_POSITION', severity='CRITICAL',
+                                symbol=symbol or '',
+                                message=(
+                                    f"KILL SWITCH: входной ордер {order.client_order_id} без локальной "
+                                    f"позиции оказался исполнен на бирже (status={f_status}, filled={f_filled})."
+                                ),
+                            )
+                            results["errors"].append(
+                                f"Входной ордер {order.client_order_id} исполнен на бирже — не отменён локально."
+                            )
+                            continue
+                        if not exchange_oid and found.get('id'):
+                            exchange_oid = str(found['id'])
+                elif getattr(account, 'api_key', '') and getattr(account, 'api_secret', ''):
+                    results["errors"].append(
+                        f"LIVE-шлюз недоступен: статус входного ордера {order.client_order_id} не проверен."
+                    )
+                    continue
+
+            if exchange_oid and symbol:
+                if gateway is None:
+                    results["errors"].append(
+                        f"LIVE-шлюз недоступен: ордер {exchange_oid} не отменён."
+                    )
+                    continue
                 try:
-                    gateway.cancel_order(symbol, order.exchange_order_id)
+                    ok = gateway.cancel_order(symbol, exchange_oid)
                 except Exception as e:
-                    results["errors"].append(f"cancel {order.exchange_order_id}: {e}")
+                    results["errors"].append(f"cancel {exchange_oid}: {e}")
+                    continue
+                if not ok:
+                    results["errors"].append(
+                        f"cancel {exchange_oid}: биржа не подтвердила отмену; ордер оставлен NEW."
+                    )
+                    continue
+                cancelled_exchange_ids.add(exchange_oid)
+
             order.status = 'CANCELLED'
             order.save(update_fields=['status'])
             results["cancelled_orders"] += 1
+
+        # Exchange-side sweep of remaining open orders (excluding protected stops on open positions).
+        if gateway is not None:
+            try:
+                remote_open = gateway.fetch_open_orders()
+            except Exception as e:
+                remote_open = None
+                results["errors"].append(f"Sweep fetch_open_orders error: {e}")
+            if remote_open is None:
+                results["errors"].append("Не удалось получить открытые ордера на бирже для sweep.")
+            elif isinstance(remote_open, (list, tuple)):
+                protected_stop_ids = set(
+                    Order.objects.filter(
+                        position__account=account,
+                        position__status='OPEN',
+                        order_type='STOP_MARKET',
+                        status='NEW',
+                    ).exclude(exchange_order_id__in=['', None]).values_list('exchange_order_id', flat=True)
+                )
+                for ro in remote_open:
+                    if not isinstance(ro, dict):
+                        continue
+                    oid = str(ro.get('id') or '')
+                    if not oid or oid in protected_stop_ids or oid in cancelled_exchange_ids:
+                        continue
+                    ro_symbol = str(ro.get('symbol') or '')
+                    try:
+                        ok = gateway.cancel_order(ro_symbol, oid)
+                    except Exception as e:
+                        results["errors"].append(f"sweep cancel {oid}: {e}")
+                        continue
+                    if ok:
+                        cancelled_exchange_ids.add(oid)
+                        results["cancelled_orders"] += 1
+                    else:
+                        results["errors"].append(f"sweep cancel {oid}: биржа не подтвердила отмену.")
 
         logger.warning(f"🚨 KILL SWITCH сработал для {account}: {results}")
         return results

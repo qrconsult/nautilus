@@ -20,7 +20,12 @@ load_dotenv(BASE_DIR / '.env')
 # fails closed (see SECRET_KEY / FIELD_ENCRYPTION_KEY below).
 # ---------------------------------------------------------------------------
 NAUTILUS_LOCAL_DEV = os.getenv('NAUTILUS_LOCAL_DEV', '').strip().lower() in ('1', 'true', 'yes')
-_IS_TEST_RUN = 'test' in sys.argv or 'pytest' in sys.modules
+_IS_DJANGO_TEST_CMD = (
+    len(sys.argv) >= 2
+    and os.path.basename(sys.argv[0]) == 'manage.py'
+    and sys.argv[1] == 'test'
+)
+_IS_TEST_RUN = _IS_DJANGO_TEST_CMD or 'pytest' in sys.modules
 LOCAL_DEV_MODE = NAUTILUS_LOCAL_DEV or _IS_TEST_RUN
 
 # Outside local/test mode DEBUG must default to False.
