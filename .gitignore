@@ -37,3 +37,8 @@ graphify-out/
 
 # Ledger and review packages for subagent-driven plan execution
 .superpowers/
+
+# Local code-graph / IDE helper caches
+.spannercg/
+.freebuff/
+.mimocode/
