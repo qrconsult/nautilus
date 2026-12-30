@@ -90,6 +90,7 @@ class SignalCoPilotTests(TestCase):
         на последней свече, чтобы TripleSuperTrendStrategy зафиксировал свежий разворот 3/3.
         """
         now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        now = now.replace(hour=(now.hour // 4) * 4)
         end_ts = now - timedelta(hours=8)  # гарантированно закрытая 4h свеча
         start_ts = end_ts - timedelta(hours=4 * (count - 1))
 
@@ -1283,6 +1284,7 @@ class SignalCoPilotTests(TestCase):
 
     def _seed_trend_breakout_4h(self, count: int = 230):
         now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        now = now.replace(hour=(now.hour // 4) * 4)
         end_ts = now - timedelta(hours=8)
         start_ts = end_ts - timedelta(hours=4 * (count - 1))
         candles = []
@@ -1351,6 +1353,7 @@ class SignalCoPilotTests(TestCase):
             exchange=self.account, symbol="ETH/USDT:USDT", base_asset="ETH", quote_asset="USDT", is_active=True,
         )
         now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        now = now.replace(hour=(now.hour // 4) * 4)
         end_ts = now - timedelta(hours=8)
         start_ts = end_ts - timedelta(hours=4 * 79)
         sq_candles = []
